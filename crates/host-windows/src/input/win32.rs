@@ -4,7 +4,18 @@ pub const MAX_TEXT_INPUT_UNITS: usize = 512;
 
 #[cfg(windows)]
 mod platform {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
     use velox_core::protocol::{InputEvent, MouseButton, TouchPhase};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
@@ -13,11 +24,119 @@ mod platform {
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
         MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, XBUTTON1, XBUTTON2,
+    };
 
     use super::MAX_TEXT_INPUT_UNITS;
 
     const SEND_BATCH_SIZE: usize = 64;
+    const UIPI_WARN_COOLDOWN_MS: u64 = 3_000;
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned Win32 kernel handle opened by OpenProcess/OpenProcessToken.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn query_token_elevated(process_handle: HANDLE) -> Option<bool> {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `process_handle` is valid for the duration of the call; `raw_token` is initialized on success.
+        unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut raw_token) }.ok()?;
+        let token = OwnedHandle(raw_token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        // SAFETY: `elevation` has exact size `size_of::<TOKEN_ELEVATION>()` matching `TokenElevation`.
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        }
+        .ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+
+    /// Returns true if the current `velox-host` process has an elevated (Administrator) token.
+    pub fn is_current_process_elevated() -> bool {
+        static ELEVATED: OnceLock<bool> = OnceLock::new();
+        *ELEVATED.get_or_init(|| {
+            // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
+            let current = unsafe { GetCurrentProcess() };
+            query_token_elevated(current).unwrap_or(false)
+        })
+    }
+
+    /// Returns true if the currently focused Windows foreground window belongs to an elevated process.
+    fn is_foreground_window_elevated() -> bool {
+        // SAFETY: `GetForegroundWindow` is a side-effect-free Win32 query.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` is checked non-null and `pid` is a valid out-pointer.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` is read-only and closes via `OwnedHandle`.
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(raw_proc) => {
+                let proc_handle = OwnedHandle(raw_proc);
+                query_token_elevated(proc_handle.0).unwrap_or(false)
+            }
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+
+    fn maybe_warn_uipi_block(event: &InputEvent) {
+        if is_current_process_elevated() {
+            return;
+        }
+        // Only probe on discrete actions (clicks, keys, touch) to keep high-rate mouse moves zero-overhead.
+        let is_discrete = matches!(
+            event,
+            InputEvent::MouseButton { pressed: true, .. }
+                | InputEvent::Key { pressed: true, .. }
+                | InputEvent::TextInput { .. }
+                | InputEvent::Touch {
+                    phase: TouchPhase::Down,
+                    ..
+                }
+        );
+        if !is_discrete {
+            return;
+        }
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let prev = LAST_WARN_MS.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < UIPI_WARN_COOLDOWN_MS {
+            return;
+        }
+        if is_foreground_window_elevated()
+            && LAST_WARN_MS
+                .compare_exchange(prev, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                "Windows UIPI is blocking remote input because the active foreground window is running as Administrator while velox-host is not elevated; run scripts/install-host-elevated.ps1 or launch velox-host as Administrator"
+            );
+        }
+    }
 
     #[inline]
     fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -176,14 +295,15 @@ mod platform {
         if inputs.is_empty() {
             return;
         }
+        maybe_warn_uipi_block(event);
         let cb_size = std::mem::size_of::<INPUT>() as i32;
         for chunk in inputs.chunks(SEND_BATCH_SIZE) {
             // SAFETY: `chunk` is a valid slice of initialized `INPUT` structs with exact `cb_size`.
             let sent = unsafe { SendInput(chunk, cb_size) };
             if sent == 0 {
-                tracing::debug!(
+                tracing::warn!(
                     batch_len = chunk.len(),
-                    "SendInput returned 0 (UIPI or secure desktop may have blocked injection)"
+                    "SendInput returned 0 (UIPI or secure desktop blocked input injection)"
                 );
             }
         }
@@ -194,10 +314,14 @@ mod platform {
 mod platform {
     use velox_core::protocol::InputEvent;
 
+    pub fn is_current_process_elevated() -> bool {
+        false
+    }
+
     pub fn inject_input(_event: &InputEvent) {}
 }
 
-pub use platform::inject_input;
+pub use platform::{inject_input, is_current_process_elevated};
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -442,5 +566,12 @@ mod tests {
         let mut expected_fit = "a".repeat(MAX_TEXT_INPUT_UNITS - 2);
         expected_fit.push('🌍');
         assert_eq!(decoded_fit, expected_fit);
+    }
+
+    #[test]
+    fn elevation_probe_is_deterministic_and_safe() {
+        let first = super::is_current_process_elevated();
+        let second = super::is_current_process_elevated();
+        assert_eq!(first, second);
     }
 }

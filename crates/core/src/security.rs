@@ -17,6 +17,10 @@ pub const VELOX_ALPN: &[u8] = b"velox/1";
 pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const QUIC_INITIAL_MTU: u16 = 1250;
 pub const QUIC_MIN_MTU: u16 = 1200;
+/// Cap PMTU discovery at 1250 bytes so Tailscale/WireGuard (MTU 1280) and 4G/5G tunnels
+/// never emit oversized probe packets (`WSAEMSGSIZE 10040`) while still fitting our
+/// 1120B media payload + 16B header + QUIC framing cleanly.
+pub const QUIC_MAX_MTU: u16 = 1250;
 pub const MAX_PAIRING_URI_BYTES: usize = 2048;
 
 const PAIRING_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -321,6 +325,9 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     cfg.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
     cfg.initial_mtu(QUIC_INITIAL_MTU);
     cfg.min_mtu(QUIC_MIN_MTU);
+    let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+    mtu_discovery.upper_bound(QUIC_MAX_MTU);
+    cfg.mtu_discovery_config(Some(mtu_discovery));
     cfg.keep_alive_interval(Some(Duration::from_secs(2)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(12)) {
         cfg.max_idle_timeout(Some(idle));

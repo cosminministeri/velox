@@ -31,7 +31,7 @@ use crate::clipboard::ClipboardSyncTracker;
 use crate::encode::mf_hw::{
     align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
 };
-use crate::input::win32::inject_input;
+use crate::input::win32::{inject_input, is_current_process_elevated};
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::tray::{start_tray, TrayConfig};
 
@@ -838,6 +838,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .pairing_uri(&primary_lan_ip)
             .map_err(|e| HostError::Runtime(format!("pairing URI generation failed: {e}")))?;
 
+        let elevated = is_current_process_elevated();
         tracing::info!(
             version = CORE_VERSION,
             protocol = PROTOCOL_VERSION,
@@ -851,8 +852,14 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             fps = opts.fps,
             bitrate_kbps = opts.bitrate_kbps,
             require_pairing = opts.require_pairing,
+            elevated,
             "Velox Windows Host listening"
         );
+        if !elevated {
+            tracing::warn!(
+                "velox-host is running without Administrator privileges: Windows UIPI will block mouse/keyboard input whenever an Administrator window is in the foreground (run scripts/install-host-elevated.ps1 once to enable elevated host mode)"
+            );
+        }
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_active = Arc::new(AtomicBool::new(false));

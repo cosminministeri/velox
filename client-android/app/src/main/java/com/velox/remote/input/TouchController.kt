@@ -15,6 +15,10 @@ import com.velox.remote.ffi.FfiMouseButton
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiTouchPhase
 import com.velox.remote.ffi.VeloxClientHandleInterface
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -223,15 +227,48 @@ fun Modifier.veloxTouchInput(
     onAltReleased: () -> Unit = {},
 ): Modifier = pointerInput(state, session, hostPlatform, density) {
     val safeDensity = density.coerceAtLeast(1f)
-    val touchSlopPx = 8f * safeDensity
-    val doubleTapSlopPx = 42f * safeDensity
+    val tapSlopPx = 12f * safeDensity
+    val directDragSlopPx = 8f * safeDensity
+    val doubleTapSlopPx = 46f * safeDensity
     val pinchSlopPx = 14f * safeDensity
     val scrollSlopPx = 10f * safeDensity
     val threeFingerSwipePx = 38f * safeDensity
 
-    awaitEachGesture {
+    coroutineScope {
+        val clickScope = this
+        var pendingReleaseJob: Job? = null
+        var pendingReleaseButton: FfiMouseButton? = null
+
+        fun flushPendingRelease() {
+            val pendingBtn = pendingReleaseButton
+            pendingReleaseJob?.cancel()
+            pendingReleaseJob = null
+            pendingReleaseButton = null
+            if (pendingBtn != null) {
+                safeSendMouseButton(session, pendingBtn, false)
+            }
+        }
+
+        fun sendSyntheticClick(button: FfiMouseButton, xU16: UShort?, yU16: UShort?) {
+            flushPendingRelease()
+            if (xU16 != null && yU16 != null) {
+                safeSendMouseAbs(session, xU16, yU16)
+            }
+            safeSendMouseButton(session, button, true)
+            pendingReleaseButton = button
+            pendingReleaseJob = clickScope.launch {
+                delay(SYNTHETIC_CLICK_HOLD_MS)
+                pendingReleaseButton = null
+                pendingReleaseJob = null
+                safeSendMouseButton(session, button, false)
+            }
+        }
+
+        try {
+            awaitEachGesture {
         val firstDown = awaitFirstDown(requireUnconsumed = false)
         firstDown.consume()
+        flushPendingRelease()
 
         val startTimeMs = firstDown.uptimeMillis
         val firstDownPos = firstDown.position
@@ -294,15 +331,13 @@ fun Modifier.veloxTouchInput(
 
                     when (phase) {
                         GesturePhase.PENDING_ONE_FINGER -> {
-                            // Quick 1-finger tap in Trackpad mode -> Left Click
+                            // Quick 1-finger tap in Trackpad mode -> Left Click with hold duration
                             if (elapsedMs <= TAP_TIMEOUT_MS) {
-                                safeSendMouseAbs(
-                                    session,
-                                    normToUShort(state.cursorXNorm),
-                                    normToUShort(state.cursorYNorm),
+                                sendSyntheticClick(
+                                    button = FfiMouseButton.LEFT,
+                                    xU16 = normToUShort(state.cursorXNorm),
+                                    yU16 = normToUShort(state.cursorYNorm),
                                 )
-                                safeSendMouseButton(session, FfiMouseButton.LEFT, true)
-                                safeSendMouseButton(session, FfiMouseButton.LEFT, false)
                                 state.lastSingleTapUpMs = upTimeMs
                                 state.lastSingleTapPos = upPos
                             }
@@ -325,30 +360,39 @@ fun Modifier.veloxTouchInput(
                                     directTouchSentDown = false
                                 }
                             } else {
-                                safeSendMouseAbs(session, xU16, yU16)
                                 if (directMousePressed) {
+                                    safeSendMouseAbs(session, xU16, yU16)
                                     safeSendMouseButton(session, FfiMouseButton.LEFT, false)
                                     directMousePressed = false
                                 } else {
-                                    safeSendMouseButton(session, FfiMouseButton.LEFT, true)
-                                    safeSendMouseButton(session, FfiMouseButton.LEFT, false)
+                                    sendSyntheticClick(
+                                        button = FfiMouseButton.LEFT,
+                                        xU16 = xU16,
+                                        yU16 = yU16,
+                                    )
                                 }
                             }
                         }
 
                         GesturePhase.TWO_FINGER_DECIDING -> {
-                            // 2-finger quick tap -> Right Click
+                            // 2-finger quick tap -> Right Click with hold duration
                             val twoElapsed = upTimeMs - twoFingerStartTimeMs
                             if (twoElapsed <= TWO_FINGER_TAP_TIMEOUT_MS) {
-                                if (state.inputMode == InputMode.TRACKPAD) {
-                                    safeSendMouseAbs(
-                                        session,
-                                        normToUShort(state.cursorXNorm),
-                                        normToUShort(state.cursorYNorm),
-                                    )
+                                val xU16 = if (state.inputMode == InputMode.TRACKPAD) {
+                                    normToUShort(state.cursorXNorm)
+                                } else {
+                                    null
                                 }
-                                safeSendMouseButton(session, FfiMouseButton.RIGHT, true)
-                                safeSendMouseButton(session, FfiMouseButton.RIGHT, false)
+                                val yU16 = if (state.inputMode == InputMode.TRACKPAD) {
+                                    normToUShort(state.cursorYNorm)
+                                } else {
+                                    null
+                                }
+                                sendSyntheticClick(
+                                    button = FfiMouseButton.RIGHT,
+                                    xU16 = xU16,
+                                    yU16 = yU16,
+                                )
                             }
                         }
 
@@ -356,7 +400,7 @@ fun Modifier.veloxTouchInput(
                     }
 
                     prevActiveCount = activeCount
-                event.changes.forEach { it.consume() }
+                    event.changes.forEach { it.consume() }
                     break
                 }
 
@@ -408,8 +452,9 @@ fun Modifier.veloxTouchInput(
                     GesturePhase.PENDING_ONE_FINGER -> {
                         val pointer = pressed[0]
                         val travel = (pointer.position - firstDownPos).getDistance()
-                        if (travel > touchSlopPx) {
+                        if (travel > tapSlopPx) {
                             if (isPotentialDoubleTapDrag) {
+                                flushPendingRelease()
                                 phase = GesturePhase.TRACKPAD_LEFT_DRAG
                                 state.isDraggingLeftButton = true
                                 safeSendMouseAbs(
@@ -464,8 +509,9 @@ fun Modifier.veloxTouchInput(
                             safeSendTouch(session, 0.toUByte(), FfiTouchPhase.MOVE, xU16, yU16)
                         } else {
                             if (!directMousePressed &&
-                                (pointer.position - firstDownPos).getDistance() > touchSlopPx
+                                (pointer.position - firstDownPos).getDistance() > directDragSlopPx
                             ) {
+                                flushPendingRelease()
                                 safeSendMouseAbs(
                                     session,
                                     normToUShort(directDownNorm.x),
@@ -491,7 +537,7 @@ fun Modifier.veloxTouchInput(
                             val pinchRatioDelta = abs(currDist / twoFingerStartDist - 1f)
 
                             if (state.inputMode == InputMode.DIRECT_TOUCH) {
-                                if (distDelta > touchSlopPx || centroidTravel > touchSlopPx) {
+                                if (distDelta > directDragSlopPx || centroidTravel > directDragSlopPx) {
                                     phase = GesturePhase.TWO_FINGER_PINCH_PAN
                                     state.applyPinchAndPan(
                                         prevCentroid = twoFingerPrevCentroid,
@@ -623,6 +669,10 @@ fun Modifier.veloxTouchInput(
                     yNorm = normToUShort(state.cursorYNorm),
                 )
             }
+        }
+            }
+        } finally {
+            flushPendingRelease()
         }
     }
 }
@@ -758,7 +808,8 @@ private fun safeSendTouch(
     }
 }
 
-private const val TAP_TIMEOUT_MS = 260L
-private const val DOUBLE_TAP_TIMEOUT_MS = 290L
-private const val TWO_FINGER_TAP_TIMEOUT_MS = 260L
+private const val TAP_TIMEOUT_MS = 320L
+private const val DOUBLE_TAP_TIMEOUT_MS = 300L
+private const val TWO_FINGER_TAP_TIMEOUT_MS = 320L
+private const val SYNTHETIC_CLICK_HOLD_MS = 18L
 private const val SCROLL_UNIT_PER_STEP = 28

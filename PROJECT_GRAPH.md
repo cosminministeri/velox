@@ -32,14 +32,16 @@ Parsec ma Meglio/
 ├── .agent/rules/protocollo-rigido.md           # Regole operative Always-On
 ├── .gitignore / Cargo.toml / Cargo.lock        # Workspace Rust (5 crate)
 ├── PROJECT_GRAPH.md                            # Questa mappa
-├── scripts/build-android-ffi.ps1               # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
+├── scripts/
+│   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
+│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato (UIPI-safe) + Firewall UDP 47984 + -Uninstall
 ├── crates/
 │   ├── core/                                   # Crate `velox-core` (23 unit/integration test)
 │   │   └── src/
 │   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984)
 │   │       ├── protocol.rs                     # VideoPacketHeader(16B BE), ControlMessage(Hello+pairing_code/Welcome/RequestKeyframe/BitrateHint/Ping/Pong/Disconnect), InputEvent(Mouse/Key/Touch/AndroidAction/TextInput), ClipboardPayload, PairingPayload, .validate(), encode_message/decode_message (cap 128 KiB)
 │   │       ├── packetizer.rs                   # packetize_frame, packetize_frame_with_mtu, AssembledFrame, FrameReassembler (sparse HashMap anti-DoS, cap globale 16MiB, namespace (MediaKind, frame_id), replay guard)
-│   │       ├── security.rs                     # HostIdentity (ECDSA P-256, load_or_generate atomico + 0o600), PinnedCertVerifier (TLS 1.3, subtle::ConstantTimeEq), generate_pairing_code, encode_pairing_uri/decode_pairing_uri
+│   │       ├── security.rs                     # HostIdentity (ECDSA P-256, load_or_generate atomico + 0o600), PinnedCertVerifier (TLS 1.3, subtle::ConstantTimeEq), QUIC_MAX_MTU(1250 Tailscale/4G-safe), generate_pairing_code, encode_pairing_uri/decode_pairing_uri
 │   │       ├── abr.rs                          # QualityProfile(Auto|CellularLow|Balanced|LanUltra), AbrController (AIMD)
 │   │       ├── audio.rs                        # OpusAudioEncoder, OpusAudioDecoder (pure-Rust `mousiki` 48kHz stereo LowDelay), clipboard_hash (FNV-1a)
 │   │       ├── stats.rs                        # SessionStats
@@ -61,7 +63,7 @@ Parsec ma Meglio/
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer (D3D11 + IDXGIOutputDuplication + SDR BGRA8 + HDR R16G16B16A16_FLOAT LUT + R10G10B10A2_UNORM)
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
-│   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse)
+│   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
 │   │       └── tray.rs                         # Shell_NotifyIconW System Tray (`SeqCst` shutdown barrier, Copy URI/PIN, Exit)
@@ -89,7 +91,7 @@ Parsec ma Meglio/
             ├── audio/AudioPlayer.kt            # AudioTrack low-latency + ERROR_DEAD_OBJECT recovery
             ├── input/
             │   ├── KeyMapper.kt                # Win32 Set-1 scancodes + punteggiatura dev + combo
-            │   └── TouchController.kt          # Trackpad 1/2/3 dita vs Direct Touch + Pinch-to-Zoom 1x-5x & Pan
+            │   └── TouchController.kt          # Trackpad 1/2/3 dita (tap 12dp/320ms + hold 18ms race-free) vs Direct Touch + Pinch-to-Zoom 1x-5x & Pan
             ├── host/
             │   ├── VeloxAccessibilityService.kt # Rootless PC->Android (`maximumWindowMetrics` / `Display.getRealMetrics`, API 28+ LockScreen guard)
             │   ├── ScreenEncoder.kt            # MediaProjection + MediaCodec H.264 HW surface encoder (SPS/PPS prepend, strict teardown)
