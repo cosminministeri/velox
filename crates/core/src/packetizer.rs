@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 use crate::protocol::{CodecId, MediaKind, ProtocolError, VideoPacketHeader};
-use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAME_BYTES, VIDEO_HEADER_LEN};
+use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAGMENTS, MAX_FRAME_BYTES, VIDEO_HEADER_LEN};
 
 pub const MAX_PENDING_FRAMES: usize = 16;
 pub const MAX_PENDING_CAP: usize = 64;
@@ -43,6 +43,28 @@ pub fn packetize_frame(
     is_keyframe: bool,
     payload: &[u8],
 ) -> Result<Vec<Vec<u8>>, PacketizerError> {
+    packetize_frame_with_mtu(
+        frame_id,
+        timestamp_us,
+        media,
+        codec,
+        is_keyframe,
+        payload,
+        VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD,
+    )
+}
+
+/// Splits an encoded media frame into datagrams capped at `max_datagram_bytes`
+/// (including the 16-byte header, clamped to `VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD`).
+pub fn packetize_frame_with_mtu(
+    frame_id: u32,
+    timestamp_us: u32,
+    media: MediaKind,
+    codec: CodecId,
+    is_keyframe: bool,
+    payload: &[u8],
+    max_datagram_bytes: usize,
+) -> Result<Vec<Vec<u8>>, PacketizerError> {
     if payload.is_empty() {
         return Err(PacketizerError::EmptyPayload);
     }
@@ -52,11 +74,26 @@ pub fn packetize_frame(
         });
     }
 
-    let chunks = payload.chunks(MAX_DATAGRAM_PAYLOAD);
+    let max_payload = max_datagram_bytes
+        .saturating_sub(VIDEO_HEADER_LEN)
+        .min(MAX_DATAGRAM_PAYLOAD);
+    if max_payload == 0 {
+        return Err(PacketizerError::Protocol(ProtocolError::InvalidPayloadLen(0)));
+    }
+
+    let chunks = payload.chunks(max_payload);
     let frag_count_usize = chunks.len();
     let frag_count = u16::try_from(frag_count_usize).map_err(|_| PacketizerError::FrameTooLarge {
         size: payload.len(),
     })?;
+    if frag_count > MAX_FRAGMENTS {
+        return Err(PacketizerError::Protocol(
+            ProtocolError::InvalidFragmentRange {
+                frag_idx: 0,
+                frag_count,
+            },
+        ));
+    }
 
     let mut datagrams = Vec::with_capacity(frag_count_usize);
     for (idx, chunk) in chunks.enumerate() {
@@ -338,7 +375,6 @@ impl FrameReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_FRAGMENTS;
 
     #[test]
     fn roundtrip_out_of_order_duplicate_and_post_completion_replay() {
@@ -561,5 +597,39 @@ mod tests {
         ));
         assert_eq!(reassembler.pending_count(), 0);
         assert_eq!(reassembler.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn packetize_with_smaller_mtu_respects_cap_and_reassembles() {
+        let payload: Vec<u8> = (0..2500usize).map(|i| (i % 251) as u8).collect();
+        let max_dgram = 516; // 16B header + 500B payload
+        let pkts = packetize_frame_with_mtu(
+            99,
+            12_345,
+            MediaKind::Video,
+            CodecId::H264,
+            true,
+            &payload,
+            max_dgram,
+        )
+        .expect("smaller MTU packetize");
+        assert_eq!(pkts.len(), 5);
+        assert!(pkts.iter().all(|p| p.len() <= max_dgram));
+
+        let mut reassembler = FrameReassembler::default();
+        let mut assembled = None;
+        for pkt in pkts {
+            if let Some(frame) = reassembler.push_datagram(&pkt).expect("push ok") {
+                assembled = Some(frame);
+            }
+        }
+        let frame = assembled.expect("reassembled");
+        assert_eq!(frame.payload, payload);
+
+        // Rejects max_datagram_bytes <= VIDEO_HEADER_LEN.
+        assert!(matches!(
+            packetize_frame_with_mtu(1, 0, MediaKind::Video, CodecId::H264, false, &[1, 2], VIDEO_HEADER_LEN),
+            Err(PacketizerError::Protocol(ProtocolError::InvalidPayloadLen(0)))
+        ));
     }
 }

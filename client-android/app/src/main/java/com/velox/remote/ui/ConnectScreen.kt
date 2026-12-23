@@ -1,9 +1,17 @@
 package com.velox.remote.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -77,19 +85,30 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.CoreDiagnostics
+import com.velox.remote.bridge.PairingParseResult
 import com.velox.remote.bridge.SelfTestResult
 import com.velox.remote.bridge.VeloxBridge
+import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.host.NetworkAddressProbe
+import com.velox.remote.host.PhoneHostUiState
 import com.velox.remote.host.VeloxAccessibilityService
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxTheme
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -97,6 +116,7 @@ private const val DEFAULT_PORT_FALLBACK = "47984"
 private const val SELF_TEST_PAYLOAD_BYTES = 65_536
 private const val MODE_CONNECT = 0
 private const val MODE_SHARE_PHONE = 1
+private const val PAIRING_URI_SCHEME = "velox://"
 
 private sealed interface DiagnosticsUiState {
     data object Loading : DiagnosticsUiState
@@ -151,6 +171,7 @@ private fun restoreSelfTestResult(saved: List<Any?>): SelfTestResult? {
 
 @Composable
 fun ConnectScreen(
+    onSessionConnected: (ActiveClientSession) -> Unit = {},
     initialDiagnostics: CoreDiagnostics? = null,
     onLoadDiagnostics: () -> CoreDiagnostics = { VeloxBridge.loadDiagnostics() },
     onRunSelfTest: (Int) -> SelfTestResult = { bytes -> VeloxBridge.runSelfTest(bytes) },
@@ -187,9 +208,26 @@ fun ConnectScreen(
         }
     }
 
+    // Viewer / Connect state
     var hostIp by rememberSaveable { mutableStateOf("") }
     var portText by rememberSaveable { mutableStateOf(DEFAULT_PORT_FALLBACK) }
     var portEdited by rememberSaveable { mutableStateOf(false) }
+    var pairingInput by rememberSaveable { mutableStateOf("") }
+    var certSha256Pin by rememberSaveable { mutableStateOf<String?>(null) }
+    var pairingParseError by remember { mutableStateOf<String?>(null) }
+    var pairingAutoFillNotice by remember { mutableStateOf<String?>(null) }
+    var selectedCodecName by rememberSaveable { mutableStateOf(FfiCodec.H264.name) }
+    var selectedProfileName by rememberSaveable { mutableStateOf(FfiQualityProfile.AUTO.name) }
+    var isConnecting by remember { mutableStateOf(false) }
+    var connectError by remember { mutableStateOf<String?>(null) }
+
+    val selectedCodec = remember(selectedCodecName) {
+        FfiCodec.entries.firstOrNull { it.name == selectedCodecName } ?: FfiCodec.H264
+    }
+    val selectedProfile = remember(selectedProfileName) {
+        FfiQualityProfile.entries.firstOrNull { it.name == selectedProfileName }
+            ?: FfiQualityProfile.AUTO
+    }
 
     val loadedDiagnostics = (diagnosticsState as? DiagnosticsUiState.Loaded)?.diagnostics
     LaunchedEffect(loadedDiagnostics) {
@@ -201,10 +239,17 @@ fun ConnectScreen(
         }
     }
 
-    val hostUdpPort = loadedDiagnostics
-        ?.defaultPort
-        ?.takeIf { it in 1..65_535 }
+    val phoneHostUiState by VeloxScreenHostService.uiState.collectAsState()
+    val isScreenHostRunning by VeloxScreenHostService.isRunning.collectAsState()
+    val effectivePhoneHostRunning = isScreenHostRunning || phoneHostUiState.isRunning
+
+    val hostUdpPort = phoneHostUiState.localPort
+        .takeIf { effectivePhoneHostRunning && it in 1..65_535 }
         ?.toString()
+        ?: loadedDiagnostics
+            ?.defaultPort
+            ?.takeIf { it in 1..65_535 }
+            ?.toString()
         ?: DEFAULT_PORT_FALLBACK
 
     var localIps by remember(initialLocalIps) { mutableStateOf(initialLocalIps.orEmpty()) }
@@ -232,13 +277,15 @@ fun ConnectScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isAccessibilityConnected by VeloxAccessibilityService.isConnected.collectAsState()
-    val isScreenHostRunning by VeloxScreenHostService.isRunning.collectAsState()
     var isAccessibilityEnabledInSettings by remember(initialAccessibilityEnabled) {
         mutableStateOf(initialAccessibilityEnabled ?: false)
     }
     var resumeCounter by remember { mutableIntStateOf(0) }
     var isOpeningSettings by remember { mutableStateOf(false) }
     var settingsLaunchError by remember { mutableStateOf<String?>(null) }
+    var phoneHostLaunchError by remember { mutableStateOf<String?>(null) }
+    var pairingCopiedNotice by remember { mutableStateOf<String?>(null) }
+    var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner, initialAccessibilityEnabled) {
         val observer = LifecycleEventObserver { _, event ->
@@ -301,6 +348,97 @@ fun ConnectScreen(
         }
     }
 
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val started = VeloxScreenHostService.startHost(
+                context = context,
+                resultCode = result.resultCode,
+                resultData = result.data,
+            )
+            phoneHostLaunchError = if (started) {
+                null
+            } else {
+                "Unable to launch Velox Phone Host foreground service."
+            }
+        } else {
+            phoneHostLaunchError = "Screen capture permission was cancelled."
+        }
+    }
+
+    val launchMediaProjectionConsent: () -> Unit = {
+        phoneHostLaunchError = null
+        pairingCopiedNotice = null
+        val projectionManager = context.getSystemService(MediaProjectionManager::class.java)
+        if (projectionManager == null) {
+            phoneHostLaunchError = "MediaProjection is not supported on this device."
+        } else {
+            try {
+                mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+            } catch (_: ActivityNotFoundException) {
+                phoneHostLaunchError = "System screen capture prompt is unavailable on this device."
+            } catch (_: SecurityException) {
+                phoneHostLaunchError = "Screen capture consent cannot be requested on this device."
+            }
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        launchMediaProjectionConsent()
+    }
+
+    val startPhoneHostFlow: () -> Unit = {
+        phoneHostLaunchError = null
+        pairingCopiedNotice = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !askedNotificationPermission &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchMediaProjectionConsent()
+        }
+    }
+
+    val stopPhoneHostFlow: () -> Unit = {
+        phoneHostLaunchError = null
+        pairingCopiedNotice = null
+        VeloxScreenHostService.stopHost(context)
+    }
+
+    val copyPairingUri: () -> Unit = {
+        val primaryIp = localIps.firstOrNull()
+        val uri = if (primaryIp != null) {
+            VeloxScreenHostService.buildPairingUri(primaryIp)
+        } else {
+            null
+        }
+        if (uri == null) {
+            pairingCopiedNotice = "No active LAN IP available to build pairing URI."
+        } else {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            if (clipboard != null) {
+                try {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Velox Pairing URI", uri))
+                    pairingCopiedNotice = "Pairing URI copied for $primaryIp"
+                } catch (_: SecurityException) {
+                    pairingCopiedNotice = "Clipboard write blocked by Android."
+                } catch (_: IllegalStateException) {
+                    pairingCopiedNotice = "Clipboard unavailable."
+                }
+            } else {
+                pairingCopiedNotice = "Clipboard service unavailable."
+            }
+        }
+    }
+
     var isTesting by remember { mutableStateOf(false) }
     var selfTestResult by rememberSaveable(stateSaver = SelfTestResultSaver) {
         mutableStateOf<SelfTestResult?>(null)
@@ -332,11 +470,51 @@ fun ConnectScreen(
 
     val onHostIpChange: (String) -> Unit = { raw ->
         hostIp = raw.replace("\r", "").replace("\n", "")
+        connectError = null
     }
 
     val onPortTextChange: (String) -> Unit = { raw ->
         portEdited = true
         portText = raw.filter { it in '0'..'9' }.take(5)
+        connectError = null
+    }
+
+    var pairingParseJob by remember { mutableStateOf<Job?>(null) }
+
+    val onPairingInputChange: (String) -> Unit = { raw ->
+        val cleaned = raw.replace("\r", "").replace("\n", "")
+        pairingInput = cleaned
+        connectError = null
+        pairingParseError = null
+        pairingAutoFillNotice = null
+        pairingParseJob?.cancel()
+        pairingParseJob = null
+
+        val trimmed = cleaned.trim()
+        if (trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) {
+            pairingParseJob = scope.launch {
+                val parsed = withContext(Dispatchers.Default) {
+                    VeloxBridge.parsePairingUriSafe(trimmed)
+                }
+                if (pairingInput.trim() != trimmed) return@launch
+                when (parsed) {
+                    is PairingParseResult.Success -> {
+                        val info = parsed.info
+                        hostIp = info.host
+                        portText = info.port.toInt().toString()
+                        portEdited = true
+                        certSha256Pin = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                        pairingInput = info.pairingCode
+                        pairingParseError = null
+                        pairingAutoFillNotice = "Auto-filled endpoint, TLS pin & pairing code from URI"
+                    }
+
+                    is PairingParseResult.Error -> {
+                        pairingParseError = parsed.message
+                    }
+                }
+            }
+        }
     }
 
     val trimmedHost = hostIp.trim()
@@ -351,6 +529,63 @@ fun ConnectScreen(
             portText.isEmpty() -> "Port is required (1–65535)"
             !isPortValid -> "Port must be between 1 and 65535"
             else -> null
+        }
+    }
+
+    val canConnect = diagnosticsState is DiagnosticsUiState.Loaded &&
+        trimmedHost.isNotEmpty() &&
+        hostError == null &&
+        isPortValid &&
+        pairingParseError == null &&
+        !isConnecting
+
+    val startClientConnection: () -> Unit = start@{
+        val portValue = parsedPort ?: return@start
+        if (canConnect) {
+            isConnecting = true
+            connectError = null
+            val targetHost = trimmedHost
+            val targetPin = certSha256Pin
+            val targetCode = pairingInput.trim()
+                .takeIf { it.isNotEmpty() && !it.startsWith(PAIRING_URI_SCHEME, ignoreCase = true) }
+            val clientName = Build.MODEL?.trim().takeUnless { it.isNullOrEmpty() } ?: "Velox Android"
+
+            scope.launch {
+                var pendingSession: ActiveClientSession? = null
+                try {
+                    val session = withContext(Dispatchers.IO) {
+                        val connected = ActiveClientSession.connect(
+                            host = targetHost,
+                            port = portValue,
+                            certSha256 = targetPin,
+                            pairingCode = targetCode,
+                            clientName = clientName,
+                            preferredCodec = selectedCodec,
+                            profile = selectedProfile,
+                        )
+                        pendingSession = connected
+                        if (!isActive) {
+                            throw CancellationException("Connection cancelled")
+                        }
+                        connected
+                    }
+                    pendingSession = null
+                    onSessionConnected(session)
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        pendingSession?.closeSession()
+                    }
+                    throw e
+                } catch (e: FfiException) {
+                    connectError = VeloxBridge.formatFfiError(e)
+                } catch (e: LinkageError) {
+                    connectError = VeloxBridge.formatFfiError(e)
+                } catch (e: RuntimeException) {
+                    connectError = VeloxBridge.formatFfiError(e)
+                } finally {
+                    isConnecting = false
+                }
+            }
         }
     }
 
@@ -411,6 +646,20 @@ fun ConnectScreen(
                                     portText = portText,
                                     onPortTextChange = onPortTextChange,
                                     portError = portError,
+                                    pairingInput = pairingInput,
+                                    onPairingInputChange = onPairingInputChange,
+                                    pairingParseError = pairingParseError,
+                                    pairingAutoFillNotice = pairingAutoFillNotice,
+                                    certSha256Pin = certSha256Pin,
+                                    onClearCertPin = { certSha256Pin = null },
+                                    selectedCodec = selectedCodec,
+                                    onSelectCodec = { selectedCodecName = it.name },
+                                    selectedProfile = selectedProfile,
+                                    onSelectProfile = { selectedProfileName = it.name },
+                                    canConnect = canConnect,
+                                    isConnecting = isConnecting,
+                                    connectError = connectError,
+                                    onConnectClick = startClientConnection,
                                     stackInputFields = false,
                                     modifier = Modifier.weight(1f),
                                 )
@@ -431,6 +680,20 @@ fun ConnectScreen(
                                 portText = portText,
                                 onPortTextChange = onPortTextChange,
                                 portError = portError,
+                                pairingInput = pairingInput,
+                                onPairingInputChange = onPairingInputChange,
+                                pairingParseError = pairingParseError,
+                                pairingAutoFillNotice = pairingAutoFillNotice,
+                                certSha256Pin = certSha256Pin,
+                                onClearCertPin = { certSha256Pin = null },
+                                selectedCodec = selectedCodec,
+                                onSelectCodec = { selectedCodecName = it.name },
+                                selectedProfile = selectedProfile,
+                                onSelectProfile = { selectedProfileName = it.name },
+                                canConnect = canConnect,
+                                isConnecting = isConnecting,
+                                connectError = connectError,
+                                onConnectClick = startClientConnection,
                                 stackInputFields = stackInputFields,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -450,12 +713,18 @@ fun ConnectScreen(
                             hostUdpPort = hostUdpPort,
                             remoteInputStatus = remoteInputStatus,
                             isOpeningSettings = isOpeningSettings,
-                            isScreenHostRunning = isScreenHostRunning,
+                            phoneHostState = phoneHostUiState.copy(isRunning = effectivePhoneHostRunning),
+                            canStartHost = diagnosticsState is DiagnosticsUiState.Loaded,
                             settingsLaunchError = settingsLaunchError,
+                            phoneHostLaunchError = phoneHostLaunchError,
+                            pairingCopiedNotice = pairingCopiedNotice,
                             isWideLayout = isWideLayout,
                             stackEndpointTiles = stackEndpointTiles,
                             onRefreshIpsClick = refreshLocalIps,
                             onOpenAccessibilitySettingsClick = openAccessibilitySettings,
+                            onStartPhoneHostClick = startPhoneHostFlow,
+                            onStopPhoneHostClick = stopPhoneHostFlow,
+                            onCopyPairingUriClick = copyPairingUri,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -546,12 +815,18 @@ private fun PhoneHostCard(
     hostUdpPort: String,
     remoteInputStatus: RemoteInputStatus,
     isOpeningSettings: Boolean,
-    isScreenHostRunning: Boolean,
+    phoneHostState: PhoneHostUiState,
+    canStartHost: Boolean,
     settingsLaunchError: String?,
+    phoneHostLaunchError: String?,
+    pairingCopiedNotice: String?,
     isWideLayout: Boolean,
     stackEndpointTiles: Boolean,
     onRefreshIpsClick: () -> Unit,
     onOpenAccessibilitySettingsClick: () -> Unit,
+    onStartPhoneHostClick: () -> Unit,
+    onStopPhoneHostClick: () -> Unit,
+    onCopyPairingUriClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     VeloxCard(modifier = modifier) {
@@ -584,19 +859,19 @@ private fun PhoneHostCard(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            if (isScreenHostRunning) {
+            if (phoneHostState.isRunning) {
                 StatusBadge(
-                    label = "ACTIVE",
+                    label = "LIVE",
                     textColor = VeloxColors.Emerald,
                     containerColor = VeloxColors.EmeraldContainer,
                     borderColor = VeloxColors.EmeraldBorder,
                 )
             } else {
                 StatusBadge(
-                    label = "PHASE 2",
-                    textColor = VeloxColors.Amber,
-                    containerColor = VeloxColors.AmberContainer,
-                    borderColor = VeloxColors.AmberBorder,
+                    label = "READY",
+                    textColor = VeloxColors.Cyan,
+                    containerColor = VeloxColors.CyanContainer,
+                    borderColor = VeloxColors.CyanBorder,
                 )
             }
         }
@@ -618,8 +893,15 @@ private fun PhoneHostCard(
                         stackEndpointTiles = stackEndpointTiles,
                         onRefreshIpsClick = onRefreshIpsClick,
                     )
-                    ScreenCaptureReadinessSection(
-                        isScreenHostRunning = isScreenHostRunning,
+                    ScreenCaptureHostSection(
+                        phoneHostState = phoneHostState,
+                        canStartHost = canStartHost,
+                        hasLocalIp = localIps.isNotEmpty(),
+                        launchError = phoneHostLaunchError,
+                        copiedNotice = pairingCopiedNotice,
+                        onStartPhoneHostClick = onStartPhoneHostClick,
+                        onStopPhoneHostClick = onStopPhoneHostClick,
+                        onCopyPairingUriClick = onCopyPairingUriClick,
                     )
                 }
 
@@ -645,15 +927,22 @@ private fun PhoneHostCard(
                 onRefreshIpsClick = onRefreshIpsClick,
             )
 
+            ScreenCaptureHostSection(
+                phoneHostState = phoneHostState,
+                canStartHost = canStartHost,
+                hasLocalIp = localIps.isNotEmpty(),
+                launchError = phoneHostLaunchError,
+                copiedNotice = pairingCopiedNotice,
+                onStartPhoneHostClick = onStartPhoneHostClick,
+                onStopPhoneHostClick = onStopPhoneHostClick,
+                onCopyPairingUriClick = onCopyPairingUriClick,
+            )
+
             RemoteInputSection(
                 remoteInputStatus = remoteInputStatus,
                 isOpeningSettings = isOpeningSettings,
                 settingsLaunchError = settingsLaunchError,
                 onOpenAccessibilitySettingsClick = onOpenAccessibilitySettingsClick,
-            )
-
-            ScreenCaptureReadinessSection(
-                isScreenHostRunning = isScreenHostRunning,
             )
 
             RootlessAndroidNote()
@@ -880,7 +1169,7 @@ private fun RemoteInputSection(
     val badgeBorderColor = if (isActive) VeloxColors.EmeraldBorder else VeloxColors.AmberBorder
     val descriptionText = when (remoteInputStatus) {
         RemoteInputStatus.ACTIVE ->
-            "Velox Remote Input is active and ready to inject touch gestures when Phone Host starts."
+            "Velox Remote Input is active and ready to inject touch gestures while Phone Host is running."
         RemoteInputStatus.ENABLED_RESTART ->
             "Velox Remote Input is enabled in Android Settings, but the service is not connected. Toggle it off and on in Accessibility Settings to reconnect."
         RemoteInputStatus.NOT_ENABLED ->
@@ -987,9 +1276,18 @@ private fun RemoteInputSection(
 }
 
 @Composable
-private fun ScreenCaptureReadinessSection(
-    isScreenHostRunning: Boolean,
+private fun ScreenCaptureHostSection(
+    phoneHostState: PhoneHostUiState,
+    canStartHost: Boolean,
+    hasLocalIp: Boolean,
+    launchError: String?,
+    copiedNotice: String?,
+    onStartPhoneHostClick: () -> Unit,
+    onStopPhoneHostClick: () -> Unit,
+    onCopyPairingUriClick: () -> Unit,
 ) {
+    val activeError = launchError ?: phoneHostState.errorMessage
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -998,13 +1296,20 @@ private fun ScreenCaptureReadinessSection(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
             color = VeloxColors.Obsidian,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (phoneHostState.isRunning) {
+                    VeloxColors.EmeraldBorder
+                } else {
+                    VeloxColors.SlateBorderSubtle
+                },
+            ),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1016,7 +1321,7 @@ private fun ScreenCaptureReadinessSection(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = "Screen Capture",
+                            text = "Screen Capture & QUIC Host",
                             style = MaterialTheme.typography.titleSmall,
                             color = VeloxColors.TextPrimary,
                             softWrap = true,
@@ -1024,7 +1329,7 @@ private fun ScreenCaptureReadinessSection(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "MediaProjection + Hardware H.264/HEVC",
+                            text = "MediaProjection + Hardware H.264 over TLS 1.3 QUIC",
                             style = MaterialTheme.typography.bodySmall,
                             color = VeloxColors.TextSecondary,
                             softWrap = true,
@@ -1036,50 +1341,192 @@ private fun ScreenCaptureReadinessSection(
                     Spacer(modifier = Modifier.width(8.dp))
 
                     StatusBadge(
-                        label = if (isScreenHostRunning) "Active" else "PHASE 2",
-                        textColor = if (isScreenHostRunning) VeloxColors.Emerald else VeloxColors.Amber,
-                        containerColor = if (isScreenHostRunning) {
+                        label = if (phoneHostState.isRunning) "Streaming" else "Idle",
+                        textColor = if (phoneHostState.isRunning) VeloxColors.Emerald else VeloxColors.Cyan,
+                        containerColor = if (phoneHostState.isRunning) {
                             VeloxColors.EmeraldContainer
                         } else {
-                            VeloxColors.AmberContainer
+                            VeloxColors.CyanContainer
                         },
-                        borderColor = if (isScreenHostRunning) {
+                        borderColor = if (phoneHostState.isRunning) {
                             VeloxColors.EmeraldBorder
                         } else {
-                            VeloxColors.AmberBorder
+                            VeloxColors.CyanBorder
                         },
                     )
                 }
 
-                Text(
-                    text = "Android 14/15 mediaProjection foreground service is ready for Phase 2 hardware encoding over QUIC.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                )
+                if (phoneHostState.isRunning) {
+                    // Live Pairing PIN & TLS fingerprint display
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = VeloxColors.SlateContainer,
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "PAIRING PIN",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextMuted,
+                            )
+                            Text(
+                                text = phoneHostState.pairingCode.ifBlank { "Starting QUIC host…" },
+                                style = MaterialTheme.typography.headlineMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = VeloxColors.CyanOnContainer,
+                            )
+                            if (phoneHostState.certSha256.isNotBlank()) {
+                                val shortFp = if (phoneHostState.certSha256.length > 24) {
+                                    "${phoneHostState.certSha256.take(12)}…${phoneHostState.certSha256.takeLast(8)}"
+                                } else {
+                                    phoneHostState.certSha256
+                                }
+                                Text(
+                                    text = "TLS SHA-256: $shortFp",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    // Connected PC / Client indicator
+                    val clientLabel = phoneHostState.connectedClient
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (clientLabel != null) VeloxColors.Emerald else VeloxColors.Cyan,
+                                ),
+                        )
+                        Text(
+                            text = if (clientLabel != null) {
+                                "Connected: $clientLabel"
+                            } else {
+                                "Waiting for PC or Android viewer to connect…"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = if (clientLabel != null) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (clientLabel != null) {
+                                VeloxColors.EmeraldOnContainer
+                            } else {
+                                VeloxColors.TextSecondary
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onCopyPairingUriClick,
+                        enabled = hasLocalIp && phoneHostState.pairingCode.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VeloxColors.CyanContainer,
+                            contentColor = VeloxColors.CyanOnContainer,
+                            disabledContainerColor = VeloxColors.SlateContainer,
+                            disabledContentColor = VeloxColors.TextSecondary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Copy Pairing URI",
+                            style = MaterialTheme.typography.labelLarge,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (!copiedNotice.isNullOrBlank()) {
+                        Text(
+                            text = copiedNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.EmeraldOnContainer,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Shares this phone screen at up to 1080p60 hardware H.264 over QUIC with a one-time Pairing PIN and TLS certificate pin.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                    )
+                }
             }
         }
 
-        Button(
-            onClick = {},
-            enabled = false,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp),
-            shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            colors = ButtonDefaults.buttonColors(
-                disabledContainerColor = VeloxColors.SlateElevated,
-                disabledContentColor = VeloxColors.TextSecondary,
-            ),
-        ) {
-            Text(
-                text = "Start Phone Host · Available in Phase 2",
-                style = MaterialTheme.typography.labelLarge,
-                textAlign = TextAlign.Center,
-                softWrap = true,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (!activeError.isNullOrBlank()) {
+            ErrorBanner(message = activeError)
+        }
+
+        if (phoneHostState.isRunning) {
+            Button(
+                onClick = onStopPhoneHostClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.RoseContainer,
+                    contentColor = VeloxColors.RoseOnContainer,
+                ),
+                border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+            ) {
+                Text(
+                    text = "Stop Phone Host",
+                    style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center,
+                    softWrap = true,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            Button(
+                onClick = onStartPhoneHostClick,
+                enabled = canStartHost,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                    disabledContainerColor = VeloxColors.SlateElevated,
+                    disabledContentColor = VeloxColors.TextSecondary,
+                ),
+            ) {
+                Text(
+                    text = "Start Phone Host",
+                    style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center,
+                    softWrap = true,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -1139,7 +1586,7 @@ private fun VeloxHeader(
             Spacer(modifier = Modifier.width(12.dp))
 
             StatusBadge(
-                label = "PHASE 1",
+                label = "QUIC v1",
                 textColor = VeloxColors.Cyan,
                 containerColor = VeloxColors.CyanContainer,
                 borderColor = VeloxColors.CyanBorder,
@@ -1299,6 +1746,20 @@ private fun DirectLanConnectionCard(
     portText: String,
     onPortTextChange: (String) -> Unit,
     portError: String?,
+    pairingInput: String,
+    onPairingInputChange: (String) -> Unit,
+    pairingParseError: String?,
+    pairingAutoFillNotice: String?,
+    certSha256Pin: String?,
+    onClearCertPin: () -> Unit,
+    selectedCodec: FfiCodec,
+    onSelectCodec: (FfiCodec) -> Unit,
+    selectedProfile: FfiQualityProfile,
+    onSelectProfile: (FfiQualityProfile) -> Unit,
+    canConnect: Boolean,
+    isConnecting: Boolean,
+    connectError: String?,
+    onConnectClick: () -> Unit,
     stackInputFields: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -1334,7 +1795,7 @@ private fun DirectLanConnectionCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = "Direct LAN Connection",
+                    text = "Direct Connection",
                     style = MaterialTheme.typography.titleMedium,
                     color = VeloxColors.TextPrimary,
                     softWrap = true,
@@ -1342,7 +1803,7 @@ private fun DirectLanConnectionCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "Windows PC or Android Host · QUIC UDP",
+                    text = "Windows PC or Android Host · QUIC UDP + TLS 1.3",
                     style = MaterialTheme.typography.bodySmall,
                     color = VeloxColors.TextSecondary,
                     softWrap = true,
@@ -1354,10 +1815,10 @@ private fun DirectLanConnectionCard(
             Spacer(modifier = Modifier.width(8.dp))
 
             StatusBadge(
-                label = "PHASE 2",
-                textColor = VeloxColors.Amber,
-                containerColor = VeloxColors.AmberContainer,
-                borderColor = VeloxColors.AmberBorder,
+                label = "LIVE",
+                textColor = VeloxColors.Emerald,
+                containerColor = VeloxColors.EmeraldContainer,
+                borderColor = VeloxColors.EmeraldBorder,
             )
         }
 
@@ -1378,7 +1839,7 @@ private fun DirectLanConnectionCard(
                     value = portText,
                     onValueChange = onPortTextChange,
                     errorText = portError,
-                    onDone = { focusManager.clearFocus() },
+                    onDone = { focusManager.moveFocus(FocusDirection.Next) },
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1401,49 +1862,331 @@ private fun DirectLanConnectionCard(
                     value = portText,
                     onValueChange = onPortTextChange,
                     errorText = portError,
-                    onDone = { focusManager.clearFocus() },
+                    onDone = { focusManager.moveFocus(FocusDirection.Next) },
                     colors = fieldColors,
                     modifier = Modifier.weight(1f),
                 )
             }
         }
 
+        // Optional Pairing Code or full velox://pair?... URI auto-fill field
+        OutlinedTextField(
+            value = pairingInput,
+            onValueChange = onPairingInputChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Pairing Code / URI (Optional)") },
+            placeholder = {
+                Text(
+                    text = "XXXX-XXXX or velox://pair?...",
+                    color = VeloxColors.TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                )
+            },
+            isError = pairingParseError != null,
+            supportingText = when {
+                pairingParseError != null -> {
+                    {
+                        Text(
+                            text = pairingParseError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Rose,
+                        )
+                    }
+                }
+
+                pairingAutoFillNotice != null -> {
+                    {
+                        Text(
+                            text = pairingAutoFillNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.EmeraldOnContainer,
+                        )
+                    }
+                }
+
+                else -> null
+            },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Ascii,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+            shape = RoundedCornerShape(12.dp),
+            colors = fieldColors,
+        )
+
+        // Verified TLS certificate pin pill when loaded via velox:// pairing URI
+        if (!certSha256Pin.isNullOrBlank()) {
+            val shortPin = if (certSha256Pin.length > 22) {
+                "${certSha256Pin.take(12)}…${certSha256Pin.takeLast(8)}"
+            } else {
+                certSha256Pin
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = VeloxColors.EmeraldContainer,
+                border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "TLS Pin: $shortPin",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.EmeraldOnContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onClearCertPin,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VeloxColors.Obsidian,
+                            contentColor = VeloxColors.EmeraldOnContainer,
+                        ),
+                    ) {
+                        Text(
+                            text = "Clear Pin",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Codec selector (H.264 / HEVC)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "VIDEO CODEC",
+                style = MaterialTheme.typography.labelSmall,
+                color = VeloxColors.TextMuted,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SelectableOptionChip(
+                    label = "H.264",
+                    selected = selectedCodec == FfiCodec.H264,
+                    onClick = { onSelectCodec(FfiCodec.H264) },
+                    modifier = Modifier.weight(1f),
+                )
+                SelectableOptionChip(
+                    label = "HEVC",
+                    selected = selectedCodec == FfiCodec.HEVC,
+                    onClick = { onSelectCodec(FfiCodec.HEVC) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // Quality profile selector (Auto / 4G / Balanced / Ultra)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "QUALITY PROFILE",
+                style = MaterialTheme.typography.labelSmall,
+                color = VeloxColors.TextMuted,
+            )
+            if (stackInputFields) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SelectableOptionChip(
+                            label = "Auto",
+                            selected = selectedProfile == FfiQualityProfile.AUTO,
+                            onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SelectableOptionChip(
+                            label = "4G",
+                            selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
+                            onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SelectableOptionChip(
+                            label = "Balanced",
+                            selected = selectedProfile == FfiQualityProfile.BALANCED,
+                            onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SelectableOptionChip(
+                            label = "Ultra",
+                            selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
+                            onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SelectableOptionChip(
+                        label = "Auto",
+                        selected = selectedProfile == FfiQualityProfile.AUTO,
+                        onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SelectableOptionChip(
+                        label = "4G",
+                        selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
+                        onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SelectableOptionChip(
+                        label = "Balanced",
+                        selected = selectedProfile == FfiQualityProfile.BALANCED,
+                        onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SelectableOptionChip(
+                        label = "Ultra",
+                        selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
+                        onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (!connectError.isNullOrBlank()) {
+            ErrorBanner(message = connectError)
+        }
+
         Button(
-            onClick = {},
-            enabled = false,
+            onClick = onConnectClick,
+            enabled = canConnect,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp),
             shape = RoundedCornerShape(12.dp),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             colors = ButtonDefaults.buttonColors(
+                containerColor = VeloxColors.Cyan,
+                contentColor = VeloxColors.CyanDeep,
                 disabledContainerColor = VeloxColors.SlateElevated,
                 disabledContentColor = VeloxColors.TextSecondary,
             ),
         ) {
+            if (isConnecting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = VeloxColors.Cyan,
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Connecting over QUIC…",
+                    style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center,
+                    softWrap = true,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = "Connect & Stream",
+                    style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center,
+                    softWrap = true,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectableOptionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics { role = Role.RadioButton },
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorder,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             Text(
-                text = "Start LAN Stream · Available in Phase 2",
-                style = MaterialTheme.typography.labelLarge,
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (selected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
                 textAlign = TextAlign.Center,
-                softWrap = true,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
 
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = VeloxColors.Obsidian,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
-        ) {
-            Text(
-                text = "Connect to a Windows PC or another Android Host over LAN. Phase 2 enables zero-copy hardware H.264/HEVC streaming over QUIC datagrams to MediaCodec SurfaceView.",
-                style = MaterialTheme.typography.bodySmall,
-                color = VeloxColors.TextSecondary,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            )
-        }
+@Composable
+private fun ErrorBanner(message: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = VeloxColors.RoseContainer,
+        border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = VeloxColors.RoseOnContainer,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
     }
 }
 
@@ -1568,11 +2311,12 @@ private fun NativeDiagnosticsCard(
             shape = RoundedCornerShape(12.dp),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = VeloxColors.Cyan,
-                contentColor = VeloxColors.CyanDeep,
+                containerColor = VeloxColors.SlateElevated,
+                contentColor = VeloxColors.CyanOnContainer,
                 disabledContainerColor = VeloxColors.SlateElevated,
                 disabledContentColor = VeloxColors.TextSecondary,
             ),
+            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
         ) {
             if (isLoading || isTesting) {
                 CircularProgressIndicator(
@@ -1830,6 +2574,7 @@ private fun HostIpField(
         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Ascii,
+            autoCorrectEnabled = false,
             imeAction = ImeAction.Next,
         ),
         keyboardActions = KeyboardActions(onNext = { onNext() }),
@@ -1873,9 +2618,9 @@ private fun PortField(
         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Number,
-            imeAction = ImeAction.Done,
+            imeAction = ImeAction.Next,
         ),
-        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        keyboardActions = KeyboardActions(onNext = { onDone() }, onDone = { onDone() }),
         shape = RoundedCornerShape(12.dp),
         colors = colors,
     )

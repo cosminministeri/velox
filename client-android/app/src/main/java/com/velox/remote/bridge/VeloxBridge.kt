@@ -1,12 +1,20 @@
 package com.velox.remote.bridge
 
+import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiPairingInfo
 import com.velox.remote.ffi.ProbeReport
 import com.velox.remote.ffi.coreVersion
 import com.velox.remote.ffi.defaultPort as ffiDefaultPort
 import com.velox.remote.ffi.maxDatagramPayload
+import com.velox.remote.ffi.parsePairingUri
 import com.velox.remote.ffi.protocolVersion
 import com.velox.remote.ffi.runPacketizerSelfTest
 import kotlinx.coroutines.CancellationException
+
+sealed interface PairingParseResult {
+    data class Success(val info: FfiPairingInfo) : PairingParseResult
+    data class Error(val message: String) : PairingParseResult
+}
 
 data class CoreDiagnostics(
     val loaded: Boolean,
@@ -42,6 +50,31 @@ object VeloxBridge {
             }
             result
         }
+    }
+
+    fun parsePairingUriSafe(uri: String): PairingParseResult {
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) {
+            return PairingParseResult.Error("Pairing URI is empty")
+        }
+        return try {
+            PairingParseResult.Success(parsePairingUri(trimmed))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            PairingParseResult.Error(formatFfiError(e))
+        } catch (e: LinkageError) {
+            PairingParseResult.Error(formatThrowable(e))
+        } catch (e: RuntimeException) {
+            PairingParseResult.Error(formatThrowable(e))
+        }
+    }
+
+    fun formatFfiError(error: Throwable): String {
+        val raw = error.message?.trim().orEmpty()
+        val stripped = raw.removePrefix("detail=").removePrefix("message=").trim()
+        if (stripped.isNotEmpty()) return stripped
+        return formatThrowable(error)
     }
 
     fun runSelfTest(bytes: Int): SelfTestResult {

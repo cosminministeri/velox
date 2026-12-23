@@ -1,11 +1,15 @@
+pub mod abr;
+pub mod audio;
 pub mod packetizer;
 pub mod protocol;
+pub mod security;
 pub mod stats;
+pub mod transport;
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const VIDEO_HEADER_LEN: usize = 16;
-pub const MAX_DATAGRAM_PAYLOAD: usize = 1180;
+pub const MAX_DATAGRAM_PAYLOAD: usize = 1120;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAGMENTS: u16 = MAX_FRAME_BYTES.div_ceil(MAX_DATAGRAM_PAYLOAD) as u16;
 pub const DEFAULT_PORT: u16 = 47984;

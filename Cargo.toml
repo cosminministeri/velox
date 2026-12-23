@@ -4,6 +4,7 @@ members = [
     "crates/core-ffi",
     "crates/host-windows",
     "crates/client-windows",
+    "crates/signaling",
 ]
 resolver = "2"
 
@@ -13,8 +14,17 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
+bytes = "1"
+getrandom = "0.2"
+mousiki = "0.2"
 postcard = { version = "1", features = ["alloc"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uniffi = "0.28"

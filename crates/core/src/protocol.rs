@@ -224,6 +224,7 @@ pub enum ControlMessage {
         max_width: u16,
         max_height: u16,
         max_fps: u8,
+        pairing_code: Option<String>,
     },
     Welcome {
         protocol_version: u16,
@@ -333,6 +334,7 @@ impl ControlMessage {
                 max_width,
                 max_height,
                 max_fps,
+                pairing_code,
                 ..
             } => {
                 if *protocol_version == 0 {
@@ -343,6 +345,13 @@ impl ControlMessage {
                     || has_disallowed_control_chars(client_name, false)
                 {
                     return Err(ProtocolError::InvalidField("client_name"));
+                }
+                if let Some(code) = pairing_code {
+                    if code.len() > MAX_PAIRING_FIELD_BYTES
+                        || has_disallowed_control_chars(code, false)
+                    {
+                        return Err(ProtocolError::InvalidField("pairing_code"));
+                    }
                 }
                 validate_video_codec(*preferred_codec)?;
                 if *max_width == 0
@@ -429,6 +438,10 @@ impl PairingPayload {
         if self.host.is_empty()
             || self.host.len() > MAX_PAIRING_FIELD_BYTES
             || has_disallowed_control_chars(&self.host, false)
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '@' | '#'))
         {
             return Err(ProtocolError::InvalidField("pairing host"));
         }
@@ -630,6 +643,7 @@ mod tests {
             max_width: 2560,
             max_height: 1440,
             max_fps: 120,
+            pairing_code: Some("ABCD-1234".to_owned()),
         };
         let mut wire = encode_message(&msg).expect("encode control");
         let parsed: ControlMessage = decode_message(&wire).expect("decode control");
@@ -703,6 +717,7 @@ mod tests {
             max_width: 1920,
             max_height: 1080,
             max_fps: 60,
+            pairing_code: None,
         };
         assert!(matches!(
             bad_hello.validate(),
@@ -767,6 +782,26 @@ mod tests {
             bad_pairing.validate(),
             Err(ProtocolError::InvalidField(_))
         ));
+
+        for bad_host in [
+            "192.168.1.50 evil",
+            "host/path",
+            "host?query=1",
+            "user@host",
+            "host#frag",
+            "host\tname",
+        ] {
+            let injected = PairingPayload {
+                host: bad_host.to_owned(),
+                port: 47984,
+                cert_sha256: "a".repeat(64),
+                pairing_code: "123456".to_owned(),
+            };
+            assert!(
+                matches!(injected.validate(), Err(ProtocolError::InvalidField("pairing host"))),
+                "expected invalid host for {bad_host:?}"
+            );
+        }
 
         let valid_pairing = PairingPayload {
             host: "192.168.1.50".to_owned(),

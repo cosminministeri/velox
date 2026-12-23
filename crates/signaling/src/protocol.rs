@@ -1,0 +1,405 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const MAX_SIGNAL_PACKET_BYTES: usize = 1024;
+pub const MAX_PEER_ID_LEN: usize = 64;
+pub const MAX_ERROR_MESSAGE_LEN: usize = 256;
+pub const SIGNAL_AUTH_TOKEN_LEN: usize = 16;
+pub const DEFAULT_SIGNALING_PORT: u16 = 47985;
+pub const PUNCH_DATAGRAM_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
+
+#[derive(Debug, Error)]
+pub enum SignalingError {
+    #[error("signaling packet is empty")]
+    EmptyPacket,
+    #[error("signaling packet too large: {actual} bytes exceeds cap of {max} bytes")]
+    PacketTooLarge { actual: usize, max: usize },
+    #[error("signaling wire codec error: {0}")]
+    Codec(String),
+    #[error("unexpected {0} trailing byte(s) after signaling message")]
+    TrailingBytes(usize),
+    #[error("invalid peer id: {0}")]
+    InvalidPeerId(&'static str),
+    #[error("invalid socket address: {0}")]
+    InvalidAddress(&'static str),
+    #[error("invalid signaling field: {0}")]
+    InvalidField(&'static str),
+    #[error("invalid signaling configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("signaling I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("random generator error: {0}")]
+    Rng(String),
+    #[error("signaling request timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("peer not found: {0}")]
+    PeerNotFound(String),
+    #[error("signaling server error: {0}")]
+    ServerError(String),
+    #[error("unexpected signaling response: {0}")]
+    UnexpectedResponse(&'static str),
+}
+
+pub fn validate_peer_id(peer_id: &str) -> Result<(), SignalingError> {
+    if peer_id.is_empty() {
+        return Err(SignalingError::InvalidPeerId("peer_id must not be empty"));
+    }
+    if peer_id.len() > MAX_PEER_ID_LEN {
+        return Err(SignalingError::InvalidPeerId(
+            "peer_id exceeds maximum length of 64 bytes",
+        ));
+    }
+    if !peer_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(SignalingError::InvalidPeerId(
+            "peer_id must contain only ASCII alphanumeric characters, '-' or '_'",
+        ));
+    }
+    Ok(())
+}
+
+pub fn generate_auth_token() -> Result<[u8; SIGNAL_AUTH_TOKEN_LEN], SignalingError> {
+    let mut token = [0u8; SIGNAL_AUTH_TOKEN_LEN];
+    for _ in 0..4 {
+        getrandom::getrandom(&mut token).map_err(|e| SignalingError::Rng(e.to_string()))?;
+        if token.iter().any(|&b| b != 0) {
+            return Ok(token);
+        }
+    }
+    Err(SignalingError::Rng(
+        "random generator produced all-zero auth token".to_owned(),
+    ))
+}
+
+pub(crate) fn validate_auth_token(
+    token: &[u8; SIGNAL_AUTH_TOKEN_LEN],
+) -> Result<(), SignalingError> {
+    if token.iter().all(|&b| b == 0) {
+        return Err(SignalingError::InvalidField(
+            "auth_token must not be all zeros",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_nonzero_port(
+    addr: SocketAddr,
+    reason: &'static str,
+) -> Result<(), SignalingError> {
+    if addr.port() == 0 {
+        return Err(SignalingError::InvalidAddress(reason));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+    ) || matches!(err.raw_os_error(), Some(10040 | 10054))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalMessage {
+    Register {
+        peer_id: String,
+        local_addr: SocketAddr,
+        auth_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    },
+    Registered {
+        peer_id: String,
+        observed_addr: SocketAddr,
+        ttl_secs: u16,
+    },
+    Lookup {
+        requester_peer_id: String,
+        requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+        target_peer_id: String,
+    },
+    PeerFound {
+        peer_id: String,
+        public_addr: SocketAddr,
+        local_addr: SocketAddr,
+    },
+    PunchNotify {
+        from_peer_id: String,
+        from_public_addr: SocketAddr,
+        from_local_addr: SocketAddr,
+    },
+    PeerNotFound {
+        peer_id: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl SignalMessage {
+    pub fn validate(&self) -> Result<(), SignalingError> {
+        match self {
+            Self::Register {
+                peer_id,
+                local_addr,
+                auth_token,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_nonzero_port(*local_addr, "local_addr port must be non-zero")?;
+                validate_auth_token(auth_token)
+            }
+            Self::Registered {
+                peer_id,
+                observed_addr,
+                ttl_secs,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_nonzero_port(*observed_addr, "observed_addr port must be non-zero")?;
+                if *ttl_secs == 0 {
+                    return Err(SignalingError::InvalidField("ttl_secs must be non-zero"));
+                }
+                Ok(())
+            }
+            Self::Lookup {
+                requester_peer_id,
+                requester_token,
+                target_peer_id,
+            } => {
+                validate_peer_id(requester_peer_id)?;
+                validate_auth_token(requester_token)?;
+                validate_peer_id(target_peer_id)
+            }
+            Self::PeerFound {
+                peer_id,
+                public_addr,
+                local_addr,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_nonzero_port(*public_addr, "public_addr port must be non-zero")?;
+                validate_nonzero_port(*local_addr, "local_addr port must be non-zero")
+            }
+            Self::PunchNotify {
+                from_peer_id,
+                from_public_addr,
+                from_local_addr,
+            } => {
+                validate_peer_id(from_peer_id)?;
+                validate_nonzero_port(*from_public_addr, "from_public_addr port must be non-zero")?;
+                validate_nonzero_port(*from_local_addr, "from_local_addr port must be non-zero")
+            }
+            Self::PeerNotFound { peer_id } => validate_peer_id(peer_id),
+            Self::Error { message } => {
+                if message.is_empty()
+                    || message.len() > MAX_ERROR_MESSAGE_LEN
+                    || message.chars().any(char::is_control)
+                {
+                    return Err(SignalingError::InvalidField(
+                        "error message must be 1..=256 non-control characters",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, SignalingError> {
+        self.validate()?;
+        let bytes =
+            postcard::to_allocvec(self).map_err(|e| SignalingError::Codec(e.to_string()))?;
+        if bytes.len() > MAX_SIGNAL_PACKET_BYTES {
+            return Err(SignalingError::PacketTooLarge {
+                actual: bytes.len(),
+                max: MAX_SIGNAL_PACKET_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SignalingError> {
+        if bytes.is_empty() {
+            return Err(SignalingError::EmptyPacket);
+        }
+        if bytes.len() > MAX_SIGNAL_PACKET_BYTES {
+            return Err(SignalingError::PacketTooLarge {
+                actual: bytes.len(),
+                max: MAX_SIGNAL_PACKET_BYTES,
+            });
+        }
+        let (msg, remaining): (Self, &[u8]) =
+            postcard::take_from_bytes(bytes).map_err(|e| SignalingError::Codec(e.to_string()))?;
+        if !remaining.is_empty() {
+            return Err(SignalingError::TrailingBytes(remaining.len()));
+        }
+        msg.validate()?;
+        Ok(msg)
+    }
+}
+
+pub fn encode_signal(msg: &SignalMessage) -> Result<Vec<u8>, SignalingError> {
+    msg.encode()
+}
+
+pub fn decode_signal(bytes: &[u8]) -> Result<SignalMessage, SignalingError> {
+    SignalMessage::decode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    fn sample_v4(port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), port))
+    }
+
+    fn sample_v6(port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+    }
+
+    #[test]
+    fn roundtrip_all_signal_message_variants() {
+        let token_a = [0x11u8; SIGNAL_AUTH_TOKEN_LEN];
+        let token_b = [0x22u8; SIGNAL_AUTH_TOKEN_LEN];
+        let messages = [
+            SignalMessage::Register {
+                peer_id: "host_pc-01".to_owned(),
+                local_addr: sample_v4(47984),
+                auth_token: token_a,
+            },
+            SignalMessage::Registered {
+                peer_id: "host_pc-01".to_owned(),
+                observed_addr: sample_v4(52341),
+                ttl_secs: 60,
+            },
+            SignalMessage::Lookup {
+                requester_peer_id: "android-client_1".to_owned(),
+                requester_token: token_b,
+                target_peer_id: "host_pc-01".to_owned(),
+            },
+            SignalMessage::PeerFound {
+                peer_id: "host_pc-01".to_owned(),
+                public_addr: sample_v6(52341),
+                local_addr: sample_v4(47984),
+            },
+            SignalMessage::PunchNotify {
+                from_peer_id: "android-client_1".to_owned(),
+                from_public_addr: sample_v4(60001),
+                from_local_addr: sample_v4(47984),
+            },
+            SignalMessage::PeerNotFound {
+                peer_id: "missing_peer".to_owned(),
+            },
+            SignalMessage::Error {
+                message: "peer table capacity reached".to_owned(),
+            },
+        ];
+
+        for msg in messages {
+            let encoded = encode_signal(&msg).expect("valid message encodes");
+            assert!(encoded.len() <= MAX_SIGNAL_PACKET_BYTES);
+            let decoded = decode_signal(&encoded).expect("valid message decodes");
+            assert_eq!(msg, decoded);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_oversized_and_trailing_bytes() {
+        assert!(matches!(
+            decode_signal(&[]),
+            Err(SignalingError::EmptyPacket)
+        ));
+
+        let oversized = vec![0u8; MAX_SIGNAL_PACKET_BYTES + 1];
+        assert!(matches!(
+            decode_signal(&oversized),
+            Err(SignalingError::PacketTooLarge {
+                actual: 1025,
+                max: MAX_SIGNAL_PACKET_BYTES
+            })
+        ));
+
+        let valid = SignalMessage::PeerNotFound {
+            peer_id: "peer-a".to_owned(),
+        };
+        let mut with_trailing = encode_signal(&valid).expect("valid message encodes");
+        with_trailing.push(0xAA);
+        assert!(matches!(
+            decode_signal(&with_trailing),
+            Err(SignalingError::TrailingBytes(1))
+        ));
+    }
+
+    #[test]
+    fn validates_peer_id_and_ports() {
+        let max_id = "a".repeat(MAX_PEER_ID_LEN);
+        assert!(validate_peer_id(&max_id).is_ok());
+        assert!(validate_peer_id("A").is_ok());
+        assert!(validate_peer_id("peer_1-OK").is_ok());
+
+        for bad in ["", "bad peer", "bad/peer", "bad:peer", "peer\n", "p\u{00E9}er"] {
+            assert!(
+                matches!(validate_peer_id(bad), Err(SignalingError::InvalidPeerId(_))),
+                "expected invalid peer_id for {bad:?}"
+            );
+        }
+        let too_long = "a".repeat(MAX_PEER_ID_LEN + 1);
+        assert!(matches!(
+            validate_peer_id(&too_long),
+            Err(SignalingError::InvalidPeerId(_))
+        ));
+
+        let zero_port_reg = SignalMessage::Register {
+            peer_id: "peer-a".to_owned(),
+            local_addr: sample_v4(0),
+            auth_token: [1u8; SIGNAL_AUTH_TOKEN_LEN],
+        };
+        assert!(matches!(
+            zero_port_reg.validate(),
+            Err(SignalingError::InvalidAddress(_))
+        ));
+
+        let zero_token_reg = SignalMessage::Register {
+            peer_id: "peer-a".to_owned(),
+            local_addr: sample_v4(47984),
+            auth_token: [0u8; SIGNAL_AUTH_TOKEN_LEN],
+        };
+        assert!(matches!(
+            zero_token_reg.validate(),
+            Err(SignalingError::InvalidField(_))
+        ));
+
+        let zero_token_lookup = SignalMessage::Lookup {
+            requester_peer_id: "peer-a".to_owned(),
+            requester_token: [0u8; SIGNAL_AUTH_TOKEN_LEN],
+            target_peer_id: "peer-b".to_owned(),
+        };
+        assert!(matches!(
+            zero_token_lookup.validate(),
+            Err(SignalingError::InvalidField(_))
+        ));
+
+        let zero_ttl = SignalMessage::Registered {
+            peer_id: "peer-a".to_owned(),
+            observed_addr: sample_v4(1234),
+            ttl_secs: 0,
+        };
+        assert!(matches!(
+            zero_ttl.validate(),
+            Err(SignalingError::InvalidField(_))
+        ));
+
+        let bad_error = SignalMessage::Error {
+            message: "bad\nline".to_owned(),
+        };
+        assert!(matches!(
+            bad_error.validate(),
+            Err(SignalingError::InvalidField(_))
+        ));
+    }
+}

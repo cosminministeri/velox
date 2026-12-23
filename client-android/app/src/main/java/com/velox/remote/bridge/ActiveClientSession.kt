@@ -1,0 +1,352 @@
+package com.velox.remote.bridge
+
+import com.velox.remote.audio.AudioPlayer
+import com.velox.remote.ffi.ClientSessionCallback
+import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiQualityProfile
+import com.velox.remote.ffi.FfiSessionStats
+import com.velox.remote.ffi.FfiVideoFrame
+import com.velox.remote.ffi.FfiWelcomeInfo
+import com.velox.remote.ffi.VeloxClientHandle
+import com.velox.remote.video.HardwareDecoder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import android.os.SystemClock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
+ * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]).
+ *
+ * Ensures zero race conditions between handshake completion and `TextureView` creation,
+ * and guarantees idempotent resource release on disconnect or Activity disposal.
+ */
+class ActiveClientSession private constructor(
+    val hostLabel: String,
+    initialProfile: FfiQualityProfile,
+) {
+    private val closed = AtomicBoolean(false)
+    private val lastKeyframeRequestMs = AtomicLong(0L)
+    private val sinkLock = Any()
+    private val ptsLock = Any()
+    private var ptsEpochUs: Long = 0L
+    private var lastRawPtsUs: Long = -1L
+
+    @Volatile
+    private var decoder: HardwareDecoder? = null
+
+    @Volatile
+    private var audioPlayer: AudioPlayer? = null
+
+    @Volatile
+    private var clipboardSync: ClipboardSync? = null
+
+    lateinit var handle: VeloxClientHandle
+        private set
+
+    lateinit var welcome: FfiWelcomeInfo
+        private set
+
+    private val _stats = MutableStateFlow<FfiSessionStats?>(null)
+    val stats: StateFlow<FfiSessionStats?> = _stats.asStateFlow()
+
+    private val _disconnectReason = MutableStateFlow<String?>(null)
+    val disconnectReason: StateFlow<String?> = _disconnectReason.asStateFlow()
+
+    private val _qualityProfile = MutableStateFlow(initialProfile)
+    val qualityProfile: StateFlow<FfiQualityProfile> = _qualityProfile.asStateFlow()
+
+    private val _videoSize = MutableStateFlow(DEFAULT_VIDEO_WIDTH to DEFAULT_VIDEO_HEIGHT)
+    val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
+
+    val isClosed: Boolean
+        get() = closed.get()
+
+    val hasDecoder: Boolean
+        get() = synchronized(sinkLock) { decoder?.isReady == true }
+
+    private val callback = object : ClientSessionCallback {
+        override fun onVideoFrame(frame: FfiVideoFrame) {
+            if (closed.get()) return
+            val unwrappedPts = unwrapTimestampUs(frame.timestampUs)
+            decoder?.submitFrame(
+                data = frame.data,
+                timestampUs = unwrappedPts,
+                isKeyframe = frame.isKeyframe,
+            )
+        }
+
+        override fun onAudioPcm(pcmLeBytes: ByteArray, sampleRate: UInt, channels: UByte) {
+            if (closed.get()) return
+            audioPlayer?.writePcm(
+                pcmLeBytes = pcmLeBytes,
+                sampleRate = sampleRate.toInt(),
+                channels = channels.toInt(),
+            )
+        }
+
+        override fun onClipboard(text: String) {
+            if (closed.get()) return
+            clipboardSync?.applyRemoteClipboard(text)
+        }
+
+        override fun onStats(stats: FfiSessionStats) {
+            if (closed.get()) return
+            _stats.value = stats
+        }
+
+        override fun onDisconnected(reason: String) {
+            val cleaned = reason.trim().ifEmpty { "Connection closed by host" }
+            _disconnectReason.value = cleaned
+        }
+    }
+
+    fun attachDecoder(newDecoder: HardwareDecoder?) {
+        val previous: HardwareDecoder?
+        val rejectNew: Boolean
+        synchronized(sinkLock) {
+            previous = decoder
+            if (closed.get()) {
+                decoder = null
+                rejectNew = true
+            } else {
+                decoder = newDecoder
+                rejectNew = false
+            }
+        }
+        if (previous != null && previous !== newDecoder) {
+            previous.release()
+        }
+        if (rejectNew) {
+            newDecoder?.release()
+        }
+    }
+
+    fun detachDecoder(expected: HardwareDecoder? = null) {
+        val toRelease: HardwareDecoder? = synchronized(sinkLock) {
+            val current = decoder
+            if (current == null || (expected != null && current !== expected)) {
+                null
+            } else {
+                decoder = null
+                current
+            }
+        }
+        toRelease?.release()
+    }
+
+    fun attachAudioPlayer(player: AudioPlayer?) {
+        val previous: AudioPlayer?
+        val rejectNew: Boolean
+        synchronized(sinkLock) {
+            previous = audioPlayer
+            if (closed.get()) {
+                audioPlayer = null
+                rejectNew = true
+            } else {
+                audioPlayer = player
+                rejectNew = false
+            }
+        }
+        if (previous != null && previous !== player) {
+            previous.release()
+        }
+        if (rejectNew) {
+            player?.release()
+        }
+    }
+
+    fun detachAudioPlayer() {
+        val toRelease: AudioPlayer? = synchronized(sinkLock) {
+            val current = audioPlayer ?: return@synchronized null
+            audioPlayer = null
+            current
+        }
+        toRelease?.release()
+    }
+
+    fun attachClipboardSync(sync: ClipboardSync?) {
+        val previous: ClipboardSync?
+        val rejectNew: Boolean
+        synchronized(sinkLock) {
+            previous = clipboardSync
+            if (closed.get()) {
+                clipboardSync = null
+                rejectNew = true
+            } else {
+                clipboardSync = sync
+                rejectNew = false
+                sync?.start()
+            }
+        }
+        if (previous != null && previous !== sync) {
+            previous.stop()
+        }
+        if (rejectNew) {
+            sync?.stop()
+        }
+    }
+
+    fun detachClipboardSync() {
+        val toStop: ClipboardSync? = synchronized(sinkLock) {
+            val current = clipboardSync ?: return@synchronized null
+            clipboardSync = null
+            current
+        }
+        toStop?.stop()
+    }
+
+    fun updateVideoSize(width: Int, height: Int) {
+        if (width > 0 && height > 0) {
+            _videoSize.value = width to height
+        }
+    }
+
+    fun requestKeyframeSafe(force: Boolean = false) {
+        if (closed.get()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force) {
+            val prev = lastKeyframeRequestMs.get()
+            if (now - prev < KEYFRAME_REQUEST_COOLDOWN_MS) return
+            if (!lastKeyframeRequestMs.compareAndSet(prev, now)) return
+        } else {
+            lastKeyframeRequestMs.set(now)
+        }
+        try {
+            handle.requestKeyframe()
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    fun sendClipboardSafe(text: String) {
+        if (closed.get() || !welcome.supportsClipboard) return
+        try {
+            handle.sendClipboard(text)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    fun setQualityProfileSafe(profile: FfiQualityProfile) {
+        if (closed.get()) return
+        _qualityProfile.value = profile
+        try {
+            handle.setQualityProfile(profile)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    /**
+     * Releases media sinks and closes the native QUIC session cleanly. Idempotent.
+     */
+    fun closeSession() {
+        val firstClose: Boolean
+        val decoderToRelease: HardwareDecoder?
+        val audioToRelease: AudioPlayer?
+        val clipToStop: ClipboardSync?
+        synchronized(sinkLock) {
+            firstClose = closed.compareAndSet(false, true)
+            decoderToRelease = decoder
+            audioToRelease = audioPlayer
+            clipToStop = clipboardSync
+            decoder = null
+            audioPlayer = null
+            clipboardSync = null
+        }
+        decoderToRelease?.release()
+        audioToRelease?.release()
+        clipToStop?.stop()
+        if (!firstClose) return
+        if (::handle.isInitialized) {
+            try {
+                handle.disconnect()
+            } catch (_: IllegalStateException) {
+                // Already disconnected or destroyed.
+            }
+            try {
+                handle.close()
+            } catch (_: IllegalStateException) {
+                // Already destroyed.
+            }
+        }
+    }
+
+    private fun unwrapTimestampUs(rawUInt: UInt): Long {
+        val raw = rawUInt.toLong()
+        synchronized(ptsLock) {
+            if (lastRawPtsUs >= 0L && raw + WRAP_THRESHOLD_US < lastRawPtsUs) {
+                ptsEpochUs += UINT32_MODULO_US
+            }
+            lastRawPtsUs = raw
+            return ptsEpochUs + raw
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_VIDEO_WIDTH = 1920
+        private const val DEFAULT_VIDEO_HEIGHT = 1080
+        private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
+        private const val UINT32_MODULO_US = 1L shl 32
+        private const val WRAP_THRESHOLD_US = 1L shl 31
+
+        /**
+         * Connects synchronously to a Velox host. Must be invoked off the main thread (`Dispatchers.IO`).
+         */
+        @Throws(FfiException::class)
+        fun connect(
+            host: String,
+            port: Int,
+            certSha256: String?,
+            pairingCode: String?,
+            clientName: String,
+            preferredCodec: FfiCodec,
+            profile: FfiQualityProfile,
+        ): ActiveClientSession {
+            val hostLabel = if (host.contains(':') && !host.startsWith('[')) {
+                "[$host]:$port"
+            } else {
+                "$host:$port"
+            }
+            val session = ActiveClientSession(
+                hostLabel = hostLabel,
+                initialProfile = profile,
+            )
+            val clientHandle = VeloxClientHandle.connect(
+                host = host,
+                port = port.coerceIn(1, 65_535).toUShort(),
+                certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
+                pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                clientName = clientName.trim().ifEmpty { "Velox Android" },
+                preferredCodec = preferredCodec,
+                profile = profile,
+                callback = session.callback,
+            )
+            val welcomeInfo = try {
+                clientHandle.welcome()
+            } catch (e: RuntimeException) {
+                try {
+                    clientHandle.disconnect()
+                } catch (_: IllegalStateException) {
+                    // Best-effort cleanup.
+                }
+                try {
+                    clientHandle.close()
+                } catch (_: IllegalStateException) {
+                    // Best-effort cleanup.
+                }
+                throw e
+            }
+            session.handle = clientHandle
+            session.welcome = welcomeInfo
+            val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: DEFAULT_VIDEO_WIDTH
+            val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: DEFAULT_VIDEO_HEIGHT
+            session.updateVideoSize(w, h)
+            return session
+        }
+    }
+}

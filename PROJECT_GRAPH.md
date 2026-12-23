@@ -3,124 +3,133 @@
 > Mappa di navigazione del progetto (aggiornare a ogni aggiunta/spostamento di moduli, simboli pubblici o dipendenze).
 
 ## 0. Stato Progetto & Matrice Dispositivi
-- **Stato attuale:** **Fase 1 COMPLETATA & ESTESA A FULL-MATRIX BIDIREZIONALE** — Tutti e 4 i target nativi compilati e verificati:
-  - `velox-host.exe` (`~1.59 MB`, Windows Host: RTX 3090 NVENC pronto)
-  - `velox-client.exe` (`~1.65 MB`, Windows Viewer: DXGI `RTX 3090` + Media Foundation pronti)
-  - `libvelox_core_ffi.so` (`~572 KB` unstripped su disco / `382 KB` stripped dentro APK `arm64-v8a`, `-P 26`)
-  - `app-debug.apk` (`10.87 MB`) / `app-release-unsigned.apk` (`1.57 MB` R8 Full Mode, `0` lint issue — Android Dual-Mode Viewer + Phone-Host)
-- **Matrice di controllo supportata (100% nativa, zero Electron/WebView):**
-  - **Android -> Windows PC:** `client-android` (Connect) -> `host-windows`
-  - **Windows PC -> Windows PC:** `client-windows` -> `host-windows`
-  - **Windows PC -> Android Phone:** `client-windows` -> `client-android` (Share Phone: `MediaProjection` + `AccessibilityService` senza root)
-  - **Android -> Android:** supportato dallo stesso protocollo simmetrico (`Connect` <-> `Share Phone`)
+- **Stato attuale:** **TUTTE LE FASI 1–5 IMPLEMENTATE, VERIFICATE & AUDITATE (PASS)**
+  - **Windows Host (`velox-host.exe`, `~6.24 MB`):** DXGI Desktop Duplication (SDR BGRA8 + Windows HDR `R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM` tone-mapping LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe); Win32 Clipboard sync; Native System Tray (`Shell_NotifyIconW`).
+  - **Windows Client (`velox-client.exe`, `~5.92 MB`):** Viewer nativo Win32 zero-WebView (`RefCell<WindowState>` re-entrancy-safe, aspect-ratio letterboxing PC landscape + Android portrait, double-buffered GDI, HUD title, F11 fullscreen) + Media Foundation H.264/HEVC Decoder (BT.709) + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
+  - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
+  - **Android Dual-Mode App (`app-debug.apk` `14.73 MB` / `app-release-unsigned.apk` `5.17 MB` R8 Full Mode, `0` errori `lintDebug`):**
+    - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto`/`4G`/`Balanced`/`Ultra`).
+    - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
 - **Ambiente configurato (zero-UAC user-space):**
-  - GPU: NVIDIA RTX 3090 (24 GB, driver `621.47`), `nvEncodeAPI64.dll` (`nvenc_ready=true`), `mfplat.dll` (`media_foundation_ready=true`), monitor `2560x1440` (Per-Monitor DPI v2).
+  - GPU: NVIDIA RTX 3090 (24 GB, driver `621.47`, monitor `2560x1440` HDR), `nvEncodeAPI64.dll` + `mfplat.dll` verificati.
   - Rust: `rustc 1.100.1` (`stable-x86_64-pc-windows-gnullvm` + `aarch64-linux-android`), `cargo-ndk 4.1.2`.
-  - C/C++: `llvm-mingw` (`clang 23.1.8`, `lld`, `llvm-dlltool`), `cmake 4.5.2` in `%LOCALAPPDATA%\Tools\`.
-  - Android: `Temurin JDK 17.0.21`, `Gradle 8.11.1`, `Android SDK` (`android-35`/`36`, `adb 37.0.3`), `NDK 27.2.12479018`.
+  - C/C++ & Android: `llvm-mingw` (`clang 23.1.8`, `lld`, `llvm-dlltool`), `CMake 4.5.2`, `Temurin JDK 17.0.21`, `Gradle 8.11.1`, `Android SDK` (`android-35`/`36`, `adb 37.0.3`, `NDK 27.2.12479018`), `gh 2.108.0`.
 
 | Fase | Obiettivo | Stato |
 |---|---|---|
-| **Fase 1** | Toolchain, monorepo bidirezionale (`core`, `core-ffi`, `host-windows`, `client-windows`, `client-android` dual-mode) | `DONE` |
-| **Fase 2** | MVP Streaming LAN: DXGI+NVENC / Android MediaProjection+MediaCodec -> QUIC Datagrams -> MediaCodec / Windows D3D11 | `NEXT` |
-| **Fase 3** | Controlli & Input bidirezionali: Android Trackpad/Touch/Zoom -> Win32 `SendInput`; PC Mouse/Tastiera -> Win32 `SendInput` & Android `AccessibilityService` | `PENDING` |
-| **Fase 4** | Audio WASAPI/Android -> Opus, Clipboard sync, TLS 1.3 cert-pinning + Pairing QR/PIN | `PENDING` |
-| **Fase 5** | Rete remota 4G/5G: Adaptive Bitrate (ABR), profili risoluzione, Signaling/STUN P2P | `PENDING` |
+| **Fase 1** | Toolchain, monorepo bidirezionale (`core`, `core-ffi`, `host-windows`, `client-windows`, `client-android`) | `DONE` |
+| **Fase 2** | Streaming LAN: DXGI (SDR+HDR) + MF/NVENC / Android `MediaProjection`+`MediaCodec` -> QUIC Datagrams -> `TextureView`/`MediaCodec` & Windows Viewer | `DONE` |
+| **Fase 3** | Controlli & Input bidirezionali: Trackpad 1/2/3 dita, Touch Diretto, Pinch-to-Zoom/Pan, `QuickKeyBar` + IME, Win32 `SendInput`, Android `AccessibilityService` | `DONE` |
+| **Fase 4** | Audio WASAPI <-> Pure-Rust Opus (`mousiki`) <-> `AudioTrack`, Clipboard sync bidirezionale, TLS 1.3 cert-pinning + Pairing PIN/URI `velox://pair?...`, System Tray | `DONE` |
+| **Fase 5** | ABR AIMD (`AbrController`), Quality Profiles (`Auto`/`4G`/`Balanced`/`Ultra`), Signaling/STUN P2P self-hosted (`crates/signaling`), hardening sicurezza & audit | `DONE` |
 
 ---
 
-## 1. Mappa File & Simboli Attuali
+## 1. Mappa File & Simboli Principali
 
 ```text
 Parsec ma Meglio/
-├── .agent/rules/protocollo-rigido.md         # Regole operative Always-On
-├── .gitignore                                # Ignora target/, build/, .gradle/, .kotlin/, .so/kt generati (traccia Cargo.lock)
-├── PROJECT_GRAPH.md                          # Questa mappa
-├── Cargo.toml                                # Workspace root: velox-core, velox-core-ffi, velox-host-windows, velox-client-windows
-├── Cargo.lock                                # Dipendenze Rust bloccate
-├── scripts/
-│   └── build-android-ffi.ps1                 # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
+├── .agent/rules/protocollo-rigido.md           # Regole operative Always-On
+├── .gitignore / Cargo.toml / Cargo.lock        # Workspace Rust (5 crate)
+├── PROJECT_GRAPH.md                            # Questa mappa
+├── scripts/build-android-ffi.ps1               # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 ├── crates/
-│   ├── core/                                 # Crate `velox-core`
-│   │   ├── Cargo.toml                        # serde, postcard, thiserror
+│   ├── core/                                   # Crate `velox-core` (23 unit/integration test)
 │   │   └── src/
-│   │       ├── lib.rs                        # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1180), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7109), DEFAULT_PORT(47984)
-│   │       ├── protocol.rs                   # MediaKind, CodecId, PlatformKind(Windows|Android), DeviceCapabilities, VideoPacketHeader(16B BE), ControlMessage(Hello/Welcome con PlatformKind+Capabilities), MouseButton, TouchPhase, AndroidAction(Back/Home/Recents/Notifications/LockScreen), InputEvent(Mouse/Key/Touch/AndroidAction/TextInput), ClipboardPayload, PairingPayload, encode_message/decode_message
-│   │       ├── packetizer.rs                 # packetize_frame, AssembledFrame, FrameReassembler (sparse HashMap anti-DoS, cap 16MiB, namespace (MediaKind, frame_id), replay guard)
-│   │       └── stats.rs                      # SessionStats
-│   ├── core-ffi/                             # Crate `velox-core-ffi` (cdylib + lib + bin uniffi-bindgen)
-│   │   ├── Cargo.toml / uniffi.toml          # Kotlin package `com.velox.remote.ffi`, cdylib `velox_core_ffi`
+│   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984)
+│   │       ├── protocol.rs                     # VideoPacketHeader(16B BE), ControlMessage(Hello+pairing_code/Welcome/RequestKeyframe/BitrateHint/Ping/Pong/Disconnect), InputEvent(Mouse/Key/Touch/AndroidAction/TextInput), ClipboardPayload, PairingPayload, .validate(), encode_message/decode_message (cap 128 KiB)
+│   │       ├── packetizer.rs                   # packetize_frame, packetize_frame_with_mtu, AssembledFrame, FrameReassembler (sparse HashMap anti-DoS, cap globale 16MiB, namespace (MediaKind, frame_id), replay guard)
+│   │       ├── security.rs                     # HostIdentity (ECDSA P-256, load_or_generate atomico + 0o600), PinnedCertVerifier (TLS 1.3, subtle::ConstantTimeEq), generate_pairing_code, encode_pairing_uri/decode_pairing_uri
+│   │       ├── abr.rs                          # QualityProfile(Auto|CellularLow|Balanced|LanUltra), AbrController (AIMD)
+│   │       ├── audio.rs                        # OpusAudioEncoder, OpusAudioDecoder (pure-Rust `mousiki` 48kHz stereo LowDelay), clipboard_hash (FNV-1a)
+│   │       ├── stats.rs                        # SessionStats
+│   │       └── transport.rs                    # QuicHostServer (Drop, shutdown_nonblocking, Semaphore(8), per-IP PairingRateLimiter, ActiveClient single lock, dynamic max_datagram_size), QuicClientSession (Drop, 7-task watch shutdown, monotonic Instant RTT + nonce check, auto-PLI/ABR)
+│   ├── core-ffi/                               # Crate `velox-core-ffi` (UniFFI 0.28, android_cleaner = true)
+│   │   ├── uniffi.toml                         # package com.velox.remote.ffi, android = true, android_cleaner = true
 │   │   └── src/
-│   │       ├── lib.rs                        # ProbeReport, core_version, protocol_version, max_datagram_payload, default_port, run_packetizer_self_test
-│   │       └── bin/uniffi_bindgen.rs         # Runner CLI UniFFI (`--features cli`)
-│   ├── host-windows/                         # Crate `velox-host-windows` (bin `velox-host`)
-│   │   ├── Cargo.toml                        # velox-core, thiserror, tracing, tracing-subscriber, windows 0.58
+│   │       ├── lib.rs                          # VeloxClientHandle, VeloxPhoneHostHandle (bounded video/clipboard channels, dedicated OS callback threads, non-blocking stop, Drop), ClientSessionCallback, PhoneHostCallback, parse_pairing_uri, run_packetizer_self_test
+│   │       └── bin/uniffi_bindgen.rs           # Runner CLI (`--features cli`)
+│   ├── signaling/                              # Crate `velox-signaling` (bin `velox-signaling`, 12 test)
 │   │   └── src/
-│   │       ├── main.rs                       # CLI (`--check`, `--help`, `args_os`), tracing, out-of-order self-test
-│   │       └── probe.rs                      # init_dpi_awareness (Per-Monitor v2), HostCapabilities, probe_capabilities (LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll)
-│   └── client-windows/                       # Crate `velox-client-windows` (bin `velox-client`, PC->PC & PC->Android)
-│       ├── Cargo.toml                        # velox-core, thiserror, tracing, tracing-subscriber, windows 0.58 (+ Win32_Graphics_Dxgi)
+│   │       ├── lib.rs / main.rs                # CLI (`--bind`, `--help`, Ctrl+C) + test integrazione
+│   │       ├── protocol.rs                     # SignalMessage (Register+auth_token, Lookup+requester_token, PeerFound, PunchNotify), cap 1024B
+│   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
+│   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
+│   ├── host-windows/                           # Crate `velox-host-windows` (bin `velox-host`, 17+ test)
+│   │   └── src/
+│   │       ├── main.rs                         # CLI (`--serve`, `--check`, `--encode-test`, `--help`), HEVC->H264 fallback, idle-pause capture
+│   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
+│   │       ├── capture/dxgi.rs                 # DxgiCapturer (D3D11 + IDXGIOutputDuplication + SDR BGRA8 + HDR R16G16B16A16_FLOAT LUT + R10G10B10A2_UNORM)
+│   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
+│   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse)
+│   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
+│   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
+│   │       └── tray.rs                         # Shell_NotifyIconW System Tray (`SeqCst` shutdown barrier, Copy URI/PIN, Exit)
+│   └── client-windows/                         # Crate `velox-client-windows` (bin `velox-client`, 27 test)
 │       └── src/
-│           ├── main.rs                       # CLI (`--check`, `--connect <host[:port]>`, `--help`, `args_os`), packetizer + protocol/Touch/AndroidAction self-test
-│           ├── target.rs                     # TargetEndpoint, TargetParseError, parse_target (IPv4, hostname, IPv6 + %zone)
-│           └── probe.rs                      # init_dpi_awareness, ClientCapabilities, probe_capabilities (DXGI adapter + LoadLibraryExW su mfplat.dll)
-└── client-android/                           # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, NDK 27.2.12479018)
-    ├── settings.gradle.kts / build.gradle.kts / gradle.properties / gradlew.bat
+│           ├── main.rs                         # CLI (`--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`)
+│           ├── target.rs                       # TargetEndpoint, parse_target (IPv4/hostname/IPv6+%zone, filtro non-routable/IPv4-mapped)
+│           ├── probe.rs                        # DXGI hardware GPU preferita + mfplat.dll probe + DPI v2
+│           ├── decode/mf_hw.rs                 # MfVideoDecoder (H.264/HEVC -> NV12 -> BT.709 BGRA32 con crop aperture)
+│           ├── input_map.rs                    # compute_letterbox_rect (PC + Android portrait), traduzione input PC->PC & PC->Android
+│           ├── audio.rs                        # WASAPI Render + OpusAudioDecoder + RenderBufferGuard + device-invalidation reconnect
+│           ├── clipboard.rs                    # Win32 clipboard sync (`spawn_blocking`)
+│           └── window.rs                       # Win32 Viewer Window (`RefCell<WindowState>` re-entrancy-safe, `SeqCst`, F11, HUD title, double-buffered GDI)
+└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, NDK 27.2.12479018)
     └── app/
-        ├── build.gradle.kts                  # com.velox.remote, minSdk 26, targetSdk 35, arm64-v8a, R8 minify/shrink, JNA 5.15.0@aar
-        ├── proguard-rules.pro                # Regole R8 Full Mode per JNA + com.velox.remote.ffi.**
-        └── src/main/
-            ├── AndroidManifest.xml           # INTERNET, ACCESS_NETWORK_STATE, FOREGROUND_SERVICE(_MEDIA_PROJECTION), POST_NOTIFICATIONS, MainActivity, VeloxAccessibilityService, VeloxScreenHostService
-            ├── res/                          # values/, drawable/, mipmap-anydpi-v26/, xml/velox_accessibility_service.xml
-            ├── jniLibs/arm64-v8a/            # [generato] libvelox_core_ffi.so
-            └── java/com/velox/remote/
-                ├── MainActivity.kt           # enableEdgeToEdge + VeloxTheme + ConnectScreen
-                ├── ffi/                      # [generato] velox_core_ffi.kt (UniFFI)
-                ├── bridge/VeloxBridge.kt     # Wrapper async-safe su com.velox.remote.ffi (retryable)
-                ├── host/
-                │   ├── VeloxAccessibilityService.kt  # Controllo rootless PC->Android (WeakReference, StateFlow isConnected, dispatchNormalizedTap/Swipe, performSystemAction)
-                │   ├── VeloxScreenHostService.kt     # Foreground Service Android 14/15 mediaProjection (rifiuta avvio senza token consenso)
-                │   └── NetworkAddressProbe.kt        # Discovery IPv4 LAN locale (invocato off-UI-thread su Dispatchers.IO)
-                └── ui/
-                    ├── theme/VeloxTheme.kt   # Tema dark WCAG AA (>= 5.9:1)
-                    └── ConnectScreen.kt      # Dual-mode tab `Connect` (Viewer PC/Android) + `Share Phone` (Phone Host LAN IP, Accessibility live status + Settings shortcut, MediaProjection readiness)
+        ├── build.gradle.kts / proguard-rules.pro
+        └── src/main/java/com/velox/remote/
+            ├── MainActivity.kt                 # ConnectScreen <-> StreamScreen, retainedSession su configChanges
+            ├── ffi/velox_core_ffi.kt           # [generato] Binding UniFFI Kotlin (`android_cleaner = true`)
+            ├── bridge/
+            │   ├── VeloxBridge.kt              # Diagnostics async/retryable, parsePairingUriSafe, self-test
+            │   ├── ActiveClientSession.kt      # Sink holder atomico (`sinkLock`), PTS unwrap, throttled IDR, off-UI teardown
+            │   └── ClipboardSync.kt            # ClipboardManager monitor sequenziato (`pendingRemoteSeq`) anti-loop
+            ├── video/HardwareDecoder.kt        # MediaCodec low-latency + KEY_MAX_INPUT_SIZE + crop-* + recovery
+            ├── audio/AudioPlayer.kt            # AudioTrack low-latency + ERROR_DEAD_OBJECT recovery
+            ├── input/
+            │   ├── KeyMapper.kt                # Win32 Set-1 scancodes + punteggiatura dev + combo
+            │   └── TouchController.kt          # Trackpad 1/2/3 dita vs Direct Touch + Pinch-to-Zoom 1x-5x & Pan
+            ├── host/
+            │   ├── VeloxAccessibilityService.kt # Rootless PC->Android (`maximumWindowMetrics` / `Display.getRealMetrics`, API 28+ LockScreen guard)
+            │   ├── ScreenEncoder.kt            # MediaProjection + MediaCodec H.264 HW surface encoder (SPS/PPS prepend, strict teardown)
+            │   ├── VeloxScreenHostService.kt   # FGS mediaProjection (`teardownScope` off-main, `sessionGeneration`, RemoteInputRouter)
+            │   └── NetworkAddressProbe.kt      # LAN/Tailscale/WG IPv4 discovery (filtra cellulare/p2p/dummy)
+            └── ui/
+                ├── theme/VeloxTheme.kt         # Dark theme WCAG AA (>= 5.9:1)
+                ├── ConnectScreen.kt            # Tab `Connect` (IP/Port/Pairing URI/Codec/Profile) + Tab `Share Phone` (MediaProjection + Accessibility)
+                ├── StreamScreen.kt             # TextureView frame-locked zoom/pan, decoder auto-recovery, VirtualCursor, StatsHUD
+                └── QuickKeyBar.kt              # Barra dev collassabile, sticky Ctrl/Alt, CompactImeInputBar, barra Android Host
 ```
 
 ---
 
-## 2. Grafo delle Dipendenze tra Moduli
+## 2. Grafo delle Dipendenze
 
 ```text
 client-android (Viewer + Phone Host)      crates/client-windows (PC Viewer)
-        │  UniFFI (.so)                          │
+        │  UniFFI (.so, OS cb thread)            │
         ▼                                        │
    crates/core-ffi                               │
         │                                        │
         └──────────────► crates/core ◄───────────┘
-                        (Protocollo 16B,         ▲
-                         Packetizer anti-DoS,    │
-                         Touch/Mouse/Key/Ctrl)   │
+                        (QUIC/TLS1.3,            ▲
+                         Packetizer 1120B,       │
+                         Opus, ABR, Proto)       │
                                 ▲                │
                                 │                │
-                     crates/host-windows (PC Host)
+                     crates/host-windows   crates/signaling (STUN/Punch P2P)
 ```
 
 ---
 
-## 3. Contratti di Protocollo (Simmetrici Windows <-> Android)
-- **Datagramma Media (Header 16B BE):** `type_flags` (`MediaKind` + `is_keyframe` + `is_end_of_frame`, bit `0xC0` riservati rigettati), `CodecId` (`H264|Hevc|Opus`), `frame_id: u32`, `frag_idx`/`frag_count` (`1..=7109`), `timestamp_us: u32`, `payload_len` (`1..=1180`).
-- **Stream Affidabili (`postcard` strict, reject trailing bytes):**
-  - `ControlMessage`: `Hello { client_platform, ... }`, `Welcome { host_platform, capabilities, ... }`, `RequestKeyframe`, `BitrateHint`, `Ping`/`Pong`, `Disconnect`.
-  - `InputEvent`: `MouseMoveAbs`, `MouseMoveRel`, `MouseButton`, `MouseScroll`, `Key` (PC host) + `Touch { pointer_id, phase, x_norm, y_norm }`, `AndroidAction { Back|Home|Recents|Notifications|LockScreen }`, `TextInput` (Android host / IME).
-  - `ClipboardPayload`, `PairingPayload`.
-
----
-
-## 4. Comandi Verificati
-- **Lint Rust:** `cargo clippy --workspace --all-targets -- -D warnings`
-- **Test Rust:** `cargo test --workspace` (35 unit test)
-- **Build & Smoke Test Windows (Host + Client):**
-  `cargo build -p velox-host-windows -p velox-client-windows --release; .\target\release\velox-host.exe --check; .\target\release\velox-client.exe --check`
-- **Build Core Android (`.so` ARM64 + UniFFI Kotlin):** `.\scripts\build-android-ffi.ps1`
-- **Build APK Debug + Release (R8) + Lint:** `cd client-android; .\gradlew.bat assembleDebug assembleRelease lintDebug`
+## 3. Comandi Principali (Verificati)
+- **Lint & Test Rust:** `cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
+- **Build Release Windows:** `cargo build -p velox-host-windows -p velox-client-windows -p velox-signaling --release`
+- **Avvio Host PC (Tray + DXGI + NVENC + Audio + Clipboard):** `.\target\release\velox-host.exe --serve`
+- **Smoke Test Live DXGI + NVENC:** `.\target\release\velox-host.exe --encode-test`
+- **Avvio Viewer PC (PC->PC o PC->Android):** `.\target\release\velox-client.exe --pair "velox://pair?..."` (oppure `--connect <ip[:port]> --pin <XXXX-XXXX>`)
+- **Avvio Signaling P2P self-hosted:** `.\target\release\velox-signaling.exe --bind 0.0.0.0:47985`
+- **Build Core Android (`.so` ARM64 + UniFFI):** `.\scripts\build-android-ffi.ps1`
+- **Build APK Debug + Release R8 + Lint:** `cd client-android; .\gradlew.bat assembleDebug assembleRelease lintDebug`
 - **Installazione APK via ADB:** `& "$env:ANDROID_HOME\platform-tools\adb.exe" install -r client-android\app\build\outputs\apk\debug\app-debug.apk`

@@ -17,5 +17,7 @@
 -keep class * implements com.sun.jna.Structure$ByValue { *; }
 -keep class * implements com.sun.jna.Structure$ByReference { *; }
 
-# Preserve generated UniFFI bindings for libvelox_core_ffi.so
+# Preserve generated UniFFI bindings and native callback implementations for libvelox_core_ffi.so
 -keep class com.velox.remote.ffi.** { *; }
+-keep class * implements com.velox.remote.ffi.ClientSessionCallback { *; }
+-keep class * implements com.velox.remote.ffi.PhoneHostCallback { *; }

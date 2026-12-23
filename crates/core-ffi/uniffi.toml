@@ -1,3 +1,5 @@
 [bindings.kotlin]
 package_name = "com.velox.remote.ffi"
 cdylib_name = "velox_core_ffi"
+android = true
+android_cleaner = true

@@ -54,7 +54,7 @@ fn probe_dll_available(dll_name: &str) -> bool {
         LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
 
-    if dll_name.is_empty() || dll_name.contains(['\0', '\\', '/']) {
+    if dll_name.is_empty() || dll_name.contains(['\0', '\\', '/', ':']) {
         return false;
     }
 
@@ -180,6 +180,8 @@ mod tests {
         assert!(!probe_dll_available("bad\0name.dll"));
         assert!(!probe_dll_available(r"..\kernel32.dll"));
         assert!(!probe_dll_available("sub/kernel32.dll"));
+        assert!(!probe_dll_available("C:kernel32.dll"));
+        assert!(!probe_dll_available("kernel32.dll:stream"));
         assert!(!probe_dll_available("velox_definitely_missing_12345.dll"));
         assert!(probe_dll_available("kernel32.dll"));
     }

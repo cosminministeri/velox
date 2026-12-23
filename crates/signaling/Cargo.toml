@@ -1,0 +1,23 @@
+[package]
+name = "velox-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "velox_signaling"
+path = "src/lib.rs"
+
+[[bin]]
+name = "velox-signaling"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = { workspace = true }
+postcard = { workspace = true }
+subtle = "2"
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
