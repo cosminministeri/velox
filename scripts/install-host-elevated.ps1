@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Installs (or uninstalls) Velox Windows Host as an elevated Windows Task Scheduler entry
-    with Windows Defender Firewall rules so remote input works over Administrator windows
-    (UIPI-safe, like Parsec) without prompting UAC on every launch.
+    Installs (or uninstalls) Velox native Windows App (`Velox.exe`) as an elevated Windows Task
+    Scheduler entry with Windows Defender Firewall rules and a Desktop shortcut so remote input
+    works over Administrator windows (UIPI-safe, like Parsec) with a real click-to-open GUI.
 
 .EXAMPLE
     .\scripts\install-host-elevated.ps1
@@ -24,8 +24,8 @@ param(
     [int]$BitrateKbps = 12000,
 
     [switch]$NoAudio,
-    [switch]$NoTray,
     [switch]$NoStartNow,
+    [switch]$NoDesktopShortcut,
     [switch]$Uninstall,
     [switch]$PauseOnExit
 )
@@ -53,8 +53,8 @@ if (-not (Test-IsAdministrator)) {
         "-BitrateKbps", $BitrateKbps
     )
     if ($NoAudio) { $argList += "-NoAudio" }
-    if ($NoTray) { $argList += "-NoTray" }
     if ($NoStartNow) { $argList += "-NoStartNow" }
+    if ($NoDesktopShortcut) { $argList += "-NoDesktopShortcut" }
     if ($Uninstall) { $argList += "-Uninstall" }
     $argList += "-PauseOnExit"
 
@@ -63,29 +63,39 @@ if (-not (Test-IsAdministrator)) {
 }
 
 try {
-
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$hostExe = Join-Path $repoRoot "target\release\velox-host.exe"
+$appExe = Join-Path $repoRoot "target\release\Velox.exe"
+$legacyHostExe = Join-Path $repoRoot "target\release\velox-host.exe"
+$desktopDir = [Environment]::GetFolderPath("Desktop")
+$shortcutPath = Join-Path $desktopDir "Velox.lnk"
 
 if ($Uninstall) {
     Write-Host "Stopping and removing Scheduled Task '$taskName'..." -ForegroundColor Yellow
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Get-Process -Name "velox-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "Velox","velox-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -DisplayName "Velox Host*" -ErrorAction SilentlyContinue
-    Write-Host "Velox Host elevated task and firewall rules removed." -ForegroundColor Green
+    if (Test-Path -LiteralPath $shortcutPath) {
+        Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Velox elevated task, firewall rules, and Desktop shortcut removed." -ForegroundColor Green
+    if ($PauseOnExit) {
+        Write-Host ""
+        Read-Host "Press Enter to close"
+    }
     exit 0
 }
 
-if (-not (Test-Path -LiteralPath $hostExe)) {
-    throw "Release binary not found at '$hostExe'. Build first with: cargo build --release -p velox-host-windows"
+$targetExe = if (Test-Path -LiteralPath $appExe) { $appExe } elseif (Test-Path -LiteralPath $legacyHostExe) { $legacyHostExe } else { $null }
+if (-not $targetExe) {
+    throw "Release binary not found at '$appExe'. Build first with: cargo build --release -p velox-host-windows"
 }
 
-# Stop any running non-elevated instance before switching to the elevated task.
-Get-Process -Name "velox-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+# Stop any running old velox-host or Velox instance before switching to the elevated app.
+Get-Process -Name "Velox","velox-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
 
-# Configure Windows Defender Firewall inbound UDP rule scoped specifically to velox-host.exe.
+# Configure Windows Defender Firewall inbound UDP rule scoped specifically to Velox.exe.
 Write-Host "Configuring Windows Firewall inbound UDP rule '$fwRuleName'..." -ForegroundColor Cyan
 Remove-NetFirewallRule -DisplayName "Velox Host*" -ErrorAction SilentlyContinue
 New-NetFirewallRule `
@@ -94,18 +104,22 @@ New-NetFirewallRule `
     -Action Allow `
     -Protocol UDP `
     -LocalPort $Port `
-    -Program $hostExe `
+    -Program $targetExe `
     -Profile Any `
     -Description "Allow Velox native QUIC remote desktop traffic on UDP $Port." | Out-Null
 
-# Build host arguments.
-$hostArgs = @("--serve", "--port", $Port, "--codec", $Codec, "--fps", $Fps, "--bitrate-kbps", $BitrateKbps)
+# Build arguments (Velox.exe opens dashboard on start unless --minimized is passed).
+$isGuiBin = [System.IO.Path]::GetFileName($targetExe).Equals("Velox.exe", [System.StringComparison]::OrdinalIgnoreCase)
+$hostArgs = if ($isGuiBin) {
+    @("--port", $Port, "--codec", $Codec, "--fps", $Fps, "--bitrate-kbps", $BitrateKbps)
+} else {
+    @("--serve", "--port", $Port, "--codec", $Codec, "--fps", $Fps, "--bitrate-kbps", $BitrateKbps, "--gui")
+}
 if ($NoAudio) { $hostArgs += "--no-audio" }
-if ($NoTray) { $hostArgs += "--no-tray" }
 $argString = $hostArgs -join " "
 
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $hostExe -Argument $argString -WorkingDirectory $repoRoot
+$action = New-ScheduledTaskAction -Execute $targetExe -Argument $argString -WorkingDirectory $repoRoot
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
 $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `
@@ -123,19 +137,29 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Principal $principal `
     -Settings $settings `
-    -Description "Velox native ultra-low-latency remote desktop host (elevated for UIPI input compatibility)." `
+    -Description "Velox native ultra-low-latency remote desktop app (elevated for UIPI input compatibility)." `
     -Force | Out-Null
 
+if (-not $NoDesktopShortcut -and $desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
+    Write-Host "Creating Desktop shortcut '$shortcutPath'..." -ForegroundColor Cyan
+    $wsh = New-Object -ComObject WScript.Shell
+    $sc = $wsh.CreateShortcut($shortcutPath)
+    $sc.TargetPath = $targetExe
+    $sc.WorkingDirectory = $repoRoot
+    $sc.Description = "Velox - Native Remote Desktop"
+    $sc.Save()
+}
+
 if (-not $NoStartNow) {
-    Write-Host "Starting elevated Velox Host now..." -ForegroundColor Cyan
+    Write-Host "Starting elevated Velox Desktop App now..." -ForegroundColor Cyan
     Start-ScheduledTask -TaskName $taskName
     Start-Sleep -Seconds 1
-    $proc = Get-Process -Name "velox-host" -ErrorAction SilentlyContinue
+    $proc = Get-Process -Name "Velox","velox-host" -ErrorAction SilentlyContinue
     if ($proc) {
-        Write-Host "Velox Host is running elevated (PID $($proc.Id))." -ForegroundColor Green
-        Write-Host "Tip: Right-click the Velox icon in the System Tray to copy the Pairing URI or PIN." -ForegroundColor Gray
+        Write-Host "Velox is running elevated (PID $($proc.Id))." -ForegroundColor Green
+        Write-Host "Click the Velox icon in the System Tray (or the Desktop shortcut) anytime to open the dashboard." -ForegroundColor Gray
     } else {
-        Write-Warning "Task started, but velox-host process was not detected yet. Check Task Scheduler history for '$taskName'."
+        Write-Warning "Task started, but Velox process was not detected yet. Check Task Scheduler history for '$taskName'."
     }
 }
 

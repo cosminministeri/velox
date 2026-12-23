@@ -4,7 +4,7 @@
 
 ## 0. Stato Progetto & Matrice Dispositivi
 - **Stato attuale:** **TUTTE LE FASI 1–5 IMPLEMENTATE, VERIFICATE & AUDITATE (PASS)**
-  - **Windows Host (`velox-host.exe`, `~6.24 MB`):** DXGI Desktop Duplication (SDR BGRA8 + Windows HDR `R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM` tone-mapping LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe); Win32 Clipboard sync; Native System Tray (`Shell_NotifyIconW`).
+  - **Windows Desktop App & Host (`Velox.exe`, `~6.48 MB` GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode (zero WebView/Electron, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard con IP Tailscale/LAN, PIN, TLS Pin, stato live client connesso e launcher integrato per `velox-client.exe`), DXGI Desktop Duplication (SDR BGRA8 + Windows HDR `R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM` tone-mapping LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
   - **Windows Client (`velox-client.exe`, `~5.92 MB`):** Viewer nativo Win32 zero-WebView (`RefCell<WindowState>` re-entrancy-safe, aspect-ratio letterboxing PC landscape + Android portrait, double-buffered GDI, HUD title, F11 fullscreen) + Media Foundation H.264/HEVC Decoder (BT.709) + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
   - **Android Dual-Mode App (`app-debug.apk` `14.73 MB` / `app-release-unsigned.apk` `5.17 MB` R8 Full Mode, `0` errori `lintDebug`):**
@@ -34,7 +34,7 @@ Parsec ma Meglio/
 ├── PROJECT_GRAPH.md                            # Questa mappa
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
-│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato (UIPI-safe) + Firewall UDP 47984 + -Uninstall
+│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (UIPI-safe) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
 ├── crates/
 │   ├── core/                                   # Crate `velox-core` (23 unit/integration test)
 │   │   └── src/
@@ -57,16 +57,18 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register+auth_token, Lookup+requester_token, PeerFound, PunchNotify), cap 1024B
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
-│   ├── host-windows/                           # Crate `velox-host-windows` (bin `velox-host`, 17+ test)
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 19 test)
 │   │   └── src/
-│   │       ├── main.rs                         # CLI (`--serve`, `--check`, `--encode-test`, `--help`), HEVC->H264 fallback, idle-pause capture
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), HEVC->H264 fallback, idle-pause
+│   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
+│   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-instance wakeup)
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer (D3D11 + IDXGIOutputDuplication + SDR BGRA8 + HDR R16G16B16A16_FLOAT LUT + R10G10B10A2_UNORM)
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
 │   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
-│   │       └── tray.rs                         # Shell_NotifyIconW System Tray (`SeqCst` shutdown barrier, Copy URI/PIN, Exit)
+│   │       └── tray.rs                         # Native Dark Win32 Dashboard (`VeloxHostDashboardClass`, DWM dark titlebar, UIPI-safe wakeup, custom V icon, Copy Tailscale/LAN/PIN, `velox-client.exe` launcher) + System Tray (`Shell_NotifyIconW`)
 │   └── client-windows/                         # Crate `velox-client-windows` (bin `velox-client`, 27 test)
 │       └── src/
 │           ├── main.rs                         # CLI (`--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`)
@@ -96,7 +98,7 @@ Parsec ma Meglio/
             │   ├── VeloxAccessibilityService.kt # Rootless PC->Android (`maximumWindowMetrics` / `Display.getRealMetrics`, API 28+ LockScreen guard)
             │   ├── ScreenEncoder.kt            # MediaProjection + MediaCodec H.264 HW surface encoder (SPS/PPS prepend, strict teardown)
             │   ├── VeloxScreenHostService.kt   # FGS mediaProjection (`teardownScope` off-main, `sessionGeneration`, RemoteInputRouter)
-            │   └── NetworkAddressProbe.kt      # LAN/Tailscale/WG IPv4 discovery (filtra cellulare/p2p/dummy)
+            │   └── NetworkAddressProbe.kt      # LAN + Android VpnService `tun*` (Tailscale 100.64.0.0/10 & WireGuard privati) IPv4 discovery (filtra cellulare/dummy)
             └── ui/
                 ├── theme/VeloxTheme.kt         # Dark theme WCAG AA (>= 5.9:1)
                 ├── ConnectScreen.kt            # Tab `Connect` (IP/Port/Pairing URI/Codec/Profile) + Tab `Share Phone` (MediaProjection + Accessibility)

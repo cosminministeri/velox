@@ -21,12 +21,19 @@ object NetworkAddressProbe {
         "pdp",
         "dummy",
         "clat",
-        "tun",
         "ppp",
         "sit",
         "ip6tnl",
         "lo",
     )
+
+    private fun isTailscaleCgnatIpv4(addr: Inet4Address): Boolean {
+        val bytes = addr.address
+        if (bytes.size != 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        return b0 == 100 && b1 in 64..127
+    }
 
     private data class CandidateAddress(
         val address: String,
@@ -53,7 +60,8 @@ object NetworkAddressProbe {
             }
 
             val isOverlayVpnInterface = interfaceName.startsWith("tailscale") ||
-                interfaceName.startsWith("wg")
+                interfaceName.startsWith("wg") ||
+                interfaceName.startsWith("tun")
 
             val isActiveUsable = try {
                 networkInterface.isUp &&
@@ -96,11 +104,18 @@ object NetworkAddressProbe {
                 val hostAddress = inetAddress.hostAddress?.trim().orEmpty()
                 if (hostAddress.isEmpty()) continue
 
+                val isCgnatVpn = isTailscaleCgnatIpv4(inetAddress)
+                // On Android VpnService (`tun*`), only include Tailscale CGNAT (100.64.0.0/10)
+                // or RFC 1918 private overlay addresses (WireGuard/ZeroTier), ignoring public VPN egress.
+                if (interfaceName.startsWith("tun") && !isCgnatVpn && !inetAddress.isSiteLocalAddress) {
+                    continue
+                }
+
                 val priority = when {
                     isPreferredLanInterface && inetAddress.isSiteLocalAddress -> 0
-                    inetAddress.isSiteLocalAddress -> 1
+                    !isOverlayVpnInterface && inetAddress.isSiteLocalAddress -> 1
                     isPreferredLanInterface -> 2
-                    isOverlayVpnInterface -> 3
+                    isOverlayVpnInterface && (isCgnatVpn || inetAddress.isSiteLocalAddress) -> 3
                     else -> 4
                 }
                 candidates += CandidateAddress(address = hostAddress, priority = priority)
