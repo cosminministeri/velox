@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Velox</string>
+    <string name="accessibility_service_label">Velox Remote Input</string>
+    <string name="accessibility_service_description">Allows a paired Velox desktop host to inject touch gestures and system navigation actions while Phone Host mode is active.</string>
+    <string name="screen_host_channel_name">Velox Phone Host</string>
+    <string name="screen_host_channel_description">Ongoing notification shown while this phone is sharing its screen in Velox Phone Host mode.</string>
+    <string name="screen_host_notification_title">Velox Phone Host active</string>
+    <string name="screen_host_notification_text">Screen sharing session is running. Tap to open Velox.</string>
+    <string name="screen_host_notification_stop">Stop</string>
+</resources>

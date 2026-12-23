@@ -1,0 +1,779 @@
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAGMENTS, VIDEO_HEADER_LEN};
+
+const MEDIA_KIND_MASK: u8 = 0x0F;
+const FLAG_KEYFRAME: u8 = 0x10;
+const FLAG_END_OF_FRAME: u8 = 0x20;
+const RESERVED_FLAGS_MASK: u8 = 0xC0;
+
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
+pub const MAX_CLIENT_NAME_BYTES: usize = 128;
+pub const MAX_DISCONNECT_REASON_BYTES: usize = 256;
+pub const MAX_TEXT_INPUT_BYTES: usize = 4096;
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+pub const MAX_PAIRING_FIELD_BYTES: usize = 256;
+pub const MAX_VIDEO_DIMENSION: u16 = 16_384;
+pub const MAX_VIDEO_FPS: u8 = 240;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error("buffer too short: expected at least {expected} bytes, got {actual}")]
+    BufferTooShort { expected: usize, actual: usize },
+    #[error("reserved flag bits set: 0x{0:02x}")]
+    ReservedFlagsSet(u8),
+    #[error("invalid media kind value: {0}")]
+    InvalidMediaKind(u8),
+    #[error("invalid codec id value: {0}")]
+    InvalidCodecId(u8),
+    #[error("incompatible media {media:?}, codec {codec:?}, keyframe={is_keyframe}")]
+    IncompatibleMediaCodec {
+        media: MediaKind,
+        codec: CodecId,
+        is_keyframe: bool,
+    },
+    #[error("invalid fragment range: frag_idx={frag_idx}, frag_count={frag_count} (max {MAX_FRAGMENTS})")]
+    InvalidFragmentRange { frag_idx: u16, frag_count: u16 },
+    #[error("inconsistent end-of-frame flag: expected {expected}, got {actual}")]
+    InvalidEndOfFrameFlag { expected: bool, actual: bool },
+    #[error("invalid payload length: {0} (must be 1..={MAX_DATAGRAM_PAYLOAD})")]
+    InvalidPayloadLen(u16),
+    #[error("control message serialization error: {0}")]
+    Codec(String),
+    #[error("message too large: {actual} bytes exceeds cap of {max} bytes")]
+    MessageTooLarge { actual: usize, max: usize },
+    #[error("invalid control or input field: {0}")]
+    InvalidField(&'static str),
+    #[error("unexpected {0} trailing byte(s) after control message")]
+    TrailingBytes(usize),
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaKind {
+    Video = 1,
+    Audio = 2,
+}
+
+impl TryFrom<u8> for MediaKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Video),
+            2 => Ok(Self::Audio),
+            other => Err(ProtocolError::InvalidMediaKind(other)),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodecId {
+    H264 = 1,
+    Hevc = 2,
+    Opus = 3,
+}
+
+impl TryFrom<u8> for CodecId {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::H264),
+            2 => Ok(Self::Hevc),
+            3 => Ok(Self::Opus),
+            other => Err(ProtocolError::InvalidCodecId(other)),
+        }
+    }
+}
+
+/// Fixed 16-byte big-endian datagram header for zero-HoL QUIC media transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPacketHeader {
+    pub media: MediaKind,
+    pub is_keyframe: bool,
+    pub is_end_of_frame: bool,
+    pub codec: CodecId,
+    pub frame_id: u32,
+    pub frag_idx: u16,
+    pub frag_count: u16,
+    pub timestamp_us: u32,
+    pub payload_len: u16,
+}
+
+impl VideoPacketHeader {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let codec_valid = match self.media {
+            MediaKind::Video => matches!(self.codec, CodecId::H264 | CodecId::Hevc),
+            MediaKind::Audio => matches!(self.codec, CodecId::Opus) && !self.is_keyframe,
+        };
+        if !codec_valid {
+            return Err(ProtocolError::IncompatibleMediaCodec {
+                media: self.media,
+                codec: self.codec,
+                is_keyframe: self.is_keyframe,
+            });
+        }
+        if self.frag_count == 0
+            || self.frag_count > MAX_FRAGMENTS
+            || self.frag_idx >= self.frag_count
+        {
+            return Err(ProtocolError::InvalidFragmentRange {
+                frag_idx: self.frag_idx,
+                frag_count: self.frag_count,
+            });
+        }
+        let expected_eof = self.frag_idx + 1 == self.frag_count;
+        if self.is_end_of_frame != expected_eof {
+            return Err(ProtocolError::InvalidEndOfFrameFlag {
+                expected: expected_eof,
+                actual: self.is_end_of_frame,
+            });
+        }
+        if self.payload_len == 0 || usize::from(self.payload_len) > MAX_DATAGRAM_PAYLOAD {
+            return Err(ProtocolError::InvalidPayloadLen(self.payload_len));
+        }
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut [u8; VIDEO_HEADER_LEN]) -> Result<(), ProtocolError> {
+        self.validate()?;
+        let mut type_flags = (self.media as u8) & MEDIA_KIND_MASK;
+        if self.is_keyframe {
+            type_flags |= FLAG_KEYFRAME;
+        }
+        if self.is_end_of_frame {
+            type_flags |= FLAG_END_OF_FRAME;
+        }
+        out[0] = type_flags;
+        out[1] = self.codec as u8;
+        out[2..6].copy_from_slice(&self.frame_id.to_be_bytes());
+        out[6..8].copy_from_slice(&self.frag_idx.to_be_bytes());
+        out[8..10].copy_from_slice(&self.frag_count.to_be_bytes());
+        out[10..14].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[14..16].copy_from_slice(&self.payload_len.to_be_bytes());
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<[u8; VIDEO_HEADER_LEN], ProtocolError> {
+        let mut buf = [0u8; VIDEO_HEADER_LEN];
+        self.encode_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() < VIDEO_HEADER_LEN {
+            return Err(ProtocolError::BufferTooShort {
+                expected: VIDEO_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let type_flags = bytes[0];
+        let reserved = type_flags & RESERVED_FLAGS_MASK;
+        if reserved != 0 {
+            return Err(ProtocolError::ReservedFlagsSet(reserved));
+        }
+        let media = MediaKind::try_from(type_flags & MEDIA_KIND_MASK)?;
+        let is_keyframe = (type_flags & FLAG_KEYFRAME) != 0;
+        let is_end_of_frame = (type_flags & FLAG_END_OF_FRAME) != 0;
+        let codec = CodecId::try_from(bytes[1])?;
+        let frame_id = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let frag_idx = u16::from_be_bytes([bytes[6], bytes[7]]);
+        let frag_count = u16::from_be_bytes([bytes[8], bytes[9]]);
+        let timestamp_us = u32::from_be_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        let payload_len = u16::from_be_bytes([bytes[14], bytes[15]]);
+
+        let header = Self {
+            media,
+            is_keyframe,
+            is_end_of_frame,
+            codec,
+            frame_id,
+            frag_idx,
+            frag_count,
+            timestamp_us,
+            payload_len,
+        };
+        header.validate()?;
+        Ok(header)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlatformKind {
+    Windows,
+    Android,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCapabilities {
+    pub supports_touch: bool,
+    pub supports_mouse_keyboard: bool,
+    pub supports_clipboard: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    Hello {
+        protocol_version: u16,
+        client_platform: PlatformKind,
+        client_name: String,
+        preferred_codec: CodecId,
+        max_width: u16,
+        max_height: u16,
+        max_fps: u8,
+    },
+    Welcome {
+        protocol_version: u16,
+        host_platform: PlatformKind,
+        capabilities: DeviceCapabilities,
+        selected_codec: CodecId,
+        width: u16,
+        height: u16,
+        fps: u8,
+    },
+    RequestKeyframe,
+    BitrateHint {
+        target_kbps: u32,
+    },
+    Ping {
+        nonce: u64,
+        sent_us: u64,
+    },
+    Pong {
+        nonce: u64,
+        sent_us: u64,
+    },
+    Disconnect {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AndroidAction {
+    Back,
+    Home,
+    Recents,
+    Notifications,
+    LockScreen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputEvent {
+    MouseMoveAbs { x_norm: u16, y_norm: u16 },
+    MouseMoveRel { dx: i16, dy: i16 },
+    MouseButton { button: MouseButton, pressed: bool },
+    MouseScroll { dx: i16, dy: i16 },
+    Key { scan_code: u16, extended: bool, pressed: bool },
+    Touch {
+        pointer_id: u8,
+        phase: TouchPhase,
+        x_norm: u16,
+        y_norm: u16,
+    },
+    AndroidAction { action: AndroidAction },
+    TextInput { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardPayload {
+    Text { hash: u64, content: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPayload {
+    pub host: String,
+    pub port: u16,
+    pub cert_sha256: String,
+    pub pairing_code: String,
+}
+
+fn validate_video_codec(codec: CodecId) -> Result<(), ProtocolError> {
+    if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
+        return Err(ProtocolError::InvalidField("video codec must be H264 or Hevc"));
+    }
+    Ok(())
+}
+
+fn has_disallowed_control_chars(s: &str, allow_newlines_tabs: bool) -> bool {
+    s.chars().any(|c| {
+        if allow_newlines_tabs && matches!(c, '\n' | '\r' | '\t') {
+            return false;
+        }
+        c.is_control()
+    })
+}
+
+impl ControlMessage {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Hello {
+                protocol_version,
+                client_name,
+                preferred_codec,
+                max_width,
+                max_height,
+                max_fps,
+                ..
+            } => {
+                if *protocol_version == 0 {
+                    return Err(ProtocolError::InvalidField("protocol_version must be > 0"));
+                }
+                if client_name.is_empty()
+                    || client_name.len() > MAX_CLIENT_NAME_BYTES
+                    || has_disallowed_control_chars(client_name, false)
+                {
+                    return Err(ProtocolError::InvalidField("client_name"));
+                }
+                validate_video_codec(*preferred_codec)?;
+                if *max_width == 0
+                    || *max_width > MAX_VIDEO_DIMENSION
+                    || *max_height == 0
+                    || *max_height > MAX_VIDEO_DIMENSION
+                {
+                    return Err(ProtocolError::InvalidField("max_width/max_height"));
+                }
+                if *max_fps == 0 || *max_fps > MAX_VIDEO_FPS {
+                    return Err(ProtocolError::InvalidField("max_fps"));
+                }
+            }
+            Self::Welcome {
+                protocol_version,
+                selected_codec,
+                width,
+                height,
+                fps,
+                ..
+            } => {
+                if *protocol_version == 0 {
+                    return Err(ProtocolError::InvalidField("protocol_version must be > 0"));
+                }
+                validate_video_codec(*selected_codec)?;
+                if *width == 0
+                    || *width > MAX_VIDEO_DIMENSION
+                    || *height == 0
+                    || *height > MAX_VIDEO_DIMENSION
+                {
+                    return Err(ProtocolError::InvalidField("width/height"));
+                }
+                if *fps == 0 || *fps > MAX_VIDEO_FPS {
+                    return Err(ProtocolError::InvalidField("fps"));
+                }
+            }
+            Self::BitrateHint { target_kbps } => {
+                if *target_kbps == 0 {
+                    return Err(ProtocolError::InvalidField("target_kbps must be > 0"));
+                }
+            }
+            Self::Disconnect { reason } => {
+                if reason.len() > MAX_DISCONNECT_REASON_BYTES
+                    || has_disallowed_control_chars(reason, false)
+                {
+                    return Err(ProtocolError::InvalidField("disconnect reason"));
+                }
+            }
+            Self::RequestKeyframe | Self::Ping { .. } | Self::Pong { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl InputEvent {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Self::TextInput { text } = self {
+            if text.is_empty()
+                || text.len() > MAX_TEXT_INPUT_BYTES
+                || has_disallowed_control_chars(text, true)
+            {
+                return Err(ProtocolError::InvalidField("text_input"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ClipboardPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let Self::Text { content, .. } = self;
+        if content.len() > MAX_CLIPBOARD_BYTES || content.contains('\0') {
+            return Err(ProtocolError::InvalidField("clipboard content"));
+        }
+        Ok(())
+    }
+}
+
+impl PairingPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.port == 0 {
+            return Err(ProtocolError::InvalidField("pairing port must be > 0"));
+        }
+        if self.host.is_empty()
+            || self.host.len() > MAX_PAIRING_FIELD_BYTES
+            || has_disallowed_control_chars(&self.host, false)
+        {
+            return Err(ProtocolError::InvalidField("pairing host"));
+        }
+        if self.cert_sha256.len() != 64
+            || !self.cert_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ProtocolError::InvalidField("pairing cert_sha256"));
+        }
+        if self.pairing_code.is_empty()
+            || self.pairing_code.len() > MAX_PAIRING_FIELD_BYTES
+            || has_disallowed_control_chars(&self.pairing_code, false)
+        {
+            return Err(ProtocolError::InvalidField("pairing_code"));
+        }
+        Ok(())
+    }
+}
+
+pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = postcard::to_allocvec(msg).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(ProtocolError::MessageTooLarge {
+            actual: bytes.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+pub fn decode_message<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(ProtocolError::MessageTooLarge {
+            actual: bytes.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    let (msg, remaining) =
+        postcard::take_from_bytes(bytes).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+    if !remaining.is_empty() {
+        return Err(ProtocolError::TrailingBytes(remaining.len()));
+    }
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_header_roundtrip() {
+        let header = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: true,
+            is_end_of_frame: true,
+            codec: CodecId::Hevc,
+            frame_id: 0x1234_5678,
+            frag_idx: 2,
+            frag_count: 3,
+            timestamp_us: 987_654_321,
+            payload_len: 1024,
+        };
+        let encoded = header.to_bytes().expect("valid header encodes");
+        assert_eq!(encoded.len(), VIDEO_HEADER_LEN);
+        let decoded = VideoPacketHeader::decode(&encoded).expect("valid header decodes");
+        assert_eq!(header, decoded);
+    }
+
+    #[test]
+    fn video_header_rejects_malformed_and_inconsistent_inputs() {
+        assert!(matches!(
+            VideoPacketHeader::decode(&[0u8; 8]),
+            Err(ProtocolError::BufferTooShort { expected: 16, actual: 8 })
+        ));
+
+        let bad_idx = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: false,
+            codec: CodecId::H264,
+            frame_id: 1,
+            frag_idx: 2,
+            frag_count: 2,
+            timestamp_us: 0,
+            payload_len: 100,
+        };
+        assert!(matches!(
+            bad_idx.to_bytes(),
+            Err(ProtocolError::InvalidFragmentRange { .. })
+        ));
+
+        let excessive_frags = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: false,
+            codec: CodecId::H264,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: MAX_FRAGMENTS + 1,
+            timestamp_us: 0,
+            payload_len: 100,
+        };
+        assert!(matches!(
+            excessive_frags.to_bytes(),
+            Err(ProtocolError::InvalidFragmentRange { .. })
+        ));
+
+        let bad_eof = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: true,
+            codec: CodecId::H264,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 3,
+            timestamp_us: 0,
+            payload_len: 100,
+        };
+        assert!(matches!(
+            bad_eof.to_bytes(),
+            Err(ProtocolError::InvalidEndOfFrameFlag { expected: false, actual: true })
+        ));
+
+        let bad_media_codec = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: true,
+            codec: CodecId::Opus,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 1,
+            timestamp_us: 0,
+            payload_len: 100,
+        };
+        assert!(matches!(
+            bad_media_codec.to_bytes(),
+            Err(ProtocolError::IncompatibleMediaCodec { .. })
+        ));
+
+        let audio_keyframe = VideoPacketHeader {
+            media: MediaKind::Audio,
+            is_keyframe: true,
+            is_end_of_frame: true,
+            codec: CodecId::Opus,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 1,
+            timestamp_us: 0,
+            payload_len: 100,
+        };
+        assert!(matches!(
+            audio_keyframe.to_bytes(),
+            Err(ProtocolError::IncompatibleMediaCodec { .. })
+        ));
+
+        let oversize = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: true,
+            codec: CodecId::H264,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 1,
+            timestamp_us: 0,
+            payload_len: (MAX_DATAGRAM_PAYLOAD as u16) + 1,
+        };
+        assert!(matches!(
+            oversize.to_bytes(),
+            Err(ProtocolError::InvalidPayloadLen(_))
+        ));
+
+        // Reserved high bits (0xC0) must be rejected on decode.
+        let mut raw = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: false,
+            is_end_of_frame: true,
+            codec: CodecId::H264,
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 1,
+            timestamp_us: 0,
+            payload_len: 16,
+        }
+        .to_bytes()
+        .expect("valid header");
+        raw[0] |= 0x80;
+        assert!(matches!(
+            VideoPacketHeader::decode(&raw),
+            Err(ProtocolError::ReservedFlagsSet(0x80))
+        ));
+    }
+
+    #[test]
+    fn control_and_input_postcard_roundtrip_and_trailing_bytes_rejected() {
+        let msg = ControlMessage::Hello {
+            protocol_version: crate::PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "Workstation-PC".to_owned(),
+            preferred_codec: CodecId::Hevc,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 120,
+        };
+        let mut wire = encode_message(&msg).expect("encode control");
+        let parsed: ControlMessage = decode_message(&wire).expect("decode control");
+        assert_eq!(msg, parsed);
+
+        let welcome = ControlMessage::Welcome {
+            protocol_version: crate::PROTOCOL_VERSION,
+            host_platform: PlatformKind::Android,
+            capabilities: DeviceCapabilities {
+                supports_touch: true,
+                supports_mouse_keyboard: false,
+                supports_clipboard: true,
+            },
+            selected_codec: CodecId::H264,
+            width: 1080,
+            height: 2400,
+            fps: 60,
+        };
+        let wire_welcome = encode_message(&welcome).expect("encode welcome");
+        let parsed_welcome: ControlMessage =
+            decode_message(&wire_welcome).expect("decode welcome");
+        assert_eq!(welcome, parsed_welcome);
+
+        wire.push(0xAA);
+        assert!(matches!(
+            decode_message::<ControlMessage>(&wire),
+            Err(ProtocolError::TrailingBytes(1))
+        ));
+
+        for input in [
+            InputEvent::Key {
+                scan_code: 0x001C,
+                extended: false,
+                pressed: true,
+            },
+            InputEvent::Touch {
+                pointer_id: 0,
+                phase: TouchPhase::Down,
+                x_norm: 32_768,
+                y_norm: 16_384,
+            },
+            InputEvent::AndroidAction {
+                action: AndroidAction::Back,
+            },
+            InputEvent::TextInput {
+                text: "ciao 🌍".to_owned(),
+            },
+        ] {
+            let wire_in = encode_message(&input).expect("encode input");
+            let parsed_in: InputEvent = decode_message(&wire_in).expect("decode input");
+            parsed_in.validate().expect("valid input");
+            assert_eq!(input, parsed_in);
+        }
+    }
+
+    #[test]
+    fn control_input_clipboard_and_pairing_validation_rejects_invalid_and_oversized() {
+        // Oversized wire buffer rejected before deserializing.
+        let oversized_wire = vec![0u8; MAX_CONTROL_MESSAGE_BYTES + 1];
+        assert!(matches!(
+            decode_message::<ControlMessage>(&oversized_wire),
+            Err(ProtocolError::MessageTooLarge { .. })
+        ));
+
+        // Hello with audio codec (Opus) for video negotiation must fail.
+        let bad_hello = ControlMessage::Hello {
+            protocol_version: 1,
+            client_platform: PlatformKind::Windows,
+            client_name: "PC".to_owned(),
+            preferred_codec: CodecId::Opus,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+        };
+        assert!(matches!(
+            bad_hello.validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // Welcome with zero resolution must fail.
+        let bad_welcome = ControlMessage::Welcome {
+            protocol_version: 1,
+            host_platform: PlatformKind::Android,
+            capabilities: DeviceCapabilities {
+                supports_touch: true,
+                supports_mouse_keyboard: false,
+                supports_clipboard: true,
+            },
+            selected_codec: CodecId::H264,
+            width: 0,
+            height: 1080,
+            fps: 60,
+        };
+        assert!(matches!(
+            bad_welcome.validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // Empty, NUL-bearing, or oversized TextInput must fail.
+        for bad_text in [
+            String::new(),
+            "hello\0world".to_owned(),
+            "a".repeat(MAX_TEXT_INPUT_BYTES + 1),
+        ] {
+            assert!(matches!(
+                InputEvent::TextInput { text: bad_text }.validate(),
+                Err(ProtocolError::InvalidField("text_input"))
+            ));
+        }
+
+        // Valid newline/tab text input passes.
+        assert!(InputEvent::TextInput {
+            text: "line1\n\tline2".to_owned(),
+        }
+        .validate()
+        .is_ok());
+
+        // Oversized clipboard and invalid pairing payload fail.
+        assert!(matches!(
+            ClipboardPayload::Text {
+                hash: 1,
+                content: "x".repeat(MAX_CLIPBOARD_BYTES + 1),
+            }
+            .validate(),
+            Err(ProtocolError::InvalidField("clipboard content"))
+        ));
+
+        let bad_pairing = PairingPayload {
+            host: "192.168.1.50".to_owned(),
+            port: 0,
+            cert_sha256: "a".repeat(64),
+            pairing_code: "123456".to_owned(),
+        };
+        assert!(matches!(
+            bad_pairing.validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let valid_pairing = PairingPayload {
+            host: "192.168.1.50".to_owned(),
+            port: 47984,
+            cert_sha256: "0123456789abcdef".repeat(4),
+            pairing_code: "VELOX-9942".to_owned(),
+        };
+        assert!(valid_pairing.validate().is_ok());
+    }
+}

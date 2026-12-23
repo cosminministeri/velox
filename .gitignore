@@ -1,0 +1,27 @@
+# Rust / Cargo
+/target/
+**/target/
+*.pdb
+
+# Android / Gradle
+client-android/.gradle/
+client-android/.kotlin/
+client-android/build/
+client-android/app/build/
+client-android/local.properties
+client-android/.idea/
+client-android/*.iml
+client-android/app/src/main/jniLibs/**/*.so
+client-android/app/src/main/java/com/velox/remote/ffi/velox_core_ffi.kt
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor / Logs
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+HANDOFF.md

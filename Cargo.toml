@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/core-ffi",
+    "crates/host-windows",
+    "crates/client-windows",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+thiserror = "2"
+tracing = "0.1"
+uniffi = "0.28"

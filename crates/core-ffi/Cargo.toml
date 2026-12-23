@@ -1,0 +1,22 @@
+[package]
+name = "velox-core-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "velox_core_ffi"
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+velox-core = { path = "../core" }
+uniffi = { workspace = true }
