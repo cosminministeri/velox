@@ -64,7 +64,14 @@ if (-not (Test-IsAdministrator)) {
 
 try {
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$appExe = Join-Path $repoRoot "target\release\Velox.exe"
+$localAppExe = Join-Path $PSScriptRoot "Velox.exe"
+$localStagedExe = Join-Path $PSScriptRoot "Velox-update.exe"
+$appExe = if ((Test-Path -LiteralPath $localAppExe) -or (Test-Path -LiteralPath $localStagedExe)) {
+    $localAppExe
+} else {
+    Join-Path $repoRoot "target\release\Velox.exe"
+}
+$stagedAppExe = Join-Path (Split-Path -Parent $appExe) "Velox-update.exe"
 $legacyHostExe = Join-Path $repoRoot "target\release\velox-host.exe"
 $desktopDir = [Environment]::GetFolderPath("Desktop")
 $shortcutPath = Join-Path $desktopDir "Velox.lnk"
@@ -86,7 +93,15 @@ if ($Uninstall) {
     exit 0
 }
 
-$targetExe = if (Test-Path -LiteralPath $appExe) { $appExe } elseif (Test-Path -LiteralPath $legacyHostExe) { $legacyHostExe } else { $null }
+$targetExe = if (Test-Path -LiteralPath $appExe) {
+    $appExe
+} elseif (Test-Path -LiteralPath $stagedAppExe) {
+    $stagedAppExe
+} elseif (Test-Path -LiteralPath $legacyHostExe) {
+    $legacyHostExe
+} else {
+    $null
+}
 if (-not $targetExe) {
     throw "Release binary not found at '$appExe'. Build first with: cargo build --release -p velox-host-windows"
 }
@@ -96,7 +111,6 @@ Get-Process -Name "Velox","velox-host" -ErrorAction SilentlyContinue | Stop-Proc
 Start-Sleep -Milliseconds 500
 
 # If an updated binary was staged while Velox.exe was running, promote it atomically now.
-$stagedAppExe = Join-Path $repoRoot "target\release\Velox-update.exe"
 if (Test-Path -LiteralPath $stagedAppExe) {
     Write-Host "Applying staged Velox.exe update..." -ForegroundColor Cyan
     Move-Item -LiteralPath $stagedAppExe -Destination $appExe -Force
@@ -126,8 +140,9 @@ $hostArgs = if ($isGuiBin) {
 if ($NoAudio) { $hostArgs += "--no-audio" }
 $argString = $hostArgs -join " "
 
+$workDir = Split-Path -Parent $targetExe
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $targetExe -Argument $argString -WorkingDirectory $repoRoot
+$action = New-ScheduledTaskAction -Execute $targetExe -Argument $argString -WorkingDirectory $workDir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
 $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `
@@ -153,7 +168,7 @@ if (-not $NoDesktopShortcut -and $desktopDir -and (Test-Path -LiteralPath $deskt
     $wsh = New-Object -ComObject WScript.Shell
     $sc = $wsh.CreateShortcut($shortcutPath)
     $sc.TargetPath = $targetExe
-    $sc.WorkingDirectory = $repoRoot
+    $sc.WorkingDirectory = $workDir
     $sc.Description = "Velox - Native Remote Desktop"
     $sc.Save()
 }

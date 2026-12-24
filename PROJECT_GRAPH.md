@@ -34,7 +34,7 @@ Parsec ma Meglio/
 ├── PROJECT_GRAPH.md                            # Questa mappa
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
-│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (UIPI-safe) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
+│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (repo o cartella standalone) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
 ├── crates/
 │   ├── core/                                   # Crate `velox-core` (23 unit/integration test)
 │   │   └── src/
