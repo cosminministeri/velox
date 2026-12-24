@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -649,9 +650,12 @@ fn spawn_video_decoder_thread(
     session: Arc<QuicClientSession>,
 ) -> (
     mpsc::SyncSender<EncodedVideoPacket>,
+    Arc<AtomicBool>,
     Option<thread::JoinHandle<()>>,
 ) {
     let (tx, rx) = mpsc::sync_channel::<EncodedVideoPacket>(VIDEO_DECODE_QUEUE_CAP);
+    let drop_occurred = Arc::new(AtomicBool::new(false));
+    let drop_flag = Arc::clone(&drop_occurred);
     let join = thread::Builder::new()
         .name("velox-mf-decoder".to_owned())
         .spawn(move || {
@@ -673,6 +677,11 @@ fn spawn_video_decoder_thread(
             let mut last_keyframe_req: Option<Instant> = None;
 
             while let Ok(pkt) = rx.recv() {
+                if drop_flag.swap(false, Ordering::AcqRel) && !pkt.is_keyframe {
+                    // A prior frame was dropped due to queue pressure; skip orphaned P-frames
+                    // until the requested IDR arrives so the decoder never corrupts references.
+                    seen_keyframe = false;
+                }
                 if !seen_keyframe && !pkt.is_keyframe {
                     if last_keyframe_req.is_none_or(|t| t.elapsed() >= KEYFRAME_RETRY_COOLDOWN) {
                         last_keyframe_req = Some(Instant::now());
@@ -692,6 +701,7 @@ fn spawn_video_decoder_thread(
                         Ok(dec) => {
                             failed_codec = None;
                             decoder = Some(dec);
+                            window_handle.set_codec(pkt.codec);
                         }
                         Err(err) => {
                             tracing::error!(
@@ -734,11 +744,14 @@ fn spawn_video_decoder_thread(
             }
         })
         .ok();
-    (tx, join)
+    (tx, drop_occurred, join)
 }
 
-/// Computes the negotiated `(max_width, max_height)` advertised in `ControlMessage::Hello`,
-/// bounding the client's physical monitor resolution by the selected `QualityProfile` target.
+/// Computes the negotiated `(max_width, max_height)` advertised in `ControlMessage::Hello`.
+///
+/// For `QualityProfile::LanUltra`, always returns the full profile target (`2560x1440`) without
+/// clamping down to the local monitor so the host streams native 1:1 1440p without double-scaling
+/// blurriness. All other profiles clamp to the client's physical monitor resolution.
 fn negotiate_client_resolution(
     primary_width: i32,
     primary_height: i32,
@@ -747,6 +760,9 @@ fn negotiate_client_resolution(
     let profile_params = profile.params();
     let target_w = profile_params.target_width;
     let target_h = profile_params.target_height;
+    if profile == QualityProfile::LanUltra {
+        return (target_w, target_h);
+    }
     let max_width = if primary_width > 0 {
         (primary_width.clamp(640, i32::from(u16::MAX)) as u16)
             .min(target_w)
@@ -1223,8 +1239,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     // Request an immediate keyframe so playback starts cleanly.
     let _ = session.request_keyframe();
 
-    let window_handle = WindowHandle::new(welcome.host_platform, welcome.width, welcome.height);
-    let (video_tx, video_thread) = spawn_video_decoder_thread(
+    let window_handle = WindowHandle::new(
+        welcome.host_platform,
+        welcome.width,
+        welcome.height,
+        welcome.selected_codec,
+        opts.profile,
+    );
+    let (video_tx, video_drop_flag, video_thread) = spawn_video_decoder_thread(
         welcome.selected_codec,
         welcome.width,
         welcome.height,
@@ -1301,6 +1323,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 payload: frame.payload,
                             };
                             if let Err(TrySendError::Full(dropped)) = video_tx.try_send(work) {
+                                video_drop_flag.store(true, Ordering::Release);
                                 tracing::debug!(
                                     is_keyframe = dropped.is_keyframe,
                                     "video decode queue full; dropped encoded frame"
@@ -1347,6 +1370,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             capabilities: welcome.capabilities,
             initial_video_width: welcome.width,
             initial_video_height: welcome.height,
+            initial_codec: welcome.selected_codec,
+            initial_profile: opts.profile,
             screen_width: caps.primary_width,
             screen_height: caps.primary_height,
             session: Arc::clone(&session),
@@ -1696,7 +1721,8 @@ mod tests {
 
     #[test]
     fn negotiate_client_resolution_clamps_monitor_by_profile_target() {
-        // 1920x1200 laptop: Auto -> 1920x1080, 4G -> 1280x720, Ultra -> 1920x1200.
+        // 1920x1200 laptop: Auto -> 1920x1080, 4G -> 1280x720, Balanced -> 1920x1080,
+        // Ultra -> full native 2560x1440 profile target without downscale clamping.
         assert_eq!(
             negotiate_client_resolution(1920, 1200, QualityProfile::Auto),
             (1920, 1080)
@@ -1706,18 +1732,27 @@ mod tests {
             (1280, 720)
         );
         assert_eq!(
+            negotiate_client_resolution(1920, 1200, QualityProfile::Balanced),
+            (1920, 1080)
+        );
+        assert_eq!(
             negotiate_client_resolution(1920, 1200, QualityProfile::LanUltra),
-            (1920, 1200)
+            (2560, 1440)
         );
         // 4K display under Ultra caps at profile target 2560x1440.
         assert_eq!(
             negotiate_client_resolution(3840, 2160, QualityProfile::LanUltra),
             (2560, 1440)
         );
-        // Smaller laptop display respects native dimensions.
+        // Smaller laptop display respects native dimensions for non-Ultra profiles,
+        // while Ultra always requests the full 2560x1440 stream.
         assert_eq!(
             negotiate_client_resolution(1366, 768, QualityProfile::Auto),
             (1366, 768)
+        );
+        assert_eq!(
+            negotiate_client_resolution(1366, 768, QualityProfile::LanUltra),
+            (2560, 1440)
         );
         // Headless fallback uses profile targets directly.
         assert_eq!(

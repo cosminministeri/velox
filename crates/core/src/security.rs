@@ -323,9 +323,9 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     let mut cfg = quinn::TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.initial_rtt(Duration::from_millis(20));
-    cfg.send_window(512 * 1024);
-    cfg.stream_receive_window((512 * 1024u32).into());
-    cfg.receive_window((1024 * 1024u32).into());
+    cfg.send_window(2 * 1024 * 1024);
+    cfg.stream_receive_window((2 * 1024 * 1024u32).into());
+    cfg.receive_window((4 * 1024 * 1024u32).into());
     cfg.max_concurrent_uni_streams(32u32.into());
     cfg.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
     cfg.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);

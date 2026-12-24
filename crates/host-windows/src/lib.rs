@@ -1772,7 +1772,7 @@ fn encode_and_dispatch_nv12(
         return;
     };
 
-    if desired_bitrate != *applied_bitrate_kbps {
+    if desired_bitrate.abs_diff(*applied_bitrate_kbps) >= (*applied_bitrate_kbps / 20).max(500) {
         enc.set_bitrate_kbps(desired_bitrate);
         *applied_bitrate_kbps = desired_bitrate;
         tracing::debug!(bitrate_kbps = desired_bitrate, "updated encoder target bitrate");

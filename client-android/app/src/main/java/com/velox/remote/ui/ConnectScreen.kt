@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -122,7 +124,18 @@ private const val SELF_TEST_BYTES = 65_536
 private const val MODE_CONNECT = 0
 private const val MODE_SHARE = 1
 private const val PAIRING_URI_SCHEME = "velox://"
+private const val PAIR_URI_PREFIX = "velox://pair"
 private const val FRIEND_URI_PREFIX = "velox://friend?"
+private const val PAIR_LINK_IN_FRIEND_DIALOG_HINT =
+    "Link rapido (velox://pair): sul PC da aggiungere clicca 'Invita Amico' per creare un codice permanente."
+
+private val RoutePubText = Color(0xFF7DD3FC)
+private val RoutePubContainer = Color(0xFF0C2538)
+private val RoutePubBorder = Color(0xFF1D4E73)
+
+private val RouteTailscaleText = Color(0xFFC4B5FD)
+private val RouteTailscaleContainer = Color(0xFF1E1B3A)
+private val RouteTailscaleBorder = Color(0xFF3F3772)
 
 private sealed interface DiagnosticsState {
     data object Loading : DiagnosticsState
@@ -145,6 +158,7 @@ private sealed interface EndpointAttemptResult {
 private data class LoadedConnectPrefs(
     val savedKey: String?,
     val savedHost: SavedHostEndpoint?,
+    val savedPreferredCodec: String,
     val savedPeers: List<DiscoveredPeer>,
     val savedFriends: List<SavedFriend>,
     val savedSignalingServer: String,
@@ -500,6 +514,7 @@ fun ConnectScreen(
             LoadedConnectPrefs(
                 savedKey = VeloxPrefs.getPersonalAccessKey(context),
                 savedHost = VeloxPrefs.getLastHost(context),
+                savedPreferredCodec = VeloxPrefs.getPreferredCodec(context),
                 savedPeers = VeloxPrefs.getSavedPeers(context),
                 savedFriends = VeloxPrefs.getSavedFriends(context),
                 savedSignalingServer = VeloxPrefs.getSignalingServer(context),
@@ -510,6 +525,7 @@ fun ConnectScreen(
         }
         val savedKey = loaded.savedKey
         val savedHost = loaded.savedHost
+        val savedPreferredCodec = loaded.savedPreferredCodec
         val savedPeers = loaded.savedPeers
         val savedFriends = loaded.savedFriends
         val savedSignaling = loaded.savedSignalingServer
@@ -531,6 +547,11 @@ fun ConnectScreen(
 
         if (!prefsLoaded) {
             prefsLoaded = true
+            selectedCodecName = if (savedPreferredCodec == VeloxPrefs.CODEC_HEVC) {
+                FfiCodec.HEVC.name
+            } else {
+                FfiCodec.H264.name
+            }
             if (savedKey != null && personalKeyInput.isEmpty()) {
                 personalKeyInput = savedKey
             }
@@ -547,9 +568,6 @@ fun ConnectScreen(
                 hostInput = savedHost.host
                 portText = savedHost.port.toString()
                 if (certPin == null) certPin = savedHost.certSha256
-                savedHost.codecName?.let { c ->
-                    if (FfiCodec.entries.any { it.name == c }) selectedCodecName = c
-                }
                 savedHost.profileName?.let { p ->
                     if (FfiQualityProfile.entries.any { it.name == p }) selectedProfileName = p
                 }
@@ -842,7 +860,7 @@ fun ConnectScreen(
                                         null
                                     }
                                 } ?: VeloxPrefs.getOrCreateClientPeerId(context)
-                                val target = ActiveClientSession.profileTarget(profileSnapshot)
+                                val target = negotiatedProfileTarget(profileSnapshot)
                                 val connected = ActiveClientSession.connectViaSignaling(
                                     signalingAddr = effectiveSignaling,
                                     selfId = selfId,
@@ -1281,18 +1299,19 @@ fun ConnectScreen(
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 20.dp),
+                .padding(horizontal = 16.dp, vertical = 16.dp),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Minimal 1-row header
+                // Clean header with version tag and live core status pill
                 MinimalHeader(
                     diagState = diagState,
+                    installedVersion = installedVersion,
                     onRetry = { retryCounter += 1 },
                 )
 
@@ -1388,7 +1407,17 @@ fun ConnectScreen(
                         portText = portText,
                         onPortChange = { portText = it.filter { ch -> ch in '0'..'9' }.take(5) },
                         selectedCodec = selectedCodec,
-                        onSelectCodec = { selectedCodecName = it.name },
+                        onSelectCodec = { codec ->
+                            selectedCodecName = codec.name
+                            val prefValue = if (codec == FfiCodec.HEVC) {
+                                VeloxPrefs.CODEC_HEVC
+                            } else {
+                                VeloxPrefs.CODEC_H264
+                            }
+                            scope.launch(Dispatchers.IO) {
+                                VeloxPrefs.savePreferredCodec(context, prefValue)
+                            }
+                        },
                         selectedProfile = selectedProfile,
                         onSelectProfile = { selectedProfileName = it.name },
                         signalingServerInput = signalingServerInput,
@@ -1507,6 +1536,7 @@ fun ConnectScreen(
 @Composable
 private fun MinimalHeader(
     diagState: DiagnosticsState,
+    installedVersion: String,
     onRetry: () -> Unit,
 ) {
     Row(
@@ -1514,11 +1544,46 @@ private fun MinimalHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = "Velox",
-            style = MaterialTheme.typography.headlineMedium,
-            color = VeloxColors.TextPrimary,
-        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Velox",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = VeloxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = VeloxColors.SlateSurface,
+                    border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                ) {
+                    Text(
+                        text = "v$installedVersion",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.TextMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            Text(
+                text = "Desktop remoto a bassa latenza",
+                style = MaterialTheme.typography.bodySmall,
+                color = VeloxColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(modifier = Modifier.width(10.dp))
 
         when (diagState) {
             DiagnosticsState.Loading -> {
@@ -1544,16 +1609,23 @@ private fun MinimalHeader(
             is DiagnosticsState.Error -> {
                 Surface(
                     onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 44.dp),
                     shape = RoundedCornerShape(999.dp),
                     color = VeloxColors.RoseContainer,
                     border = BorderStroke(1.dp, VeloxColors.RoseBorder),
                 ) {
-                    Text(
-                        text = "Riprova",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.Rose,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Riprova",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.Rose,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }
@@ -1791,6 +1863,28 @@ private fun ConnectCard(
 ) {
     var showAllFriends by remember { mutableStateOf(false) }
     var showAllPeers by remember { mutableStateOf(false) }
+    val onlineFriendIds = remember(friends, peers) {
+        if (friends.isEmpty() || peers.isEmpty()) {
+            emptySet()
+        } else {
+            val activeIps = HashSet<String>(peers.size * 2)
+            for (peer in peers) {
+                if (peer.veloxActive || peer.online) {
+                    activeIps.add(peer.ip.lowercase(Locale.US))
+                    peer.lanIp?.let { activeIps.add(it.lowercase(Locale.US)) }
+                }
+            }
+            if (activeIps.isEmpty()) {
+                emptySet()
+            } else {
+                friends.mapNotNullTo(HashSet()) { friend ->
+                    val lanMatch = friend.lanIp?.lowercase(Locale.US)?.let { it in activeIps } == true
+                    val tsMatch = friend.tailscaleIp?.lowercase(Locale.US)?.let { it in activeIps } == true
+                    if (lanMatch || tsMatch) friend.veloxId.lowercase(Locale.US) else null
+                }
+            }
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1801,7 +1895,7 @@ private fun ConnectCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Parsec-style Friends & Own PCs section (zero-Tailscale multi-endpoint)
@@ -1814,14 +1908,35 @@ private fun ConnectCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Amici e Miei PC",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
                         modifier = Modifier.weight(1f),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Amici e Miei PC",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = VeloxColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (friends.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = VeloxColors.SlateElevated,
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                Text(
+                                    text = friends.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     OutlinedButton(
                         onClick = onAddFriendClick,
@@ -1849,9 +1964,11 @@ private fun ConnectCard(
                     visibleFriends.forEach { friend ->
                         val isSelected = selectedFriendId != null &&
                             friend.veloxId.equals(selectedFriendId, ignoreCase = true)
+                        val isFriendOnline = friend.veloxId.lowercase(Locale.US) in onlineFriendIds
                         FriendRow(
                             friend = friend,
                             globalSignalingServer = globalSignalingServer,
+                            isOnline = isFriendOnline,
                             selected = isSelected,
                             onSelect = { onSelectFriend(friend) },
                             onRemove = { onRemoveFriend(friend) },
@@ -1860,8 +1977,10 @@ private fun ConnectCard(
                     if (friends.size > 4) {
                         TextButton(
                             onClick = { showAllFriends = !showAllFriends },
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Text(
                                 text = if (showAllFriends) {
@@ -1885,6 +2004,8 @@ private fun ConnectCard(
                 }
             }
 
+            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1896,8 +2017,8 @@ private fun ConnectCard(
                 ) {
                     Text(
                         text = "Dispositivi Tailscale / LAN",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VeloxColors.TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -1935,8 +2056,10 @@ private fun ConnectCard(
                     if (peers.size > 4) {
                         TextButton(
                             onClick = { showAllPeers = !showAllPeers },
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Text(
                                 text = if (showAllPeers) {
@@ -1963,6 +2086,8 @@ private fun ConnectCard(
                     )
                 }
             }
+
+            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
             OutlinedTextField(
                 value = hostInput,
@@ -1995,6 +2120,14 @@ private fun ConnectCard(
                 colors = veloxFieldColors(),
             )
 
+            // 1-tap Quality Profile + H.264 / HEVC Codec selector
+            QualityAndCodecPanel(
+                selectedProfile = selectedProfile,
+                onSelectProfile = onSelectProfile,
+                selectedCodec = selectedCodec,
+                onSelectCodec = onSelectCodec,
+            )
+
             if (certPin != null) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -2005,7 +2138,7 @@ private fun ConnectCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2019,7 +2152,8 @@ private fun ConnectCard(
                         )
                         TextButton(
                             onClick = onClearCertPin,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
                             Text("Rimuovi", color = VeloxColors.TextPrimary)
                         }
@@ -2094,7 +2228,9 @@ private fun ConnectCard(
             // Collapsible Advanced Settings (hidden by default for zero visual clutter)
             TextButton(
                 onClick = onToggleAdvanced,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .heightIn(min = 44.dp),
             ) {
                 Text(
                     text = if (showAdvanced) "Nascondi opzioni avanzate ▲" else "Opzioni avanzate ▾",
@@ -2118,69 +2254,6 @@ private fun ConnectCard(
                         shape = RoundedCornerShape(12.dp),
                         colors = veloxFieldColors(),
                     )
-
-                    Text(
-                        text = "Codec",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ChoiceChipButton(
-                            label = "H.264",
-                            selected = selectedCodec == FfiCodec.H264,
-                            onClick = { onSelectCodec(FfiCodec.H264) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        ChoiceChipButton(
-                            label = "HEVC",
-                            selected = selectedCodec == FfiCodec.HEVC,
-                            onClick = { onSelectCodec(FfiCodec.HEVC) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
-                    Text(
-                        text = "Qualità",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ChoiceChipButton(
-                            label = "Auto",
-                            selected = selectedProfile == FfiQualityProfile.AUTO,
-                            onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        ChoiceChipButton(
-                            label = "4G",
-                            selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
-                            onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ChoiceChipButton(
-                            label = "Bilanciata",
-                            selected = selectedProfile == FfiQualityProfile.BALANCED,
-                            onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        ChoiceChipButton(
-                            label = "Ultra",
-                            selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
-                            onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2514,7 +2587,7 @@ private fun ShareCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(20.dp),
+                    .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Row(
@@ -2540,13 +2613,21 @@ private fun ShareCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
                     OutlinedButton(
                         onClick = onRefreshIp,
+                        modifier = Modifier.heightIn(min = 44.dp),
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("Aggiorna", style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextPrimary)
+                        Text(
+                            text = "Aggiorna",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
 
@@ -2583,13 +2664,21 @@ private fun ShareCard(
                                     )
                                 }
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             OutlinedButton(
                                 onClick = onCopyLink,
+                                modifier = Modifier.heightIn(min = 44.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text("Copia Link", style = MaterialTheme.typography.bodySmall, color = VeloxColors.Cyan)
+                                Text(
+                                    text = "Copia Link",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.Cyan,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                     }
@@ -2700,7 +2789,7 @@ private fun ShareCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -2732,11 +2821,18 @@ private fun ShareCard(
                 } else {
                     OutlinedButton(
                         onClick = onOpenAccessibility,
+                        modifier = Modifier.heightIn(min = 44.dp),
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("Attiva", style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
+                        Text(
+                            text = "Attiva",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.Cyan,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -2752,7 +2848,7 @@ private fun ShareCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(18.dp),
+                    .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
@@ -2817,73 +2913,265 @@ private fun ShareCard(
 }
 
 @Composable
+private fun QualityAndCodecPanel(
+    selectedProfile: FfiQualityProfile,
+    onSelectProfile: (FfiQualityProfile) -> Unit,
+    selectedCodec: FfiCodec,
+    onSelectCodec: (FfiCodec) -> Unit,
+) {
+    val target = remember(selectedProfile) { negotiatedProfileTarget(selectedProfile) }
+    val codecLabel = if (selectedCodec == FfiCodec.HEVC) "HEVC" else "H.264"
+    val summaryLabel = "${target.maxHeight}p · ${target.maxFps}fps · $codecLabel"
+    val summaryHighlighted = selectedCodec == FfiCodec.HEVC || selectedProfile == FfiQualityProfile.LAN_ULTRA
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = VeloxColors.Obsidian,
+        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Qualità",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = VeloxColors.TextSecondary,
+                    maxLines = 1,
+                )
+                Text(
+                    text = summaryLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (summaryHighlighted) VeloxColors.Cyan else VeloxColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ChoiceChipButton(
+                        label = "Auto",
+                        selected = selectedProfile == FfiQualityProfile.AUTO,
+                        onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ChoiceChipButton(
+                        label = "4G",
+                        selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
+                        onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ChoiceChipButton(
+                        label = "Bilanciata",
+                        selected = selectedProfile == FfiQualityProfile.BALANCED,
+                        onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ChoiceChipButton(
+                        label = "Ultra 1440p",
+                        selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
+                        onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.widthIn(min = 52.dp)) {
+                    Text(
+                        text = "Codec",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    if (selectedCodec == FfiCodec.HEVC) {
+                        Text(
+                            text = "H.265",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.Cyan,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(11.dp),
+                    color = VeloxColors.SlateSurface,
+                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            FfiCodec.H264 to "H.264",
+                            FfiCodec.HEVC to "HEVC",
+                        ).forEach { (codec, label) ->
+                            val active = selectedCodec == codec
+                            Surface(
+                                onClick = { onSelectCodec(codec) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (active) VeloxColors.CyanContainer else Color.Transparent,
+                                border = if (active) {
+                                    BorderStroke(1.dp, VeloxColors.Cyan)
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (active) VeloxColors.Cyan else VeloxColors.TextSecondary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (selectedCodec == FfiCodec.HEVC) {
+                Text(
+                    text = "HEVC (H.265) attivo · 35–45% più nitido a parità di banda 4G/Tailscale",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VeloxColors.CyanOnContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FriendRow(
     friend: SavedFriend,
     globalSignalingServer: String,
+    isOnline: Boolean,
     selected: Boolean,
     onSelect: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val (badgeLabel, badgeTextColor, badgeBg, badgeBorder) = friendAccessVisuals(friend.access)
-    val routeHint = remember(friend, globalSignalingServer) {
-        friendRouteSummary(friend, globalSignalingServer)
+    val routeBadges = remember(friend, globalSignalingServer) {
+        friendRouteBadges(friend, globalSignalingServer)
+    }
+    val statusDotColor = when {
+        routeBadges.isEmpty() -> VeloxColors.Amber
+        isOnline -> VeloxColors.Emerald
+        else -> VeloxColors.Cyan
     }
 
     Surface(
         onClick = onSelect,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp),
-        shape = RoundedCornerShape(12.dp),
+            .heightIn(min = 56.dp),
+        shape = RoundedCornerShape(13.dp),
         color = if (selected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
         border = BorderStroke(
-            1.dp,
-            if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) VeloxColors.Cyan else VeloxColors.SlateBorderSubtle,
         ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "★ ${friend.name}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = VeloxColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "${friend.veloxId} · $routeHint",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = badgeBg,
-                border = BorderStroke(1.dp, badgeBorder),
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(statusDotColor, CircleShape),
+                    )
+                    Text(
+                        text = friend.name,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = badgeBg,
+                        border = BorderStroke(1.dp, badgeBorder),
+                    ) {
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeTextColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+
                 Text(
-                    text = badgeLabel,
+                    text = friend.veloxId,
                     style = MaterialTheme.typography.labelSmall,
-                    color = badgeTextColor,
+                    color = VeloxColors.TextMuted,
                     maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    overflow = TextOverflow.Ellipsis,
                 )
+
+                RouteBadgeStrip(badges = routeBadges)
             }
+
             Surface(
                 onClick = onRemove,
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .widthIn(min = 40.dp),
-                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.size(44.dp),
+                shape = RoundedCornerShape(10.dp),
                 color = Color.Transparent,
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -2891,6 +3179,49 @@ private fun FriendRow(
                         text = "✕",
                         style = MaterialTheme.typography.labelLarge,
                         color = VeloxColors.TextMuted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteBadgeStrip(badges: List<FriendRouteBadge>) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (badges.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = VeloxColors.SlateElevated,
+                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            ) {
+                Text(
+                    text = "Solo ID",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.TextMuted,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        } else {
+            badges.forEach { badge ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badge.bgColor,
+                    border = BorderStroke(1.dp, badge.borderColor),
+                ) {
+                    Text(
+                        text = badge.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badge.textColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
@@ -2908,6 +3239,7 @@ private fun AddFriendDialog(
     var rawCode by remember { mutableStateOf("") }
     var decodedFriend by remember { mutableStateOf<SavedFriend?>(null) }
     var decodeError by remember { mutableStateOf<String?>(null) }
+    var pairUriNotice by remember { mutableStateOf<String?>(null) }
     var clipboardHint by remember { mutableStateOf<String?>(null) }
     var isDecoding by remember { mutableStateOf(false) }
 
@@ -2916,9 +3248,18 @@ private fun AddFriendDialog(
         if (trimmed.isEmpty()) {
             decodedFriend = null
             decodeError = null
+            pairUriNotice = null
             isDecoding = false
             return@LaunchedEffect
         }
+        if (trimmed.startsWith(PAIR_URI_PREFIX, ignoreCase = true)) {
+            decodedFriend = null
+            decodeError = null
+            pairUriNotice = PAIR_LINK_IN_FRIEND_DIALOG_HINT
+            isDecoding = false
+            return@LaunchedEffect
+        }
+        pairUriNotice = null
         isDecoding = true
         try {
             when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
@@ -3021,9 +3362,28 @@ private fun AddFriendDialog(
                     )
                 }
 
+                if (pairUriNotice != null) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = VeloxColors.AmberContainer,
+                        border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                    ) {
+                        Text(
+                            text = pairUriNotice.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Amber,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+
                 val preview = decodedFriend
                 if (preview != null) {
                     val (badgeLabel, badgeTextColor, badgeBg, badgeBorder) = friendAccessVisuals(preview.access)
+                    val previewRoutes = remember(preview, globalSignalingServer) {
+                        friendRouteBadges(preview, globalSignalingServer)
+                    }
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -3034,7 +3394,7 @@ private fun AddFriendDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -3042,8 +3402,8 @@ private fun AddFriendDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "★ ${preview.name}",
-                                    style = MaterialTheme.typography.titleSmall,
+                                    text = preview.name,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = VeloxColors.EmeraldOnContainer,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -3060,6 +3420,7 @@ private fun AddFriendDialog(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = badgeTextColor,
                                         maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                     )
                                 }
@@ -3071,13 +3432,7 @@ private fun AddFriendDialog(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = "Rotte: ${friendRouteSummary(preview, globalSignalingServer)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            RouteBadgeStrip(badges = previewRoutes)
                         }
                     }
                 } else if (decodeError != null && !isDecoding) {
@@ -3115,6 +3470,13 @@ private fun AddFriendDialog(
         },
     )
 }
+
+private data class FriendRouteBadge(
+    val label: String,
+    val textColor: Color,
+    val bgColor: Color,
+    val borderColor: Color,
+)
 
 private data class FriendAccessVisuals(
     val label: String,
@@ -3185,12 +3547,12 @@ private fun PeerRow(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp),
-        shape = RoundedCornerShape(12.dp),
+            .heightIn(min = 52.dp),
+        shape = RoundedCornerShape(13.dp),
         color = if (selected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
         border = BorderStroke(
-            1.dp,
-            if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) VeloxColors.Cyan else VeloxColors.SlateBorderSubtle,
         ),
     ) {
         Row(
@@ -3249,10 +3611,10 @@ private fun ChoiceChipButton(
         onClick = onClick,
         modifier = modifier.heightIn(min = 44.dp),
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
+        color = if (selected) VeloxColors.CyanContainer else VeloxColors.SlateSurface,
         border = BorderStroke(
-            1.dp,
-            if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+            width = if (selected) 1.25.dp else 1.dp,
+            color = if (selected) VeloxColors.Cyan else VeloxColors.SlateBorder,
         ),
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
@@ -3338,13 +3700,63 @@ private fun hasAnyFriendEndpoint(friend: SavedFriend, globalSignalingServer: Str
     return false
 }
 
-private fun friendRouteSummary(friend: SavedFriend, globalSignalingServer: String): String {
-    val routes = ArrayList<String>(4)
-    if (!friend.lanIp.isNullOrBlank()) routes.add("LAN")
-    if (!friend.signalingServer.isNullOrBlank() || globalSignalingServer.isNotBlank()) routes.add("P2P")
-    if (!friend.publicEndpoint.isNullOrBlank()) routes.add("Pubblico")
-    if (!friend.tailscaleIp.isNullOrBlank()) routes.add("Tailscale")
-    return if (routes.isEmpty()) "Solo ID" else routes.joinToString(" · ")
+private fun negotiatedProfileTarget(profile: FfiQualityProfile): ActiveClientSession.VideoProfileTarget =
+    when (profile) {
+        FfiQualityProfile.LAN_ULTRA -> ActiveClientSession.VideoProfileTarget(
+            maxWidth = 2560,
+            maxHeight = 1440,
+            maxFps = 60,
+        )
+
+        else -> ActiveClientSession.profileTarget(profile)
+    }
+
+private fun friendRouteBadges(
+    friend: SavedFriend,
+    globalSignalingServer: String,
+): List<FriendRouteBadge> {
+    val badges = ArrayList<FriendRouteBadge>(4)
+    if (!friend.lanIp.isNullOrBlank()) {
+        badges.add(
+            FriendRouteBadge(
+                label = "LAN",
+                textColor = VeloxColors.Emerald,
+                bgColor = VeloxColors.EmeraldContainer,
+                borderColor = VeloxColors.EmeraldBorder,
+            ),
+        )
+    }
+    if (!friend.signalingServer.isNullOrBlank() || globalSignalingServer.isNotBlank()) {
+        badges.add(
+            FriendRouteBadge(
+                label = "P2P",
+                textColor = VeloxColors.Cyan,
+                bgColor = VeloxColors.CyanContainer,
+                borderColor = VeloxColors.CyanBorder,
+            ),
+        )
+    }
+    if (!friend.publicEndpoint.isNullOrBlank()) {
+        badges.add(
+            FriendRouteBadge(
+                label = "Pub",
+                textColor = RoutePubText,
+                bgColor = RoutePubContainer,
+                borderColor = RoutePubBorder,
+            ),
+        )
+    }
+    if (!friend.tailscaleIp.isNullOrBlank()) {
+        badges.add(
+            FriendRouteBadge(
+                label = "TS",
+                textColor = RouteTailscaleText,
+                bgColor = RouteTailscaleContainer,
+                borderColor = RouteTailscaleBorder,
+            ),
+        )
+    }
+    return badges
 }
 
 private fun isTerminalAuthOrRejectionError(raw: String): Boolean {
@@ -3409,9 +3821,24 @@ private fun friendlyConnectError(raw: String): String {
 private fun ConnectMinimalPreview() {
     VeloxTheme {
         ConnectScreen(
-            initialDiagnostics = CoreDiagnostics(true, "0.1.0", 1, 1120, 47984, null),
+            initialDiagnostics = CoreDiagnostics(true, "0.6.0", 1, 1120, 47984, null),
             initialLocalIps = listOf("100.123.217.67"),
             initialAccessibilityEnabled = true,
+            initialFriends = listOf(
+                SavedFriend(
+                    veloxId = "VLX-4F9A-82C1",
+                    name = "DESKTOP-RTX3090",
+                    certSha256 = "a".repeat(64),
+                    friendSecret = "preview-secret",
+                    access = "unattended",
+                    os = "windows",
+                    port = 47984,
+                    lanIp = "192.168.1.10",
+                    publicEndpoint = "203.0.113.10:47984",
+                    tailscaleIp = "100.70.188.79",
+                    signalingServer = "sig.velox.example:47985",
+                ),
+            ),
             initialPeers = listOf(
                 DiscoveredPeer(
                     name = "DESKTOP-RTX3090",

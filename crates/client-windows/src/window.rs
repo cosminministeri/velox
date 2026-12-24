@@ -1,14 +1,18 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
-use velox_core::protocol::{DeviceCapabilities, PlatformKind};
+use velox_core::abr::QualityProfile;
+use velox_core::protocol::{CodecId, DeviceCapabilities, PlatformKind};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
 
 use crate::clipboard::ClipboardSync;
 use crate::decode::mf_hw::DecodedFrame;
-use crate::input_map::format_hud_title_with_grab;
+use crate::input_map::{
+    codec_hud_label, format_hud_title_with_grab, quality_profile_from_wparam,
+    quality_profile_to_wparam,
+};
 
 #[derive(Debug, Error)]
 pub enum WindowError {
@@ -26,6 +30,8 @@ pub struct ViewerWindowConfig {
     pub capabilities: DeviceCapabilities,
     pub initial_video_width: u16,
     pub initial_video_height: u16,
+    pub initial_codec: CodecId,
+    pub initial_profile: QualityProfile,
     pub screen_width: i32,
     pub screen_height: i32,
     pub session: Arc<QuicClientSession>,
@@ -38,6 +44,8 @@ struct SharedWindowState {
     hwnd_raw: AtomicIsize,
     close_requested: AtomicBool,
     system_key_grab_enabled: AtomicBool,
+    active_codec: AtomicU8,
+    active_profile: AtomicUsize,
     latest_frame: Mutex<Option<DecodedFrame>>,
     latest_title: Mutex<Option<String>>,
     last_video_dims: Mutex<(u32, u32)>,
@@ -52,13 +60,21 @@ pub struct WindowHandle {
 }
 
 impl WindowHandle {
-    pub fn new(host_platform: PlatformKind, initial_width: u16, initial_height: u16) -> Self {
+    pub fn new(
+        host_platform: PlatformKind,
+        initial_width: u16,
+        initial_height: u16,
+        initial_codec: CodecId,
+        initial_profile: QualityProfile,
+    ) -> Self {
         Self {
             shared: Arc::new(SharedWindowState {
                 host_platform,
                 hwnd_raw: AtomicIsize::new(0),
                 close_requested: AtomicBool::new(false),
                 system_key_grab_enabled: AtomicBool::new(true),
+                active_codec: AtomicU8::new(initial_codec as u8),
+                active_profile: AtomicUsize::new(quality_profile_to_wparam(initial_profile)),
                 latest_frame: Mutex::new(None),
                 latest_title: Mutex::new(None),
                 last_video_dims: Mutex::new((
@@ -67,6 +83,18 @@ impl WindowHandle {
                 )),
                 last_stats: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Updates the active video codec label shown in the viewer HUD titlebar.
+    pub fn set_codec(&self, codec: CodecId) {
+        let prev = self.shared.active_codec.swap(codec as u8, Ordering::AcqRel);
+        if prev != codec as u8 {
+            #[cfg(windows)]
+            win_impl::post_to_hwnd(
+                self.shared.hwnd_raw.load(Ordering::SeqCst),
+                win_impl::WM_APP_UPDATE_TITLE,
+            );
         }
     }
 
@@ -98,10 +126,16 @@ impl WindowHandle {
             .map(|g| *g)
             .unwrap_or((0, 0));
         let grab_enabled = self.shared.system_key_grab_enabled.load(Ordering::Acquire);
+        let codec = CodecId::try_from(self.shared.active_codec.load(Ordering::Acquire))
+            .unwrap_or(CodecId::H264);
+        let profile =
+            quality_profile_from_wparam(self.shared.active_profile.load(Ordering::Acquire))
+                .unwrap_or(QualityProfile::Auto);
         let title = format_hud_title_with_grab(
             self.shared.host_platform,
-            w,
-            h,
+            (w, h),
+            codec_hud_label(codec),
+            profile,
             Some(stats),
             grab_enabled,
         );
@@ -149,8 +183,10 @@ mod win_impl {
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use velox_core::abr::QualityProfile;
     use velox_core::protocol::{
-        DeviceCapabilities, InputEvent, MouseButton, PlatformKind, SystemCommand, TouchPhase,
+        CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind, SystemCommand,
+        TouchPhase,
     };
     use velox_core::transport::QuicClientSession;
     use windows::core::PCWSTR;
@@ -192,12 +228,14 @@ mod win_impl {
     use crate::clipboard::ClipboardSync;
     use crate::decode::mf_hw::DecodedFrame;
     use crate::input_map::{
-        compute_initial_window_size, compute_letterbox_rect, format_hud_title,
+        codec_hud_label, compute_initial_window_size, compute_letterbox_rect, format_hud_title,
         format_hud_title_with_grab, modifier_bit_for_vk, pack_hook_key_wparam,
-        resolve_hook_scancode, should_intercept_system_key, translate_android_shortcut,
+        quality_profile_from_wparam, quality_profile_to_wparam, resolve_hook_scancode,
+        should_intercept_system_key, translate_android_shortcut,
         translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
         RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
         MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
+        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_END_CODE, VK_G_CODE, VK_Q_CODE,
     };
     use crate::render_d3d11::D3d11VideoRenderer;
 
@@ -207,10 +245,14 @@ mod win_impl {
     const WM_APP_HOOK_KEY: u32 = WM_USER + 4;
     const WM_APP_SEND_CTRL_ALT_DEL: u32 = WM_USER + 5;
     const WM_APP_TOGGLE_GRAB: u32 = WM_USER + 6;
+    const WM_APP_SET_PROFILE: u32 = WM_USER + 7;
 
     const SHORTCUT_BIT_CAD: u8 = 1 << 0;
     const SHORTCUT_BIT_CLOSE: u8 = 1 << 1;
     const SHORTCUT_BIT_GRAB: u8 = 1 << 2;
+    const SHORTCUT_BIT_PROFILE_1: u8 = 1 << 3;
+    const SHORTCUT_BIT_PROFILE_2: u8 = 1 << 4;
+    const SHORTCUT_BIT_PROFILE_3: u8 = 1 << 5;
 
     const TIMER_CLIPBOARD_ID: usize = 1;
     const TIMER_CLIPBOARD_MS: u32 = 350;
@@ -415,14 +457,14 @@ mod win_impl {
 
         // Swallow key-up of a previously triggered local viewer hotkey even if modifiers were released first.
         if !pressed {
-            let shortcut_bit = if vk == VK_END.0 {
-                SHORTCUT_BIT_CAD
-            } else if vk == VK_Q.0 {
-                SHORTCUT_BIT_CLOSE
-            } else if vk == VK_G.0 {
-                SHORTCUT_BIT_GRAB
-            } else {
-                0
+            let shortcut_bit = match vk {
+                VK_END_CODE => SHORTCUT_BIT_CAD,
+                VK_Q_CODE => SHORTCUT_BIT_CLOSE,
+                VK_G_CODE => SHORTCUT_BIT_GRAB,
+                VK_1_CODE => SHORTCUT_BIT_PROFILE_1,
+                VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
+                VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
+                _ => 0,
             };
             if shortcut_bit != 0
                 && (HOOK_SHORTCUT_HELD.fetch_and(!shortcut_bit, Ordering::AcqRel) & shortcut_bit)
@@ -435,10 +477,11 @@ mod win_impl {
         let mods = GRAB_MODIFIERS.load(Ordering::Acquire);
         let ctrl_down = (mods & MOD_CTRL_MASK) != 0;
         let alt_down = (mods & MOD_ALT_MASK) != 0 || (kbd.flags.0 & LLKHF_ALTDOWN.0) != 0;
+        let right_alt_down = (mods & MOD_RALT) != 0;
         let shift_down = (mods & MOD_SHIFT_MASK) != 0;
         let target_hwnd = HWND(target_raw as *mut c_void);
 
-        match should_intercept_system_key(vk, ctrl_down, alt_down, shift_down) {
+        match should_intercept_system_key(vk, ctrl_down, alt_down, right_alt_down, shift_down) {
             SystemKeyDecision::PassThrough => unsafe {
                 CallNextHookEx(HHOOK::default(), code, wparam, lparam)
             },
@@ -489,6 +532,30 @@ mod win_impl {
                 {
                     let _ = unsafe {
                         PostMessageW(target_hwnd, WM_APP_TOGGLE_GRAB, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::SetQualityProfile(profile) => {
+                let shortcut_bit = match vk {
+                    VK_1_CODE => SHORTCUT_BIT_PROFILE_1,
+                    VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
+                    VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
+                    _ => 0,
+                };
+                if pressed
+                    && (shortcut_bit == 0
+                        || (HOOK_SHORTCUT_HELD.fetch_or(shortcut_bit, Ordering::AcqRel)
+                            & shortcut_bit)
+                            == 0)
+                {
+                    let _ = unsafe {
+                        PostMessageW(
+                            target_hwnd,
+                            WM_APP_SET_PROFILE,
+                            WPARAM(quality_profile_to_wparam(profile)),
+                            LPARAM(0),
+                        )
                     };
                 }
                 LRESULT(1)
@@ -715,6 +782,7 @@ mod win_impl {
         SendCtrlAltDel,
         CloseViewer,
         ToggleSystemKeyGrab,
+        SetQualityProfile(QualityProfile),
         PassToDefWindowProc,
     }
 
@@ -789,6 +857,25 @@ mod win_impl {
         }
     }
 
+    /// Formats the current viewer HUD title directly from live UI-thread state so instant
+    /// profile/grab switches and async stats ticks can never stomp on each other.
+    fn format_title_from_state(state: &WindowState) -> String {
+        let stats = state.shared.last_stats.lock().ok().and_then(|g| *g);
+        let codec = CodecId::try_from(state.shared.active_codec.load(Ordering::Acquire))
+            .unwrap_or(CodecId::H264);
+        let profile =
+            quality_profile_from_wparam(state.shared.active_profile.load(Ordering::Acquire))
+                .unwrap_or(QualityProfile::Auto);
+        format_hud_title_with_grab(
+            state.host_platform,
+            (u32::from(state.video_w), u32::from(state.video_h)),
+            codec_hud_label(codec),
+            profile,
+            stats,
+            state.system_key_grab_enabled,
+        )
+    }
+
     /// Toggles Windows system-key grab (`Ctrl+Alt+Shift+G`), updates the hook immediately, and
     /// refreshes the HUD window title (`[Keys: Remote]` / `[Keys: Local]`).
     fn toggle_system_key_grab(hwnd: HWND) {
@@ -802,14 +889,10 @@ mod win_impl {
                 .shared
                 .system_key_grab_enabled
                 .store(enabled, Ordering::Release);
-            let stats = state.shared.last_stats.lock().ok().and_then(|g| *g);
-            let title = format_hud_title_with_grab(
-                state.host_platform,
-                u32::from(state.video_w),
-                u32::from(state.video_h),
-                stats,
-                enabled,
-            );
+            if let Ok(mut pending) = state.shared.latest_title.lock() {
+                *pending = None;
+            }
+            let title = format_title_from_state(state);
             Some((enabled, title))
         })
         .flatten();
@@ -820,6 +903,53 @@ mod win_impl {
                 "toggled Windows system-key grab mode via Ctrl+Alt+Shift+G"
             );
             sync_keyboard_hook(hwnd);
+            let wide = to_wide_nul(&title);
+            let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+        }
+    }
+
+    /// Applies a live quality profile switch (`Ctrl+Alt+1`/`2`/`3` or `WM_APP_SET_PROFILE`),
+    /// releases remote modifiers held prior to the local hotkey (without touching `GRAB_MODIFIERS`),
+    /// and immediately updates the HUD titlebar without holding `RefCell<WindowState>` across
+    /// Win32 API calls.
+    fn apply_quality_profile(hwnd: HWND, profile: QualityProfile) {
+        let updated = with_state_mut(hwnd, |state| {
+            // Drain any Ctrl/Alt already forwarded to the remote PC before 1/2/3 was intercepted
+            // so releasing Alt locally does not trigger an orphan menu-bar focus on the host.
+            let releases = state.held_modifiers.take_release_events();
+            if !releases.is_empty() {
+                state.send_events(releases);
+            }
+            match state.session.set_quality_profile(profile) {
+                Ok(target_kbps) => {
+                    state
+                        .shared
+                        .active_profile
+                        .store(quality_profile_to_wparam(profile), Ordering::Release);
+                    if let Ok(mut pending) = state.shared.latest_title.lock() {
+                        *pending = None;
+                    }
+                    let title = format_title_from_state(state);
+                    Some((target_kbps, title))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        profile = ?profile,
+                        error = %err,
+                        "failed to switch live quality profile"
+                    );
+                    None
+                }
+            }
+        })
+        .flatten();
+
+        if let Some((target_kbps, title)) = updated {
+            tracing::info!(
+                profile = ?profile,
+                target_kbps,
+                "switched live quality profile"
+            );
             let wide = to_wide_nul(&title);
             let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
         }
@@ -1095,6 +1225,14 @@ mod win_impl {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct KeyModifiers {
+        ctrl: bool,
+        alt: bool,
+        right_alt: bool,
+        shift: bool,
+    }
+
     impl WindowState {
         fn recompute_video_rect(&mut self) {
             self.video_rect = compute_letterbox_rect(
@@ -1116,14 +1254,16 @@ mod win_impl {
             wparam: WPARAM,
             lparam: LPARAM,
             pressed: bool,
-            ctrl_down: bool,
-            alt_down: bool,
-            shift_down: bool,
+            mods: KeyModifiers,
         ) -> KeyAction {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = ((lparam.0 >> 24) & 1) != 0;
             let is_repeat = ((lparam.0 >> 30) & 1) != 0;
+            let ctrl_down = mods.ctrl;
+            let alt_down = mods.alt;
+            let right_alt_down = mods.right_alt;
+            let shift_down = mods.shift;
 
             // Local viewer hotkeys (also work when system-key grab is disabled or on Android).
             if ctrl_down && alt_down && shift_down && vk == VK_Q.0 {
@@ -1152,6 +1292,21 @@ mod win_impl {
                 } else {
                     KeyAction::Handled
                 };
+            }
+            if ctrl_down && alt_down && !right_alt_down && !shift_down {
+                let target_profile = match vk {
+                    VK_1_CODE => Some(QualityProfile::CellularLow),
+                    VK_2_CODE => Some(QualityProfile::Auto),
+                    VK_3_CODE => Some(QualityProfile::LanUltra),
+                    _ => None,
+                };
+                if let Some(profile) = target_profile {
+                    return if pressed && !is_repeat {
+                        KeyAction::SetQualityProfile(profile)
+                    } else {
+                        KeyAction::Handled
+                    };
+                }
             }
 
             // Allow standard local Alt+F4 window close only when remote system-key grab is off.
@@ -1268,7 +1423,7 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_APP_NEW_FRAME => {
-                let has_frame = with_state_mut(hwnd, |state| {
+                let (has_frame, refreshed_title) = with_state_mut(hwnd, |state| {
                     let next_frame = state
                         .shared
                         .latest_frame
@@ -1276,16 +1431,29 @@ mod win_impl {
                         .ok()
                         .and_then(|mut slot| slot.take());
                     if let Some(frame) = next_frame {
-                        state.video_w = frame.width.min(u32::from(u16::MAX)) as u16;
-                        state.video_h = frame.height.min(u32::from(u16::MAX)) as u16;
+                        let new_w = frame.width.min(u32::from(u16::MAX)) as u16;
+                        let new_h = frame.height.min(u32::from(u16::MAX)) as u16;
+                        let dims_changed = new_w != state.video_w || new_h != state.video_h;
+                        state.video_w = new_w;
+                        state.video_h = new_h;
                         state.current_frame = Some(Arc::new(frame));
                         state.recompute_video_rect();
-                        true
+                        let title = if dims_changed {
+                            Some(format_title_from_state(state))
+                        } else {
+                            None
+                        };
+                        (true, title)
                     } else {
-                        false
+                        (false, None)
                     }
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, None));
+
+                if let Some(title) = refreshed_title {
+                    let wide = to_wide_nul(&title);
+                    let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+                }
 
                 // Present immediately via D3D11 (zero InvalidateRect -> WM_PAINT delay);
                 // only fall back to GDI invalidation when D3D11 is unavailable.
@@ -1296,14 +1464,11 @@ mod win_impl {
             }
             WM_APP_UPDATE_TITLE => {
                 let next_title = with_state(hwnd, |state| {
-                    state
-                        .shared
-                        .latest_title
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                })
-                .flatten();
+                    if let Ok(mut g) = state.shared.latest_title.lock() {
+                        let _ = g.take();
+                    }
+                    format_title_from_state(state)
+                });
                 if let Some(title) = next_title {
                     let wide = to_wide_nul(&title);
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
@@ -1352,6 +1517,17 @@ mod win_impl {
             }
             WM_APP_TOGGLE_GRAB => {
                 toggle_system_key_grab(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_SET_PROFILE => {
+                if let Some(profile) = quality_profile_from_wparam(wparam.0) {
+                    apply_quality_profile(hwnd, profile);
+                } else {
+                    tracing::debug!(
+                        wparam = wparam.0,
+                        "ignoring WM_APP_SET_PROFILE with out-of-range profile index"
+                    );
+                }
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1546,11 +1722,14 @@ mod win_impl {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let ctrl_down = key_down(VK_CONTROL.0);
-                let alt_down = key_down(VK_MENU.0);
-                let shift_down = key_down(VK_SHIFT.0);
+                let mods = KeyModifiers {
+                    ctrl: key_down(VK_CONTROL.0),
+                    alt: key_down(VK_MENU.0),
+                    right_alt: key_down(VK_RMENU.0),
+                    shift: key_down(VK_SHIFT.0),
+                };
                 let action = with_state_mut(hwnd, |state| {
-                    state.handle_key(wparam, lparam, pressed, ctrl_down, alt_down, shift_down)
+                    state.handle_key(wparam, lparam, pressed, mods)
                 })
                 .unwrap_or(KeyAction::PassToDefWindowProc);
 
@@ -1572,6 +1751,17 @@ mod win_impl {
                     }
                     KeyAction::ToggleSystemKeyGrab => {
                         toggle_system_key_grab(hwnd);
+                        LRESULT(0)
+                    }
+                    KeyAction::SetQualityProfile(profile) => {
+                        let _ = unsafe {
+                            PostMessageW(
+                                hwnd,
+                                WM_APP_SET_PROFILE,
+                                WPARAM(quality_profile_to_wparam(profile)),
+                                LPARAM(0),
+                            )
+                        };
                         LRESULT(0)
                     }
                     KeyAction::PassToDefWindowProc => unsafe {
@@ -1781,8 +1971,12 @@ mod win_impl {
 
         let initial_title = format_hud_title(
             config.host_platform,
-            u32::from(config.initial_video_width),
-            u32::from(config.initial_video_height),
+            (
+                u32::from(config.initial_video_width),
+                u32::from(config.initial_video_height),
+            ),
+            codec_hud_label(config.initial_codec),
+            config.initial_profile,
             None,
         );
         let title_wide = to_wide_nul(&initial_title);

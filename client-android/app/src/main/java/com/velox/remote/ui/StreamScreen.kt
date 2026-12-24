@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,9 +58,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -103,6 +107,7 @@ fun StreamScreen(
     val disconnectReason by session.disconnectReason.collectAsState()
     val qualityProfile by session.qualityProfile.collectAsState()
     val videoSize by session.videoSize.collectAsState()
+    val activeCodec by session.activeCodec.collectAsState()
 
     val defaultMode = remember(welcome.hostPlatform) {
         if (welcome.hostPlatform == FfiPlatform.ANDROID) {
@@ -173,7 +178,7 @@ fun StreamScreen(
 
     val attachDecoderForSurface: (AndroidSurface) -> Unit = remember(
         session,
-        welcome.selectedCodec,
+        activeCodec,
         mainHandler,
         recoveryState,
         surfaceHolder,
@@ -223,7 +228,7 @@ fun StreamScreen(
                 var createdDecoder: HardwareDecoder? = null
                 val decoder = HardwareDecoder(
                     surface = surface,
-                    codec = welcome.selectedCodec,
+                    codec = activeCodec,
                     width = w,
                     height = h,
                     onCodecError = {
@@ -254,6 +259,22 @@ fun StreamScreen(
         attach
     }
     val latestAttachDecoder by rememberUpdatedState(attachDecoderForSurface)
+
+    // Re-attach HardwareDecoder immediately if the host dynamically falls back (e.g. HEVC -> H.264).
+    LaunchedEffect(session, activeCodec) {
+        val isStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        val surface = surfaceHolder[0]
+        if (isStarted &&
+            !session.isClosed &&
+            session.disconnectReason.value == null &&
+            surface != null &&
+            surface.isValid &&
+            !session.hasDecoder
+        ) {
+            recoveryState.reset(mainHandler)
+            latestAttachDecoder(surface)
+        }
+    }
 
     // Lifecycle cleanup: release decoder, audio, sticky keys, and clipboard on ON_STOP and restore on ON_START.
     DisposableEffect(lifecycleOwner, session) {
@@ -344,7 +365,6 @@ fun StreamScreen(
         val fittedHeightDp = with(density) { geometry.fittedHeight.toDp() }
         val isAndroidHost = welcome.hostPlatform == FfiPlatform.ANDROID
         val effectiveShowImeBar = showImeBar && !isAndroidHost && disconnectReason == null
-        val imeVisible = effectiveShowImeBar || WindowInsets.ime.getBottom(density) > 0
 
         // Hardware-decoded TextureView centered with exact aspect ratio and frame-locked zoom/pan transform
         Box(
@@ -434,62 +454,60 @@ fun StreamScreen(
             )
         }
 
-        // Translucent Stats HUD badge (bottom-start when IME hidden, or top-start below top bar when IME visible)
-        if (showStatsHud) {
-            StatsHudBadge(
-                stats = stats,
-                codec = welcome.selectedCodec,
-                videoWidth = videoSize.first,
-                videoHeight = videoSize.second,
-                modifier = Modifier
-                    .align(if (imeVisible) Alignment.TopStart else Alignment.BottomStart)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = if (imeVisible) 64.dp else 12.dp,
-                        bottom = 12.dp,
-                    ),
-            )
-        }
-
-        // Floating collapsible QuickKeyBar at top edge
-        QuickKeyBar(
-            session = session.handle,
-            hostPlatform = welcome.hostPlatform,
-            touchState = touchState,
-            qualityProfile = qualityProfile,
-            ctrlSticky = ctrlSticky,
-            altSticky = altSticky,
-            showStatsHud = showStatsHud,
-            showImeBar = effectiveShowImeBar,
-            onToggleCtrl = {
-                val next = !ctrlSticky
-                ctrlSticky = next
-                KeyMapper.sendKeyState(session.handle, KeyMapper.LCTRL, pressed = next)
-            },
-            onToggleAlt = {
-                val next = !altSticky
-                altSticky = next
-                KeyMapper.sendKeyState(session.handle, KeyMapper.LALT, pressed = next)
-            },
-            onClearCtrlSticky = { ctrlSticky = false },
-            onClearAltSticky = { altSticky = false },
-            onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
-            onToggleStatsHud = { showStatsHud = !showStatsHud },
-            onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
-            onSendCtrlAltDel = { session.sendCtrlAltDel() },
-            onDisconnectClick = {
-                showImeBar = false
-                showDisconnectConfirm = true
-            },
+        // Floating collapsible QuickKeyBar + translucent Stats HUD pill stacked safely below safeDrawing insets
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .fillMaxWidth()
                 .windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 )
                 .padding(top = 8.dp),
-        )
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QuickKeyBar(
+                session = session.handle,
+                hostPlatform = welcome.hostPlatform,
+                touchState = touchState,
+                qualityProfile = qualityProfile,
+                ctrlSticky = ctrlSticky,
+                altSticky = altSticky,
+                showStatsHud = showStatsHud,
+                showImeBar = effectiveShowImeBar,
+                onToggleCtrl = {
+                    val next = !ctrlSticky
+                    ctrlSticky = next
+                    KeyMapper.sendKeyState(session.handle, KeyMapper.LCTRL, pressed = next)
+                },
+                onToggleAlt = {
+                    val next = !altSticky
+                    altSticky = next
+                    KeyMapper.sendKeyState(session.handle, KeyMapper.LALT, pressed = next)
+                },
+                onClearCtrlSticky = { ctrlSticky = false },
+                onClearAltSticky = { altSticky = false },
+                onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
+                onToggleStatsHud = { showStatsHud = !showStatsHud },
+                onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
+                onSendCtrlAltDel = { session.sendCtrlAltDel() },
+                onDisconnectClick = {
+                    showImeBar = false
+                    showDisconnectConfirm = true
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (showStatsHud) {
+                StatsHudBadge(
+                    stats = stats,
+                    codec = activeCodec,
+                    videoWidth = videoSize.first,
+                    videoHeight = videoSize.second,
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+        }
 
         // Compact IME bar above soft keyboard when toggled on (PC hosts only)
         if (effectiveShowImeBar) {
@@ -601,37 +619,102 @@ private fun StatsHudBadge(
         FfiCodec.H264 -> "H.264"
         FfiCodec.HEVC -> "HEVC"
     }
-    val text = if (stats != null) {
-        val mbps = stats.bitrateKbps.toFloat() / 1000f
-        String.format(
-            Locale.US,
-            "%.0f ms · %.0f fps · %.1f Mbps · %.1f%% · %s · %d×%d",
-            stats.rttMs,
-            stats.fps,
-            mbps,
-            stats.packetLossPct,
-            codecLabel,
-            videoWidth,
-            videoHeight,
-        )
+    val codecColor = if (codec == FfiCodec.HEVC) VeloxColors.Cyan else VeloxColors.TextMuted
+    val shortSide = minOf(videoWidth, videoHeight)
+    val resLabel = if (shortSide > 0) "${shortSide}p" else "--"
+
+    val safeRtt = stats?.rttMs?.takeIf { it.isFinite() && it >= 0f }
+    val rttColor = when {
+        safeRtt == null -> VeloxColors.Cyan
+        safeRtt < 50f -> VeloxColors.Emerald
+        safeRtt < 90f -> VeloxColors.Cyan
+        safeRtt < 140f -> VeloxColors.Amber
+        else -> VeloxColors.Rose
+    }
+    val borderColor = if (stats != null) {
+        rttColor.copy(alpha = 0.42f)
     } else {
-        "$codecLabel · ${videoWidth}×${videoHeight} · Waiting for keyframe…"
+        VeloxColors.SlateBorder
+    }
+
+    val hudText = buildAnnotatedString {
+        if (stats != null) {
+            val safeFps = stats.fps.takeIf { it.isFinite() && it >= 0f } ?: 0f
+            val safeMbps = (stats.bitrateKbps.toFloat() / 1000f).takeIf { it.isFinite() && it >= 0f } ?: 0f
+            val rttVal = safeRtt ?: 0f
+            val safeLoss = stats.packetLossPct.takeIf { it.isFinite() && it >= 0f } ?: 0f
+
+            withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
+                append(
+                    String.format(
+                        Locale.US,
+                        "%s · %.0ffps · %.1fMb",
+                        resLabel,
+                        safeFps,
+                        safeMbps,
+                    ),
+                )
+            }
+            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
+                append(" · ")
+            }
+            withStyle(SpanStyle(color = rttColor, fontWeight = FontWeight.Bold)) {
+                append(String.format(Locale.US, "%.0fms", rttVal))
+            }
+            if (safeLoss >= 0.05f) {
+                val lossColor = if (safeLoss >= 1.5f) VeloxColors.Rose else VeloxColors.Amber
+                withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
+                    append(" · ")
+                }
+                withStyle(SpanStyle(color = lossColor, fontWeight = FontWeight.SemiBold)) {
+                    append(String.format(Locale.US, "%.1f%%", safeLoss))
+                }
+            }
+            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
+                append(" · ")
+            }
+            withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
+                append(codecLabel)
+            }
+        } else {
+            withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
+                append(resLabel)
+            }
+            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
+                append(" · ")
+            }
+            withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
+                append(codecLabel)
+            }
+            withStyle(SpanStyle(color = VeloxColors.TextSecondary)) {
+                append(" · Sync…")
+            }
+        }
     }
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = VeloxColors.Obsidian.copy(alpha = 0.82f),
-        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+        shape = RoundedCornerShape(999.dp),
+        color = VeloxColors.Obsidian.copy(alpha = 0.84f),
+        border = BorderStroke(1.dp, borderColor),
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = VeloxColors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .background(rttColor, CircleShape),
+            )
+            Text(
+                text = hudText,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

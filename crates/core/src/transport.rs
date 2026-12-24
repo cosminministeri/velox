@@ -34,8 +34,8 @@ const STREAM_TAG_VIDEO: u8 = 0x04;
 const VIDEO_STREAM_HEADER_LEN: usize = 5;
 const VIDEO_FRAME_RECORD_HEADER_LEN: usize = 14;
 const VIDEO_FRAME_FLAG_KEYFRAME: u8 = 0x01;
-const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(120);
-const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(150);
+const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(200);
+const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(280);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1160,9 +1160,14 @@ async fn handle_host_connection(
         }
     }
 
-    let selected_codec = match peer_info.preferred_codec {
-        CodecId::H264 | CodecId::Hevc => peer_info.preferred_codec,
-        CodecId::Opus => shared.host_cfg.default_codec,
+    let selected_codec = if shared.host_cfg.host_platform == PlatformKind::Android {
+        // Android MediaProjection phone host encodes H.264 only; advertise the real codec in Welcome.
+        shared.host_cfg.default_codec
+    } else {
+        match peer_info.preferred_codec {
+            CodecId::H264 | CodecId::Hevc => peer_info.preferred_codec,
+            CodecId::Opus => shared.host_cfg.default_codec,
+        }
     };
 
     let welcome = ControlMessage::Welcome {
@@ -1992,11 +1997,12 @@ impl QuicClientSession {
 
                 let quic_rtt_ms = conn_stats.rtt().as_secs_f32() * 1000.0;
                 let ping_rtt_us = rtt_us_atomic.load(Ordering::Relaxed);
-                let rtt_ms = if ping_rtt_us > 0 {
-                    let ping_rtt_ms = (ping_rtt_us as f32) / 1000.0;
-                    ping_rtt_ms.max(quic_rtt_ms)
-                } else {
+                let rtt_ms = if quic_rtt_ms.is_finite() && quic_rtt_ms > 0.0 {
                     quic_rtt_ms
+                } else if ping_rtt_us > 0 {
+                    (ping_rtt_us as f32) / 1000.0
+                } else {
+                    0.0
                 };
 
                 // Report only observed downlink media drops (never client-side uplink path loss,

@@ -15,7 +15,7 @@ import java.io.IOException
  */
 class HardwareDecoder(
     private val surface: Surface,
-    private val codec: FfiCodec,
+    val codec: FfiCodec,
     width: Int,
     height: Int,
     private val onCodecError: () -> Unit = {},

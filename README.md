@@ -27,7 +27,7 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.5** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.6** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Runtime** | **100% nativo** (`Velox.exe` singolo ~9.4 MB, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
@@ -77,7 +77,7 @@ Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un 
 flowchart LR
     subgraph HOST["Host Windows / Android Phone Host"]
         CAP["DXGI DuplicateOutput1<br/>+ ID3D11VideoProcessor<br/>(Resize + BT.709 BGRA→NV12 GPU)"]
-        ENC["Hardware NVENC MFT<br/>H.264 / HEVC CBR<br/>VBV 250ms · 0 B-frames"]
+        ENC["Hardware NVENC MFT<br/>H.264 High / HEVC CBR<br/>VBV 500ms · QvS 50 · 0 B-frames"]
         AUD_IN["WASAPI Loopback<br/>→ Pure-Rust Opus 48kHz"]
         INP_IN["Win32 SendInput (UIPI-safe)<br/>/ Android AccessibilityService"]
         CAP --> ENC
@@ -103,10 +103,12 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.5)
+### Scelte tecniche chiave (Velox v0.6)
+- **ABR Queuing-Delay + Finestre QUIC WAN `2 MiB` + H.264 High / HEVC (`v0.6.0`):** l'ABR usa la variazione di queuing delay (`rtt_ms - min_rtt_ms` su finestra scorrevole BBR 20 tick con isteresi 2 tick) invece di soglie RTT fisse, mantenendo 1440p60 / 1080p60 cristallini anche su link WAN/Tailscale da `70–100 ms`; finestre QUIC alzate a `2 MiB` (`4 MiB` conn), NVENC in **H.264 High Profile** (8×8 DCT) o **HEVC** selezionabile 1-tap con `QualityVsSpeed=50` e VBV `500 ms`.
+- **Dashboard Win32 100% Dark + UI Android Moderna (`v0.6.0`):** ComboBox Win32 owner-drawn dark (`CBS_OWNERDRAWFIXED`), layout compatto `520×640` DIP perfetto anche a 150% DPI su laptop 1080p, selettore **Codec (`H.264`/`HEVC`)** con fallback automatico lato Android, badge rotta colorati (`LAN`/`P2P`/`Pub`/`TS`) e HUD traslucido color-coded su `StreamScreen`.
 - **Servizio Windows `SYSTEM` + Secure Desktop UAC + `WH_KEYBOARD_LL`:** `VeloxService` (`NT AUTHORITY\SYSTEM` in `C:\Program Files\Velox` con ACL bloccate e `C:\ProgramData\Velox` blindato) avvia `--system-host` nella sessione console attiva con switch dinamico `OpenInputDesktop`/`SetThreadDesktop` (`Default` ↔ `Winlogon` UAC & Lock Screen) e `sas.dll!SendSAS` per `Ctrl+Alt+Del`. Lato viewer Windows, un hook `WH_KEYBOARD_LL` lock-free inoltra `Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc` e `Alt+F4` al PC remoto.
 - **Lista Amici stile Parsec & P2P senza Tailscale:** ogni dispositivo genera un `Velox ID` permanente (`VLX-XXXX-XXXX`) derivato dal certificato ECDSA P-256. Con **Invita Amico** (`velox://friend?...`) imposti permessi per amico (**Libero**, **Chiedi conferma** con popup nativo stile Parsec 25s, o **Solo vista** con blocco input e clipboard). La connessione sceglie automaticamente **LAN → Signaling P2P hole-punching (`VeloxMuxUdpSocket` sulla stessa porta `47984`) → Pubblico (STUN RFC 5389 + UPnP IGD) → Tailscale (fallback opzionale)**.
-- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`) + BBR + GPU `ID3D11VideoProcessor` su host (`6.86 ms`) e client (`< 1 ms`).
+- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`) + BBR + GPU `ID3D11VideoProcessor` su host e client (`< 1 ms`).
 - **Singolo eseguibile `Velox.exe` + Aggiornamenti In-App 1-Click:** viewer incorporato (`--viewer` + fallback in-process), server aggiornamenti privato `TCP 47987` anti-reparse con SHA-256 obbligatorio e swap atomico con stop/start automatico di `VeloxService`.
 - **Tastiera Smartphone Nativa (`RemoteImeEditText`):** pulsante `Tastiera` 1-tap con autocorrezione/swipe Gboard, `BreakIterator` grapheme per accenti italiani ed emoji, scancode hardware Win32 + tasti Admin **`Win+X`** e **`Ctrl+Alt+Del`**.
 
@@ -119,25 +121,24 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | Metrica | Risultato misurato | Note |
 |---|---|---|
 | **Cattura DXGI + GPU Resize (1440p→1080p) + GPU BT.709 NV12** | **`4.49 ms`** | `ID3D11VideoProcessor` su GPU (zero conversione CPU) |
-| **Encoding Hardware NVENC H.264 (1080p60 CBR)** | **`2.37 ms`** | Media Foundation Async MFT, 0 B-frames, VBV 250 ms |
-| **Totale pipeline Host (Capture → Bitstream)** | **`6.86 ms`** | Ampio margine per 60–120 FPS stabili |
+| **Encoding Hardware NVENC H.264 High (1080p60 CBR)** | **`3.76–4.37 ms`** | Media Foundation Async MFT, High Profile 8×8 DCT, `QvS=50`, 0 B-frames, VBV `500 ms` |
 | **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
 | **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~9.4 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.8 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
-| **Qualità & Verifica automatica** | **`151/151` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.87 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
+| **Qualità & Verifica automatica** | **`157/157` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
 
 ---
 
 ## Profili di Qualità & ABR Adattivo
 
-Il client negozia automaticamente risoluzione, FPS e bitrate iniziale nell'`Hello` / `BitrateHint` e regola il bitrate in tempo reale con **ABR AIMD**:
+Il client negozia automaticamente risoluzione, FPS, codec (`H.264`/`HEVC`) e bitrate iniziale nell'`Hello` / `BitrateHint` e regola il bitrate in tempo reale con **ABR Queuing-Delay (finestra scorrevole BBR 20 tick + isteresi 2 tick)**:
 
 | Profilo | Risoluzione Target | FPS | Bitrate Iniziale | Range ABR | Caso d'uso consigliato |
 |---|---|---|---|---|---|
-| **`Auto (1080p)`** *(default)* | `1920 × 1080` | `60` | `8 Mbps` | `1.5 – 25 Mbps` | Uso quotidiano LAN / Wi-Fi / Tailscale |
-| **`4G (720p)`** | `1280 × 720` | `30` | `2.5 Mbps` | `0.8 – 5 Mbps` | Rete mobile 4G/5G o banda ridotta |
-| **`Bilanciata`** | `1920 × 1080` | `60` | `10 Mbps` | `2.5 – 18 Mbps` | Wi-Fi stabile ad alta nitidezza testo |
-| **`Ultra (1440p)`** | `2560 × 1440` | `60` | `20 Mbps` | `6 – 45 Mbps` | LAN Gigabit / monitor alta risoluzione |
+| **`Auto (1080p)`** *(default)* | `1920 × 1080` | `60` | `12 Mbps` | `4 – 30 Mbps` | Uso quotidiano LAN / Wi-Fi / Tailscale |
+| **`4G (720p)`** | `1280 × 720` | `30` | `3 Mbps` | `1 – 6 Mbps` | Rete mobile 4G/5G o banda ridotta |
+| **`Bilanciata`** | `1920 × 1080` | `60` | `15 Mbps` | `6 – 25 Mbps` | Wi-Fi / WAN stabile ad alta nitidezza testo |
+| **`Ultra (1440p)`** | `2560 × 1440` *(nativo)* | `60` | `25 Mbps` | `14 – 50 Mbps` | LAN Gigabit / WAN veloce, streaming 1:1 senza downscale |
 
 ---
 
@@ -182,6 +183,7 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 |---|---|
 | **`Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc`, `Alt+F4`** | Inoltrati direttamente al **PC remoto** mentre il viewer è in primo piano (`WH_KEYBOARD_LL`) |
 | **`Ctrl + Alt + End`** | Invia **`Ctrl + Alt + Del`** (`SendSAS`) al PC remoto |
+| **`Ctrl + Alt + 1 / 2 / 3`** | Cambia live il target bitrate ABR (`1` = 4G, `2` = Auto, `3` = Ultra; `AltGr` escluso) |
 | **`Ctrl + Alt + Shift + G`** | Attiva/disattiva la cattura tasti sistema (`[Keys: Remote]` / `[Keys: Local]`) |
 | **`Ctrl + Alt + Shift + Q`** | Chiude la finestra viewer rilasciando tutti i modificatori |
 | **`F11`** | Attiva/disattiva schermo intero borderless |
@@ -231,7 +233,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (151 test)
+# 1. Lint rigoroso & suite completa test Rust (157 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

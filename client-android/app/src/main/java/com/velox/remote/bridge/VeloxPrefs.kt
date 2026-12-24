@@ -56,6 +56,7 @@ object VeloxPrefs {
     private const val KEY_LAST_PORT = "last_port"
     private const val KEY_LAST_CERT_PIN = "last_cert_pin"
     private const val KEY_LAST_CODEC = "last_codec"
+    private const val KEY_PREFERRED_CODEC = "preferred_codec"
     private const val KEY_LAST_PROFILE = "last_profile"
     private const val KEY_SAVED_PEERS = "saved_discovered_peers"
     private const val KEY_SAVED_FRIENDS = "saved_friends"
@@ -68,6 +69,28 @@ object VeloxPrefs {
     private const val MAX_SAVED_FRIENDS = 64
     private const val DEFAULT_PORT = 47984
     const val DEFAULT_SIGNALING_PORT = 47985
+    const val CODEC_H264 = "h264"
+    const val CODEC_HEVC = "hevc"
+
+    fun normalizePreferredCodec(raw: String?): String =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            CODEC_HEVC, "h265", "h.265" -> CODEC_HEVC
+            else -> CODEC_H264
+        }
+
+    fun getPreferredCodec(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizePreferredCodec(prefs.getString(KEY_PREFERRED_CODEC, null))
+    }
+
+    fun savePreferredCodec(context: Context, codec: String): String {
+        val normalized = normalizePreferredCodec(codec)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_PREFERRED_CODEC, normalized).apply()
+        return normalized
+    }
 
     fun normalizeAccessKey(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()

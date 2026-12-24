@@ -329,19 +329,20 @@ mod platform {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-        DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, RoundRect, SelectObject,
-        SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, RoundRect,
+        SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
-        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-        FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
-        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
+        DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH,
+        HDC, HFONT, HGDIOBJ, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     use windows::Win32::UI::Controls::{
-        DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_SELECTED,
+        GetComboBoxInfo, SetWindowTheme, COMBOBOXINFO, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL,
+        MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_SELECTED, ODT_COMBOBOX,
     };
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
     };
@@ -356,16 +357,17 @@ mod platform {
         KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
         RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
         SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-        BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL,
-        CB_RESETCONTENT, CB_SETCURSEL, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU,
-        ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+        BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
+        CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL,
+        CB_SETITEMHEIGHT, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICONINFO,
+        ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
         MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
         WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
         WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_BORDER,
-        WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        WM_MEASUREITEM, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_TIMER,
+        WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     };
 
     use super::{TailscalePeer, TrayConfig};
@@ -378,9 +380,20 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.5.0";
-    const WINDOW_TITLE: &str = "Velox v0.5.0";
+    const APP_VERSION_TAG: &str = "v0.6.0";
+    const WINDOW_TITLE: &str = "Velox v0.6.0";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Dashboard client canvas & shared DIP input boxes (single source of truth for paint + layout).
+    // 640 DIP client keeps outer window <= ~1010 px at 150% DPI on 1080p laptops.
+    const DASHBOARD_CLIENT_W: i32 = 520;
+    const DASHBOARD_CLIENT_H: i32 = 640;
+    const RECT_EDIT_ACCESS_KEY: (i32, i32, i32, i32) = (34, 194, 304, 30);
+    const RECT_EDIT_TARGET: (i32, i32, i32, i32) = (34, 361, 452, 30);
+    const RECT_EDIT_PIN: (i32, i32, i32, i32) = (34, 421, 210, 30);
+    const RECT_MODAL_INVITE_NAME: (i32, i32, i32, i32) = (20, 40, 340, 30);
+    const RECT_MODAL_ADD_CODE: (i32, i32, i32, i32) = (20, 38, 400, 30);
+    const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (20, 154, 276, 30);
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     pub(super) const WM_VELOX_SHOW_DASHBOARD: u32 = WM_APP + 2;
@@ -414,6 +427,7 @@ mod platform {
     const ID_EDIT_TARGET: usize = 2002;
     const ID_EDIT_PIN: usize = 2003;
     const ID_COMBO_PROFILE: usize = 2004;
+    const ID_COMBO_CODEC: usize = 2005;
 
     // Modal control IDs
     const ID_MODAL_EDIT_PRIMARY: usize = 3001;
@@ -431,12 +445,14 @@ mod platform {
     const COL_BG: COLORREF = rgb(0x0B, 0x0F, 0x17);
     const COL_CARD: COLORREF = rgb(0x11, 0x18, 0x27);
     const COL_BORDER: COLORREF = rgb(0x22, 0x30, 0x47);
-    const COL_INPUT_BG: COLORREF = rgb(0x0B, 0x12, 0x20);
+    const COL_INPUT_BG: COLORREF = rgb(0x14, 0x1D, 0x2F);
+    const COL_COMBO_SEL: COLORREF = rgb(0x1C, 0x2C, 0x47);
     const COL_TEXT_PRIMARY: COLORREF = rgb(0xF1, 0xF5, 0xF9);
     const COL_TEXT_MUTED: COLORREF = rgb(0x94, 0xA3, 0xB8);
     const COL_CYAN: COLORREF = rgb(0x22, 0xD3, 0xEE);
     const COL_CYAN_PRESSED: COLORREF = rgb(0x06, 0xB6, 0xD4);
     const COL_CYAN_TEXT: COLORREF = rgb(0x04, 0x1A, 0x21);
+    const COL_CYAN_BG: COLORREF = rgb(0x08, 0x29, 0x36);
     const COL_EMERALD: COLORREF = rgb(0x34, 0xD3, 0x99);
     const COL_EMERALD_BG: COLORREF = rgb(0x0A, 0x29, 0x22);
     const COL_AMBER: COLORREF = rgb(0xFB, 0xBF, 0x24);
@@ -621,10 +637,69 @@ mod platform {
         }
     }
 
+    const fn codec_arg_from_combo_index(idx: i32) -> &'static str {
+        match idx {
+            1 => "hevc",
+            _ => "h264",
+        }
+    }
+
+    fn normalize_codec_arg(codec: &str) -> &'static str {
+        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+            "hevc"
+        } else {
+            "h264"
+        }
+    }
+
+    fn parse_add_friend_modal_input(raw: &str) -> Result<FriendEntry, String> {
+        let trimmed = raw.trim();
+        if starts_with_ignore_ascii_case(trimmed, "velox://pair") {
+            return Err(
+                "Link rapido (velox://pair): sul PC da aggiungere clicca 'Invita Amico' per creare un codice permanente."
+                    .to_owned(),
+            );
+        }
+        decode_friend_code(trimmed).map_err(|err| format!("Codice non valido: {err}"))
+    }
+
+    fn upsert_and_save_friend(
+        store: &mut FriendsStore,
+        entry: FriendEntry,
+        friends_path: &Path,
+    ) -> Result<(), String> {
+        let mut staged = store.clone();
+        staged.upsert(entry)?;
+        staged
+            .save(friends_path)
+            .map_err(|e| format_config_write_error(&e))?;
+        apply_shared_secret_acl_if_needed(friends_path);
+        *store = staged;
+        Ok(())
+    }
+
+    fn remove_and_save_friend(
+        store: &mut FriendsStore,
+        velox_id: &str,
+        friends_path: &Path,
+    ) -> Result<bool, String> {
+        let mut staged = store.clone();
+        let did_remove = staged.remove(velox_id);
+        if did_remove {
+            staged
+                .save(friends_path)
+                .map_err(|e| format_config_write_error(&e))?;
+            apply_shared_secret_acl_if_needed(friends_path);
+            *store = staged;
+        }
+        Ok(did_remove)
+    }
+
     fn build_friend_launch_args(
         entry: &FriendEntry,
         fallback_signaling: Option<&str>,
         profile: &str,
+        codec: &str,
     ) -> Result<Vec<String>, String> {
         let candidates = ordered_connect_candidates(entry);
         let signaling = entry
@@ -659,7 +734,7 @@ mod platform {
         args.push("--peer-id".to_owned());
         args.push(entry.velox_id.clone());
         args.push("--codec".to_owned());
-        args.push("h264".to_owned());
+        args.push(normalize_codec_arg(codec).to_owned());
         args.push("--profile".to_owned());
         args.push(profile.to_owned());
         Ok(args)
@@ -757,11 +832,7 @@ mod platform {
             tailscale_ip: None,
             signaling_server: None,
         };
-        store.upsert(local_guest.clone())?;
-        store
-            .save(friends_path)
-            .map_err(|e| format_config_write_error(&e))?;
-        apply_shared_secret_acl_if_needed(friends_path);
+        upsert_and_save_friend(store, local_guest.clone(), friends_path)?;
         Ok((uri, local_guest))
     }
 
@@ -996,13 +1067,18 @@ mod platform {
         font_section: HFONT,
         font_body: HFONT,
         font_body_bold: HFONT,
+        font_cta: HFONT,
         font_ip: HFONT,
         font_mono: HFONT,
         font_small: HFONT,
+        font_micro: HFONT,
         brush_bg: HBRUSH,
         brush_card: HBRUSH,
         brush_input: HBRUSH,
+        brush_combo_sel: HBRUSH,
         brush_border: HBRUSH,
+        brush_cyan: HBRUSH,
+        brush_cyan_bg: HBRUSH,
         brush_emerald_bg: HBRUSH,
         brush_amber_bg: HBRUSH,
         pen_border: HPEN,
@@ -1042,13 +1118,18 @@ mod platform {
                     font_section: make_font("Segoe UI", 11, FW_BOLD.0 as i32, dpi),
                     font_body: make_font("Segoe UI", 13, FW_NORMAL.0 as i32, dpi),
                     font_body_bold: make_font("Segoe UI", 13, FW_SEMIBOLD.0 as i32, dpi),
-                    font_ip: make_font("Consolas", 18, FW_BOLD.0 as i32, dpi),
+                    font_cta: make_font("Segoe UI", 14, FW_BOLD.0 as i32, dpi),
+                    font_ip: make_font("Consolas", 21, FW_BOLD.0 as i32, dpi),
                     font_mono: make_font("Consolas", 13, FW_BOLD.0 as i32, dpi),
                     font_small: make_font("Segoe UI", 12, FW_NORMAL.0 as i32, dpi),
+                    font_micro: make_font("Segoe UI", 11, FW_NORMAL.0 as i32, dpi),
                     brush_bg: CreateSolidBrush(COL_BG),
                     brush_card: CreateSolidBrush(COL_CARD),
                     brush_input: CreateSolidBrush(COL_INPUT_BG),
+                    brush_combo_sel: CreateSolidBrush(COL_COMBO_SEL),
                     brush_border: CreateSolidBrush(COL_BORDER),
+                    brush_cyan: CreateSolidBrush(COL_CYAN),
+                    brush_cyan_bg: CreateSolidBrush(COL_CYAN_BG),
                     brush_emerald_bg: CreateSolidBrush(COL_EMERALD_BG),
                     brush_amber_bg: CreateSolidBrush(COL_AMBER_BG),
                     pen_border: CreatePen(PS_SOLID, 1, COL_BORDER),
@@ -1066,13 +1147,18 @@ mod platform {
                     HGDIOBJ(self.font_section.0),
                     HGDIOBJ(self.font_body.0),
                     HGDIOBJ(self.font_body_bold.0),
+                    HGDIOBJ(self.font_cta.0),
                     HGDIOBJ(self.font_ip.0),
                     HGDIOBJ(self.font_mono.0),
                     HGDIOBJ(self.font_small.0),
+                    HGDIOBJ(self.font_micro.0),
                     HGDIOBJ(self.brush_bg.0),
                     HGDIOBJ(self.brush_card.0),
                     HGDIOBJ(self.brush_input.0),
+                    HGDIOBJ(self.brush_combo_sel.0),
                     HGDIOBJ(self.brush_border.0),
+                    HGDIOBJ(self.brush_cyan.0),
+                    HGDIOBJ(self.brush_cyan_bg.0),
                     HGDIOBJ(self.brush_emerald_bg.0),
                     HGDIOBJ(self.brush_amber_bg.0),
                     HGDIOBJ(self.pen_border.0),
@@ -1174,6 +1260,7 @@ mod platform {
         edit_target: HWND,
         edit_pin: HWND,
         combo_profile: HWND,
+        combo_codec: HWND,
         combo_items: Vec<ComboEntry>,
         tailscale_peers: Vec<TailscalePeer>,
         online_friend_ids: HashSet<String>,
@@ -1396,6 +1483,7 @@ mod platform {
         target_raw: &str,
         pin_raw: &str,
         profile: &str,
+        codec: &str,
     ) -> Result<Vec<String>, String> {
         let target = target_raw.trim();
         if target.is_empty() {
@@ -1432,7 +1520,7 @@ mod platform {
         }
 
         args.push("--codec".to_owned());
-        args.push("h264".to_owned());
+        args.push(normalize_codec_arg(codec).to_owned());
         args.push("--profile".to_owned());
         args.push(profile.to_owned());
         Ok(args)
@@ -2006,13 +2094,22 @@ mod platform {
     }
 
     fn launch_client_from_ui(hwnd: HWND, ctx: &DashboardContext) {
-        let (target_raw, pin_raw, access_key_raw, profile_idx, selected_friend_id, fallback_sig) = {
+        let (
+            target_raw,
+            pin_raw,
+            access_key_raw,
+            profile_idx,
+            codec_idx,
+            selected_friend_id,
+            fallback_sig,
+        ) = {
             let st = ctx.state.borrow();
             (
                 read_window_text(st.edit_target),
                 read_window_text(st.edit_pin),
                 read_window_text(st.edit_access_key),
                 read_combo_index(st.combo_profile),
+                read_combo_index(st.combo_codec),
                 st.selected_friend_id.clone(),
                 st.live.signaling_server.clone(),
             )
@@ -2023,6 +2120,7 @@ mod platform {
             2 => "ultra",
             _ => "auto",
         };
+        let codec = codec_arg_from_combo_index(codec_idx);
 
         // 1. Selected Friend from unified Friends combo -> multi-endpoint automatic P2P launch!
         if let Some(ref friend_id) = selected_friend_id {
@@ -2041,7 +2139,7 @@ mod platform {
                     );
                     return;
                 }
-                match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile) {
+                match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile, codec) {
                     Ok(args) => {
                         spawn_viewer_process(hwnd, ctx, &friend.name, args);
                         return;
@@ -2059,7 +2157,8 @@ mod platform {
         if starts_with_ignore_ascii_case(trimmed_target, "velox://friend?") {
             match decode_friend_code(trimmed_target) {
                 Ok(friend) => {
-                    match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile) {
+                    match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile, codec)
+                    {
                         Ok(args) => {
                             spawn_viewer_process(hwnd, ctx, &friend.name, args);
                             return;
@@ -2084,7 +2183,7 @@ mod platform {
             pin_raw
         };
 
-        let args = match build_client_launch_args(&target_raw, &effective_pin, profile) {
+        let args = match build_client_launch_args(&target_raw, &effective_pin, profile, codec) {
             Ok(a) => a,
             Err(msg) => {
                 set_client_feedback(ctx, msg, true);
@@ -2140,11 +2239,250 @@ mod platform {
         }
         const EM_SETMARGINS_MSG: u32 = 0x00D3;
         const EC_MARGINS_BOTH: usize = 0x0001 | 0x0002;
-        let pad_x = (scale_px(8, dpi) as u32) & 0xFFFF;
+        let pad_x = (scale_px(6, dpi) as u32) & 0xFFFF;
         let margin_lparam = LPARAM(((pad_x << 16) | pad_x) as isize);
         unsafe {
             SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
             SendMessageW(edit, EM_SETMARGINS_MSG, WPARAM(EC_MARGINS_BOTH), margin_lparam);
+        }
+    }
+
+    struct DarkEditSpec<'a> {
+        box_dip: (i32, i32, i32, i32),
+        id: usize,
+        text: &'a str,
+        font: HFONT,
+        limit: usize,
+    }
+
+    fn create_dark_edit(
+        parent: HWND,
+        hinstance: HINSTANCE,
+        dpi: u32,
+        spec: DarkEditSpec<'_>,
+    ) -> HWND {
+        let s = |dip: i32| scale_px(dip, dpi);
+        let (x, y, w, h) = spec.box_dip;
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let edit = create_child_control(
+            parent,
+            hinstance,
+            ControlSpec {
+                class_name: "EDIT",
+                text: spec.text,
+                style,
+                rect: rect_wh(s(x + 3), s(y + 5), s(w - 6), s(h - 9)),
+                id: spec.id,
+                font: spec.font,
+            },
+        );
+        apply_edit_padding_and_limit(edit, spec.limit, dpi);
+        edit
+    }
+
+    fn apply_dark_combobox_style(combo: HWND, dpi: u32) {
+        if combo.0.is_null() {
+            return;
+        }
+        let combo_theme = encode_wide_null("DarkMode_CFD");
+        let list_theme = encode_wide_null("DarkMode_Explorer");
+        unsafe {
+            let _ = SetWindowTheme(
+                combo,
+                PCWSTR::from_raw(combo_theme.as_ptr()),
+                PCWSTR::null(),
+            );
+            let mut cbi = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..COMBOBOXINFO::default()
+            };
+            if GetComboBoxInfo(combo, &mut cbi).is_ok() && !cbi.hwndList.0.is_null() {
+                let _ = SetWindowTheme(
+                    cbi.hwndList,
+                    PCWSTR::from_raw(list_theme.as_ptr()),
+                    PCWSTR::null(),
+                );
+            }
+            // Match closed selection height (`-1`) with 30 DIP dark inputs and list rows (`0`) to 26 DIPs.
+            let closed_h = scale_px(24, dpi).max(18) as isize;
+            let row_h = scale_px(26, dpi).max(18) as isize;
+            SendMessageW(combo, CB_SETITEMHEIGHT, WPARAM(usize::MAX), LPARAM(closed_h));
+            SendMessageW(combo, CB_SETITEMHEIGHT, WPARAM(0), LPARAM(row_h));
+        }
+    }
+
+    fn read_combo_item_text(combo: HWND, item_id: u32) -> Option<String> {
+        if combo.0.is_null() || item_id == u32::MAX {
+            return None;
+        }
+        let len = unsafe {
+            SendMessageW(combo, CB_GETLBTEXTLEN, WPARAM(item_id as usize), LPARAM(0)).0
+        };
+        if !(1..=4096).contains(&len) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = unsafe {
+            SendMessageW(
+                combo,
+                CB_GETLBTEXT,
+                WPARAM(item_id as usize),
+                LPARAM(buf.as_mut_ptr() as isize),
+            )
+            .0
+        };
+        if copied <= 0 {
+            return None;
+        }
+        let end = (copied as usize).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    unsafe fn draw_owner_combobox(dis: &DRAWITEMSTRUCT, gdi: &DashboardGdi, dpi: u32) {
+        let is_combo_edit = (dis.itemState.0 & ODS_COMBOBOXEDIT.0) != 0;
+        let is_selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+        let is_placeholder = dis.CtlID as usize == ID_COMBO_PEERS && dis.itemID == 0;
+        let highlight = is_selected && !is_disabled;
+
+        let bg_brush = if highlight {
+            gdi.brush_combo_sel
+        } else {
+            gdi.brush_input
+        };
+        let _ = FillRect(dis.hDC, &dis.rcItem, bg_brush);
+
+        if highlight {
+            if !is_combo_edit {
+                let accent_w = scale_px(3, dpi).max(2);
+                let accent_rc = RECT {
+                    left: dis.rcItem.left,
+                    top: dis.rcItem.top,
+                    right: (dis.rcItem.left + accent_w).min(dis.rcItem.right),
+                    bottom: dis.rcItem.bottom,
+                };
+                let _ = FillRect(dis.hDC, &accent_rc, gdi.brush_cyan);
+            }
+            let _ = FrameRect(dis.hDC, &dis.rcItem, gdi.brush_border);
+        }
+
+        let Some(text) = read_combo_item_text(dis.hwndItem, dis.itemID) else {
+            return;
+        };
+
+        let text_col = if highlight {
+            COL_CYAN
+        } else if is_disabled || is_placeholder {
+            COL_TEXT_MUTED
+        } else {
+            COL_TEXT_PRIMARY
+        };
+        let font = if highlight && !is_combo_edit {
+            gdi.font_body_bold
+        } else {
+            gdi.font_body
+        };
+
+        let pad_l = scale_px(8, dpi);
+        let pad_r = scale_px(6, dpi);
+        let text_rc = RECT {
+            left: (dis.rcItem.left + pad_l).min(dis.rcItem.right),
+            top: dis.rcItem.top,
+            right: (dis.rcItem.right - pad_r).max(dis.rcItem.left),
+            bottom: dis.rcItem.bottom,
+        };
+        draw_text_line(dis.hDC, font, text_col, &text, text_rc, TextAlign::Left);
+    }
+
+    unsafe fn draw_dark_input_frame(
+        hdc: HDC,
+        gdi: &DashboardGdi,
+        dpi: u32,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) {
+        let s = |dip: i32| scale_px(dip, dpi);
+        let prev_brush = SelectObject(hdc, HGDIOBJ(gdi.brush_input.0));
+        let prev_pen = SelectObject(hdc, HGDIOBJ(gdi.pen_border.0));
+        let r = s(8);
+        let _ = RoundRect(hdc, s(x), s(y), s(x + w), s(y + h), r, r);
+        SelectObject(hdc, prev_pen);
+        SelectObject(hdc, prev_brush);
+    }
+
+    struct PillBadgeSpec<'a> {
+        rect: RECT,
+        radius: i32,
+        bg: HBRUSH,
+        text_col: COLORREF,
+        font: HFONT,
+        text: &'a str,
+    }
+
+    unsafe fn draw_pill_badge(hdc: HDC, pen_border: HPEN, spec: PillBadgeSpec<'_>) {
+        let prev_brush = SelectObject(hdc, HGDIOBJ(spec.bg.0));
+        let prev_pen = SelectObject(hdc, HGDIOBJ(pen_border.0));
+        let _ = RoundRect(
+            hdc,
+            spec.rect.left,
+            spec.rect.top,
+            spec.rect.right,
+            spec.rect.bottom,
+            spec.radius,
+            spec.radius,
+        );
+        SelectObject(hdc, prev_pen);
+        SelectObject(hdc, prev_brush);
+        draw_text_line(
+            hdc,
+            spec.font,
+            spec.text_col,
+            spec.text,
+            spec.rect,
+            TextAlign::Center,
+        );
+    }
+
+    unsafe fn draw_text_wrapped(
+        hdc: HDC,
+        font: HFONT,
+        color: COLORREF,
+        text: &str,
+        mut rect: RECT,
+    ) {
+        let prev_font = SelectObject(hdc, HGDIOBJ(font.0));
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT);
+        let mut wide = encode_wide_null(text);
+        let wide_len = wide.len().saturating_sub(1);
+        let _ = DrawTextW(
+            hdc,
+            &mut wide[..wide_len],
+            &mut rect,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(hdc, prev_font);
+    }
+
+    fn compute_outer_window_size(
+        client_w_dip: i32,
+        client_h_dip: i32,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        dpi: u32,
+    ) -> (i32, i32) {
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: scale_px(client_w_dip, dpi),
+            bottom: scale_px(client_h_dip, dpi),
+        };
+        if unsafe { AdjustWindowRectExForDpi(&mut wr, style, false, ex_style, dpi) }.is_ok() {
+            (wr.right - wr.left, wr.bottom - wr.top)
+        } else {
+            (
+                scale_px(client_w_dip + 16, dpi),
+                scale_px(client_h_dip + 39, dpi),
+            )
         }
     }
 
@@ -2229,15 +2567,16 @@ mod platform {
                     mctx.gdi.font_section,
                     COL_CYAN,
                     "NOME DELL'AMICO (ES. MARCO)",
-                    rect_wh(s(20), s(16), s(324), s(18)),
+                    rect_wh(s(20), s(18), s(340), s(18)),
                     TextAlign::Left,
                 );
+                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_INVITE_NAME);
                 draw_text_line(
                     hdc,
                     mctx.gdi.font_section,
                     COL_CYAN,
                     "PERMESSO DI ACCESSO",
-                    rect_wh(s(20), s(78), s(324), s(18)),
+                    rect_wh(s(20), s(84), s(340), s(18)),
                     TextAlign::Left,
                 );
                 if !fb_msg.is_empty() {
@@ -2246,7 +2585,7 @@ mod platform {
                         mctx.gdi.font_small,
                         if fb_err { COL_ROSE } else { COL_EMERALD },
                         &fb_msg,
-                        rect_wh(s(20), s(136), s(324), s(18)),
+                        rect_wh(s(20), s(144), s(340), s(18)),
                         TextAlign::Left,
                     );
                 }
@@ -2257,27 +2596,28 @@ mod platform {
                     mctx.gdi.font_section,
                     COL_CYAN,
                     "INCOLLA CODICE INVITO (velox://friend?...)",
-                    rect_wh(s(20), s(16), s(374), s(18)),
+                    rect_wh(s(20), s(16), s(400), s(18)),
                     TextAlign::Left,
                 );
-                let div_rect = rect_wh(s(20), s(118), s(374), s(1).max(1));
+                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_ADD_CODE);
+                let div_rect = rect_wh(s(20), s(122), s(400), s(1).max(1));
                 let _ = FillRect(hdc, &div_rect, mctx.gdi.brush_border);
                 draw_text_line(
                     hdc,
                     mctx.gdi.font_section,
                     COL_TEXT_MUTED,
                     "SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)",
-                    rect_wh(s(20), s(130), s(374), s(18)),
+                    rect_wh(s(20), s(132), s(400), s(18)),
                     TextAlign::Left,
                 );
+                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_ADD_SIG);
                 if !fb_msg.is_empty() {
-                    draw_text_line(
+                    draw_text_wrapped(
                         hdc,
                         mctx.gdi.font_small,
                         if fb_err { COL_ROSE } else { COL_EMERALD },
                         &fb_msg,
-                        rect_wh(s(20), s(190), s(374), s(18)),
-                        TextAlign::Left,
+                        rect_wh(s(20), s(194), s(400), s(36)),
                     );
                 }
             }
@@ -2349,10 +2689,30 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_MEASUREITEM => {
+                if lparam.0 != 0 {
+                    let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+                    if mis.CtlType == ODT_COMBOBOX {
+                        let dpi = if !ptr.is_null() {
+                            (*ptr).dpi
+                        } else {
+                            GetDpiForWindow(hwnd).max(96)
+                        };
+                        mis.itemHeight = scale_px(26, dpi).max(18) as u32;
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DRAWITEM => {
                 if !ptr.is_null() && lparam.0 != 0 {
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-                    draw_modal_button(dis, &*ptr);
+                    let mctx = &*ptr;
+                    if dis.CtlType == ODT_COMBOBOX {
+                        draw_owner_combobox(dis, mctx.gdi, mctx.dpi);
+                    } else {
+                        draw_modal_button(dis, mctx);
+                    }
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2399,16 +2759,15 @@ mod platform {
                             }
                             ModalKind::AddFriend => {
                                 let raw_code = read_window_text(mctx.edit_primary);
-                                match decode_friend_code(raw_code.trim()) {
+                                match parse_add_friend_modal_input(&raw_code) {
                                     Ok(entry) => {
                                         *mctx.outcome.borrow_mut() =
                                             Some(ModalOutcome::FriendAdded(entry));
                                         *mctx.done.borrow_mut() = true;
                                         let _ = DestroyWindow(hwnd);
                                     }
-                                    Err(err) => {
-                                        *mctx.feedback.borrow_mut() =
-                                            (format!("Codice non valido: {err}"), true);
+                                    Err(msg) => {
+                                        *mctx.feedback.borrow_mut() = (msg, true);
                                         let _ = InvalidateRect(hwnd, None, false);
                                     }
                                 }
@@ -2515,10 +2874,18 @@ mod platform {
         };
 
         let s = |dip: i32| scale_px(dip, dpi);
-        let (win_w, win_h, title) = match kind {
-            ModalKind::InviteFriend => (s(380), s(246), "Invita Amico"),
-            ModalKind::AddFriend => (s(430), s(294), "Aggiungi Amico & Signaling"),
+        let modal_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let (client_w_dip, client_h_dip, title) = match kind {
+            ModalKind::InviteFriend => (380, 224, "Invita Amico"),
+            ModalKind::AddFriend => (440, 292, "Aggiungi Amico & Signaling"),
         };
+        let (win_w, win_h) = compute_outer_window_size(
+            client_w_dip,
+            client_h_dip,
+            modal_style,
+            WS_EX_DLGMODALFRAME,
+            dpi,
+        );
 
         let mut parent_rc = RECT::default();
         let (pos_x, pos_y) = if GetWindowRect(parent, &mut parent_rc).is_ok() {
@@ -2537,7 +2904,7 @@ mod platform {
             WS_EX_DLGMODALFRAME,
             PCWSTR::from_raw(class_wide.as_ptr()),
             PCWSTR::from_raw(title_wide.as_ptr()),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            modal_style,
             pos_x,
             pos_y,
             win_w,
@@ -2559,28 +2926,25 @@ mod platform {
         );
 
         let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-        let edit_style =
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let combo_style = WS_CHILD
             | WS_VISIBLE
             | WS_TABSTOP
-            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
+            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
 
         let (edit_primary, combo_access, edit_signaling) = match kind {
             ModalKind::InviteFriend => {
-                let edit_name = create_child_control(
+                let edit_name = create_dark_edit(
                     dlg,
                     hinstance,
-                    ControlSpec {
-                        class_name: "EDIT",
-                        text: default_primary,
-                        style: edit_style,
-                        rect: rect_wh(s(20), s(38), s(324), s(28)),
+                    dpi,
+                    DarkEditSpec {
+                        box_dip: RECT_MODAL_INVITE_NAME,
                         id: ID_MODAL_EDIT_PRIMARY,
+                        text: default_primary,
                         font: gdi.font_body,
+                        limit: 64,
                     },
                 );
-                apply_edit_padding_and_limit(edit_name, 64, dpi);
 
                 let combo = create_child_control(
                     dlg,
@@ -2589,11 +2953,12 @@ mod platform {
                         class_name: "COMBOBOX",
                         text: "",
                         style: combo_style,
-                        rect: rect_wh(s(20), s(100), s(324), s(120)),
+                        rect: rect_wh(s(20), s(106), s(340), s(140)),
                         id: ID_MODAL_COMBO_ACCESS,
                         font: gdi.font_body,
                     },
                 );
+                apply_dark_combobox_style(combo, dpi);
                 for opt in [
                     "Chiedi conferma (Consigliato)",
                     "Accesso libero (Senza conferma)",
@@ -2611,7 +2976,7 @@ mod platform {
                         class_name: "BUTTON",
                         text: "Crea & Copia Invito",
                         style: btn_style,
-                        rect: rect_wh(s(20), s(162), s(210), s(34)),
+                        rect: rect_wh(s(20), s(170), s(222), s(36)),
                         id: CMD_MODAL_SUBMIT,
                         font: gdi.font_body_bold,
                     },
@@ -2623,7 +2988,7 @@ mod platform {
                         class_name: "BUTTON",
                         text: "Annulla",
                         style: btn_style,
-                        rect: rect_wh(s(240), s(162), s(104), s(34)),
+                        rect: rect_wh(s(252), s(170), s(108), s(36)),
                         id: CMD_MODAL_CANCEL,
                         font: gdi.font_body_bold,
                     },
@@ -2631,19 +2996,18 @@ mod platform {
                 (edit_name, combo, HWND::default())
             }
             ModalKind::AddFriend => {
-                let edit_code = create_child_control(
+                let edit_code = create_dark_edit(
                     dlg,
                     hinstance,
-                    ControlSpec {
-                        class_name: "EDIT",
-                        text: default_primary,
-                        style: edit_style,
-                        rect: rect_wh(s(20), s(38), s(374), s(28)),
+                    dpi,
+                    DarkEditSpec {
+                        box_dip: RECT_MODAL_ADD_CODE,
                         id: ID_MODAL_EDIT_PRIMARY,
+                        text: default_primary,
                         font: gdi.font_mono,
+                        limit: 2048,
                     },
                 );
-                apply_edit_padding_and_limit(edit_code, 2048, dpi);
 
                 let _btn_add = create_child_control(
                     dlg,
@@ -2652,25 +3016,24 @@ mod platform {
                         class_name: "BUTTON",
                         text: "Aggiungi Amico",
                         style: btn_style,
-                        rect: rect_wh(s(20), s(74), s(374), s(32)),
+                        rect: rect_wh(s(20), s(76), s(400), s(34)),
                         id: CMD_MODAL_SUBMIT,
                         font: gdi.font_body_bold,
                     },
                 );
 
-                let edit_sig = create_child_control(
+                let edit_sig = create_dark_edit(
                     dlg,
                     hinstance,
-                    ControlSpec {
-                        class_name: "EDIT",
-                        text: default_signaling,
-                        style: edit_style,
-                        rect: rect_wh(s(20), s(152), s(254), s(28)),
+                    dpi,
+                    DarkEditSpec {
+                        box_dip: RECT_MODAL_ADD_SIG,
                         id: ID_MODAL_EDIT_SIGNALING,
+                        text: default_signaling,
                         font: gdi.font_mono,
+                        limit: 256,
                     },
                 );
-                apply_edit_padding_and_limit(edit_sig, 256, dpi);
 
                 let _btn_save_sig = create_child_control(
                     dlg,
@@ -2679,7 +3042,7 @@ mod platform {
                         class_name: "BUTTON",
                         text: "Salva Server",
                         style: btn_style,
-                        rect: rect_wh(s(282), s(152), s(112), s(28)),
+                        rect: rect_wh(s(304), s(154), s(116), s(30)),
                         id: CMD_MODAL_SAVE_SIGNALING,
                         font: gdi.font_body_bold,
                     },
@@ -2692,7 +3055,7 @@ mod platform {
                         class_name: "BUTTON",
                         text: "Chiudi",
                         style: btn_style,
-                        rect: rect_wh(s(282), s(214), s(112), s(32)),
+                        rect: rect_wh(s(304), s(240), s(116), s(34)),
                         id: CMD_MODAL_CANCEL,
                         font: gdi.font_body_bold,
                     },
@@ -2785,7 +3148,7 @@ mod platform {
             return;
         }
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
 
@@ -2795,10 +3158,10 @@ mod platform {
                 PCWSTR::from_raw(class_name.as_ptr()),
                 PCWSTR::from_raw(window_title.as_ptr()),
                 style,
-                ((screen_w - 480) / 2).max(20),
-                ((screen_h - 680) / 2).max(20),
-                480,
-                680,
+                ((screen_w - DASHBOARD_CLIENT_W) / 2).max(20),
+                ((screen_h - DASHBOARD_CLIENT_H) / 2).max(20),
+                DASHBOARD_CLIENT_W,
+                DASHBOARD_CLIENT_H,
                 HWND::default(),
                 HMENU::default(),
                 hinstance,
@@ -2851,13 +3214,18 @@ mod platform {
         }
 
         let s = |dip: i32| scale_px(dip, dpi);
-        let win_w = s(480);
-        let win_h = s(680);
+        let (win_w, win_h) = compute_outer_window_size(
+            DASHBOARD_CLIENT_W,
+            DASHBOARD_CLIENT_H,
+            style,
+            WINDOW_EX_STYLE(0),
+            dpi,
+        );
         unsafe {
             let _ = MoveWindow(
                 hwnd,
-                ((screen_w - win_w) / 2).max(16),
-                ((screen_h - win_h) / 2).max(16),
+                ((screen_w - win_w) / 2).max(8),
+                ((screen_h - win_h) / 2).max(8),
                 win_w,
                 win_h,
                 false,
@@ -2865,14 +3233,13 @@ mod platform {
         }
 
         let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-        let edit_style =
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let combo_style = WS_CHILD
             | WS_VISIBLE
             | WS_TABSTOP
-            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
+            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
+        let combo_peers_style = combo_style | WS_VSCROLL;
 
-        // Header: 1-click Auto-Updater pill button between v0.5.0 and status badge
+        // Top Bar: 1-click Auto-Updater pill between v0.6.0 pill and status badge
         let btn_update = create_child_control(
             hwnd,
             hinstance,
@@ -2880,13 +3247,13 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Aggiorna",
                 style: btn_style,
-                rect: rect_wh(s(214), s(17), s(104), s(26)),
+                rect: rect_wh(s(262), s(13), s(106), s(28)),
                 id: CMD_CHECK_OR_APPLY_UPDATE,
                 font: gdi.font_section,
             },
         );
 
-        // Card 1: Questo PC (Invita Amico + Copia Link + Personal Access Key)
+        // Card 1: Questo PC (Invita Amico + Copia Link + Chiave Personale)
         let _btn_invite = create_child_control(
             hwnd,
             hinstance,
@@ -2894,7 +3261,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Invita Amico",
                 style: btn_style,
-                rect: rect_wh(s(300), s(92), s(130), s(29)),
+                rect: rect_wh(s(346), s(80), s(140), s(32)),
                 id: CMD_INVITE_FRIEND,
                 font: gdi.font_body_bold,
             },
@@ -2906,23 +3273,23 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Copia Link",
                 style: btn_style,
-                rect: rect_wh(s(300), s(127), s(130), s(29)),
+                rect: rect_wh(s(346), s(118), s(140), s(32)),
                 id: CMD_COPY_PRIMARY_URI,
                 font: gdi.font_body_bold,
             },
         );
 
         let initial_key_text = config.initial_access_key.as_deref().unwrap_or("");
-        let edit_access_key = create_child_control(
+        let edit_access_key = create_dark_edit(
             hwnd,
             hinstance,
-            ControlSpec {
-                class_name: "EDIT",
-                text: initial_key_text,
-                style: edit_style,
-                rect: rect_wh(s(34), s(188), s(258), s(30)),
+            dpi,
+            DarkEditSpec {
+                box_dip: RECT_EDIT_ACCESS_KEY,
                 id: ID_EDIT_ACCESS_KEY,
+                text: initial_key_text,
                 font: gdi.font_mono,
+                limit: 64,
             },
         );
         let _btn_save_key = create_child_control(
@@ -2932,25 +3299,26 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Salva",
                 style: btn_style,
-                rect: rect_wh(s(300), s(188), s(130), s(30)),
+                rect: rect_wh(s(346), s(194), s(140), s(30)),
                 id: CMD_SAVE_ACCESS_KEY,
                 font: gdi.font_body_bold,
             },
         );
 
-        // Card 2: Amici & Dispositivi (Unified combo + "+ Amico" + "−" + "↻" + Target + Key/PIN + Quality + Connetti)
+        // Card 2: Amici & Dispositivi (Dark owner-drawn selector + Target + 3-col Key/Quality/Codec + CTA)
         let combo_peers = create_child_control(
             hwnd,
             hinstance,
             ControlSpec {
                 class_name: "COMBOBOX",
                 text: "",
-                style: combo_style,
-                rect: rect_wh(s(34), s(318), s(232), s(220)),
+                style: combo_peers_style,
+                rect: rect_wh(s(34), s(301), s(280), s(240)),
                 id: ID_COMBO_PEERS,
                 font: gdi.font_body,
             },
         );
+        apply_dark_combobox_style(combo_peers, dpi);
         let _btn_add_friend = create_child_control(
             hwnd,
             hinstance,
@@ -2958,7 +3326,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "+ Amico",
                 style: btn_style,
-                rect: rect_wh(s(272), s(317), s(78), s(28)),
+                rect: rect_wh(s(322), s(301), s(80), s(30)),
                 id: CMD_ADD_FRIEND_DIALOG,
                 font: gdi.font_section,
             },
@@ -2970,7 +3338,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "−",
                 style: btn_style,
-                rect: rect_wh(s(356), s(317), s(34), s(28)),
+                rect: rect_wh(s(408), s(301), s(36), s(30)),
                 id: CMD_REMOVE_FRIEND,
                 font: gdi.font_body_bold,
             },
@@ -2982,7 +3350,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "↻",
                 style: btn_style,
-                rect: rect_wh(s(396), s(317), s(34), s(28)),
+                rect: rect_wh(s(450), s(301), s(36), s(30)),
                 id: CMD_REFRESH_PEERS,
                 font: gdi.font_body_bold,
             },
@@ -2998,33 +3366,30 @@ mod platform {
         populate_unified_combo(combo_peers, &initial_combo_items, None);
 
         let saved_target = load_last_target(&config.config_dir).unwrap_or_default();
-        let edit_target = create_child_control(
+        let edit_target = create_dark_edit(
             hwnd,
             hinstance,
-            ControlSpec {
-                class_name: "EDIT",
-                text: &saved_target,
-                style: edit_style,
-                rect: rect_wh(s(34), s(380), s(396), s(28)),
+            dpi,
+            DarkEditSpec {
+                box_dip: RECT_EDIT_TARGET,
                 id: ID_EDIT_TARGET,
+                text: &saved_target,
                 font: gdi.font_mono,
+                limit: 2048,
             },
         );
-        let edit_pin = create_child_control(
+        let edit_pin = create_dark_edit(
             hwnd,
             hinstance,
-            ControlSpec {
-                class_name: "EDIT",
-                text: initial_key_text,
-                style: edit_style,
-                rect: rect_wh(s(34), s(440), s(254), s(28)),
+            dpi,
+            DarkEditSpec {
+                box_dip: RECT_EDIT_PIN,
                 id: ID_EDIT_PIN,
+                text: initial_key_text,
                 font: gdi.font_mono,
+                limit: 128,
             },
         );
-        apply_edit_padding_and_limit(edit_access_key, 64, dpi);
-        apply_edit_padding_and_limit(edit_target, 2048, dpi);
-        apply_edit_padding_and_limit(edit_pin, 128, dpi);
 
         let combo_profile = create_child_control(
             hwnd,
@@ -3033,12 +3398,13 @@ mod platform {
                 class_name: "COMBOBOX",
                 text: "",
                 style: combo_style,
-                rect: rect_wh(s(298), s(440), s(132), s(140)),
+                rect: rect_wh(s(250), s(421), s(134), s(150)),
                 id: ID_COMBO_PROFILE,
                 font: gdi.font_body,
             },
         );
-        for item in ["Auto (1080p)", "4G (720p)", "Ultra (1440p)"] {
+        apply_dark_combobox_style(combo_profile, dpi);
+        for item in ["Auto 1080p", "4G 720p", "Ultra 1440p"] {
             let wide = encode_wide_null(item);
             unsafe {
                 SendMessageW(
@@ -3053,6 +3419,34 @@ mod platform {
             SendMessageW(combo_profile, CB_SETCURSEL, WPARAM(0), LPARAM(0));
         }
 
+        let combo_codec = create_child_control(
+            hwnd,
+            hinstance,
+            ControlSpec {
+                class_name: "COMBOBOX",
+                text: "",
+                style: combo_style,
+                rect: rect_wh(s(390), s(421), s(96), s(120)),
+                id: ID_COMBO_CODEC,
+                font: gdi.font_body,
+            },
+        );
+        apply_dark_combobox_style(combo_codec, dpi);
+        for item in ["H.264", "HEVC"] {
+            let wide = encode_wide_null(item);
+            unsafe {
+                SendMessageW(
+                    combo_codec,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide.as_ptr() as isize),
+                );
+            }
+        }
+        unsafe {
+            SendMessageW(combo_codec, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+
         let _btn_connect = create_child_control(
             hwnd,
             hinstance,
@@ -3060,9 +3454,9 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Connetti",
                 style: btn_style,
-                rect: rect_wh(s(34), s(482), s(396), s(40)),
+                rect: rect_wh(s(34), s(463), s(452), s(40)),
                 id: CMD_CONNECT_CLIENT,
-                font: gdi.font_body_bold,
+                font: gdi.font_cta,
             },
         );
 
@@ -3074,7 +3468,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Riduci nel Tray",
                 style: btn_style,
-                rect: rect_wh(s(20), s(594), s(206), s(34)),
+                rect: rect_wh(s(20), s(592), s(234), s(36)),
                 id: CMD_HIDE_TRAY,
                 font: gdi.font_body_bold,
             },
@@ -3091,7 +3485,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: exit_label,
                 style: btn_style,
-                rect: rect_wh(s(238), s(594), s(206), s(34)),
+                rect: rect_wh(s(266), s(592), s(234), s(36)),
                 id: CMD_EXIT,
                 font: gdi.font_body_bold,
             },
@@ -3142,6 +3536,7 @@ mod platform {
                 edit_target,
                 edit_pin,
                 combo_profile,
+                combo_codec,
                 combo_items: initial_combo_items,
                 tailscale_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
@@ -3293,22 +3688,26 @@ mod platform {
             .and_then(|g| g.clone());
         let s = |dip: i32| scale_px(dip, dpi);
 
-        // Header (`y = 14..48`)
+        // Top Bar (`y = 14..52`, `x = 20..500`)
         draw_text_line(
             hdc,
             ctx.gdi.font_title,
             COL_TEXT_PRIMARY,
             "Velox",
-            rect_wh(s(20), s(14), s(72), s(30)),
+            rect_wh(s(20), s(10), s(78), s(32)),
             TextAlign::Left,
         );
-        draw_text_line(
+        draw_pill_badge(
             hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            APP_VERSION_TAG,
-            rect_wh(s(94), s(21), s(56), s(20)),
-            TextAlign::Left,
+            ctx.gdi.pen_border,
+            PillBadgeSpec {
+                rect: rect_wh(s(104), s(16), s(54), s(22)),
+                radius: s(11),
+                bg: ctx.gdi.brush_input,
+                text_col: COL_TEXT_MUTED,
+                font: ctx.gdi.font_section,
+                text: APP_VERSION_TAG,
+            },
         );
 
         let is_system_active =
@@ -3322,29 +3721,31 @@ mod platform {
         } else {
             (ctx.gdi.brush_amber_bg, COL_AMBER, "Non Admin")
         };
-
-        let prev_brush = SelectObject(hdc, HGDIOBJ(badge_brush.0));
-        let prev_pen = SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
-        let _ = RoundRect(hdc, s(326), s(17), s(444), s(43), s(12), s(12));
-        draw_text_line(
+        draw_pill_badge(
             hdc,
-            ctx.gdi.font_section,
-            badge_col,
-            badge_text,
-            rect_wh(s(326), s(17), s(118), s(26)),
-            TextAlign::Center,
+            ctx.gdi.pen_border,
+            PillBadgeSpec {
+                rect: rect_wh(s(378), s(13), s(122), s(28)),
+                radius: s(13),
+                bg: badge_brush,
+                text_col: badge_col,
+                font: ctx.gdi.font_section,
+                text: badge_text,
+            },
         );
 
-        // Card 1: QUESTO PC (`x = 20..444`, `y = 56..268`)
-        SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        let _ = RoundRect(hdc, s(20), s(56), s(444), s(268), s(14), s(14));
+        let prev_brush = SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
+        let prev_pen = SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
+
+        // Card 1: QUESTO PC (`x = 20..500`, `w = 480`, `y = 48..258`)
+        let _ = RoundRect(hdc, s(20), s(48), s(500), s(258), s(14), s(14));
 
         draw_text_line(
             hdc,
             ctx.gdi.font_section,
             COL_CYAN,
             "QUESTO PC",
-            rect_wh(s(34), s(66), s(110), s(18)),
+            rect_wh(s(34), s(58), s(130), s(18)),
             TextAlign::Left,
         );
         let (peer_label, peer_col) = match connected_peer {
@@ -3371,79 +3772,125 @@ mod platform {
             ctx.gdi.font_small,
             peer_col,
             &peer_label,
-            rect_wh(s(148), s(66), s(282), s(18)),
+            rect_wh(s(172), s(58), s(314), s(18)),
             TextAlign::Right,
         );
 
-        // Permanent Velox ID + live endpoints + PIN
-        let id_color = if live.upnp_active
-            || live.tailscale_ip.is_some()
-            || live.signaling_status.starts_with("Online")
-        {
-            COL_EMERALD
-        } else {
-            COL_TEXT_PRIMARY
-        };
+        // Hero Velox ID (large bold cyan)
         draw_text_line(
             hdc,
             ctx.gdi.font_ip,
-            id_color,
+            COL_CYAN,
             &live.velox_id,
-            rect_wh(s(34), s(92), s(258), s(26)),
+            rect_wh(s(34), s(80), s(300), s(28)),
             TextAlign::Left,
         );
 
-        let endpoint_line1 = if let Some(ref pub_ep) = live.public_endpoint {
-            if live.upnp_active {
-                format!("Pubblico: {pub_ep} (UPnP)")
+        // Endpoint badge pill + primary address
+        let (net_badge_w, net_badge_bg, net_badge_col, net_badge_label, primary_addr) =
+            if let Some(ref pub_ep) = live.public_endpoint {
+                if live.upnp_active {
+                    (
+                        114,
+                        ctx.gdi.brush_emerald_bg,
+                        COL_EMERALD,
+                        "● Pubblico UPnP",
+                        pub_ep.clone(),
+                    )
+                } else {
+                    (
+                        84,
+                        ctx.gdi.brush_cyan_bg,
+                        COL_CYAN,
+                        "● Pubblico",
+                        pub_ep.clone(),
+                    )
+                }
+            } else if let Some(ref ts) = live.tailscale_ip {
+                (
+                    84,
+                    ctx.gdi.brush_cyan_bg,
+                    COL_CYAN,
+                    "● Tailscale",
+                    ts.clone(),
+                )
             } else {
-                format!("Pubblico: {pub_ep}")
+                (
+                    58,
+                    ctx.gdi.brush_input,
+                    COL_TEXT_MUTED,
+                    "● LAN",
+                    format!("{}:{}", live.lan_ip, live.port),
+                )
+            };
+        draw_pill_badge(
+            hdc,
+            ctx.gdi.pen_border,
+            PillBadgeSpec {
+                rect: rect_wh(s(34), s(113), s(net_badge_w), s(22)),
+                radius: s(10),
+                bg: net_badge_bg,
+                text_col: net_badge_col,
+                font: ctx.gdi.font_section,
+                text: net_badge_label,
+            },
+        );
+        let addr_x = 34 + net_badge_w + 8;
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            COL_TEXT_PRIMARY,
+            &primary_addr,
+            rect_wh(s(addr_x), s(113), s(336 - addr_x), s(22)),
+            TextAlign::Left,
+        );
+
+        // Secondary endpoint + widened PIN badge (`110 DIP` prevents clipping wide glyphs)
+        let secondary_ep = if let Some(ref ts) = live.tailscale_ip {
+            if live.public_endpoint.is_some() {
+                format!("Tailscale: {ts}")
+            } else {
+                format!("LAN: {}:{}", live.lan_ip, live.port)
             }
-        } else if let Some(ref ts) = live.tailscale_ip {
-            format!("Tailscale: {ts}")
         } else {
             format!("LAN: {}:{}", live.lan_ip, live.port)
         };
         draw_text_line(
             hdc,
             ctx.gdi.font_small,
-            if live.upnp_active {
-                COL_EMERALD
-            } else {
-                COL_TEXT_MUTED
-            },
-            &endpoint_line1,
-            rect_wh(s(34), s(120), s(258), s(18)),
-            TextAlign::Left,
-        );
-
-        let endpoint_line2 = if let Some(ref ts) = live.tailscale_ip {
-            if live.public_endpoint.is_some() {
-                format!("TS {ts}  ·  PIN {}", live.pairing_code)
-            } else {
-                format!("LAN {}  ·  PIN {}", live.lan_ip, live.pairing_code)
-            }
-        } else {
-            format!("LAN {}  ·  PIN {}", live.lan_ip, live.pairing_code)
-        };
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
             COL_TEXT_MUTED,
-            &endpoint_line2,
-            rect_wh(s(34), s(138), s(258), s(18)),
+            &secondary_ep,
+            rect_wh(s(34), s(140), s(186), s(18)),
             TextAlign::Left,
         );
+        let pin_label = format!("PIN {}", live.pairing_code);
+        draw_pill_badge(
+            hdc,
+            ctx.gdi.pen_border,
+            PillBadgeSpec {
+                rect: rect_wh(s(226), s(139), s(110), s(20)),
+                radius: s(8),
+                bg: ctx.gdi.brush_input,
+                text_col: COL_TEXT_PRIMARY,
+                font: ctx.gdi.font_section,
+                text: &pin_label,
+            },
+        );
 
-        // Personal Access Key label
+        // Subtle divider inside Card 1
+        let div1 = rect_wh(s(34), s(165), s(452), s(1).max(1));
+        let _ = FillRect(hdc, &div1, ctx.gdi.brush_border);
+
+        // Personal Access Key label + dark rounded input frame
         draw_text_line(
             hdc,
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Chiave Personale (accesso fisso senza PIN)",
-            rect_wh(s(34), s(166), s(396), s(18)),
+            rect_wh(s(34), s(173), s(452), s(18)),
             TextAlign::Left,
         );
+        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_ACCESS_KEY);
 
         // Host feedback
         draw_text_line(
@@ -3451,20 +3898,21 @@ mod platform {
             ctx.gdi.font_small,
             if host_fb_err { COL_AMBER } else { COL_EMERALD },
             &host_fb,
-            rect_wh(s(34), s(228), s(396), s(20)),
+            rect_wh(s(34), s(230), s(452), s(18)),
             TextAlign::Left,
         );
 
-        // Card 2: AMICI & DISPOSITIVI (`x = 20..444`, `y = 280..582`)
+        // Card 2: AMICI & DISPOSITIVI (`x = 20..500`, `w = 480`, `y = 268..582`)
         SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        let _ = RoundRect(hdc, s(20), s(280), s(444), s(582), s(14), s(14));
+        SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
+        let _ = RoundRect(hdc, s(20), s(268), s(500), s(582), s(14), s(14));
 
         draw_text_line(
             hdc,
             ctx.gdi.font_section,
             COL_CYAN,
             "AMICI & DISPOSITIVI",
-            rect_wh(s(34), s(292), s(210), s(18)),
+            rect_wh(s(34), s(278), s(210), s(18)),
             TextAlign::Left,
         );
         let (sig_badge, sig_col) = if live.signaling_status.starts_with("Online") {
@@ -3491,7 +3939,7 @@ mod platform {
             ctx.gdi.font_small,
             sig_col,
             &sig_badge,
-            rect_wh(s(248), s(292), s(182), s(18)),
+            rect_wh(s(252), s(278), s(234), s(18)),
             TextAlign::Right,
         );
 
@@ -3499,16 +3947,18 @@ mod platform {
             hdc,
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
-            "Indirizzo IP, velox://pair o velox://friend",
-            rect_wh(s(34), s(358), s(396), s(18)),
+            "Indirizzo IP o link (velox://pair · velox://friend)",
+            rect_wh(s(34), s(340), s(452), s(18)),
             TextAlign::Left,
         );
+        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_TARGET);
+
         draw_text_line(
             hdc,
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
-            "Chiave Amico o PIN",
-            rect_wh(s(34), s(418), s(254), s(18)),
+            "Chiave / PIN",
+            rect_wh(s(34), s(400), s(210), s(18)),
             TextAlign::Left,
         );
         draw_text_line(
@@ -3516,9 +3966,18 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Qualità",
-            rect_wh(s(298), s(418), s(132), s(18)),
+            rect_wh(s(250), s(400), s(134), s(18)),
             TextAlign::Left,
         );
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            COL_TEXT_MUTED,
+            "Codec",
+            rect_wh(s(390), s(400), s(96), s(18)),
+            TextAlign::Left,
+        );
+        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_PIN);
 
         if !client_fb.is_empty() {
             draw_text_line(
@@ -3526,7 +3985,7 @@ mod platform {
                 ctx.gdi.font_small,
                 if client_fb_err { COL_ROSE } else { COL_EMERALD },
                 &client_fb,
-                rect_wh(s(34), s(532), s(396), s(18)),
+                rect_wh(s(34), s(510), s(452), s(18)),
                 TextAlign::Left,
             );
         }
@@ -3536,10 +3995,22 @@ mod platform {
                 ctx.gdi.font_small,
                 COL_TEXT_MUTED,
                 &route_hint,
-                rect_wh(s(34), s(552), s(396), s(18)),
+                rect_wh(s(34), s(530), s(452), s(18)),
                 TextAlign::Left,
             );
         }
+
+        // Micro shortcuts bar at bottom of Card 2
+        let div2 = rect_wh(s(34), s(553), s(452), s(1).max(1));
+        let _ = FillRect(hdc, &div2, ctx.gdi.brush_border);
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_micro,
+            COL_TEXT_MUTED,
+            "Ctrl+Alt+End = CAD · Ctrl+Alt+1/2/3 = Bitrate ABR · F11 = Fullscreen",
+            rect_wh(s(34), s(558), s(452), s(18)),
+            TextAlign::Center,
+        );
 
         SelectObject(hdc, prev_pen);
         SelectObject(hdc, prev_brush);
@@ -3609,7 +4080,7 @@ mod platform {
         let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
         let dpi = ctx.state.borrow().dpi;
         let radius = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
-            scale_px(12, dpi)
+            scale_px(13, dpi)
         } else {
             scale_px(9, dpi)
         };
@@ -3630,6 +4101,7 @@ mod platform {
         let label = read_window_text(dis.hwndItem);
         let label_font = match cmd_id {
             CMD_CHECK_OR_APPLY_UPDATE | CMD_ADD_FRIEND_DIALOG => ctx.gdi.font_section,
+            CMD_CONNECT_CLIENT => ctx.gdi.font_cta,
             _ => ctx.gdi.font_body_bold,
         };
         draw_text_line(
@@ -3835,10 +4307,31 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_MEASUREITEM => {
+                if lparam.0 != 0 {
+                    let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+                    if mis.CtlType == ODT_COMBOBOX {
+                        let dpi = if !ptr.is_null() {
+                            (*ptr).state.borrow().dpi
+                        } else {
+                            GetDpiForWindow(hwnd).max(96)
+                        };
+                        mis.itemHeight = scale_px(26, dpi).max(18) as u32;
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DRAWITEM => {
                 if !ptr.is_null() && lparam.0 != 0 {
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-                    draw_owner_button(dis, &*ptr);
+                    let ctx = &*ptr;
+                    if dis.CtlType == ODT_COMBOBOX {
+                        let dpi = ctx.state.borrow().dpi;
+                        draw_owner_combobox(dis, &ctx.gdi, dpi);
+                    } else {
+                        draw_owner_button(dis, ctx);
+                    }
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4078,12 +4571,11 @@ mod platform {
                                         .write()
                                         .map_err(|_| "lock friends_store fallito".to_owned())
                                         .and_then(|mut store| {
-                                            store.upsert(entry.clone())?;
-                                            store
-                                                .save(&friends_path)
-                                                .map_err(|e| format_config_write_error(&e))?;
-                                            apply_shared_secret_acl_if_needed(&friends_path);
-                                            Ok(())
+                                            upsert_and_save_friend(
+                                                &mut store,
+                                                entry.clone(),
+                                                &friends_path,
+                                            )
                                         });
                                     match save_res {
                                         Ok(()) => {
@@ -4171,14 +4663,11 @@ mod platform {
                                     .write()
                                     .map_err(|_| "lock friends_store fallito".to_owned())
                                     .and_then(|mut store| {
-                                        let did_remove = store.remove(&entry.velox_id);
-                                        if did_remove {
-                                            store
-                                                .save(&friends_path)
-                                                .map_err(|e| format_config_write_error(&e))?;
-                                            apply_shared_secret_acl_if_needed(&friends_path);
-                                        }
-                                        Ok(did_remove)
+                                        remove_and_save_friend(
+                                            &mut store,
+                                            &entry.velox_id,
+                                            &friends_path,
+                                        )
                                     });
                                 match removed {
                                     Ok(true) => {
@@ -4413,9 +4902,11 @@ mod platform {
 
         use super::{
             build_client_launch_args, build_friend_launch_args, build_unified_combo_entries,
-            create_and_store_friend_invite, extract_host_ip_from_target, format_update_pill_label,
-            parse_tailscale_status_output, parse_velox_window_version, summarize_client_failure,
-            ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
+            codec_arg_from_combo_index, create_and_store_friend_invite,
+            extract_host_ip_from_target, format_update_pill_label, parse_add_friend_modal_input,
+            parse_tailscale_status_output, parse_velox_window_version, remove_and_save_friend,
+            summarize_client_failure, upsert_and_save_friend, ComboEntry, InviteBuildParams,
+            UpdateBusy, WINDOW_TITLE,
         };
         use crate::tray::TailscalePeer;
 
@@ -4428,6 +4919,7 @@ mod platform {
                 "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
                 "",
                 "cellular",
+                "h264",
             )
             .expect("uri args");
             assert_eq!(
@@ -4443,7 +4935,7 @@ mod platform {
             );
 
             let manual_args =
-                build_client_launch_args("100.123.217.67", "MyKey123", "auto")
+                build_client_launch_args("100.123.217.67", "MyKey123", "auto", "hevc")
                     .expect("manual args");
             assert_eq!(
                 manual_args,
@@ -4453,13 +4945,16 @@ mod platform {
                     "--pin",
                     "MyKey123",
                     "--codec",
-                    "h264",
+                    "hevc",
                     "--profile",
                     "auto",
                 ]
             );
 
-            assert!(build_client_launch_args("   ", "", "auto").is_err());
+            assert_eq!(codec_arg_from_combo_index(0), "h264");
+            assert_eq!(codec_arg_from_combo_index(1), "hevc");
+            assert_eq!(codec_arg_from_combo_index(-1), "h264");
+            assert!(build_client_launch_args("   ", "", "auto", "h264").is_err());
         }
 
         #[test]
@@ -4478,7 +4973,8 @@ mod platform {
                 signaling_server: Some("sig.example:47985".to_owned()),
             };
 
-            let args = build_friend_launch_args(&friend, None, "ultra").expect("friend args");
+            let args =
+                build_friend_launch_args(&friend, None, "ultra", "hevc").expect("friend args");
             assert_eq!(
                 args,
                 vec![
@@ -4493,7 +4989,7 @@ mod platform {
                     "--peer-id",
                     "VLX-7F3A-9C1B",
                     "--codec",
-                    "h264",
+                    "hevc",
                     "--profile",
                     "ultra",
                 ]
@@ -4507,14 +5003,94 @@ mod platform {
                 signaling_server: None,
                 ..friend.clone()
             };
-            let sig_args = build_friend_launch_args(&sig_only, Some("vps.test:47985"), "auto")
-                .expect("sig-only args");
+            let sig_args =
+                build_friend_launch_args(&sig_only, Some("vps.test:47985"), "auto", "h264")
+                    .expect("sig-only args");
             assert!(sig_args.contains(&"--signaling".to_owned()));
             assert!(sig_args.contains(&"vps.test:47985".to_owned()));
+            assert!(sig_args.contains(&"h264".to_owned()));
             assert!(!sig_args.contains(&"--endpoints".to_owned()));
 
             // No endpoints and no signaling returns error.
-            assert!(build_friend_launch_args(&sig_only, None, "auto").is_err());
+            assert!(build_friend_launch_args(&sig_only, None, "auto", "h264").is_err());
+        }
+
+        #[test]
+        fn add_friend_modal_explains_pair_links_clearly() {
+            let err = parse_add_friend_modal_input(
+                "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
+            )
+            .expect_err("pair link rejected in add-friend modal");
+            assert_eq!(
+                err,
+                "Link rapido (velox://pair): sul PC da aggiungere clicca 'Invita Amico' per creare un codice permanente."
+            );
+        }
+
+        #[test]
+        fn friends_store_does_not_mutate_in_memory_when_disk_save_fails() {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "velox-rollback-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let blocking_dir_as_file = tmp_dir.join("friends.json");
+            std::fs::create_dir_all(&blocking_dir_as_file).expect("create blocking dir");
+
+            let existing = FriendEntry {
+                velox_id: "VLX-1111-2222".to_owned(),
+                name: "Existing".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+            };
+            let mut store = FriendsStore {
+                entries: vec![existing.clone()],
+            };
+
+            let added = FriendEntry {
+                velox_id: "VLX-3333-4444".to_owned(),
+                name: "NewFriend".to_owned(),
+                ..existing.clone()
+            };
+            assert!(upsert_and_save_friend(&mut store, added, &blocking_dir_as_file).is_err());
+            assert_eq!(store.entries, vec![existing.clone()]);
+
+            assert!(create_and_store_friend_invite(
+                &InviteBuildParams {
+                    host_name: "HOST",
+                    velox_id: "VLX-9999-8888",
+                    cert_sha256: TEST_SHA,
+                    port: 47984,
+                    lan_ip: "192.168.1.2",
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                    friend_name: "Guest",
+                    access: FriendAccess::ViewOnly,
+                },
+                &mut store,
+                &blocking_dir_as_file,
+            )
+            .is_err());
+            assert_eq!(store.entries, vec![existing.clone()]);
+
+            assert!(
+                remove_and_save_friend(&mut store, &existing.velox_id, &blocking_dir_as_file)
+                    .is_err()
+            );
+            assert_eq!(store.entries, vec![existing]);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
 
         #[test]
@@ -4703,32 +5279,33 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.4"), (0, 4, 0));
             assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
             assert_eq!(parse_velox_window_version("Velox v0.5.0"), (0, 5, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 5, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.6.0"), (0, 6, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 6, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.5.0")
-                    > parse_velox_window_version("Velox v0.4.1")
+                parse_velox_window_version("Velox v0.6.0")
+                    > parse_velox_window_version("Velox v0.5.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.5.1")
+                parse_velox_window_version("Velox v0.6.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.6")
+                parse_velox_window_version("Velox v0.7")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 
             assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Idle, Some("v0.5.1")),
-                "⬆ v0.5.1"
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.6.1")),
+                "⬆ v0.6.1"
             );
             assert_eq!(
                 format_update_pill_label(UpdateBusy::Checking, None),
                 "Controllo..."
             );
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Downloading, Some("0.5.1")),
+                format_update_pill_label(UpdateBusy::Downloading, Some("0.6.1")),
                 "Download..."
             );
         }

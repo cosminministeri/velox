@@ -64,6 +64,9 @@ class ActiveClientSession private constructor(
     )
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
 
+    private val _activeCodec = MutableStateFlow(FfiCodec.H264)
+    val activeCodec: StateFlow<FfiCodec> = _activeCodec.asStateFlow()
+
     val isClosed: Boolean
         get() = closed.get()
 
@@ -73,8 +76,26 @@ class ActiveClientSession private constructor(
     private val callback = object : ClientSessionCallback {
         override fun onVideoFrame(frame: FfiVideoFrame) {
             if (closed.get()) return
+            val mismatched: HardwareDecoder? = synchronized(sinkLock) {
+                if (frame.codec != _activeCodec.value) {
+                    _activeCodec.value = frame.codec
+                }
+                val current = decoder
+                if (current != null && current.codec != frame.codec) {
+                    decoder = null
+                    current
+                } else {
+                    null
+                }
+            }
+            if (mismatched != null) {
+                mismatched.release()
+                return
+            }
+            val active = decoder ?: return
+            if (active.codec != frame.codec) return
             val unwrappedPts = unwrapTimestampUs(frame.timestampUs)
-            decoder?.submitFrame(
+            active.submitFrame(
                 data = frame.data,
                 timestampUs = unwrappedPts,
                 isKeyframe = frame.isKeyframe,
@@ -111,15 +132,17 @@ class ActiveClientSession private constructor(
         val rejectNew: Boolean
         synchronized(sinkLock) {
             previous = decoder
-            if (closed.get()) {
-                decoder = null
+            if (closed.get() || (newDecoder != null && newDecoder.codec != _activeCodec.value)) {
+                if (closed.get()) {
+                    decoder = null
+                }
                 rejectNew = true
             } else {
                 decoder = newDecoder
                 rejectNew = false
             }
         }
-        if (previous != null && previous !== newDecoder) {
+        if (previous != null && previous !== newDecoder && (!rejectNew || closed.get())) {
             previous.release()
         }
         if (rejectNew) {
@@ -442,6 +465,7 @@ class ActiveClientSession private constructor(
             }
             session.handle = clientHandle
             session.welcome = welcomeInfo
+            session._activeCodec.value = welcomeInfo.selectedCodec
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)

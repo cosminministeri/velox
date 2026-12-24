@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_json_advertises_v0_5_0_and_optional_velox_id() {
+    fn discovery_json_advertises_app_version_and_optional_velox_id() {
         let with_id = String::from_utf8(build_discovery_response_json_with_velox_id(
             "COSMIN-FISSO",
             Some("VLX-7F3A-9C1B"),
@@ -633,7 +633,7 @@ mod tests {
         ))
         .expect("valid utf-8");
         assert!(with_id.len() <= MAX_RESPONSE_BYTES);
-        assert!(with_id.contains(r#""app_version":"0.5.0""#));
+        assert!(with_id.contains(&format!(r#""app_version":"{}""#, crate::updater::APP_VERSION)));
         assert!(with_id.contains(r#""velox_id":"VLX-7F3A-9C1B""#));
 
         let blank_id = String::from_utf8(build_discovery_response_json_with_velox_id(

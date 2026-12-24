@@ -1,4 +1,7 @@
-use velox_core::protocol::{AndroidAction, InputEvent, MouseButton, PlatformKind, TouchPhase};
+use velox_core::abr::QualityProfile;
+use velox_core::protocol::{
+    AndroidAction, CodecId, InputEvent, MouseButton, PlatformKind, TouchPhase,
+};
 use velox_core::stats::SessionStats;
 
 pub const VK_TAB_CODE: u16 = 0x09;
@@ -7,6 +10,9 @@ pub const VK_CONTROL_CODE: u16 = 0x11;
 pub const VK_MENU_CODE: u16 = 0x12;
 pub const VK_ESCAPE_CODE: u16 = 0x1B;
 pub const VK_END_CODE: u16 = 0x23;
+pub const VK_1_CODE: u16 = 0x31;
+pub const VK_2_CODE: u16 = 0x32;
+pub const VK_3_CODE: u16 = 0x33;
 pub const VK_G_CODE: u16 = 0x47;
 pub const VK_H_CODE: u16 = 0x48;
 pub const VK_L_CODE: u16 = 0x4C;
@@ -142,6 +148,8 @@ pub enum SystemKeyDecision {
     LocalCloseViewer,
     /// Local viewer hotkey (`Ctrl+Alt+Shift+G`): toggle system-key grab mode.
     LocalToggleSystemKeyGrab,
+    /// Local viewer hotkey (`Ctrl+Alt+1`/`2`/`3`): switch live ABR quality profile.
+    SetQualityProfile(QualityProfile),
 }
 
 /// Maps a modifier virtual-key code to its bit in the lock-free hook modifier mask.
@@ -162,11 +170,14 @@ pub const fn modifier_bit_for_vk(vk: u16) -> u32 {
 /// on a foreground Windows viewer window.
 ///
 /// Local viewer shortcuts always take precedence so the user is never trapped inside remote grab.
+/// `right_alt_down` excludes `AltGr` (`LCtrl + RAlt` on European/US-Intl layouts) from triggering
+/// `Ctrl+Alt+1/2/3`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const fn should_intercept_system_key(
     vk: u16,
     ctrl_down: bool,
     alt_down: bool,
+    right_alt_down: bool,
     shift_down: bool,
 ) -> SystemKeyDecision {
     // 1. Local viewer escape-hatch & control hotkeys (always handled locally).
@@ -180,6 +191,14 @@ pub const fn should_intercept_system_key(
     }
     if ctrl_down && alt_down && vk == VK_END_CODE {
         return SystemKeyDecision::LocalSendCtrlAltDel;
+    }
+    if ctrl_down && alt_down && !right_alt_down && !shift_down {
+        match vk {
+            VK_1_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::CellularLow),
+            VK_2_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::Auto),
+            VK_3_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::LanUltra),
+            _ => {}
+        }
     }
 
     // 2. Windows system keys forwarded directly to the remote PC.
@@ -470,50 +489,128 @@ pub fn compute_initial_window_size(
     (fit.width.max(320), fit.height.max(240))
 }
 
+/// Returns a concise codec badge for the native viewer HUD titlebar.
+pub const fn codec_hud_label(codec: CodecId) -> &'static str {
+    match codec {
+        CodecId::H264 => "H.264",
+        CodecId::Hevc => "HEVC",
+        CodecId::Opus => "OPUS",
+    }
+}
+
+/// Returns a concise quality profile badge (`4G`, `Auto`, `Balanced`, `Ultra`) for the HUD.
+pub const fn quality_profile_hud_label(profile: QualityProfile) -> &'static str {
+    match profile {
+        QualityProfile::Auto => "Auto",
+        QualityProfile::CellularLow => "4G",
+        QualityProfile::Balanced => "Balanced",
+        QualityProfile::LanUltra => "Ultra",
+    }
+}
+
+/// Encodes a `QualityProfile` into the `WPARAM` (`0..=3`) payload for `WM_APP_SET_PROFILE`.
+pub const fn quality_profile_to_wparam(profile: QualityProfile) -> usize {
+    match profile {
+        QualityProfile::Auto => 0,
+        QualityProfile::CellularLow => 1,
+        QualityProfile::Balanced => 2,
+        QualityProfile::LanUltra => 3,
+    }
+}
+
+/// Decodes a `WM_APP_SET_PROFILE` `WPARAM` (`0..=3`) back into a `QualityProfile`.
+pub const fn quality_profile_from_wparam(raw: usize) -> Option<QualityProfile> {
+    match raw {
+        0 => Some(QualityProfile::Auto),
+        1 => Some(QualityProfile::CellularLow),
+        2 => Some(QualityProfile::Balanced),
+        3 => Some(QualityProfile::LanUltra),
+        _ => None,
+    }
+}
+
 /// Formats the live viewer window title HUD string using the default system-key grab state.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn format_hud_title(
     platform: PlatformKind,
-    width: u32,
-    height: u32,
+    video_dims: (u32, u32),
+    codec_label: &str,
+    profile: QualityProfile,
     stats: Option<SessionStats>,
 ) -> String {
-    format_hud_title_with_grab(platform, width, height, stats, true)
+    format_hud_title_with_grab(platform, video_dims, codec_label, profile, stats, true)
 }
 
-/// Formats the live viewer window title HUD string, including the Windows system-key grab
-/// indicator (`[Keys: Remote]` / `[Keys: Local]`) and quick shortcut hints.
+/// Formats the live viewer window title HUD string with live telemetry, active codec & quality
+/// profile (`4G`, `Auto`, `Balanced`, `Ultra`), Windows system-key grab indicator
+/// (`[Keys: Remote]` / `[Keys: Local]`), and quick shortcut hints.
 pub fn format_hud_title_with_grab(
     platform: PlatformKind,
-    width: u32,
-    height: u32,
+    video_dims: (u32, u32),
+    codec_label: &str,
+    profile: QualityProfile,
     stats: Option<SessionStats>,
     system_key_grab: bool,
 ) -> String {
-    let platform_label = match platform {
-        PlatformKind::Windows => "Windows",
-        PlatformKind::Android => "Android",
-    };
-    let base = match stats {
+    let mut parts: Vec<String> = Vec::with_capacity(10);
+    match platform {
+        PlatformKind::Windows => parts.push("Velox".to_owned()),
+        PlatformKind::Android => parts.push("Velox [Android]".to_owned()),
+    }
+
+    let (width, height) = video_dims;
+    if width > 0 && height > 0 {
+        parts.push(format!("{width}x{height}"));
+    }
+
+    let codec_trimmed = codec_label.trim();
+    if !codec_trimmed.is_empty() {
+        parts.push(codec_trimmed.to_owned());
+    }
+
+    parts.push(quality_profile_hud_label(profile).to_owned());
+
+    match stats {
         Some(s) => {
+            let fps = if s.fps.is_finite() && s.fps > 0.0 {
+                s.fps
+            } else {
+                0.0
+            };
+            let rtt_ms = if s.rtt_ms.is_finite() && s.rtt_ms > 0.0 {
+                s.rtt_ms
+            } else {
+                0.0
+            };
+            let loss = if s.packet_loss_pct.is_finite() && s.packet_loss_pct > 0.0 {
+                s.packet_loss_pct
+            } else {
+                0.0
+            };
             let mbps = f64::from(s.bitrate_kbps) / 1000.0;
-            format!(
-                "Velox Viewer [{platform_label}] - {width}x{height} | {:.1} FPS | {:.1} ms | {:.2} Mbps | {:.1}%",
-                s.fps, s.rtt_ms, mbps, s.packet_loss_pct
-            )
+            parts.push(format!("{fps:.0} fps"));
+            parts.push(format!("{mbps:.1} Mb/s"));
+            parts.push(format!("{rtt_ms:.0} ms"));
+            if loss >= 0.1 {
+                parts.push(format!("{loss:.1}% loss"));
+            }
         }
-        None => format!("Velox Viewer [{platform_label}] - {width}x{height} | Waiting for stream..."),
-    };
+        None => parts.push("Waiting for stream...".to_owned()),
+    }
 
     match platform {
         PlatformKind::Windows if system_key_grab => {
-            format!("{base} | [Keys: Remote] Ctrl+Alt+End=CAD · Ctrl+Alt+Shift+Q=Esci")
+            parts.push("[Keys: Remote]".to_owned());
+            parts.push("Ctrl+Alt+End=CAD".to_owned());
         }
         PlatformKind::Windows => {
-            format!("{base} | [Keys: Local] Ctrl+Alt+Shift+G=Grab")
+            parts.push("[Keys: Local]".to_owned());
+            parts.push("Ctrl+Alt+Shift+G=Grab".to_owned());
         }
-        PlatformKind::Android => base,
+        PlatformKind::Android => {}
     }
+
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -811,118 +908,234 @@ mod tests {
         let (lw, lh) = compute_initial_window_size(2560, 1440, 2560, 1440);
         assert!(lw > lh, "PC landscape stream should produce landscape window ({lw}x{lh})");
 
-        let title = format_hud_title(
-            PlatformKind::Android,
-            1080,
-            2400,
+        let windows_live = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (2560, 1440),
+            codec_hud_label(CodecId::Hevc),
+            QualityProfile::LanUltra,
             Some(SessionStats {
-                rtt_ms: 8.5,
+                rtt_ms: 71.0,
+                fps: 60.0,
+                bitrate_kbps: 24_500,
+                packet_loss_pct: 0.0,
+            }),
+            true,
+        );
+        assert_eq!(
+            windows_live,
+            "Velox · 2560x1440 · HEVC · Ultra · 60 fps · 24.5 Mb/s · 71 ms · [Keys: Remote] · Ctrl+Alt+End=CAD"
+        );
+
+        let android_title = format_hud_title(
+            PlatformKind::Android,
+            (1080, 2400),
+            codec_hud_label(CodecId::H264),
+            QualityProfile::Auto,
+            Some(SessionStats {
+                rtt_ms: 9.0,
                 fps: 59.8,
                 bitrate_kbps: 12_500,
                 packet_loss_pct: 0.2,
             }),
         );
         assert_eq!(
-            title,
-            "Velox Viewer [Android] - 1080x2400 | 59.8 FPS | 8.5 ms | 12.50 Mbps | 0.2%"
+            android_title,
+            "Velox [Android] · 1080x2400 · H.264 · Auto · 60 fps · 12.5 Mb/s · 9 ms · 0.2% loss"
         );
 
-        let initial_title = format_hud_title(PlatformKind::Windows, 2560, 1440, None);
-        assert!(initial_title.starts_with("Velox Viewer [Windows] - 2560x1440 |"));
-        assert!(initial_title.contains("[Keys: Remote]"));
-        assert!(initial_title.contains("Ctrl+Alt+End=CAD"));
-        assert!(initial_title.contains("Ctrl+Alt+Shift+Q=Esci"));
+        let initial_title = format_hud_title(
+            PlatformKind::Windows,
+            (2560, 1440),
+            codec_hud_label(CodecId::Hevc),
+            QualityProfile::CellularLow,
+            None,
+        );
+        assert_eq!(
+            initial_title,
+            "Velox · 2560x1440 · HEVC · 4G · Waiting for stream... · [Keys: Remote] · Ctrl+Alt+End=CAD"
+        );
 
-        let local_title = format_hud_title_with_grab(PlatformKind::Windows, 2560, 1440, None, false);
-        assert!(local_title.contains("[Keys: Local]"));
-        assert!(local_title.contains("Ctrl+Alt+Shift+G=Grab"));
+        let local_title = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (1920, 1080),
+            codec_hud_label(CodecId::H264),
+            QualityProfile::Balanced,
+            None,
+            false,
+        );
+        assert_eq!(
+            local_title,
+            "Velox · 1920x1080 · H.264 · Balanced · Waiting for stream... · [Keys: Local] · Ctrl+Alt+Shift+G=Grab"
+        );
+
+        // Edge cases: non-finite / negative stats and missing dims/codec do not emit NaN or empty separators.
+        let sanitized = format_hud_title_with_grab(
+            PlatformKind::Android,
+            (0, 0),
+            "   ",
+            QualityProfile::Auto,
+            Some(SessionStats {
+                rtt_ms: -5.0,
+                fps: f32::NAN,
+                bitrate_kbps: 0,
+                packet_loss_pct: f32::INFINITY,
+            }),
+            false,
+        );
+        assert_eq!(sanitized, "Velox [Android] · Auto · 0 fps · 0.0 Mb/s · 0 ms");
+    }
+
+    #[test]
+    fn quality_profile_hotkeys_and_wparam_roundtrip() {
+        // Ctrl+LeftAlt+1 -> 4G (CellularLow), Ctrl+LeftAlt+2 -> Auto, Ctrl+LeftAlt+3 -> Ultra (LanUltra).
+        assert_eq!(
+            should_intercept_system_key(VK_1_CODE, true, true, false, false),
+            SystemKeyDecision::SetQualityProfile(QualityProfile::CellularLow)
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_2_CODE, true, true, false, false),
+            SystemKeyDecision::SetQualityProfile(QualityProfile::Auto)
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_3_CODE, true, true, false, false),
+            SystemKeyDecision::SetQualityProfile(QualityProfile::LanUltra)
+        );
+
+        // AltGr (LCtrl + RAlt) MUST pass through so European/US-Intl layouts never hijack 1/2/3.
+        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE] {
+            assert_eq!(
+                should_intercept_system_key(vk, true, true, true, false),
+                SystemKeyDecision::PassThrough
+            );
+        }
+
+        // With Shift, or without both Ctrl and Alt, digits pass through normally.
+        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE] {
+            assert_eq!(
+                should_intercept_system_key(vk, true, true, false, true),
+                SystemKeyDecision::PassThrough
+            );
+            assert_eq!(
+                should_intercept_system_key(vk, true, false, false, false),
+                SystemKeyDecision::PassThrough
+            );
+            assert_eq!(
+                should_intercept_system_key(vk, false, true, false, false),
+                SystemKeyDecision::PassThrough
+            );
+            assert_eq!(
+                should_intercept_system_key(vk, false, false, false, false),
+                SystemKeyDecision::PassThrough
+            );
+        }
+
+        // WM_APP_SET_PROFILE WPARAM (0..=3) roundtrip & out-of-range guard.
+        for profile in [
+            QualityProfile::Auto,
+            QualityProfile::CellularLow,
+            QualityProfile::Balanced,
+            QualityProfile::LanUltra,
+        ] {
+            let encoded = quality_profile_to_wparam(profile);
+            assert!(encoded <= 3);
+            assert_eq!(quality_profile_from_wparam(encoded), Some(profile));
+        }
+        assert_eq!(quality_profile_from_wparam(4), None);
+        assert_eq!(quality_profile_from_wparam(usize::MAX), None);
+
+        assert_eq!(quality_profile_hud_label(QualityProfile::CellularLow), "4G");
+        assert_eq!(quality_profile_hud_label(QualityProfile::Auto), "Auto");
+        assert_eq!(quality_profile_hud_label(QualityProfile::Balanced), "Balanced");
+        assert_eq!(quality_profile_hud_label(QualityProfile::LanUltra), "Ultra");
+        assert_eq!(codec_hud_label(CodecId::H264), "H.264");
+        assert_eq!(codec_hud_label(CodecId::Hevc), "HEVC");
     }
 
     #[test]
     fn system_key_hook_decision_handles_win_shortcuts_and_local_hotkeys() {
         // Left/Right Win keys always forward to remote Windows PC.
         assert_eq!(
-            should_intercept_system_key(VK_LWIN_CODE, false, false, false),
+            should_intercept_system_key(VK_LWIN_CODE, false, false, false, false),
             SystemKeyDecision::ForwardToRemote
         );
         assert_eq!(
-            should_intercept_system_key(VK_RWIN_CODE, false, false, false),
+            should_intercept_system_key(VK_RWIN_CODE, false, false, false, false),
             SystemKeyDecision::ForwardToRemote
         );
         assert_eq!(
-            should_intercept_system_key(VK_LWIN_CODE, true, false, false),
+            should_intercept_system_key(VK_LWIN_CODE, true, false, false, false),
             SystemKeyDecision::ForwardToRemote
         );
 
         // Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4 forward to remote PC.
         assert_eq!(
-            should_intercept_system_key(VK_TAB_CODE, false, true, false),
+            should_intercept_system_key(VK_TAB_CODE, false, true, false, false),
             SystemKeyDecision::ForwardToRemote
         );
         assert_eq!(
-            should_intercept_system_key(VK_TAB_CODE, false, true, true),
+            should_intercept_system_key(VK_TAB_CODE, false, true, false, true),
             SystemKeyDecision::ForwardToRemote
         );
         assert_eq!(
-            should_intercept_system_key(VK_ESCAPE_CODE, false, true, false),
+            should_intercept_system_key(VK_ESCAPE_CODE, false, true, false, false),
             SystemKeyDecision::ForwardToRemote
         );
         assert_eq!(
-            should_intercept_system_key(VK_F4_CODE, false, true, false),
+            should_intercept_system_key(VK_F4_CODE, false, true, false, false),
             SystemKeyDecision::ForwardToRemote
         );
 
         // Ctrl+Shift+Esc opens remote Task Manager.
         assert_eq!(
-            should_intercept_system_key(VK_ESCAPE_CODE, true, false, true),
+            should_intercept_system_key(VK_ESCAPE_CODE, true, false, false, true),
             SystemKeyDecision::ForwardToRemote
         );
 
         // Local viewer hotkeys: Ctrl+Alt+End -> CAD, Ctrl+Alt+Shift+Q -> Close, Ctrl+Alt+Shift+G -> Toggle Grab.
         assert_eq!(
-            should_intercept_system_key(VK_END_CODE, true, true, false),
+            should_intercept_system_key(VK_END_CODE, true, true, false, false),
             SystemKeyDecision::LocalSendCtrlAltDel
         );
         assert_eq!(
-            should_intercept_system_key(VK_END_CODE, true, true, true),
+            should_intercept_system_key(VK_END_CODE, true, true, false, true),
             SystemKeyDecision::LocalSendCtrlAltDel
         );
         assert_eq!(
-            should_intercept_system_key(VK_Q_CODE, true, true, true),
+            should_intercept_system_key(VK_Q_CODE, true, true, false, true),
             SystemKeyDecision::LocalCloseViewer
         );
         assert_eq!(
-            should_intercept_system_key(VK_G_CODE, true, true, true),
+            should_intercept_system_key(VK_G_CODE, true, true, false, true),
             SystemKeyDecision::LocalToggleSystemKeyGrab
         );
 
         // Non-system keys & plain Tab/Esc/F4/Q/G/End pass through normally.
         assert_eq!(
-            should_intercept_system_key(VK_TAB_CODE, false, false, false),
+            should_intercept_system_key(VK_TAB_CODE, false, false, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(VK_ESCAPE_CODE, false, false, false),
+            should_intercept_system_key(VK_ESCAPE_CODE, false, false, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(VK_F4_CODE, false, false, false),
+            should_intercept_system_key(VK_F4_CODE, false, false, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(VK_Q_CODE, true, true, false),
+            should_intercept_system_key(VK_Q_CODE, true, true, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(VK_G_CODE, true, true, false),
+            should_intercept_system_key(VK_G_CODE, true, true, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(VK_END_CODE, true, false, false),
+            should_intercept_system_key(VK_END_CODE, true, false, false, false),
             SystemKeyDecision::PassThrough
         );
         assert_eq!(
-            should_intercept_system_key(0x41, false, false, false),
+            should_intercept_system_key(0x41, false, false, false, false),
             SystemKeyDecision::PassThrough
         );
     }
