@@ -34,7 +34,13 @@ pub enum CaptureError {
 #[cfg(windows)]
 mod platform {
     use windows::core::Interface;
-    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+        QDC_ONLY_ACTIVE_PATHS,
+    };
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -48,11 +54,93 @@ mod platform {
         DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO,
     };
 
     use super::{CaptureError, CaptureOutcome};
+
+    /// Queries the primary Windows HDR display's SDR white level in scRGB units (`1.0` = 80 nits,
+    /// `3.0` = 240 nits). Falls back to `1.0` (standard Windows HDR default) on error.
+    fn query_primary_sdr_white_scrgb() -> f32 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: Queries required buffer counts for active display paths.
+        if unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        } != ERROR_SUCCESS
+            || path_count == 0
+        {
+            return 1.0;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        // SAFETY: Buffers match queried capacities.
+        if unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        } != ERROR_SUCCESS
+        {
+            return 1.0;
+        }
+        if let Some(first_path) = paths.get(0..path_count as usize).and_then(|s| s.first()) {
+            let mut packet = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: first_path.targetInfo.adapterId,
+                    id: first_path.targetInfo.id,
+                },
+                SDRWhiteLevel: 1000,
+            };
+            // SAFETY: Valid `DISPLAYCONFIG_SDR_WHITE_LEVEL` packet with exact header size/type.
+            if unsafe { DisplayConfigGetDeviceInfo(&mut packet.header) } == 0
+                && packet.SDRWhiteLevel >= 1000
+            {
+                let scrgb = (packet.SDRWhiteLevel as f32) / 1000.0;
+                if scrgb.is_finite() {
+                    return scrgb.clamp(1.0, 12.0);
+                }
+            }
+        }
+        1.0
+    }
+
+    fn create_duplication(
+        output1: &IDXGIOutput1,
+        device: &ID3D11Device,
+    ) -> Result<IDXGIOutputDuplication, CaptureError> {
+        // Prefer DXGI 1.5 `DuplicateOutput1` locked to 8-bit SDR `B8G8R8A8_UNORM`: on Windows HDR
+        // displays this forces DWM to perform consistent GPU HDR->SDR tone-mapping on every frame
+        // (eliminating MPO format/brightness flashes when moving the mouse or clicking) and halves
+        // staging bandwidth compared to `R16G16B16A16_FLOAT`.
+        if let Ok(output5) = output1.cast::<IDXGIOutput5>() {
+            let preferred_formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+            // SAFETY: `device` is a valid D3D11 device on the same adapter as `output5`.
+            match unsafe { output5.DuplicateOutput1(device, 0, &preferred_formats) } {
+                Ok(dup) => {
+                    tracing::debug!("DXGI DuplicateOutput1 initialized (locked B8G8R8A8_UNORM)");
+                    return Ok(dup);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "DXGI DuplicateOutput1(B8G8R8A8) unavailable; falling back to DuplicateOutput"
+                    );
+                }
+            }
+        }
+        // SAFETY: `device` is a valid D3D11 device on the same adapter as `output1`.
+        unsafe { output1.DuplicateOutput(device) }
+            .map_err(|e| CaptureError::DuplicationInit(e.to_string()))
+    }
 
     /// RAII guard guaranteeing `IDXGIOutputDuplication::ReleaseFrame` on every exit path.
     struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
@@ -87,6 +175,8 @@ mod platform {
         duplication: Option<IDXGIOutputDuplication>,
         staging: Option<ID3D11Texture2D>,
         staging_key: (u32, u32, i32),
+        has_presented_frame: bool,
+        hdr_lut: Box<[u8; 65_536]>,
     }
 
     impl DxgiCapturer {
@@ -132,9 +222,9 @@ mod platform {
                 .cast()
                 .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
 
-            // SAFETY: `device` is a valid D3D11 device on the same adapter as `output1`.
-            let duplication = unsafe { output1.DuplicateOutput(&device) }
-                .map_err(|e| CaptureError::DuplicationInit(e.to_string()))?;
+            let duplication = create_duplication(&output1, &device)?;
+            let sdr_white = query_primary_sdr_white_scrgb();
+            let hdr_lut = super::build_f16_scrgb_to_srgb_lut(sdr_white);
 
             Ok(Self {
                 device,
@@ -143,6 +233,8 @@ mod platform {
                 duplication: Some(duplication),
                 staging: None,
                 staging_key: (0, 0, 0),
+                has_presented_frame: false,
+                hdr_lut,
             })
         }
 
@@ -152,10 +244,11 @@ mod platform {
             self.duplication = None;
             self.staging = None;
             self.staging_key = (0, 0, 0);
+            self.has_presented_frame = false;
 
-            // SAFETY: Old duplication handle has been dropped; `output1` and `device` remain valid.
-            let dup = unsafe { self.output1.DuplicateOutput(&self.device) }
-                .map_err(|e| CaptureError::DuplicationInit(e.to_string()))?;
+            let dup = create_duplication(&self.output1, &self.device)?;
+            let sdr_white = query_primary_sdr_white_scrgb();
+            self.hdr_lut = super::build_f16_scrgb_to_srgb_lut(sdr_white);
             self.duplication = Some(dup);
             Ok(())
         }
@@ -234,6 +327,15 @@ mod platform {
                 match acquire_res {
                     Ok(()) => {
                         let _release_guard = FrameReleaseGuard(&dup);
+                        // Skip pure hardware-cursor-only updates after the initial frame: the
+                        // desktop texture has not changed (`LastPresentTime == 0`), and feeding
+                        // duplicate unchanged frames on every mouse poll causes NVENC QP pumping.
+                        if self.has_presented_frame
+                            && frame_info.LastPresentTime == 0
+                            && frame_info.AccumulatedFrames == 0
+                        {
+                            return Ok(CaptureOutcome::Timeout);
+                        }
                         let resource = desktop_resource.ok_or_else(|| {
                             CaptureError::AcquireFailed(
                                 "AcquireNextFrame succeeded with null desktop resource".to_owned(),
@@ -348,7 +450,7 @@ mod platform {
                         };
 
                         if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                            let lut = super::f16_scrgb_to_srgb_lut();
+                            let lut = &self.hdr_lut;
                             for (row_idx, dst_row) in bgra.chunks_exact_mut(dst_row_bytes).enumerate() {
                                 let src_off = row_idx * src_pitch;
                                 super::convert_f16_rgba_row_to_bgra(
@@ -372,6 +474,7 @@ mod platform {
                             }
                         }
 
+                        self.has_presented_frame = true;
                         return Ok(CaptureOutcome::Frame {
                             width,
                             height,
@@ -462,39 +565,46 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// Precomputed 64 KiB LUT mapping IEEE-754 f16 scRGB linear HDR values to 8-bit sRGB.
-/// Uses an SDR-faithful curve with soft Reinhard highlight roll-off above 240 nits (scRGB 3.0).
+/// Builds a 64 KiB LUT mapping IEEE-754 f16 scRGB linear HDR values to 8-bit sRGB using the
+/// monitor's real Windows `SDRWhiteLevel` (in scRGB units where `1.0` = 80 nits, `3.0` = 240 nits),
+/// with soft Reinhard highlight roll-off above SDR white to avoid clipping bright HDR highlights.
 #[cfg(any(windows, test))]
+pub(crate) fn build_f16_scrgb_to_srgb_lut(sdr_white_scrgb: f32) -> Box<[u8; 65_536]> {
+    let white = if sdr_white_scrgb.is_finite() && sdr_white_scrgb >= 0.5 {
+        sdr_white_scrgb.clamp(0.5, 12.0)
+    } else {
+        1.0
+    };
+    let mut table = vec![0u8; 65_536].into_boxed_slice();
+    for (bits, slot) in table.iter_mut().enumerate() {
+        let v = f16_bits_to_f32(bits as u16);
+        if !v.is_finite() || v <= 0.0 {
+            *slot = 0;
+            continue;
+        }
+        let x = v / white;
+        let linear = if x <= 0.85 {
+            x
+        } else {
+            let excess = x - 0.85;
+            0.85 + 0.15 * (excess / (1.0 + excess))
+        }
+        .clamp(0.0, 1.0);
+        let srgb = if linear <= 0.003_130_8 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        *slot = (srgb * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    table.try_into().unwrap_or_else(|_| Box::new([0u8; 65_536]))
+}
+
+#[cfg(test)]
 pub(crate) fn f16_scrgb_to_srgb_lut() -> &'static [u8; 65_536] {
     use std::sync::OnceLock;
     static LUT: OnceLock<Box<[u8; 65_536]>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut table = vec![0u8; 65_536].into_boxed_slice();
-        for (bits, slot) in table.iter_mut().enumerate() {
-            let v = f16_bits_to_f32(bits as u16);
-            if !v.is_finite() || v <= 0.0 {
-                *slot = 0;
-                continue;
-            }
-            // Windows HDR SDR white defaults to ~200-240 nits (scRGB ~2.5-3.0).
-            let x = v / 3.0;
-            let linear = if x <= 0.8 {
-                x
-            } else {
-                let excess = x - 0.8;
-                0.8 + 0.2 * (excess / (1.0 + excess))
-            }
-            .clamp(0.0, 1.0);
-            let srgb = if linear <= 0.003_130_8 {
-                12.92 * linear
-            } else {
-                1.055 * linear.powf(1.0 / 2.4) - 0.055
-            };
-            *slot = (srgb * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-        // SAFETY/Conversion: length is guaranteed 65_536.
-        table.try_into().unwrap_or_else(|_| Box::new([0u8; 65_536]))
-    })
+    LUT.get_or_init(|| build_f16_scrgb_to_srgb_lut(3.0))
 }
 
 #[cfg(any(windows, test))]

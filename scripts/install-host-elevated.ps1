@@ -93,7 +93,15 @@ if (-not $targetExe) {
 
 # Stop any running old velox-host or Velox instance before switching to the elevated app.
 Get-Process -Name "Velox","velox-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 500
+
+# If an updated binary was staged while Velox.exe was running, promote it atomically now.
+$stagedAppExe = Join-Path $repoRoot "target\release\Velox-update.exe"
+if (Test-Path -LiteralPath $stagedAppExe) {
+    Write-Host "Applying staged Velox.exe update..." -ForegroundColor Cyan
+    Move-Item -LiteralPath $stagedAppExe -Destination $appExe -Force
+    $targetExe = $appExe
+}
 
 # Configure Windows Defender Firewall inbound UDP rule scoped specifically to Velox.exe.
 Write-Host "Configuring Windows Firewall inbound UDP rule '$fwRuleName'..." -ForegroundColor Cyan

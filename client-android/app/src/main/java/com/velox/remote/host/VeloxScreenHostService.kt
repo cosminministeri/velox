@@ -28,6 +28,7 @@ import androidx.core.content.IntentCompat
 import com.velox.remote.MainActivity
 import com.velox.remote.R
 import com.velox.remote.bridge.ClipboardSync
+import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiException
@@ -311,6 +312,15 @@ class VeloxScreenHostService : Service() {
         if (sessionGeneration.get() != generation) {
             closeHandleSafely(handle)
             return
+        }
+
+        // Apply saved permanent Personal Access Key so trusted PCs can connect without reading a PIN.
+        try {
+            handle.setAccessKey(VeloxPrefs.getPersonalAccessKey(applicationContext))
+        } catch (_: LinkageError) {
+            // Native library mismatch; one-time PIN still works.
+        } catch (_: RuntimeException) {
+            // Best-effort key initialization.
         }
 
         val encoder = ScreenEncoder(
@@ -878,6 +888,20 @@ class VeloxScreenHostService : Service() {
                 null
             } catch (_: IllegalStateException) {
                 null
+            }
+        }
+
+        /**
+         * Updates the persistent Personal Access Key on any currently running Phone Host handle.
+         */
+        fun applyLiveAccessKey(accessKey: String?) {
+            val handle = activeHostHandle ?: return
+            try {
+                handle.setAccessKey(VeloxPrefs.normalizeAccessKey(accessKey))
+            } catch (_: LinkageError) {
+                // Ignore if native library unavailable.
+            } catch (_: RuntimeException) {
+                // Ignore if handle closed concurrently.
             }
         }
 

@@ -203,24 +203,26 @@ mod platform {
     use windows::core::{GUID, Interface, VARIANT};
     use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::MediaFoundation::{
-        eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, ICodecAPI, IMFActivate,
-        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-        MFStartup, MFTEnumEx, MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        MFVideoTransferMatrix_BT709,
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
-        MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_INFO,
+        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+        ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+        IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnumEx, MFSampleExtension_CleanPoint,
+        MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformDrainComplete,
+        METransformHaveOutput, METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_INFO,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
         MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
         MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     };
     use windows::Win32::System::Com::{
@@ -349,6 +351,10 @@ mod platform {
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
             mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
+            let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
 
             if include_profile {
                 let profile = match codec {
@@ -387,26 +393,38 @@ mod platform {
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
             mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
+            let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             if include_yuv_matrix {
                 let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             }
             Ok(mt)
         }
     }
 
-    fn configure_low_latency(codec_api: &ICodecAPI, bitrate_kbps: u32) {
+    fn configure_low_latency(codec_api: &ICodecAPI, fps: u32, bitrate_kbps: u32) {
         let low_latency = VARIANT::from(true);
         let zero_b_frames = VARIANT::from(0u32);
+        let rate_control_cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+        // Use a long GOP (5s) + on-demand PLI keyframes to prevent periodic IDR luma pumping.
+        let gop_size = VARIANT::from(fps.clamp(15, 240).saturating_mul(5));
         let mean_bitrate = VARIANT::from(
             bitrate_kbps
                 .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
                 .saturating_mul(1_000),
         );
 
-        // SAFETY: Best-effort low-latency tuning via standard `ICodecAPI` GUIDs.
+        // SAFETY: Best-effort low-latency CBR tuning via standard `ICodecAPI` GUIDs.
         unsafe {
             let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b_frames);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rate_control_cbr);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop_size);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_bitrate);
         }
     }
@@ -528,7 +546,7 @@ mod platform {
 
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(ref api) = codec_api {
-            configure_low_latency(api, bitrate_kbps);
+            configure_low_latency(api, fps, bitrate_kbps);
         }
 
         let out_with_profile =
@@ -578,7 +596,7 @@ mod platform {
 
         // Re-apply low-latency parameters after media types in case MFT resets defaults on type set.
         if let Some(ref api) = codec_api {
-            configure_low_latency(api, bitrate_kbps);
+            configure_low_latency(api, fps, bitrate_kbps);
         }
 
         // SAFETY: Queries whether MFT provides output samples or requires caller allocation.

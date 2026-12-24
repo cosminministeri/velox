@@ -823,6 +823,12 @@ impl VeloxPhoneHostHandle {
         self.server.pairing_code().to_owned()
     }
 
+    /// Sets or clears a permanent personal access key (4..=64 printable chars) accepted alongside
+    /// the one-time pairing PIN so PCs/phones can connect unattended without reading a new PIN.
+    pub fn set_access_key(&self, access_key: Option<String>) -> bool {
+        self.server.set_persistent_access_key(access_key.as_deref())
+    }
+
     pub fn pairing_uri(&self, advertised_host: String) -> Result<String, FfiError> {
         self.server
             .pairing_uri(advertised_host.trim())

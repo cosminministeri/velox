@@ -22,7 +22,9 @@ use velox_core::protocol::{
     CodecId, DeviceCapabilities, MediaKind, PlatformKind,
 };
 use velox_core::security::HostIdentity;
-use velox_core::transport::{HostEvent, HostSessionConfig, QuicHostServer};
+use velox_core::transport::{
+    normalize_persistent_access_key, HostEvent, HostSessionConfig, QuicHostServer,
+};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 
 use crate::audio::wasapi::{start_wasapi_loopback, AudioPacket};
@@ -594,29 +596,92 @@ struct VideoPipelineState {
     start_instant: Instant,
 }
 
+fn load_persistent_access_key(identity_dir: &std::path::Path) -> Option<String> {
+    let path = identity_dir.join("access.key");
+    let raw = std::fs::read_to_string(path).ok()?;
+    normalize_persistent_access_key(Some(&raw))
+}
+
+fn save_persistent_access_key(
+    identity_dir: &std::path::Path,
+    key: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let path = identity_dir.join("access.key");
+    match normalize_persistent_access_key(key) {
+        Some(normalized) => {
+            std::fs::create_dir_all(identity_dir)?;
+            let tmp = identity_dir.join("access.key.tmp");
+            std::fs::write(&tmp, normalized.as_bytes())?;
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok(Some(normalized))
+        }
+        None => {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_display_keep_awake(active: bool) {
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    let flags = if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: Standard Win32 power-state hint for the calling video thread.
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_display_keep_awake(_active: bool) {}
+
 fn run_video_pipeline_thread(
     state: VideoPipelineState,
     video_tx: mpsc::Sender<EncodedVideoOut>,
 ) {
     let frame_interval = Duration::from_micros(1_000_000u64 / u64::from(state.fps.max(1)));
     let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
+    let synth_frame_dur_100ns = (10_000_000i64 / i64::from(state.fps.max(1))).max(1);
 
     let mut capturer: Option<DxgiCapturer> = None;
     let mut encoder: Option<MfHardwareEncoder> = None;
     let mut applied_bitrate_kbps = state.target_bitrate_kbps.load(Ordering::Relaxed);
     let mut cached_frame: Option<(u32, u32, usize, Vec<u8>)> = None;
+    let mut encoded_frame_seq: u64 = 0;
+    let mut keep_awake_active = false;
 
     while !state.shutdown.load(Ordering::Relaxed) {
         if !state.client_active.load(Ordering::Relaxed) {
             // Release GPU capture & encoder resources while idle for ~0% GPU usage.
+            if keep_awake_active {
+                set_display_keep_awake(false);
+                keep_awake_active = false;
+            }
             if encoder.is_some() || capturer.is_some() {
                 encoder = None;
                 capturer = None;
                 cached_frame = None;
+                encoded_frame_seq = 0;
                 tracing::info!("no active client; paused DXGI capture and hardware encoder");
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
+        }
+
+        if !keep_awake_active {
+            set_display_keep_awake(true);
+            keep_awake_active = true;
         }
 
         let tick_start = Instant::now();
@@ -652,6 +717,8 @@ fn run_video_pipeline_thread(
                     &state,
                     &mut encoder,
                     &mut applied_bitrate_kbps,
+                    &mut encoded_frame_seq,
+                    synth_frame_dur_100ns,
                     cached_frame.as_ref(),
                     &video_tx,
                 );
@@ -664,6 +731,8 @@ fn run_video_pipeline_thread(
                         &state,
                         &mut encoder,
                         &mut applied_bitrate_kbps,
+                        &mut encoded_frame_seq,
+                        synth_frame_dur_100ns,
                         cached_frame.as_ref(),
                         &video_tx,
                     );
@@ -683,6 +752,9 @@ fn run_video_pipeline_thread(
         }
     }
 
+    if keep_awake_active {
+        set_display_keep_awake(false);
+    }
     // Explicitly drop encoder before capturer on thread shutdown.
     drop(encoder);
     drop(capturer);
@@ -692,6 +764,8 @@ fn encode_and_dispatch(
     state: &VideoPipelineState,
     encoder: &mut Option<MfHardwareEncoder>,
     applied_bitrate_kbps: &mut u32,
+    encoded_frame_seq: &mut u64,
+    synth_frame_dur_100ns: i64,
     frame_opt: Option<&(u32, u32, usize, Vec<u8>)>,
     video_tx: &mpsc::Sender<EncodedVideoOut>,
 ) {
@@ -776,19 +850,29 @@ fn encode_and_dispatch(
     }
 
     let force_kf = fresh_encoder || state.force_keyframe.swap(false, Ordering::AcqRel);
-    let elapsed_us = state.start_instant.elapsed().as_micros();
-    let timestamp_100ns = (elapsed_us.saturating_mul(10)).min(i64::MAX as u128) as i64;
+    // Feed steady synthetic monotonic timestamps to NVENC so static-to-moving idle gaps never
+    // cause VBV rate-control QP pumping / brightness flashes, while tagging wire packets with
+    // real wall-clock microseconds for accurate playback timing.
+    let synth_ts_100ns = (*encoded_frame_seq as i64).saturating_mul(synth_frame_dur_100ns);
+    *encoded_frame_seq = encoded_frame_seq.wrapping_add(1);
+    let wire_ts_us = (state.start_instant.elapsed().as_micros() & 0xFFFF_FFFF) as u32;
 
-    match enc.encode_bgra(bgra, *width, *height, *stride, timestamp_100ns, force_kf) {
+    match enc.encode_bgra(bgra, *width, *height, *stride, synth_ts_100ns, force_kf) {
         Ok(packets) => {
             for pkt in packets {
                 if pkt.data.is_empty() {
                     continue;
                 }
-                let ts_us = ((pkt.timestamp_100ns.max(0) / 10) & 0xFFFF_FFFF) as u32;
+                tracing::trace!(
+                    encoder_pts_100ns = pkt.timestamp_100ns,
+                    wire_ts_us,
+                    is_keyframe = pkt.is_keyframe,
+                    bytes = pkt.data.len(),
+                    "dispatched encoded video packet"
+                );
                 let item = EncodedVideoOut {
                     codec: enc.codec(),
-                    timestamp_us: ts_us,
+                    timestamp_us: wire_ts_us,
                     is_keyframe: pkt.is_keyframe,
                     data: pkt.data,
                 };
@@ -801,6 +885,7 @@ fn encode_and_dispatch(
         Err(err) => {
             tracing::warn!(error = %err, "frame encode failed; resetting encoder");
             *encoder = None;
+            *encoded_frame_seq = 0;
             state.force_keyframe.store(true, Ordering::Release);
         }
     }
@@ -848,6 +933,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
 
+        let initial_access_key = load_persistent_access_key(&id_dir);
+        if let Some(ref key) = initial_access_key {
+            server.set_persistent_access_key(Some(key));
+        }
+
         let lan_ips = discover_local_lan_ips();
         let primary_lan_ip = lan_ips
             .first()
@@ -876,6 +966,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             fps = opts.fps,
             bitrate_kbps = opts.bitrate_kbps,
             require_pairing = opts.require_pairing,
+            has_persistent_access_key = server.has_persistent_access_key(),
             elevated,
             "Velox Windows Host listening"
         );
@@ -891,6 +982,17 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let target_bitrate_kbps = Arc::new(AtomicU32::new(opts.bitrate_kbps));
         let active_codec = Arc::new(AtomicU8::new(codec_to_u8(opts.codec)));
         let start_instant = Instant::now();
+
+        let server_for_key = Arc::clone(&server);
+        let id_dir_for_key = id_dir.clone();
+        let on_access_key_saved: Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync> =
+            Arc::new(move |raw| match save_persistent_access_key(&id_dir_for_key, raw.as_deref()) {
+                Ok(saved) => {
+                    let active = server_for_key.set_persistent_access_key(saved.as_deref());
+                    Ok(active)
+                }
+                Err(err) => Err(err.to_string()),
+            });
 
         let tray_handle = if opts.enable_tray {
             start_tray(TrayConfig {
@@ -909,6 +1011,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 fps: opts.fps,
                 elevated,
                 show_on_start: opts.show_dashboard_on_start,
+                config_dir: id_dir.clone(),
+                initial_access_key,
+                on_access_key_saved: Some(on_access_key_saved),
                 shutdown: Arc::clone(&shutdown),
             })
         } else {

@@ -202,6 +202,7 @@ struct ActiveClient {
 struct HostSharedState {
     host_cfg: HostSessionConfig,
     expected_pairing_code: String,
+    persistent_access_key: Arc<Mutex<Option<String>>>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
@@ -246,9 +247,19 @@ pub struct QuicHostServer {
     local_addr: SocketAddr,
     cert_sha256: String,
     pairing_code: String,
+    persistent_access_key: Arc<Mutex<Option<String>>>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     shutdown_tx: watch::Sender<bool>,
     runtime_handle: tokio::runtime::Handle,
+}
+
+/// Validates and normalizes an optional persistent personal access key (4..=64 printable chars).
+pub fn normalize_persistent_access_key(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() < 4 || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 impl QuicHostServer {
@@ -265,6 +276,7 @@ impl QuicHostServer {
         let runtime_handle = tokio::runtime::Handle::current();
 
         let active_client: Arc<RwLock<Option<ActiveClient>>> = Arc::new(RwLock::new(None));
+        let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
@@ -274,6 +286,7 @@ impl QuicHostServer {
         let shared = HostSharedState {
             host_cfg,
             expected_pairing_code: pairing_code.clone(),
+            persistent_access_key: Arc::clone(&persistent_access_key),
             active_client: Arc::clone(&active_client),
             pairing_limiter,
             event_tx,
@@ -334,12 +347,31 @@ impl QuicHostServer {
                 local_addr,
                 cert_sha256,
                 pairing_code,
+                persistent_access_key,
                 active_client,
                 shutdown_tx,
                 runtime_handle,
             },
             event_rx,
         ))
+    }
+
+    /// Sets or clears a permanent personal access key accepted alongside the one-time pairing PIN
+    /// so owned devices can reconnect unattended across restarts without reading a remote screen.
+    pub fn set_persistent_access_key(&self, key: Option<&str>) -> bool {
+        let normalized = normalize_persistent_access_key(key);
+        let is_set = normalized.is_some();
+        if let Ok(mut guard) = self.persistent_access_key.lock() {
+            *guard = normalized;
+        }
+        is_set
+    }
+
+    pub fn has_persistent_access_key(&self) -> bool {
+        self.persistent_access_key
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -528,18 +560,34 @@ async fn handle_host_connection(
                             reason: "too many failed pairing attempts".to_owned(),
                         })?;
                         let _ = write_framed(&mut ctrl_send, &reject).await;
+                        let _ = ctrl_send.finish();
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                         conn.close(3u32.into(), b"pairing rate limited");
                         return Err(TransportError::PairingRejected);
                     }
 
-                    let provided = pairing_code.as_deref().unwrap_or("");
-                    let normalized_provided = provided.trim().to_ascii_uppercase();
+                    let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
+                    let normalized_provided = provided_trimmed.to_ascii_uppercase();
                     let normalized_expected =
                         shared.expected_pairing_code.trim().to_ascii_uppercase();
-                    if !constant_time_eq(
+                    let matches_pin = constant_time_eq(
                         normalized_provided.as_bytes(),
                         normalized_expected.as_bytes(),
-                    ) {
+                    );
+                    let matches_access_key = shared
+                        .persistent_access_key
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .is_some_and(|expected_key| {
+                            !provided_trimmed.is_empty()
+                                && constant_time_eq(
+                                    provided_trimmed.as_bytes(),
+                                    expected_key.as_bytes(),
+                                )
+                        });
+
+                    if !matches_pin && !matches_access_key {
                         if let Ok(mut lim) = shared.pairing_limiter.lock() {
                             lim.record_failure(remote_ip, now);
                         }
@@ -547,6 +595,8 @@ async fn handle_host_connection(
                             reason: "invalid pairing code".to_owned(),
                         })?;
                         let _ = write_framed(&mut ctrl_send, &reject).await;
+                        let _ = ctrl_send.finish();
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                         conn.close(3u32.into(), b"invalid pairing code");
                         return Err(TransportError::PairingRejected);
                     }
@@ -864,7 +914,25 @@ impl QuicClientSession {
             let hello_wire = encode_message(&hello)?;
             write_framed(&mut ctrl_send, &hello_wire).await?;
 
-            let welcome_wire = read_framed(&mut ctrl_recv).await?;
+            let welcome_wire = match read_framed(&mut ctrl_recv).await {
+                Ok(w) => w,
+                Err(err) => {
+                    if let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+                        conn.close_reason()
+                    {
+                        let reason = String::from_utf8_lossy(&close.reason).trim().to_owned();
+                        if !reason.is_empty() {
+                            if close.error_code.into_inner() == 3
+                                && reason.eq_ignore_ascii_case("invalid pairing code")
+                            {
+                                return Err(TransportError::PairingRejected);
+                            }
+                            return Err(TransportError::Handshake(reason));
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let welcome_msg: ControlMessage = decode_message(&welcome_wire)?;
             welcome_msg.validate()?;
 
@@ -1661,6 +1729,78 @@ mod tests {
         );
         assert!(server.has_client().await);
 
+        server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn persistent_access_key_allows_unattended_connect_and_rejects_wrong_key() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        assert!(!server.set_persistent_access_key(Some("123"))); // too short (<4)
+        assert!(server.set_persistent_access_key(Some("MySecretKey-2026")));
+        assert!(server.has_persistent_access_key());
+
+        let addr = server.local_addr();
+        let make_hello = |code: Option<&str>| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "Pixel-Unattended".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: code.map(ToOwned::to_owned),
+        };
+
+        // Wrong key must be rejected cleanly with PairingRejected or Handshake("invalid pairing code").
+        let bad = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello(Some("WrongKey")),
+            QualityProfile::Auto,
+        )
+        .await;
+        assert!(matches!(
+            bad,
+            Err(TransportError::PairingRejected) | Err(TransportError::Handshake(_))
+        ));
+
+        // Persistent access key must succeed even though it does not match the random one-time PIN.
+        let (client, _events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello(Some("MySecretKey-2026")),
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("persistent access key must authenticate");
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("ev")
+            .expect("some");
+        assert!(matches!(ev, HostEvent::ClientConnected(ref p) if p.client_name == "Pixel-Unattended"));
+
+        drop(client);
         server.shutdown_nonblocking();
     }
 }

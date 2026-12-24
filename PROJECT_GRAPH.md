@@ -45,11 +45,11 @@ Parsec ma Meglio/
 │   │       ├── abr.rs                          # QualityProfile(Auto|CellularLow|Balanced|LanUltra), AbrController (AIMD)
 │   │       ├── audio.rs                        # OpusAudioEncoder, OpusAudioDecoder (pure-Rust `mousiki` 48kHz stereo LowDelay), clipboard_hash (FNV-1a)
 │   │       ├── stats.rs                        # SessionStats
-│   │       └── transport.rs                    # QuicHostServer (Drop, shutdown_nonblocking, Semaphore(8), per-IP PairingRateLimiter, ActiveClient single lock, dynamic max_datagram_size), QuicClientSession (Drop, 7-task watch shutdown, monotonic Instant RTT + nonce check, auto-PLI/ABR)
+│   │       └── transport.rs                    # QuicHostServer (Drop, shutdown_nonblocking, Semaphore(8), per-IP PairingRateLimiter, persistent_access_key constant-time + live set_persistent_access_key, ActiveClient single lock, dynamic max_datagram_size), QuicClientSession (Drop, 7-task watch shutdown, close_reason PairingRejected decoding, monotonic Instant RTT + nonce check, auto-PLI/ABR)
 │   ├── core-ffi/                               # Crate `velox-core-ffi` (UniFFI 0.28, android_cleaner = true)
 │   │   ├── uniffi.toml                         # package com.velox.remote.ffi, android = true, android_cleaner = true
 │   │   └── src/
-│   │       ├── lib.rs                          # VeloxClientHandle, VeloxPhoneHostHandle (bounded video/clipboard channels, dedicated OS callback threads, non-blocking stop, Drop), ClientSessionCallback, PhoneHostCallback, parse_pairing_uri, run_packetizer_self_test
+│   │       ├── lib.rs                          # VeloxClientHandle, VeloxPhoneHostHandle (bounded video/clipboard channels, dedicated OS callback threads, set_access_key live, non-blocking stop, Drop), ClientSessionCallback, PhoneHostCallback, parse_pairing_uri, run_packetizer_self_test
 │   │       └── bin/uniffi_bindgen.rs           # Runner CLI (`--features cli`)
 │   ├── signaling/                              # Crate `velox-signaling` (bin `velox-signaling`, 12 test)
 │   │   └── src/
@@ -57,18 +57,18 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register+auth_token, Lookup+requester_token, PeerFound, PunchNotify), cap 1024B
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 19 test)
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 22 test)
 │   │   └── src/
-│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), HEVC->H264 fallback, idle-pause
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`
 │   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
 │   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-instance wakeup)
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
-│   │       ├── capture/dxgi.rs                 # DxgiCapturer (D3D11 + IDXGIOutputDuplication + SDR BGRA8 + HDR R16G16B16A16_FLOAT LUT + R10G10B10A2_UNORM)
-│   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
+│   │       ├── capture/dxgi.rs                 # DxgiCapturer (`IDXGIOutput5::DuplicateOutput1` locked `B8G8R8A8_UNORM` + skip pointer-only `LastPresentTime==0` + fallback `DISPLAYCONFIG_SDR_WHITE_LEVEL` HDR LUT)
+│   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT CBR + 5s GOP + VUI BT.709 limited-range + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
 │   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
-│   │       └── tray.rs                         # Native Dark Win32 Dashboard (`VeloxHostDashboardClass`, DWM dark titlebar, UIPI-safe wakeup, custom V icon, Copy Tailscale/LAN/PIN, `velox-client.exe` launcher) + System Tray (`Shell_NotifyIconW`)
+│   │       └── tray.rs                         # Native Dark Win32 Dashboard (`VeloxHostDashboardClass`, DWM dark titlebar, UIPI-safe wakeup, custom V icon, Chiave Personale fissa, selettore peer Tailscale, `velox-client.exe` launcher con errore live) + System Tray
 │   └── client-windows/                         # Crate `velox-client-windows` (bin `velox-client`, 27 test)
 │       └── src/
 │           ├── main.rs                         # CLI (`--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`)
@@ -88,7 +88,8 @@ Parsec ma Meglio/
             ├── bridge/
             │   ├── VeloxBridge.kt              # Diagnostics async/retryable, parsePairingUriSafe, self-test
             │   ├── ActiveClientSession.kt      # Sink holder atomico (`sinkLock`), PTS unwrap, throttled IDR, off-UI teardown
-            │   └── ClipboardSync.kt            # ClipboardManager monitor sequenziato (`pendingRemoteSeq`) anti-loop
+            │   ├── ClipboardSync.kt            # ClipboardManager monitor sequenziato (`pendingRemoteSeq`) anti-loop
+            │   └── VeloxPrefs.kt               # Persistenza privata (`MODE_PRIVATE`) Chiave Personale Permanente + ultimo host salvato (1-tap reconnect)
             ├── video/HardwareDecoder.kt        # MediaCodec low-latency + KEY_MAX_INPUT_SIZE + crop-* + recovery
             ├── audio/AudioPlayer.kt            # AudioTrack low-latency + ERROR_DEAD_OBJECT recovery
             ├── input/

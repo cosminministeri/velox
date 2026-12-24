@@ -92,8 +92,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.CoreDiagnostics
 import com.velox.remote.bridge.PairingParseResult
+import com.velox.remote.bridge.SavedHostEndpoint
 import com.velox.remote.bridge.SelfTestResult
 import com.velox.remote.bridge.VeloxBridge
+import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiQualityProfile
@@ -221,6 +223,13 @@ fun ConnectScreen(
     var isConnecting by remember { mutableStateOf(false) }
     var connectError by remember { mutableStateOf<String?>(null) }
 
+    // Persistent Personal Access Key + auto-loaded last host endpoint (unattended 1-tap reconnect)
+    var prefsInitialized by rememberSaveable { mutableStateOf(false) }
+    var personalKeyInput by rememberSaveable { mutableStateOf("") }
+    var personalKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
+    var personalKeyNotice by remember { mutableStateOf<String?>(null) }
+    var personalKeyError by remember { mutableStateOf<String?>(null) }
+
     val selectedCodec = remember(selectedCodecName) {
         FfiCodec.entries.firstOrNull { it.name == selectedCodecName } ?: FfiCodec.H264
     }
@@ -276,6 +285,64 @@ fun ConnectScreen(
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(context) {
+        if (prefsInitialized) return@LaunchedEffect
+        prefsInitialized = true
+        val (savedKey, savedHost) = withContext(Dispatchers.IO) {
+            VeloxPrefs.getPersonalAccessKey(context) to VeloxPrefs.getLastHost(context)
+        }
+        personalKeySaved = savedKey
+        if (savedKey != null && personalKeyInput.isEmpty()) {
+            personalKeyInput = savedKey
+        }
+        if (savedHost != null && hostIp.isEmpty()) {
+            hostIp = savedHost.host
+            portText = savedHost.port.toString()
+            portEdited = true
+            if (certSha256Pin == null) {
+                certSha256Pin = savedHost.certSha256
+            }
+            savedHost.codecName?.let { savedCodec ->
+                if (FfiCodec.entries.any { it.name == savedCodec }) {
+                    selectedCodecName = savedCodec
+                }
+            }
+            savedHost.profileName?.let { savedProf ->
+                if (FfiQualityProfile.entries.any { it.name == savedProf }) {
+                    selectedProfileName = savedProf
+                }
+            }
+        }
+        if (savedKey != null && pairingInput.isEmpty()) {
+            pairingInput = savedKey
+        }
+    }
+
+    val savePersonalAccessKey: () -> Unit = {
+        val trimmed = personalKeyInput.trim()
+        if (trimmed.isNotEmpty() && trimmed.length < 4) {
+            personalKeyError = "Use at least 4 characters (or leave empty to disable)."
+            personalKeyNotice = null
+        } else if (trimmed.length > 64 || trimmed.any { it.isISOControl() }) {
+            personalKeyError = "Key must be 4–64 printable characters."
+            personalKeyNotice = null
+        } else {
+            personalKeyError = null
+            val saved = VeloxPrefs.savePersonalAccessKey(context, trimmed.ifEmpty { null })
+            personalKeySaved = saved
+            personalKeyInput = saved.orEmpty()
+            VeloxScreenHostService.applyLiveAccessKey(saved)
+            if (saved != null && pairingInput.isBlank()) {
+                pairingInput = saved
+            }
+            personalKeyNotice = if (saved != null) {
+                "Personal Access Key saved — use the same key on Velox.exe for 1-click access anytime."
+            } else {
+                "Personal Access Key cleared (one-time PIN only)."
+            }
+        }
+    }
     val isAccessibilityConnected by VeloxAccessibilityService.isConnected.collectAsState()
     var isAccessibilityEnabledInSettings by remember(initialAccessibilityEnabled) {
         mutableStateOf(initialAccessibilityEnabled ?: false)
@@ -548,6 +615,7 @@ fun ConnectScreen(
             val targetPin = certSha256Pin
             val targetCode = pairingInput.trim()
                 .takeIf { it.isNotEmpty() && !it.startsWith(PAIRING_URI_SCHEME, ignoreCase = true) }
+                ?: personalKeySaved
             val clientName = Build.MODEL?.trim().takeUnless { it.isNullOrEmpty() } ?: "Velox Android"
 
             scope.launch {
@@ -567,6 +635,16 @@ fun ConnectScreen(
                         if (!isActive) {
                             throw CancellationException("Connection cancelled")
                         }
+                        VeloxPrefs.saveLastHost(
+                            context = context,
+                            endpoint = SavedHostEndpoint(
+                                host = targetHost,
+                                port = portValue,
+                                certSha256 = targetPin ?: connected.welcome.peerCertSha256,
+                                codecName = selectedCodec.name,
+                                profileName = selectedProfile.name,
+                            ),
+                        )
                         connected
                     }
                     pendingSession = null
@@ -725,6 +803,20 @@ fun ConnectScreen(
                             onStartPhoneHostClick = startPhoneHostFlow,
                             onStopPhoneHostClick = stopPhoneHostFlow,
                             onCopyPairingUriClick = copyPairingUri,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        PersonalAccessKeyCard(
+                            keyInput = personalKeyInput,
+                            savedKeyActive = personalKeySaved != null,
+                            errorText = personalKeyError,
+                            noticeText = personalKeyNotice,
+                            onKeyChange = {
+                                personalKeyInput = it.replace("\r", "").replace("\n", "").take(64)
+                                personalKeyError = null
+                                personalKeyNotice = null
+                            },
+                            onSaveClick = savePersonalAccessKey,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -1525,6 +1617,103 @@ private fun ScreenCaptureHostSection(
                     softWrap = true,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PersonalAccessKeyCard(
+    keyInput: String,
+    savedKeyActive: Boolean,
+    errorText: String?,
+    noticeText: String?,
+    onKeyChange: (String) -> Unit,
+    onSaveClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Personal Access Key",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = VeloxColors.TextPrimary,
+                    )
+                    Text(
+                        text = "Permanent key shared between your PC & phone — connect anytime without reading a one-time PIN.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                StatusBadge(
+                    label = if (savedKeyActive) "ACTIVE" else "NOT SET",
+                    textColor = if (savedKeyActive) VeloxColors.Emerald else VeloxColors.Amber,
+                    containerColor = if (savedKeyActive) VeloxColors.EmeraldContainer else VeloxColors.AmberContainer,
+                    borderColor = if (savedKeyActive) VeloxColors.EmeraldBorder else VeloxColors.AmberBorder,
+                )
+            }
+
+            OutlinedTextField(
+                value = keyInput,
+                onValueChange = onKeyChange,
+                singleLine = true,
+                label = { Text("Personal Access Key (4–64 chars)") },
+                placeholder = { Text("e.g. VeloxMyKey2026") },
+                isError = errorText != null,
+                supportingText = when {
+                    errorText != null -> ({ Text(errorText, color = VeloxColors.Rose) })
+                    noticeText != null -> ({ Text(noticeText, color = VeloxColors.Emerald) })
+                    else -> null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = VeloxColors.Cyan,
+                    unfocusedBorderColor = VeloxColors.SlateBorder,
+                    focusedContainerColor = VeloxColors.Obsidian,
+                    unfocusedContainerColor = VeloxColors.Obsidian,
+                    focusedTextColor = VeloxColors.TextPrimary,
+                    unfocusedTextColor = VeloxColors.TextPrimary,
+                    focusedLabelColor = VeloxColors.Cyan,
+                    unfocusedLabelColor = VeloxColors.TextSecondary,
+                ),
+            )
+
+            Button(
+                onClick = onSaveClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.Obsidian,
+                ),
+            ) {
+                Text(
+                    text = "Save Personal Access Key",
+                    style = MaterialTheme.typography.labelLarge,
                 )
             }
         }

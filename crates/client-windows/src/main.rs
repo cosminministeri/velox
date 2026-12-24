@@ -176,7 +176,7 @@ fn parse_codec_arg(raw: &str) -> Result<CodecId, ClientError> {
 fn parse_profile_arg(raw: &str) -> Result<QualityProfile, ClientError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(QualityProfile::Auto),
-        "cellular" | "cellular-low" | "low" => Ok(QualityProfile::CellularLow),
+        "cellular" | "cellular-low" | "low" | "4g" | "5g" => Ok(QualityProfile::CellularLow),
         "balanced" => Ok(QualityProfile::Balanced),
         "ultra" | "lan-ultra" | "lan" => Ok(QualityProfile::LanUltra),
         _ => Err(ClientError::InvalidProfile(raw.to_owned())),
