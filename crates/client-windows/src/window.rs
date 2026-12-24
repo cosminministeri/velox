@@ -157,10 +157,10 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, KillTimer, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
         SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
         UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-        HICON, HMENU, HWND_TOP, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        HMENU, HWND_TOP, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
         WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -1203,6 +1203,8 @@ mod win_impl {
 
         let class_name = to_wide_nul("VeloxNativeViewerWindowClass");
         let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or_default();
+        let app_icon = unsafe { LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance(1))) }
+            .unwrap_or_default();
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1211,12 +1213,12 @@ mod win_impl {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: HICON::default(),
+            hIcon: app_icon,
             hCursor: cursor,
             hbrBackground: HBRUSH::default(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
-            hIconSm: HICON::default(),
+            hIconSm: app_icon,
         };
 
         let atom = unsafe { RegisterClassExW(&wc) };

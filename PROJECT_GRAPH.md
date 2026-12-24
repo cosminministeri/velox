@@ -7,7 +7,7 @@
   - **Windows Desktop App & Host (`Velox.exe`, `~7.96 MB` single-exe GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista all-in-one (`Velox v0.3`, `480×606` DIPs, zero WebView/Electron, zero dipendenze esterne, viewer D3D11 `--viewer` integrato direttamente dentro lo stesso `.exe`, handover deterministico versioni via `WaitForSingleObject`, icona `V` custom), DXGI Desktop Duplication (`DuplicateOutput1` SDR BGRA8) + **GPU `ID3D11VideoProcessor` resize + BT.709 BGRA→NV12 (`~4.5 ms`)** con negoziazione risoluzione/FPS client (`1080p60` Auto / `720p30` 4G / `1440p60` Ultra) + `HighResTimerGuard` (`timeBeginPeriod(1)`) -> Media Foundation Hardware NVENC H.264/HEVC MFT (`encode_nv12` `~2.4 ms`, CBR + VBV 250ms + `QualityVsSpeed=0` + 5s GOP) -> **Media-over-QUIC Per-GOP Uni-Streams + BBR** (`128 KB` datagram buffer); WASAPI Loopback -> Pure-Rust Opus datagrams; Win32 `SendInput` (UIPI-aware); Win32 Clipboard sync.
   - **Windows Client (`velox-client.exe` & embedded `Velox.exe --viewer`):** Viewer nativo Win32 zero-WebView con **renderer hardware Direct3D 11 (`IDXGISwapChain1` `FLIP_DISCARD`, `Present(0,0)` + `ID3D11VideoProcessor` diretto da NV12 `< 1 ms`, recovery TDR automatico e fallback GDI `COLORONCOLOR`)** + Media Foundation H.264/HEVC Decoder raw NV12 + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
-  - **Android Dual-Mode App (`app-debug.apk` `18.05 MB` / `app-release-unsigned.apk` `5.25 MB` R8 Full Mode, `0` errori `lintDebug`):**
+  - **Android Dual-Mode App (`app-debug.apk` `14.10 MB` / `app-release-unsigned.apk` `5.25 MB` R8 Full Mode, `v0.3.1`, `0` errori `lintDebug`):**
     - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + latest-frame output drain + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto` 1080p60 / `4G` 720p30 / `Balanced` 1080p60 / `Ultra` 1440p60) su **MoQ QUIC + BBR**.
     - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, 4 Mbps CBR + `KEY_LATENCY=1` API 30+ + `KEY_I_FRAME_INTERVAL=5`, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
 - **Ambiente configurato (zero-UAC user-space):**
@@ -31,7 +31,9 @@
 Parsec ma Meglio/
 ├── .agent/rules/protocollo-rigido.md           # Regole operative Always-On
 ├── .gitignore / Cargo.toml / Cargo.lock        # Workspace Rust (5 crate)
+├── README.md                                   # Showcase GitHub (banner, screenshot reali Windows/Android, Mermaid, benchmark, quick start)
 ├── PROJECT_GRAPH.md                            # Questa mappa
+├── docs/assets/                                # `hero-banner.png`, `velox-icon.png`, `windows-dashboard.png`, `android-connect.png`, `android-share.png`
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 │   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (repo o cartella standalone) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
@@ -58,6 +60,7 @@ Parsec ma Meglio/
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
 │   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 25 test)
+│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Compila risorsa PE Windows (icona multi-res 16..256px + VS_VERSION_INFO) via `llvm-windres`
 │   │   └── src/
 │   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, dispatch `--viewer` -> `velox_client_windows`, `HighResTimerGuard` `timeBeginPeriod(1)`, negoziazione dinamica risoluzione/FPS/bitrate, zero-sleep su DXGI Timeout, steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`)
 │   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
@@ -70,6 +73,7 @@ Parsec ma Meglio/
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
 │   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`Velox v0.3`, `VeloxHostDashboardClass`, 480×606 DIPs, handover versioni via `parse_velox_window_version` + `WaitForSingleObject`, dropdown `Auto (1080p)`/`4G (720p)`/`Ultra (1440p)`, viewer integrato via `current_exe() --viewer`) + System Tray
 │   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 31 test)
+│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO) via `llvm-windres`
 │       └── src/
 │           ├── lib.rs                          # Core viewer runtime (`run_cli`, `run_cli_from_args`, `negotiate_client_resolution`, coda decode cap 8) incorporato in `Velox.exe`
 │           ├── main.rs                         # Thin wrapper CLI `velox-client.exe` -> `velox_client_windows::run_cli()`

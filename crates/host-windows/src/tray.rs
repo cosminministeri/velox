@@ -996,7 +996,9 @@ mod platform {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let gdi = DashboardGdi::new(dpi);
 
-        let tray_icon = gdi.custom_icon.unwrap_or_else(|| {
+        let embedded_icon =
+            unsafe { LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance(1))) }.ok();
+        let tray_icon = embedded_icon.or(gdi.custom_icon).unwrap_or_else(|| {
             unsafe { LoadIconW(HINSTANCE::default(), IDI_APPLICATION) }.unwrap_or_default()
         });
         if !tray_icon.0.is_null() {

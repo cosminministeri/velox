@@ -1,0 +1,242 @@
+<div align="center">
+
+<img src="docs/assets/hero-banner.png" alt="Velox — Native Ultra-Low-Latency Bidirectional Remote Desktop" width="100%" />
+
+<br />
+
+[![Release](https://img.shields.io/github/v/release/cosminministeri/velox?style=for-the-badge&color=22D3EE&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
+[![Transport](https://img.shields.io/badge/Transport-Media--over--QUIC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
+[![GPU](https://img.shields.io/badge/GPU-DXGI_%2B_NVENC_%2B_D3D11-38BDF8?style=for-the-badge&labelColor=0F172A)](#benchmark-reali-misurati)
+[![Zero Electron](https://img.shields.io/badge/Zero_Electron-Zero_WebView-10B981?style=for-the-badge&labelColor=0F172A)](#perché-velox)
+[![License: MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=for-the-badge&labelColor=0F172A)](Cargo.toml)
+
+<br />
+
+**Desktop remoto personale bidirezionale ad altissima velocità e bassissima latenza.**  
+100% nativo in **Rust (Windows)** e **Kotlin + Jetpack Compose (Android)** — **zero Electron, zero WebView, zero account esterni, zero server cloud di terze parti.**
+
+[Scarica l'ultima Release](#-download--quick-start) · [Interfaccia Reale](#-interfaccia-reale) · [Architettura](#-architettura-end-to-end) · [Benchmark](#-benchmark-reali-misurati) · [Controlli](#-controlli--scorciatoie) · [Compila da Sorgenti](#-compilazione-da-sorgenti)
+
+</div>
+
+---
+
+## Perché Velox
+
+Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
+
+| Caratteristica | **Velox v0.3** | Client tradizionali (Electron / Cloud) |
+|---|---|---|
+| **Runtime** | **100% nativo** (`Velox.exe` singolo ~8 MB, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
+| **Account / Cloud** | **Zero account**, connessione diretta LAN / Tailscale / WireGuard / P2P | Account obbligatorio e relay proprietari |
+| **Trasporto Video** | **Media-over-QUIC Per-GOP Uni-Streams + BBR** (zero spirale keyframe su WAN/4G) | TCP HoL-blocking o UDP raw vulnerabile al packet loss |
+| **Pipeline Host PC** | **DXGI `DuplicateOutput1` + `ID3D11VideoProcessor` GPU NV12 + NVENC** (`6.86 ms`) | Cattura CPU / conversioni software pesanti |
+| **Pipeline Client PC** | **Direct3D 11 `IDXGISwapChain1` (`FLIP_DISCARD`) + `ID3D11VideoProcessor`** (`< 1 ms`) | GDI / WebGL / compositing browser |
+| **Bidirezionalità** | **PC → PC**, **Android → PC** e **PC → Android** (rootless `MediaProjection` + `Accessibility`) | Spesso solo monodirezionale |
+| **UX Smartphone** | Trackpad 1/2/3 dita, Touch diretto, **Pinch-to-Zoom 1x–5x**, barra dev (`Esc`, `Tab`, `Ctrl`, `Alt`, `Win`) | Cursore scomodo su schermi piccoli |
+| **Accesso Unattended** | **Chiave Personale fissa** + PIN monouso + TLS 1.3 SHA-256 Pinning | Richiede login/approvazione continua |
+
+---
+
+## Interfaccia Reale
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="44%">
+      <img src="docs/assets/windows-dashboard.png" alt="Velox v0.3 — App Desktop Windows Nativa" width="380" />
+      <br />
+      <strong>Windows Desktop App (<code>Velox.exe</code>)</strong><br />
+      <sub>Win32 dark-mode nativa · 2 card essenziali · Peer Tailscale · Chiave Personale · Viewer D3D11 integrato</sub>
+    </td>
+    <td align="center" width="28%">
+      <img src="docs/assets/android-connect.png" alt="Velox Android — Tab Connetti" width="235" />
+      <br />
+      <strong>Android — Connetti</strong><br />
+      <sub>Schermata unica zero-scroll · Auto-fill link <code>velox://</code> · Opzioni avanzate collassate</sub>
+    </td>
+    <td align="center" width="28%">
+      <img src="docs/assets/android-share.png" alt="Velox Android — Tab Condividi" width="235" />
+      <br />
+      <strong>Android — Condividi</strong><br />
+      <sub>Phone Host rootless · IP Tailscale/LAN · Controllo Touch da PC · Chiave Personale</sub>
+    </td>
+  </tr>
+</table>
+</div>
+
+---
+
+## Architettura End-to-End
+
+```mermaid
+flowchart LR
+    subgraph HOST["Host Windows / Android Phone Host"]
+        CAP["DXGI DuplicateOutput1<br/>+ ID3D11VideoProcessor<br/>(Resize + BT.709 BGRA→NV12 GPU)"]
+        ENC["Hardware NVENC MFT<br/>H.264 / HEVC CBR<br/>VBV 250ms · 0 B-frames"]
+        AUD_IN["WASAPI Loopback<br/>→ Pure-Rust Opus 48kHz"]
+        INP_IN["Win32 SendInput (UIPI-safe)<br/>/ Android AccessibilityService"]
+        CAP --> ENC
+    end
+
+    subgraph QUIC["velox-core · QUIC / TLS 1.3 + BBR (UDP 47984)"]
+        MOQ["Video: Per-GOP QUIC Uni-Streams<br/>(priorità crescente · reset su congestione)"]
+        DG["Audio: QUIC Datagrams<br/>(1 pacchetto Opus · 128 KB cap)"]
+        BI["Input & Clipboard: Bi-Streams<br/>(affidabili · anti-loop hash)"]
+        SEC["ECDSA P-256 · Cert Pinning SHA-256<br/>Chiave Personale / PIN + Rate Limiter"]
+    end
+
+    subgraph CLIENT["Client Windows (Velox.exe --viewer) / Client Android"]
+        DEC["MF H.264/HEVC → Raw NV12<br/>/ Android MediaCodec Low-Latency"]
+        REN["D3D11 IDXGISwapChain1 (FLIP_DISCARD)<br/>+ ID3D11VideoProcessor (&lt; 1 ms)<br/>/ TextureView Zoom 1x–5x"]
+        AUD_OUT["WASAPI Render / AudioTrack"]
+        UI_IN["Mouse/Tastiera / Trackpad 1-2-3 dita<br/>+ QuickKeyBar Dev"]
+        DEC --> REN
+    end
+
+    ENC --> MOQ --> DEC
+    AUD_IN --> DG --> AUD_OUT
+    UI_IN --> BI --> INP_IN
+```
+
+### Scelte tecniche chiave (Velox v0.3)
+- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`). Su reti WAN / Tailscale / 4G la perdita di un singolo pacchetto viene recuperata da QUIC RACK in ~1 RTT senza distruggere l'intero keyframe né innescare spirali IDR; in caso di congestione, il vecchio GOP viene resettato istantaneamente con cutover atomico (`delivery_gate`) al nuovo keyframe.
+- **Zero Bufferbloat:** congestion control **BBR**, `initial_rtt = 20ms`, buffer datagrammi stretto (`128 KiB`), `send_window = 512 KiB`, `HighResTimerGuard` (`timeBeginPeriod(1)`) attivo solo durante lo streaming e zero sleep su timeout DXGI idle.
+- **Tutto su GPU (Host + Client):** l'host ridimensiona e converte `BGRA → NV12 BT.709` direttamente su GPU (`ID3D11VideoProcessor`) prima di NVENC; il client Windows presenta direttamente l'NV12 sulla GPU (`IDXGISwapChain1` + `ID3D11VideoProcessor`, `Present(0, 0)`) eliminando conversioni CPU e `StretchDIBits`.
+- **Singolo eseguibile `Velox.exe`:** il viewer client è compilato come libreria dentro `Velox.exe` (`--viewer`), eliminando dipendenze da eseguibili separati o DLL esterne.
+
+---
+
+## Benchmark Reali Misurati
+
+Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **2560×1440 HDR**, Windows 11):
+
+| Metrica | Risultato misurato | Note |
+|---|---|---|
+| **Cattura DXGI + GPU Resize (1440p→1080p) + GPU BT.709 NV12** | **`4.49 ms`** | `ID3D11VideoProcessor` su GPU (zero conversione CPU) |
+| **Encoding Hardware NVENC H.264 (1080p60 CBR)** | **`2.37 ms`** | Media Foundation Async MFT, 0 B-frames, VBV 250 ms |
+| **Totale pipeline Host (Capture → Bitstream)** | **`6.86 ms`** | Ampio margine per 60–120 FPS stabili |
+| **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
+| **Dimensione `Velox.exe` (All-in-One Host + Viewer)** | **`~8.0 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.2 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
+| **Qualità & Verifica automatica** | **`94/94` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+
+---
+
+## Profili di Qualità & ABR Adattivo
+
+Il client negozia automaticamente risoluzione, FPS e bitrate iniziale nell'`Hello` / `BitrateHint` e regola il bitrate in tempo reale con **ABR AIMD**:
+
+| Profilo | Risoluzione Target | FPS | Bitrate Iniziale | Range ABR | Caso d'uso consigliato |
+|---|---|---|---|---|---|
+| **`Auto (1080p)`** *(default)* | `1920 × 1080` | `60` | `8 Mbps` | `1.5 – 25 Mbps` | Uso quotidiano LAN / Wi-Fi / Tailscale |
+| **`4G (720p)`** | `1280 × 720` | `30` | `2.5 Mbps` | `0.8 – 5 Mbps` | Rete mobile 4G/5G o banda ridotta |
+| **`Bilanciata`** | `1920 × 1080` | `60` | `10 Mbps` | `2.5 – 18 Mbps` | Wi-Fi stabile ad alta nitidezza testo |
+| **`Ultra (1440p)`** | `2560 × 1440` | `60` | `20 Mbps` | `6 – 45 Mbps` | LAN Gigabit / monitor alta risoluzione |
+
+---
+
+## Download & Quick Start
+
+Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cosminministeri/velox/releases/latest)**:
+
+### 1. Windows — PC da controllare (Host + Viewer)
+1. Scarica **`Velox-Windows-Installer.zip`**, estrai tutto in una cartella fissa (es. `C:\Velox`) e avvia **`Installa-Velox.bat`**.
+   - Configura avvio elevato come Amministratore (necessario su Windows UIPI per cliccare anche su Task Manager / terminali Admin), apre la regola Firewall `UDP 47984`, crea l'icona sul Desktop e avvia **`Velox v0.3`**.
+2. Imposta una **Chiave Personale** (min. 4 caratteri) nella card **QUESTO PC** e premi **Salva**.
+
+### 2. Windows — Secondo PC / Portatile (Portatile 1-Click)
+1. Scarica direttamente il singolo file **`Velox.exe`** (`~8 MB`, nessuna installazione richiesta) e fai doppio click.
+2. Seleziona il tuo PC dal menu **Tailscale** (o inserisci l'IP LAN), inserisci la tua **Chiave Personale** e premi **Connetti**.
+
+### 3. Smartphone Android
+1. Installa **`Velox-Android.apk`** dalla Release.
+2. **Per controllare il PC:** apri il tab **Connetti**, inserisci IP del PC (o incolla il link `velox://pair?...` copiato dal PC), inserisci la **Chiave Personale** e premi **Connetti**.
+3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale**, abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
+
+> **Suggerimento Android 13+ (Accessibilità con "Impostazioni con limitazioni"):** se Android blocca l'attivazione del servizio di Accessibilità per APK sideloadati, vai in *Impostazioni → App → Velox → menu `⋮` in alto a destra → Consenti impostazioni con limitazioni*, poi attiva *Velox Remote Input*.
+
+---
+
+## Controlli & Scorciatoie
+
+### Smartphone Android (`StreamScreen`)
+| Controllo / Gesture | Azione |
+|---|---|
+| **Modalità Trackpad** *(default)* | 1 dito muove il cursore · Tap 1 dito = Click sinistro · Tap 2 dita = Click destro · Scroll 2 dita = Rotella · Doppio tap + trascina = Drag |
+| **Modalità Touch Diretto** | Tocco diretto sulle coordinate esatte dello schermo del PC |
+| **Pinch-to-Zoom & Pan** | Zoom fluido **1× – 5×** con due dita per leggere codice, terminali e UI piccole |
+| **Barra Rapida Dev** | Tasti `Esc`, `Tab`, `Ctrl` / `Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C` / `Ctrl+V`, toggle tastiera IME e stats HUD |
+
+### Viewer Windows (`Velox.exe --viewer` / `velox-client.exe`)
+| Scorciatoia | Azione |
+|---|---|
+| **`F11`** | Attiva/disattiva schermo intero borderless |
+| **`Ctrl + Alt + K`** | Forza un keyframe IDR istantaneo |
+| **`Alt + F4`** | Chiude la finestra viewer |
+| **PC → Android** | Click/drag tradotti in gesture touch reali (`dispatchGesture`), tasto destro = *Indietro*, tasto centrale / shortcut = *Home / Recenti*, digitazione diretta via `TextInput` |
+
+---
+
+## Sicurezza & Privacy
+
+- **Crittografia End-to-End obbligatoria:** tutto il traffico video, audio, input e clipboard passa su **QUIC + TLS 1.3** (`rustls` + `ring`) con identità host **ECDSA P-256** generata localmente.
+- **Certificate Pinning SHA-256:** il link `velox://pair?...` include il fingerprint SHA-256 del certificato host verificato in tempo costante (`subtle::ConstantTimeEq`), prevenendo attacchi MITM.
+- **Protezione brute-force:** rate limiter per-IP lato host (blocco automatico di 30 secondi dopo 5 codici errati consecutivi).
+- **Zero server di terze parti:** nessuna telemetria, nessun login cloud; la Chiave Personale resta salvata esclusivamente nei file locali del dispositivo (`%APPDATA%\Velox\access.key` su Windows, `SharedPreferences` `MODE_PRIVATE` su Android).
+- **Privacy su Android:** le app protette da `FLAG_SECURE` (banking, password manager) restano schermate a livello di sistema operativo Android.
+
+---
+
+## Struttura Monorepo
+
+```text
+velox/
+├── Cargo.toml                        # Workspace Rust (5 crate)
+├── PROJECT_GRAPH.md                  # Mappa completa moduli, simboli e comandi
+├── docs/assets/                      # Banner, icona e screenshot reali
+├── scripts/
+│   ├── build-android-ffi.ps1         # Compila libvelox_core_ffi.so (ARM64) + UniFFI Kotlin
+│   └── install-host-elevated.ps1     # Setup 1-click Task Scheduler Admin + Firewall + Desktop icon
+├── crates/
+│   ├── core/                         # Motore condiviso: QUIC/MoQ + BBR, Opus, ABR, TLS 1.3, Protocol
+│   ├── core-ffi/                     # Bridge UniFFI 0.28 per Android (callback thread dedicati)
+│   ├── host-windows/                 # Velox.exe (GUI + Tray + DXGI GPU NV12 + NVENC + WASAPI + SendInput)
+│   ├── client-windows/               # Viewer Windows hardware D3D11 NV12 (anche incorporato in Velox.exe)
+│   └── signaling/                    # Micro-server STUN / UDP hole-punching P2P self-hosted opzionale
+└── client-android/                   # App Android nativa Kotlin + Jetpack Compose (Viewer + Phone Host)
+```
+
+---
+
+## Compilazione da Sorgenti
+
+### Prerequisiti
+- **Rust** (`stable`, target `x86_64-pc-windows-gnullvm` + `aarch64-linux-android`) + `cargo-ndk`
+- **Windows:** `llvm-mingw` (include `llvm-windres` per icona PE e risorse)
+- **Android:** JDK 17, Gradle 8.11+, Android SDK (API 35/36) e NDK `27.2.12479018`
+
+### Comandi principali
+
+```powershell
+# 1. Lint rigoroso & suite completa test Rust (94 test)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 2. Compila eseguibili Windows Release (con icona PE incorporata)
+cargo build --release --bin Velox --bin velox-host --bin velox-client --bin velox-signaling
+
+# 3. Smoke test live DXGI GPU NV12 + NVENC (misura ms reali)
+.\target\release\velox-host.exe --encode-test
+
+# 4. Ricompila libreria nativa ARM64 + binding Kotlin UniFFI
+.\scripts\build-android-ffi.ps1
+
+# 5. Compila APK Debug, Release R8 e esegui Android Lint
+cd client-android
+gradle :app:assembleDebug :app:assembleRelease :app:lintDebug --no-daemon
+```
+
+> Per la mappa tecnica dettagliata di ogni file, simbolo pubblico e grafo dipendenze consulta **[PROJECT_GRAPH.md](PROJECT_GRAPH.md)**.
