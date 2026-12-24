@@ -34,6 +34,7 @@ $ErrorActionPreference = "Stop"
 
 $taskName = "VeloxHost"
 $discoveryPort = 47986
+$updatePort = 47987
 $fwRuleName = "Velox Host (UDP $Port)"
 
 function Test-IsAdministrator {
@@ -153,6 +154,27 @@ if ($Port -ne $discoveryPort) {
         -Profile Any `
         -Description "Allow Velox Tailscale peer discovery exclusively from Tailscale CGNAT (UDP $discoveryPort)." | Out-Null
 }
+
+New-NetFirewallRule `
+    -DisplayName "Velox Host Updater LAN (TCP $updatePort)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort "$updatePort" `
+    -Program $targetExe `
+    -Profile Private,Domain `
+    -Description "Allow Velox LAN peer-to-peer update server on Private/Domain networks (TCP $updatePort)." | Out-Null
+
+New-NetFirewallRule `
+    -DisplayName "Velox Host Updater Tailscale (TCP $updatePort)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort "$updatePort" `
+    -RemoteAddress "100.64.0.0/10" `
+    -Program $targetExe `
+    -Profile Any `
+    -Description "Allow Velox Tailscale peer-to-peer update server exclusively from Tailscale CGNAT (TCP $updatePort)." | Out-Null
 
 # Build arguments (Velox.exe opens dashboard on start unless --minimized is passed).
 $isGuiBin = [System.IO.Path]::GetFileName($targetExe).Equals("Velox.exe", [System.StringComparison]::OrdinalIgnoreCase)

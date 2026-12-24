@@ -263,6 +263,7 @@ mod platform {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -285,6 +286,7 @@ mod platform {
         DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_DISABLED, ODS_SELECTED,
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
@@ -310,16 +312,20 @@ mod platform {
 
     use super::TrayConfig;
     use crate::clipboard::write_clipboard_text;
+    use crate::updater::{
+        check_for_update, download_and_launch_updater, AvailableUpdate, APP_VERSION,
+    };
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
-    const APP_VERSION_TAG: &str = "v0.3";
-    const WINDOW_TITLE: &str = "Velox v0.3";
+    const APP_VERSION_TAG: &str = "v0.4.0";
+    const WINDOW_TITLE: &str = "Velox v0.4.0";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     pub(super) const WM_VELOX_SHOW_DASHBOARD: u32 = WM_APP + 2;
     pub(super) const WM_VELOX_REFRESH_STATUS: u32 = WM_APP + 3;
     pub(super) const WM_VELOX_QUIT: u32 = WM_APP + 4;
+    const WM_VELOX_UPDATE_EVENT: u32 = WM_APP + 5;
 
     const TRAY_ICON_ID: u32 = 1;
 
@@ -333,6 +339,7 @@ mod platform {
     const CMD_CONNECT_CLIENT: usize = 1006;
     const CMD_HIDE_TRAY: usize = 1007;
     const CMD_EXIT: usize = 1008;
+    const CMD_CHECK_OR_APPLY_UPDATE: usize = 1009;
 
     // Input control IDs
     const ID_EDIT_ACCESS_KEY: usize = 2000;
@@ -409,24 +416,15 @@ mod platform {
         }
     }
 
-    pub(super) fn parse_velox_window_version(title: &str) -> (u32, u32) {
+    pub(super) fn parse_velox_window_version(title: &str) -> (u32, u32, u32) {
         let trimmed = title.trim();
         let Some(rest) = trimmed
             .strip_prefix("Velox v")
             .or_else(|| trimmed.strip_prefix("Velox V"))
         else {
-            return (0, 0);
+            return (0, 0, 0);
         };
-        let mut parts = rest.split('.');
-        let major = parts
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        let minor = parts
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        (major, minor)
+        crate::updater::parse_semver(rest).unwrap_or((0, 0, 0))
     }
 
     pub(super) fn activate_existing_dashboard() -> bool {
@@ -738,8 +736,24 @@ mod platform {
         is_err: bool,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UpdateBusy {
+        Idle,
+        Checking,
+        Downloading,
+    }
+
+    struct UpdateUiState {
+        busy: UpdateBusy,
+        available_update: Option<AvailableUpdate>,
+        show_check_result_feedback: bool,
+        pending_feedback: Option<(String, bool)>,
+        pending_shutdown_for_apply: bool,
+    }
+
     struct DashboardState {
         dpi: u32,
+        btn_update: HWND,
         edit_access_key: HWND,
         combo_peers: HWND,
         edit_target: HWND,
@@ -755,6 +769,7 @@ mod platform {
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
+        update_ui: Arc<Mutex<UpdateUiState>>,
         gdi: DashboardGdi,
         state: RefCell<DashboardState>,
     }
@@ -904,6 +919,281 @@ mod platform {
         if let Ok(mut fb) = ctx.client_feedback.lock() {
             fb.message = message;
             fb.is_err = is_err;
+        }
+    }
+
+    fn post_update_event_if_alive(hwnd_slot: &AtomicIsize, hwnd_raw: isize) -> bool {
+        if hwnd_slot.load(Ordering::SeqCst) == hwnd_raw && hwnd_raw != 0 {
+            let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            return unsafe {
+                PostMessageW(target_hwnd, WM_VELOX_UPDATE_EVENT, WPARAM(0), LPARAM(0))
+            }
+            .is_ok();
+        }
+        false
+    }
+
+    fn format_update_pill_label(busy: UpdateBusy, available_ver: Option<&str>) -> String {
+        match busy {
+            UpdateBusy::Checking => "Controllo...".to_owned(),
+            UpdateBusy::Downloading => "Download...".to_owned(),
+            UpdateBusy::Idle => match available_ver {
+                Some(ver) => format!("⬆ v{}", ver.trim_start_matches(['v', 'V'])),
+                None => "Aggiorna".to_owned(),
+            },
+        }
+    }
+
+    unsafe fn sync_update_button_ui(hwnd: HWND, ctx: &DashboardContext) {
+        let (busy, available_ver, pending_feedback, should_shutdown) = {
+            let Ok(mut guard) = ctx.update_ui.lock() else {
+                return;
+            };
+            (
+                guard.busy,
+                guard.available_update.as_ref().map(|u| u.version.clone()),
+                guard.pending_feedback.take(),
+                guard.pending_shutdown_for_apply,
+            )
+        };
+
+        let btn_update = {
+            let mut st = ctx.state.borrow_mut();
+            if let Some((msg, is_err)) = pending_feedback {
+                st.host_feedback = msg;
+                st.host_feedback_is_err = is_err;
+            }
+            st.btn_update
+        };
+
+        let label = format_update_pill_label(busy, available_ver.as_deref());
+        let enabled = busy == UpdateBusy::Idle && !should_shutdown;
+        set_window_text(btn_update, &label);
+        if !btn_update.0.is_null() {
+            let _ = EnableWindow(btn_update, enabled);
+            let _ = InvalidateRect(btn_update, None, false);
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+
+        if should_shutdown {
+            tracing::info!("Shutting down Velox to apply staged update");
+            ctx.hwnd_slot.store(0, Ordering::SeqCst);
+            ctx.config.shutdown.store(true, Ordering::SeqCst);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn spawn_background_update_check(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        manual: bool,
+        initial_delay: Duration,
+    ) {
+        if manual {
+            let Ok(mut guard) = ctx.update_ui.lock() else {
+                return;
+            };
+            if guard.busy != UpdateBusy::Idle {
+                return;
+            }
+            guard.busy = UpdateBusy::Checking;
+            guard.show_check_result_feedback = true;
+            drop(guard);
+
+            let btn_update = {
+                let mut st = ctx.state.borrow_mut();
+                st.host_feedback = "Controllo aggiornamenti...".to_owned();
+                st.host_feedback_is_err = false;
+                st.btn_update
+            };
+            set_window_text(btn_update, "Controllo...");
+            unsafe {
+                if !btn_update.0.is_null() {
+                    let _ = EnableWindow(btn_update, false);
+                    let _ = InvalidateRect(btn_update, None, false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+
+        let candidate_ips: Vec<String> = ctx
+            .state
+            .borrow()
+            .peers
+            .iter()
+            .take(8)
+            .map(|p| p.ip.clone())
+            .collect();
+        let config_dir = ctx.config.config_dir.clone();
+        let self_ts_ip = ctx.config.tailscale_ip.clone();
+        let shutdown = Arc::clone(&ctx.config.shutdown);
+        let update_ui = Arc::clone(&ctx.update_ui);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-upd-check".to_owned())
+            .spawn(move || {
+                if !initial_delay.is_zero() {
+                    let mut remaining = initial_delay;
+                    while !remaining.is_zero() {
+                        if shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let step = remaining.min(Duration::from_millis(200));
+                        std::thread::sleep(step);
+                        remaining = remaining.saturating_sub(step);
+                    }
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+
+                if !manual {
+                    let Ok(mut guard) = update_ui.lock() else {
+                        return;
+                    };
+                    if guard.busy != UpdateBusy::Idle || guard.available_update.is_some() {
+                        return;
+                    }
+                    guard.busy = UpdateBusy::Checking;
+                    guard.show_check_result_feedback = false;
+                }
+
+                let mut peers_to_probe = candidate_ips;
+                if peers_to_probe.is_empty() && !shutdown.load(Ordering::Relaxed) {
+                    peers_to_probe = super::discover_tailscale_status_peers(self_ts_ip.as_deref())
+                        .into_iter()
+                        .take(8)
+                        .map(|p| p.ip)
+                        .collect();
+                }
+
+                if shutdown.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = update_ui.lock() {
+                        guard.busy = UpdateBusy::Idle;
+                        guard.show_check_result_feedback = false;
+                    }
+                    return;
+                }
+
+                let res = check_for_update(&config_dir, &peers_to_probe);
+                if let Ok(mut guard) = update_ui.lock() {
+                    let show_feedback = manual || guard.show_check_result_feedback;
+                    guard.busy = UpdateBusy::Idle;
+                    guard.show_check_result_feedback = false;
+                    match res {
+                        Ok(Some(upd)) => {
+                            let clean_ver =
+                                upd.version.trim_start_matches(['v', 'V']).to_owned();
+                            guard.available_update = Some(upd);
+                            if show_feedback {
+                                guard.pending_feedback = Some((
+                                    format!("Disponibile v{clean_ver} · clicca per installare"),
+                                    false,
+                                ));
+                            }
+                        }
+                        Ok(None) => {
+                            guard.available_update = None;
+                            if show_feedback {
+                                guard.pending_feedback =
+                                    Some((format!("Già aggiornato (v{APP_VERSION})"), false));
+                            }
+                        }
+                        Err(err) => {
+                            if show_feedback {
+                                guard.pending_feedback =
+                                    Some((format!("Controllo non riuscito: {err}"), true));
+                            }
+                        }
+                    }
+                }
+                let _ = post_update_event_if_alive(&hwnd_slot, hwnd_raw);
+            });
+
+        if spawn_res.is_err() && manual {
+            if let Ok(mut guard) = ctx.update_ui.lock() {
+                guard.busy = UpdateBusy::Idle;
+                guard.show_check_result_feedback = false;
+                guard.pending_feedback =
+                    Some(("Impossibile avviare il controllo aggiornamenti.".to_owned(), true));
+            }
+            unsafe {
+                sync_update_button_ui(hwnd, ctx);
+            }
+        }
+    }
+
+    fn spawn_update_download_and_apply(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        update: AvailableUpdate,
+    ) {
+        {
+            let Ok(mut guard) = ctx.update_ui.lock() else {
+                return;
+            };
+            if guard.busy != UpdateBusy::Idle {
+                return;
+            }
+            guard.busy = UpdateBusy::Downloading;
+        }
+
+        let clean_ver = update.version.trim_start_matches(['v', 'V']).to_owned();
+        let btn_update = {
+            let mut st = ctx.state.borrow_mut();
+            st.host_feedback = format!("Download v{clean_ver} ({})...", update.source_label);
+            st.host_feedback_is_err = false;
+            st.btn_update
+        };
+        set_window_text(btn_update, "Download...");
+        unsafe {
+            if !btn_update.0.is_null() {
+                let _ = EnableWindow(btn_update, false);
+                let _ = InvalidateRect(btn_update, None, false);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+
+        let config_dir = ctx.config.config_dir.clone();
+        let shutdown = Arc::clone(&ctx.config.shutdown);
+        let update_ui = Arc::clone(&ctx.update_ui);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-upd-apply".to_owned())
+            .spawn(move || match download_and_launch_updater(&update, &config_dir) {
+                Ok(()) => {
+                    if let Ok(mut guard) = update_ui.lock() {
+                        guard.pending_shutdown_for_apply = true;
+                        guard.pending_feedback =
+                            Some(("Riavvio per installare aggiornamento...".to_owned(), false));
+                    }
+                    if !post_update_event_if_alive(&hwnd_slot, hwnd_raw) {
+                        shutdown.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = update_ui.lock() {
+                        guard.busy = UpdateBusy::Idle;
+                        guard.pending_feedback =
+                            Some((format!("Aggiornamento fallito: {err}"), true));
+                    }
+                    let _ = post_update_event_if_alive(&hwnd_slot, hwnd_raw);
+                }
+            });
+
+        if spawn_res.is_err() {
+            if let Ok(mut guard) = ctx.update_ui.lock() {
+                guard.busy = UpdateBusy::Idle;
+                guard.pending_feedback =
+                    Some(("Impossibile avviare il download aggiornamento.".to_owned(), true));
+            }
+            unsafe {
+                sync_update_button_ui(hwnd, ctx);
+            }
         }
     }
 
@@ -1148,6 +1438,20 @@ mod platform {
             | WS_TABSTOP
             | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
 
+        // Header: 1-click Auto-Updater pill button between v0.4 and status badge
+        let btn_update = create_child_control(
+            hwnd,
+            hinstance,
+            ControlSpec {
+                class_name: "BUTTON",
+                text: "Aggiorna",
+                style: btn_style,
+                rect: rect_wh(s(226), s(18), s(108), s(26)),
+                id: CMD_CHECK_OR_APPLY_UPDATE,
+                font: gdi.font_section,
+            },
+        );
+
         // Card 1: Questo PC (Copy Link + Personal Access Key)
         let _btn_copy = create_child_control(
             hwnd,
@@ -1335,15 +1639,24 @@ mod platform {
             message: String::new(),
             is_err: false,
         }));
+        let update_ui = Arc::new(Mutex::new(UpdateUiState {
+            busy: UpdateBusy::Idle,
+            available_update: None,
+            show_check_result_feedback: false,
+            pending_feedback: None,
+            pending_shutdown_for_apply: false,
+        }));
 
         let ctx_box = Box::new(DashboardContext {
             config,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
             client_feedback,
+            update_ui,
             gdi,
             state: RefCell::new(DashboardState {
                 dpi,
+                btn_update,
                 edit_access_key,
                 combo_peers,
                 edit_target,
@@ -1403,6 +1716,8 @@ mod platform {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+
+        spawn_background_update_check(hwnd, &ctx_box, false, Duration::from_secs(2));
 
         if !ctx_box.config.shutdown.load(Ordering::SeqCst) {
             let mut msg = MSG::default();
@@ -1495,7 +1810,7 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             APP_VERSION_TAG,
-            rect_wh(s(96), s(23), s(56), s(20)),
+            rect_wh(s(96), s(23), s(76), s(20)),
             TextAlign::Left,
         );
 
@@ -1676,6 +1991,26 @@ mod platform {
                     COL_CYAN,
                     COL_CYAN_TEXT,
                 ),
+                CMD_CHECK_OR_APPLY_UPDATE => {
+                    let has_update = ctx
+                        .update_ui
+                        .lock()
+                        .ok()
+                        .is_some_and(|u| u.available_update.is_some());
+                    if has_update {
+                        (
+                            if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
+                            COL_CYAN,
+                            COL_CYAN_TEXT,
+                        )
+                    } else {
+                        (
+                            if pressed { COL_BTN_SEC_PRESSED } else { COL_BTN_SEC },
+                            COL_BORDER,
+                            COL_TEXT_PRIMARY,
+                        )
+                    }
+                }
                 CMD_EXIT => (
                     if pressed { COL_BTN_DANGER_PRESSED } else { COL_BTN_DANGER },
                     COL_BTN_DANGER_BORDER,
@@ -1690,7 +2025,7 @@ mod platform {
         };
 
         let parent_brush = match cmd_id {
-            CMD_HIDE_TRAY | CMD_EXIT => ctx.gdi.brush_bg,
+            CMD_HIDE_TRAY | CMD_EXIT | CMD_CHECK_OR_APPLY_UPDATE => ctx.gdi.brush_bg,
             _ => ctx.gdi.brush_card,
         };
         let _ = FillRect(dis.hDC, &dis.rcItem, parent_brush);
@@ -1700,7 +2035,11 @@ mod platform {
         let prev_brush = SelectObject(dis.hDC, HGDIOBJ(brush.0));
         let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
         let dpi = ctx.state.borrow().dpi;
-        let radius = scale_px(9, dpi);
+        let radius = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
+            scale_px(12, dpi)
+        } else {
+            scale_px(9, dpi)
+        };
         let _ = RoundRect(
             dis.hDC,
             dis.rcItem.left,
@@ -1716,9 +2055,14 @@ mod platform {
         let _ = DeleteObject(HGDIOBJ(brush.0));
 
         let label = read_window_text(dis.hwndItem);
+        let label_font = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
+            ctx.gdi.font_section
+        } else {
+            ctx.gdi.font_body_bold
+        };
         draw_text_line(
             dis.hDC,
-            ctx.gdi.font_body_bold,
+            label_font,
             text_col,
             &label,
             dis.rcItem,
@@ -1823,6 +2167,12 @@ mod platform {
             }
             WM_VELOX_REFRESH_STATUS => {
                 let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_VELOX_UPDATE_EVENT => {
+                if !ptr.is_null() {
+                    sync_update_button_ui(hwnd, &*ptr);
+                }
                 LRESULT(0)
             }
             WM_VELOX_QUIT => {
@@ -1993,6 +2343,59 @@ mod platform {
                             launch_client_from_ui(hwnd, ctx);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
+                        CMD_CHECK_OR_APPLY_UPDATE => {
+                            enum UpdateClickAction {
+                                Apply(AvailableUpdate),
+                                CheckNow,
+                                AttachToRunningCheck,
+                                Ignore,
+                            }
+                            let action = ctx
+                                .update_ui
+                                .lock()
+                                .ok()
+                                .map(|mut u| match u.busy {
+                                    UpdateBusy::Idle => match u.available_update.clone() {
+                                        Some(upd) => UpdateClickAction::Apply(upd),
+                                        None => UpdateClickAction::CheckNow,
+                                    },
+                                    UpdateBusy::Checking => {
+                                        u.show_check_result_feedback = true;
+                                        UpdateClickAction::AttachToRunningCheck
+                                    }
+                                    UpdateBusy::Downloading => UpdateClickAction::Ignore,
+                                })
+                                .unwrap_or(UpdateClickAction::Ignore);
+
+                            match action {
+                                UpdateClickAction::Apply(upd) => {
+                                    spawn_update_download_and_apply(hwnd, ctx, upd);
+                                }
+                                UpdateClickAction::CheckNow => {
+                                    spawn_background_update_check(
+                                        hwnd,
+                                        ctx,
+                                        true,
+                                        Duration::ZERO,
+                                    );
+                                }
+                                UpdateClickAction::AttachToRunningCheck => {
+                                    let btn_update = {
+                                        let mut st = ctx.state.borrow_mut();
+                                        st.host_feedback = "Controllo aggiornamenti...".to_owned();
+                                        st.host_feedback_is_err = false;
+                                        st.btn_update
+                                    };
+                                    set_window_text(btn_update, "Controllo...");
+                                    if !btn_update.0.is_null() {
+                                        let _ = EnableWindow(btn_update, false);
+                                        let _ = InvalidateRect(btn_update, None, false);
+                                    }
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                                UpdateClickAction::Ignore => {}
+                            }
+                        }
                         CMD_HIDE_TRAY => {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                         }
@@ -2093,11 +2496,42 @@ mod platform {
 
         #[test]
         fn parses_velox_window_versions_cleanly() {
-            use super::parse_velox_window_version;
-            assert_eq!(parse_velox_window_version("Velox"), (0, 0));
-            assert_eq!(parse_velox_window_version("Velox v0.3"), (0, 3));
-            assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12));
-            assert!(parse_velox_window_version("Velox v0.4") > parse_velox_window_version("Velox v0.3"));
+            use super::{
+                format_update_pill_label, parse_velox_window_version, UpdateBusy, WINDOW_TITLE,
+            };
+            assert_eq!(parse_velox_window_version("Velox"), (0, 0, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.3"), (0, 3, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.4"), (0, 4, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.4.0"), (0, 4, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 4, 0));
+            assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
+            assert!(
+                parse_velox_window_version("Velox v0.4.0")
+                    > parse_velox_window_version("Velox v0.3")
+            );
+            assert!(
+                parse_velox_window_version("Velox v0.4.1")
+                    > parse_velox_window_version(WINDOW_TITLE)
+            );
+            assert!(
+                parse_velox_window_version("Velox v0.5")
+                    > parse_velox_window_version(WINDOW_TITLE)
+            );
+
+            assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
+            assert_eq!(
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.4.1")),
+                "⬆ v0.4.1"
+            );
+            assert_eq!(
+                format_update_pill_label(UpdateBusy::Checking, None),
+                "Controllo..."
+            );
+            assert_eq!(
+                format_update_pill_label(UpdateBusy::Downloading, Some("0.4.1")),
+                "Download..."
+            );
         }
     }
 }

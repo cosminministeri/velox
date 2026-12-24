@@ -32,6 +32,9 @@ mod platform {
 
     const SEND_BATCH_SIZE: usize = 64;
     const UIPI_WARN_COOLDOWN_MS: u64 = 3_000;
+    const SCANCODE_BACKSPACE: u16 = 0x000E;
+    const SCANCODE_TAB: u16 = 0x000F;
+    const SCANCODE_ENTER: u16 = 0x001C;
 
     struct OwnedHandle(HANDLE);
 
@@ -241,7 +244,32 @@ mod platform {
             InputEvent::TextInput { text } => {
                 let mut units_emitted = 0usize;
                 let mut utf16_buf = [0u16; 2];
-                for ch in text.chars() {
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    let control_scancode = match ch {
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            Some(SCANCODE_ENTER)
+                        }
+                        '\n' => Some(SCANCODE_ENTER),
+                        '\t' => Some(SCANCODE_TAB),
+                        '\u{0008}' => Some(SCANCODE_BACKSPACE),
+                        _ => None,
+                    };
+                    if let Some(scan_code) = control_scancode {
+                        if units_emitted + 1 > MAX_TEXT_INPUT_UNITS {
+                            break;
+                        }
+                        out.push(key_input(scan_code, KEYEVENTF_SCANCODE));
+                        out.push(key_input(scan_code, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+                        units_emitted += 1;
+                        continue;
+                    }
+                    if ch.is_control() {
+                        continue;
+                    }
                     let needed = ch.len_utf16();
                     if units_emitted + needed > MAX_TEXT_INPUT_UNITS {
                         break;
@@ -289,6 +317,59 @@ mod platform {
         out
     }
 
+    fn is_unicode_surrogate_pair_boundary(inputs: &[INPUT], split_at: usize) -> bool {
+        if split_at < 2 || split_at + 2 > inputs.len() {
+            return false;
+        }
+        let prev_down = &inputs[split_at - 2];
+        let prev_up = &inputs[split_at - 1];
+        let next_down = &inputs[split_at];
+        let next_up = &inputs[split_at + 1];
+        if prev_down.r#type != INPUT_KEYBOARD
+            || prev_up.r#type != INPUT_KEYBOARD
+            || next_down.r#type != INPUT_KEYBOARD
+            || next_up.r#type != INPUT_KEYBOARD
+        {
+            return false;
+        }
+        // SAFETY: All four entries were verified to have `r#type == INPUT_KEYBOARD`, so the
+        // `Anonymous.ki` union variant is active.
+        unsafe {
+            let pd = prev_down.Anonymous.ki;
+            let pu = prev_up.Anonymous.ki;
+            let nd = next_down.Anonymous.ki;
+            let nu = next_up.Anonymous.ki;
+            let is_high = (0xD800..=0xDBFF).contains(&pd.wScan)
+                && pu.wScan == pd.wScan
+                && pd.dwFlags == KEYEVENTF_UNICODE
+                && pu.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            let is_low = (0xDC00..=0xDFFF).contains(&nd.wScan)
+                && nu.wScan == nd.wScan
+                && nd.dwFlags == KEYEVENTF_UNICODE
+                && nu.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            is_high && is_low
+        }
+    }
+
+    /// Splits a Win32 `INPUT` slice into `SendInput` batches up to `SEND_BATCH_SIZE` without
+    /// ever severing a UTF-16 `KEYEVENTF_UNICODE` surrogate pair across two calls.
+    pub fn split_send_input_batches(inputs: &[INPUT]) -> Vec<&[INPUT]> {
+        let mut batches = Vec::new();
+        let mut start = 0usize;
+        while start < inputs.len() {
+            let mut end = (start + SEND_BATCH_SIZE).min(inputs.len());
+            if end < inputs.len()
+                && end - start > 2
+                && is_unicode_surrogate_pair_boundary(inputs, end)
+            {
+                end -= 2;
+            }
+            batches.push(&inputs[start..end]);
+            start = end;
+        }
+        batches
+    }
+
     /// Injects a validated protocol `InputEvent` into the active Windows desktop via `SendInput`.
     pub fn inject_input(event: &InputEvent) {
         let inputs = build_inputs(event);
@@ -297,7 +378,7 @@ mod platform {
         }
         maybe_warn_uipi_block(event);
         let cb_size = std::mem::size_of::<INPUT>() as i32;
-        for chunk in inputs.chunks(SEND_BATCH_SIZE) {
+        for chunk in split_send_input_batches(&inputs) {
             // SAFETY: `chunk` is a valid slice of initialized `INPUT` structs with exact `cb_size`.
             let sent = unsafe { SendInput(chunk, cb_size) };
             if sent == 0 {
@@ -335,7 +416,7 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
-    use super::platform::build_inputs;
+    use super::platform::{build_inputs, split_send_input_batches};
     use super::MAX_TEXT_INPUT_UNITS;
 
     #[test]
@@ -566,6 +647,123 @@ mod tests {
         let mut expected_fit = "a".repeat(MAX_TEXT_INPUT_UNITS - 2);
         expected_fit.push('🌍');
         assert_eq!(decoded_fit, expected_fit);
+    }
+
+    #[test]
+    fn text_input_maps_control_whitespace_to_scancodes_and_preserves_italian_and_emoji() {
+        let mixed = build_inputs(&InputEvent::TextInput {
+            text: "a\r\nb\nc\td\u{0008}\r".to_owned(),
+        });
+        // 9 logical taps: 'a', CRLF->Enter, 'b', LF->Enter, 'c', Tab, 'd', Backspace, CR->Enter.
+        assert_eq!(mixed.len(), 18);
+
+        let pairs = mixed.as_chunks::<2>().0;
+        let expected = [
+            (u16::from(b'a'), KEYEVENTF_UNICODE),
+            (0x001C, KEYEVENTF_SCANCODE),
+            (u16::from(b'b'), KEYEVENTF_UNICODE),
+            (0x001C, KEYEVENTF_SCANCODE),
+            (u16::from(b'c'), KEYEVENTF_UNICODE),
+            (0x000F, KEYEVENTF_SCANCODE),
+            (u16::from(b'd'), KEYEVENTF_UNICODE),
+            (0x000E, KEYEVENTF_SCANCODE),
+            (0x001C, KEYEVENTF_SCANCODE),
+        ];
+        for (pair, (expected_scan, expected_down_flags)) in pairs.iter().zip(expected.iter()) {
+            assert_eq!(pair[0].r#type, INPUT_KEYBOARD);
+            assert_eq!(pair[1].r#type, INPUT_KEYBOARD);
+            unsafe {
+                assert_eq!(pair[0].Anonymous.ki.wScan, *expected_scan);
+                assert_eq!(pair[0].Anonymous.ki.dwFlags, *expected_down_flags);
+                assert_eq!(pair[1].Anonymous.ki.wScan, *expected_scan);
+                assert_eq!(
+                    pair[1].Anonymous.ki.dwFlags,
+                    *expected_down_flags | KEYEVENTF_KEYUP
+                );
+            }
+        }
+
+        // Italian accented sentence must round-trip cleanly via KEYEVENTF_UNICODE.
+        let italian_src = "perché è così";
+        let italian = build_inputs(&InputEvent::TextInput {
+            text: italian_src.to_owned(),
+        });
+        assert_eq!(italian.len(), italian_src.encode_utf16().count() * 2);
+        let italian_units: Vec<u16> = italian
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| unsafe {
+                assert_eq!(pair[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+                assert_eq!(
+                    pair[1].Anonymous.ki.dwFlags,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                );
+                pair[0].Anonymous.ki.wScan
+            })
+            .collect();
+        assert_eq!(
+            String::from_utf16(&italian_units).expect("valid UTF-16 Italian text"),
+            italian_src
+        );
+
+        // Surrogate-pair emoji must round-trip intact via KEYEVENTF_UNICODE.
+        let emoji_src = "ciao 🇮🇹🚀";
+        let emoji = build_inputs(&InputEvent::TextInput {
+            text: emoji_src.to_owned(),
+        });
+        assert_eq!(emoji.len(), emoji_src.encode_utf16().count() * 2);
+        let emoji_units: Vec<u16> = emoji
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| unsafe {
+                assert_eq!(pair[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+                assert_eq!(
+                    pair[1].Anonymous.ki.dwFlags,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                );
+                pair[0].Anonymous.ki.wScan
+            })
+            .collect();
+        assert_eq!(
+            String::from_utf16(&emoji_units).expect("valid UTF-16 emoji text"),
+            emoji_src
+        );
+    }
+
+    #[test]
+    fn send_input_batches_never_split_utf16_surrogate_pair() {
+        // 31 ASCII chars (62 INPUT) + "🚀" (4 INPUT) = 66 INPUT.
+        // Batch 1 must shorten from 64 to 62 so all 4 events of "🚀" remain in Batch 2.
+        let mut payload = "a".repeat(31);
+        payload.push('🚀');
+
+        let inputs = build_inputs(&InputEvent::TextInput { text: payload });
+        assert_eq!(inputs.len(), 66);
+
+        let batches = split_send_input_batches(&inputs);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 62);
+        assert_eq!(batches[1].len(), 4);
+
+        let batch1_units: Vec<u16> = batches[1]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| unsafe {
+                assert_eq!(pair[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+                assert_eq!(
+                    pair[1].Anonymous.ki.dwFlags,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                );
+                pair[0].Anonymous.ki.wScan
+            })
+            .collect();
+        assert_eq!(
+            String::from_utf16(&batch1_units).expect("surrogate pair must remain intact in batch 2"),
+            "🚀"
+        );
     }
 
     #[test]

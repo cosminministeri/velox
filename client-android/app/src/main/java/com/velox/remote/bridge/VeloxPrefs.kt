@@ -39,6 +39,7 @@ object VeloxPrefs {
     private const val KEY_LAST_PROFILE = "last_profile"
     private const val KEY_SAVED_PEERS = "saved_discovered_peers"
     private const val KEY_TAILSCALE_API_KEY = "tailscale_api_key"
+    private const val KEY_GITHUB_TOKEN = "github_token"
     private const val MAX_SAVED_PEERS = 32
     private const val DEFAULT_PORT = 47984
 
@@ -52,6 +53,13 @@ object VeloxPrefs {
     fun normalizeTailscaleApiKey(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.length < 8 || trimmed.length > 160) return null
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+        return trimmed
+    }
+
+    fun normalizeGitHubToken(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length < 8 || trimmed.length > 200) return null
         if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
         return trimmed
     }
@@ -87,6 +95,24 @@ object VeloxPrefs {
                 putString(KEY_TAILSCALE_API_KEY, normalized)
             } else {
                 remove(KEY_TAILSCALE_API_KEY)
+            }
+        }.apply()
+        return normalized
+    }
+
+    fun getGitHubToken(context: Context): String? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeGitHubToken(prefs.getString(KEY_GITHUB_TOKEN, null))
+    }
+
+    fun saveGitHubToken(context: Context, token: String?): String? {
+        val normalized = normalizeGitHubToken(token)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            if (normalized != null) {
+                putString(KEY_GITHUB_TOKEN, normalized)
+            } else {
+                remove(KEY_GITHUB_TOKEN)
             }
         }.apply()
         return normalized

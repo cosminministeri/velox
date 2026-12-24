@@ -6,6 +6,7 @@ mod encode;
 mod input;
 mod probe;
 mod tray;
+mod updater;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -239,6 +240,14 @@ where
             "--no-audio" => opts.enable_audio = false,
             "--gui" => opts.show_dashboard_on_start = true,
             "--minimized" => opts.show_dashboard_on_start = false,
+            "--cleanup-staged" => {
+                if iter.next().is_none() {
+                    return Err(HostError::InvalidOptionValue {
+                        flag: "--cleanup-staged",
+                        detail: "missing value".to_owned(),
+                    });
+                }
+            }
             other => return Err(HostError::UnknownArgument(other.to_owned())),
         }
     }
@@ -1096,6 +1105,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let elevated = is_current_process_elevated();
         tracing::info!(
+            app_version = updater::APP_VERSION,
             version = CORE_VERSION,
             protocol = PROTOCOL_VERSION,
             bind_addr = %server.local_addr(),
@@ -1153,6 +1163,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             port: server.local_addr().port(),
             shutdown: Arc::clone(&shutdown),
         });
+
+        let update_server_handle =
+            updater::start_update_server(id_dir.join("updates"), Arc::clone(&shutdown));
 
         let tray_handle = if opts.enable_tray {
             start_tray(TrayConfig {
@@ -1436,6 +1449,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         if let Some(discovery) = discovery_handle {
             discovery.stop();
         }
+        if let Some(update_server) = update_server_handle {
+            update_server.stop();
+        }
         if let Some(tray) = tray_handle {
             tray.stop();
         }
@@ -1462,12 +1478,23 @@ fn try_dispatch_embedded_viewer() -> Option<ExitCode> {
 }
 
 pub fn run_cli() -> ExitCode {
+    let cli_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = updater::run_apply_update_cli(&cli_args) {
+        return code;
+    }
     if let Some(code) = try_dispatch_embedded_viewer() {
         return code;
     }
     init_tracing();
+    updater::cleanup_staged_updater_if_requested(&cli_args);
 
-    let mode = match parse_args(std::env::args_os()) {
+    let argv0 = std::env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("velox-host"));
+    let mut sanitized_args = vec![argv0];
+    sanitized_args.extend(updater::strip_cleanup_staged_args(&cli_args));
+
+    let mode = match parse_args(sanitized_args) {
         Ok(mode) => mode,
         Err(err) => {
             tracing::error!(error = %err, "invalid command-line arguments");
@@ -1538,13 +1565,17 @@ pub fn run_cli() -> ExitCode {
 /// Entry point for the native Windows desktop GUI application (`Velox.exe`).
 /// If Velox is already running in the tray (even elevated), focuses the existing window and exits.
 pub fn run_gui_app() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = updater::run_apply_update_cli(&raw_args) {
+        return code;
+    }
     if let Some(code) = try_dispatch_embedded_viewer() {
         return code;
     }
     init_tracing();
     init_dpi_awareness();
+    updater::cleanup_staged_updater_if_requested(&raw_args);
 
-    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let starts_minimized = raw_args
         .iter()
         .any(|a| a.to_str() == Some("--minimized"));
@@ -1553,8 +1584,9 @@ pub fn run_gui_app() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let sanitized_gui_args = updater::strip_cleanup_staged_args(&raw_args);
     let mut opts = match parse_serve_args(
-        raw_args
+        sanitized_gui_args
             .into_iter()
             .filter(|a| a.to_str() != Some("--serve")),
     ) {
@@ -1687,6 +1719,32 @@ mod tests {
             parse_args(["velox-host", "--serve", "--port"]),
             Err(HostError::InvalidOptionValue { flag: "--port", .. })
         ));
+        assert_eq!(
+            parse_args([
+                "velox-host",
+                "--serve",
+                "--cleanup-staged",
+                "C:\\Temp\\Velox-staged.exe",
+            ])
+            .expect("cleanup-staged serve arg"),
+            RunMode::Serve(ServeOptions::default())
+        );
+        assert!(matches!(
+            parse_args(["velox-host", "--serve", "--cleanup-staged"]),
+            Err(HostError::InvalidOptionValue {
+                flag: "--cleanup-staged",
+                ..
+            })
+        ));
+
+        let stripped_cli = updater::strip_cleanup_staged_args(&[
+            OsString::from("--check"),
+            OsString::from("--cleanup-staged"),
+            OsString::from("C:\\Velox\\Velox-staged.exe"),
+        ]);
+        let mut argv = vec![OsString::from("velox-host")];
+        argv.extend(stripped_cli);
+        assert_eq!(parse_args(argv).expect("check after strip"), RunMode::Check);
     }
 
     #[cfg(windows)]

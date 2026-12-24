@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -93,6 +95,10 @@ import com.velox.remote.host.VeloxAccessibilityService
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxTheme
+import com.velox.remote.update.AppUpdater
+import com.velox.remote.update.AvailableAppUpdate
+import com.velox.remote.update.InstallResult
+import com.velox.remote.update.UpdateCheckResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -100,6 +106,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 
 private const val DEFAULT_PORT = "47984"
 private const val SELF_TEST_BYTES = 65_536
@@ -118,6 +126,7 @@ private data class LoadedConnectPrefs(
     val savedHost: SavedHostEndpoint?,
     val savedPeers: List<DiscoveredPeer>,
     val savedTsKey: String?,
+    val savedGitHubToken: String?,
 )
 
 @Composable
@@ -198,10 +207,206 @@ fun ConnectScreen(
     var tailscaleKeyNotice by remember { mutableStateOf<String?>(null) }
     var tailscaleKeyError by remember { mutableStateOf<String?>(null) }
 
+    // In-app self-updater state (Tailscale/LAN PC + GitHub Releases)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    DisposableEffect(mainHandler) {
+        onDispose { mainHandler.removeCallbacksAndMessages(null) }
+    }
+    val installedVersion = remember(context) { AppUpdater.getInstalledVersion(context).first }
+    var githubTokenInput by rememberSaveable { mutableStateOf("") }
+    var githubTokenSaved by rememberSaveable { mutableStateOf<String?>(null) }
+    var githubTokenNotice by remember { mutableStateOf<String?>(null) }
+    var githubTokenError by remember { mutableStateOf<String?>(null) }
+
+    var availableUpdate by remember { mutableStateOf<AvailableAppUpdate?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateCheckNotice by remember { mutableStateOf<String?>(null) }
+    var updateCheckIsError by remember { mutableStateOf(false) }
+    var updateDownloading by remember { mutableStateOf(false) }
+    var updateDownloadProgress by remember { mutableIntStateOf(0) }
+    var updateBannerStatus by remember { mutableStateOf<String?>(null) }
+    var updateBannerError by remember { mutableStateOf<String?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var downloadedApkKey by remember { mutableStateOf<String?>(null) }
+    var updateCheckJob by remember { mutableStateOf<Job?>(null) }
+    var updateCheckSeq by remember { mutableIntStateOf(0) }
+    var autoUpdateChecked by rememberSaveable { mutableStateOf(false) }
+
+    fun collectUpdatePeerIps(
+        peerList: List<DiscoveredPeer>,
+        extraHostIp: String? = null,
+    ): List<String> {
+        val ips = LinkedHashSet<String>()
+        for (peer in peerList) {
+            if (peer.ip.isNotBlank()) ips.add(peer.ip.trim())
+            peer.lanIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+        }
+        extraHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+        lastSavedHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+        extractHostAndPort(hostInput, portText)?.first?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            ips.add(it)
+        }
+        return ips.toList()
+    }
+
+    fun checkForAppUpdates(
+        manual: Boolean,
+        peerList: List<DiscoveredPeer> = peers,
+        extraHostIp: String? = null,
+        tokenOverride: String? = githubTokenSaved,
+    ) {
+        if (initialPeers != null) return
+        updateCheckJob?.cancel()
+        val checkToken = updateCheckSeq + 1
+        updateCheckSeq = checkToken
+        updateChecking = true
+        if (manual) {
+            updateCheckNotice = null
+            updateCheckIsError = false
+        }
+        val candidateIps = collectUpdatePeerIps(peerList, extraHostIp)
+        updateCheckJob = scope.launch {
+            try {
+                val result = AppUpdater.checkForUpdate(
+                    context = context,
+                    peerIps = candidateIps,
+                    githubToken = tokenOverride,
+                )
+                if (updateCheckSeq == checkToken) {
+                    when (result) {
+                        is UpdateCheckResult.Available -> {
+                            val found = result.update
+                            val sameUpdate = availableUpdate?.downloadUrl == found.downloadUrl &&
+                                availableUpdate?.versionName == found.versionName
+                            availableUpdate = found
+                            if (!sameUpdate) {
+                                updateBannerError = null
+                                updateBannerStatus = null
+                            }
+                            if (manual) {
+                                updateCheckIsError = false
+                                updateCheckNotice = "Disponibile v${found.versionName} (${found.sourceLabel})"
+                            }
+                        }
+
+                        UpdateCheckResult.UpToDate -> {
+                            if (manual) {
+                                if (!updateDownloading) {
+                                    availableUpdate = null
+                                }
+                                updateCheckIsError = false
+                                updateCheckNotice = "App già aggiornata"
+                            }
+                        }
+
+                        is UpdateCheckResult.Error -> {
+                            if (manual) {
+                                updateCheckIsError = true
+                                updateCheckNotice = result.message
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (updateCheckSeq == checkToken) {
+                    updateChecking = false
+                }
+            }
+        }
+    }
+
+    fun triggerUpdateInstall() {
+        val update = availableUpdate ?: return
+        if (updateDownloading) return
+        val cacheKey = "${update.downloadUrl}|${update.sha256.orEmpty()}|${update.versionName}"
+        val cachedFile = downloadedApkFile?.takeIf {
+            downloadedApkKey == cacheKey && it.isFile && it.length() >= 4L
+        }
+        if (cachedFile != null) {
+            when (val res = AppUpdater.launchApkInstall(context, cachedFile)) {
+                InstallResult.Launched -> {
+                    updateBannerError = null
+                    updateBannerStatus = "Installer aperto"
+                }
+
+                InstallResult.NeedsInstallPermission -> {
+                    updateBannerError = null
+                    updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca Aggiorna"
+                }
+
+                is InstallResult.Error -> {
+                    downloadedApkFile = null
+                    downloadedApkKey = null
+                    updateBannerStatus = null
+                    updateBannerError = res.message
+                }
+            }
+            return
+        }
+
+        updateDownloading = true
+        updateDownloadProgress = 0
+        updateBannerError = null
+        updateBannerStatus = null
+        val tokenSnapshot = githubTokenSaved
+
+        scope.launch {
+            try {
+                val apkFile = AppUpdater.downloadUpdate(
+                    context = context,
+                    update = update,
+                    githubToken = tokenSnapshot,
+                    onProgress = { pct ->
+                        mainHandler.post {
+                            if (updateDownloading) {
+                                updateDownloadProgress = pct
+                            }
+                        }
+                    },
+                )
+                when (val res = AppUpdater.launchApkInstall(context, apkFile)) {
+                    InstallResult.Launched -> {
+                        downloadedApkFile = apkFile
+                        downloadedApkKey = cacheKey
+                        updateBannerError = null
+                        updateBannerStatus = "Installer aperto"
+                    }
+
+                    InstallResult.NeedsInstallPermission -> {
+                        downloadedApkFile = apkFile
+                        downloadedApkKey = cacheKey
+                        updateBannerError = null
+                        updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca Aggiorna"
+                    }
+
+                    is InstallResult.Error -> {
+                        downloadedApkFile = null
+                        downloadedApkKey = null
+                        updateBannerStatus = null
+                        updateBannerError = res.message
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                updateBannerStatus = null
+                updateBannerError = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Download aggiornamento fallito."
+            } catch (e: RuntimeException) {
+                updateBannerStatus = null
+                updateBannerError = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Errore durante l'aggiornamento."
+            } finally {
+                updateDownloading = false
+            }
+        }
+    }
+
     fun refreshPeers(
         extraSeeds: Set<String> = emptySet(),
         cachedOverride: List<DiscoveredPeer>? = null,
         apiKeyOverride: String? = tailscaleApiKeySaved,
+        githubTokenOverride: String? = githubTokenSaved,
     ) {
         if (initialPeers != null) return
         peerScanJob?.cancel()
@@ -233,6 +438,15 @@ fun ConnectScreen(
                             VeloxPrefs.savePeers(context, discovered)
                         }
                     }
+                    if (!autoUpdateChecked) {
+                        autoUpdateChecked = true
+                        checkForAppUpdates(
+                            manual = false,
+                            peerList = discovered.ifEmpty { baselineCached },
+                            extraHostIp = extraSeeds.firstOrNull(),
+                            tokenOverride = githubTokenOverride,
+                        )
+                    }
                 }
             } finally {
                 if (peerScanSeq == scanToken) {
@@ -249,16 +463,19 @@ fun ConnectScreen(
                 savedHost = VeloxPrefs.getLastHost(context),
                 savedPeers = VeloxPrefs.getSavedPeers(context),
                 savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
+                savedGitHubToken = VeloxPrefs.getGitHubToken(context),
             )
         }
         val savedKey = loaded.savedKey
         val savedHost = loaded.savedHost
         val savedPeers = loaded.savedPeers
         val savedTsKey = loaded.savedTsKey
+        val savedGhToken = loaded.savedGitHubToken
 
         personalKeySaved = savedKey
         lastSavedHostIp = savedHost?.host
         tailscaleApiKeySaved = savedTsKey
+        githubTokenSaved = savedGhToken
 
         if (!prefsLoaded) {
             prefsLoaded = true
@@ -267,6 +484,9 @@ fun ConnectScreen(
             }
             if (savedTsKey != null && tailscaleApiKeyInput.isEmpty()) {
                 tailscaleApiKeyInput = savedTsKey
+            }
+            if (savedGhToken != null && githubTokenInput.isEmpty()) {
+                githubTokenInput = savedGhToken
             }
             if (savedHost != null && hostInput.isEmpty()) {
                 hostInput = savedHost.host
@@ -292,6 +512,7 @@ fun ConnectScreen(
                 extraSeeds = setOfNotNull(savedHost?.host),
                 cachedOverride = savedPeers,
                 apiKeyOverride = savedTsKey,
+                githubTokenOverride = savedGhToken,
             )
         }
     }
@@ -567,6 +788,28 @@ fun ConnectScreen(
         }
     }
 
+    val saveGitHubToken: () -> Unit = {
+        val trimmed = githubTokenInput.trim()
+        if (trimmed.isNotEmpty() && trimmed.length < 8) {
+            githubTokenError = "Usa almeno 8 caratteri (o lascia vuoto per rimuovere)."
+            githubTokenNotice = null
+        } else if (trimmed.length > 200 || trimmed.any { it.isISOControl() || it.isWhitespace() }) {
+            githubTokenError = "Token non valido (8–200 caratteri, senza spazi)."
+            githubTokenNotice = null
+        } else {
+            githubTokenError = null
+            val saved = VeloxPrefs.saveGitHubToken(context, trimmed.ifEmpty { null })
+            githubTokenSaved = saved
+            githubTokenInput = saved.orEmpty()
+            githubTokenNotice = if (saved != null) {
+                "Token salvato"
+            } else {
+                "Token rimosso."
+            }
+            checkForAppUpdates(manual = false, tokenOverride = saved)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = VeloxColors.Obsidian,
@@ -592,6 +835,18 @@ fun ConnectScreen(
                     diagState = diagState,
                     onRetry = { retryCounter += 1 },
                 )
+
+                val activeUpdate = availableUpdate
+                if (activeUpdate != null) {
+                    UpdateBannerCard(
+                        update = activeUpdate,
+                        isDownloading = updateDownloading,
+                        progress = updateDownloadProgress,
+                        statusText = updateBannerStatus,
+                        errorText = updateBannerError,
+                        onUpdateClick = { triggerUpdateInstall() },
+                    )
+                }
 
                 // Clean 2-tab pill
                 ModePillSwitch(
@@ -667,6 +922,22 @@ fun ConnectScreen(
                             tailscaleKeyNotice = null
                         },
                         onSaveTailscaleApiKey = saveTailscaleApiKey,
+                        installedVersion = installedVersion,
+                        updateChecking = updateChecking,
+                        updateDownloading = updateDownloading,
+                        updateCheckNotice = updateCheckNotice,
+                        updateCheckIsError = updateCheckIsError,
+                        onCheckUpdates = { checkForAppUpdates(manual = true) },
+                        githubTokenInput = githubTokenInput,
+                        githubTokenSaved = githubTokenSaved != null,
+                        githubTokenNotice = githubTokenNotice,
+                        githubTokenError = githubTokenError,
+                        onGitHubTokenChange = {
+                            githubTokenInput = it.replace("\r", "").replace("\n", "").take(200)
+                            githubTokenError = null
+                            githubTokenNotice = null
+                        },
+                        onSaveGitHubToken = saveGitHubToken,
                         isTesting = isTesting,
                         selfTestResult = selfTestResult,
                         canSelfTest = diagState is DiagnosticsState.Ready,
@@ -770,6 +1041,99 @@ private fun MinimalHeader(
                         style = MaterialTheme.typography.labelMedium,
                         color = VeloxColors.Rose,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateBannerCard(
+    update: AvailableAppUpdate,
+    isDownloading: Boolean,
+    progress: Int,
+    statusText: String?,
+    errorText: String?,
+    onUpdateClick: () -> Unit,
+) {
+    val subtitleText = when {
+        isDownloading -> "Download $progress%..."
+        errorText != null -> errorText
+        statusText != null -> statusText
+        else -> "via ${update.sourceLabel}"
+    }
+    val subtitleColor = when {
+        isDownloading -> VeloxColors.Cyan
+        errorText != null -> VeloxColors.RoseOnContainer
+        statusText != null -> VeloxColors.Amber
+        else -> VeloxColors.Emerald
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = VeloxColors.EmeraldContainer,
+        border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Aggiornamento v${update.versionName} disponibile",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = VeloxColors.EmeraldOnContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = subtitleColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = onUpdateClick,
+                enabled = !isDownloading,
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Emerald,
+                    contentColor = VeloxColors.Obsidian,
+                    disabledContainerColor = VeloxColors.SlateElevated,
+                    disabledContentColor = VeloxColors.TextMuted,
+                ),
+            ) {
+                if (isDownloading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = VeloxColors.Cyan,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "$progress%",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                } else {
+                    Text(
+                        text = "Aggiorna",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -882,6 +1246,18 @@ private fun ConnectCard(
     tailscaleKeyError: String?,
     onTailscaleApiKeyChange: (String) -> Unit,
     onSaveTailscaleApiKey: () -> Unit,
+    installedVersion: String,
+    updateChecking: Boolean,
+    updateDownloading: Boolean,
+    updateCheckNotice: String?,
+    updateCheckIsError: Boolean,
+    onCheckUpdates: () -> Unit,
+    githubTokenInput: String,
+    githubTokenSaved: Boolean,
+    githubTokenNotice: String?,
+    githubTokenError: String?,
+    onGitHubTokenChange: (String) -> Unit,
+    onSaveGitHubToken: () -> Unit,
     isTesting: Boolean,
     selfTestResult: SelfTestResult?,
     canSelfTest: Boolean,
@@ -1257,6 +1633,113 @@ private fun ConnectCard(
                     } else if (tailscaleKeyNotice != null) {
                         Text(
                             text = tailscaleKeyNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Emerald,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        enabled = !updateChecking && !updateDownloading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    ) {
+                        Text(
+                            text = if (updateChecking) {
+                                "Controllo aggiornamenti..."
+                            } else {
+                                "Controlla aggiornamenti (v$installedVersion)"
+                            },
+                            color = VeloxColors.Cyan,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (updateCheckNotice != null) {
+                        Text(
+                            text = updateCheckNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (updateCheckIsError) VeloxColors.Rose else VeloxColors.Emerald,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "GitHub Token (opzionale)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (githubTokenSaved) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Attivo",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.Emerald,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = githubTokenInput,
+                            onValueChange = onGitHubTokenChange,
+                            singleLine = true,
+                            placeholder = { Text("github_pat_... / ghp_...") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { onSaveGitHubToken() }),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = veloxFieldColors(),
+                        )
+                        Button(
+                            onClick = onSaveGitHubToken,
+                            modifier = Modifier.heightIn(min = 54.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.SlateElevated,
+                                contentColor = VeloxColors.TextPrimary,
+                            ),
+                        ) {
+                            Text("Salva", maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    Text(
+                        text = "Solo per aggiornamenti da GitHub a PC spenti",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextMuted,
+                    )
+
+                    if (githubTokenError != null) {
+                        Text(
+                            text = githubTokenError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Rose,
+                        )
+                    } else if (githubTokenNotice != null) {
+                        Text(
+                            text = githubTokenNotice,
                             style = MaterialTheme.typography.bodySmall,
                             color = VeloxColors.Emerald,
                         )

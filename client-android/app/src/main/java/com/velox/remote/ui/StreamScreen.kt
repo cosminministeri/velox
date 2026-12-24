@@ -17,11 +17,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -307,12 +309,12 @@ fun StreamScreen(
         }
     }
 
-    // System back button: exit immediately if disconnected, otherwise confirm before disconnecting.
+    // System back button: exit immediately if disconnected, close IME bar first if open, otherwise confirm disconnect.
     BackHandler {
-        if (disconnectReason != null) {
-            exitStreamSafely()
-        } else {
-            showDisconnectConfirm = true
+        when {
+            disconnectReason != null -> exitStreamSafely()
+            showImeBar -> showImeBar = false
+            else -> showDisconnectConfirm = true
         }
     }
 
@@ -341,7 +343,7 @@ fun StreamScreen(
         val fittedWidthDp = with(density) { geometry.fittedWidth.toDp() }
         val fittedHeightDp = with(density) { geometry.fittedHeight.toDp() }
         val isAndroidHost = welcome.hostPlatform == FfiPlatform.ANDROID
-        val effectiveShowImeBar = showImeBar && !isAndroidHost
+        val effectiveShowImeBar = showImeBar && !isAndroidHost && disconnectReason == null
         val imeVisible = effectiveShowImeBar || WindowInsets.ime.getBottom(density) > 0
 
         // Hardware-decoded TextureView centered with exact aspect ratio and frame-locked zoom/pan transform
@@ -476,10 +478,15 @@ fun StreamScreen(
             onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
             onToggleStatsHud = { showStatsHud = !showStatsHud },
             onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
-            onDisconnectClick = { showDisconnectConfirm = true },
+            onDisconnectClick = {
+                showImeBar = false
+                showDisconnectConfirm = true
+            },
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                )
                 .padding(top = 8.dp),
         )
 
@@ -488,10 +495,18 @@ fun StreamScreen(
             CompactImeInputBar(
                 session = session.handle,
                 modifierHeld = ctrlSticky || altSticky,
+                ctrlSticky = ctrlSticky,
+                altSticky = altSticky,
                 onClose = { showImeBar = false },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+                            .union(
+                                WindowInsets.ime.union(WindowInsets.navigationBars)
+                                    .only(WindowInsetsSides.Bottom),
+                            ),
+                    ),
             )
         }
 
