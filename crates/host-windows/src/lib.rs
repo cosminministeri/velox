@@ -1002,12 +1002,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 tailscale_ip,
                 port: server.local_addr().port(),
                 pairing_code: server.pairing_code().to_owned(),
-                cert_sha256: server.cert_sha256().to_owned(),
                 resolution: format!("{width}x{height}"),
-                codec_label: match opts.codec {
-                    CodecId::Hevc => "HEVC".to_owned(),
-                    _ => "H.264".to_owned(),
-                },
                 fps: opts.fps,
                 elevated,
                 show_on_start: opts.show_dashboard_on_start,

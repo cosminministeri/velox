@@ -4,10 +4,10 @@
 
 ## 0. Stato Progetto & Matrice Dispositivi
 - **Stato attuale:** **TUTTE LE FASI 1–5 IMPLEMENTATE, VERIFICATE & AUDITATE (PASS)**
-  - **Windows Desktop App & Host (`Velox.exe`, `~6.48 MB` GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode (zero WebView/Electron, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard con IP Tailscale/LAN, PIN, TLS Pin, stato live client connesso e launcher integrato per `velox-client.exe`), DXGI Desktop Duplication (SDR BGRA8 + Windows HDR `R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM` tone-mapping LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
+  - **Windows Desktop App & Host (`Velox.exe`, `~6.25 MB` GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista (`480×606` DIPs, zero WebView/Electron, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard essenziale a 2 card: `QUESTO PC` con IP Tailscale/LAN, `Copia Link` e `Chiave Personale`; `CONNETTI A UN DISPOSITIVO` con selettore peer Tailscale, input IP/URI, Chiave/PIN, qualità e launcher `velox-client.exe` con errori live), DXGI Desktop Duplication (SDR BGRA8 `DuplicateOutput1` + fallback HDR LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (CBR, 5s GOP, VUI BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
   - **Windows Client (`velox-client.exe`, `~5.92 MB`):** Viewer nativo Win32 zero-WebView (`RefCell<WindowState>` re-entrancy-safe, aspect-ratio letterboxing PC landscape + Android portrait, double-buffered GDI, HUD title, F11 fullscreen) + Media Foundation H.264/HEVC Decoder (BT.709) + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
-  - **Android Dual-Mode App (`app-debug.apk` `14.73 MB` / `app-release-unsigned.apk` `5.17 MB` R8 Full Mode, `0` errori `lintDebug`):**
+  - **Android Dual-Mode App (`app-debug.apk` `17.96 MB` / `app-release-unsigned.apk` `5.15 MB` R8 Full Mode, `0` errori `lintDebug`):**
     - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto`/`4G`/`Balanced`/`Ultra`).
     - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
 - **Ambiente configurato (zero-UAC user-space):**
@@ -68,7 +68,7 @@ Parsec ma Meglio/
 │   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
-│   │       └── tray.rs                         # Native Dark Win32 Dashboard (`VeloxHostDashboardClass`, DWM dark titlebar, UIPI-safe wakeup, custom V icon, Chiave Personale fissa, selettore peer Tailscale, `velox-client.exe` launcher con errore live) + System Tray
+│   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`VeloxHostDashboardClass`, 480×606 DIPs, DWM dark titlebar, UIPI-safe wakeup, custom V icon, padding input `EM_SETMARGINS`, `DT_END_ELLIPSIS`, Chiave Personale fissa, selettore peer Tailscale, `velox-client.exe` launcher con errore live) + System Tray
 │   └── client-windows/                         # Crate `velox-client-windows` (bin `velox-client`, 27 test)
 │       └── src/
 │           ├── main.rs                         # CLI (`--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`)
@@ -102,7 +102,7 @@ Parsec ma Meglio/
             │   └── NetworkAddressProbe.kt      # LAN + Android VpnService `tun*` (Tailscale 100.64.0.0/10 & WireGuard privati) IPv4 discovery (filtra cellulare/dummy)
             └── ui/
                 ├── theme/VeloxTheme.kt         # Dark theme WCAG AA (>= 5.9:1)
-                ├── ConnectScreen.kt            # Tab `Connect` (IP/Port/Pairing URI/Codec/Profile) + Tab `Share Phone` (MediaProjection + Accessibility)
+                ├── ConnectScreen.kt            # UI minimalista a 2 tab (`Connetti`: 1 card pulita con IP/URI + Chiave/PIN + auto-reset TLS pin + `Opzioni avanzate` collassate; `Condividi`: Share Phone, Controllo Touch e Chiave Personale)
                 ├── StreamScreen.kt             # TextureView frame-locked zoom/pan, decoder auto-recovery, VirtualCursor, StatsHUD
                 └── QuickKeyBar.kt              # Barra dev collassabile, sticky Ctrl/Alt, CompactImeInputBar, barra Android Host
 ```
