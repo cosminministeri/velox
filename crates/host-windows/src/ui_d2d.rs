@@ -144,6 +144,7 @@ const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x8F, 0xA3, 0xBC);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardHit {
+    InstallOrElevateService,
     CopyVeloxId,
     CopyPin,
     InviteFriend,
@@ -267,6 +268,7 @@ pub struct DashboardRenderVm {
     pub version_tag: String,
     pub host_status_label: String,
     pub host_status_tone: HostStatusTone,
+    pub host_status_clickable: bool,
     pub host_right_meta: String,
     pub host_right_connected: bool,
     pub velox_id: String,
@@ -619,20 +621,63 @@ impl D2dUiRenderer {
         // ── LEFT SIDEBAR ──────────────────────────────────────────────────────────────────────
         self.draw_velox_brand_header(&vm.version_tag);
 
-        // Status pill (`● SYSTEM+UAC attivo` / `● Admin attivo` / `Non Admin`)
+        // Status pill (`● SYSTEM+UAC · Controllo totale` or 1-click `⚡ Attiva Admin + UAC`)
         let status_rc = DipRect::new(18.0, 64.0, 236.0, 28.0);
+        let status_hov =
+            vm.host_status_clickable && vm.hovered == Some(DashboardHit::InstallOrElevateService);
+        let status_press =
+            vm.host_status_clickable && vm.pressed == Some(DashboardHit::InstallOrElevateService);
         let (st_bg, st_border, st_col) = match vm.host_status_tone {
-            HostStatusTone::Emerald => (C_EMERALD_BG, C_EMERALD_BORDER, C_EMERALD),
-            HostStatusTone::Amber => (C_AMBER_BG, C_AMBER_BORDER, C_AMBER),
+            HostStatusTone::Emerald => (
+                if status_press {
+                    rgb(0x07, 0x20, 0x1A)
+                } else if status_hov {
+                    rgb(0x0E, 0x39, 0x2F)
+                } else {
+                    C_EMERALD_BG
+                },
+                if status_hov { C_EMERALD } else { C_EMERALD_BORDER },
+                C_EMERALD,
+            ),
+            HostStatusTone::Amber => (
+                if status_press {
+                    rgb(0x21, 0x18, 0x06)
+                } else if status_hov {
+                    rgb(0x3D, 0x2C, 0x0C)
+                } else {
+                    C_AMBER_BG
+                },
+                if status_hov { C_AMBER } else { C_AMBER_BORDER },
+                C_AMBER,
+            ),
         };
-        self.fill_and_stroke_rrect(status_rc, 10.0, st_bg, st_border, 1.0);
+        self.fill_and_stroke_rrect(
+            status_rc,
+            10.0,
+            st_bg,
+            st_border,
+            if status_hov { 1.4 } else { 1.0 },
+        );
         self.draw_glow_dot(32.0, 78.0, 3.5, st_col);
+        let label_w = if vm.host_status_clickable { 184.0 } else { 202.0 };
         self.draw_text(
             &vm.host_status_label,
             &self.formats.chip_left_bold,
-            DipRect::new(44.0, 64.0, 202.0, 28.0),
+            DipRect::new(44.0, 64.0, label_w, 28.0),
             st_col,
         );
+        if vm.host_status_clickable {
+            self.draw_text(
+                "→",
+                &self.formats.chip_bold,
+                DipRect::new(228.0, 64.0, 20.0, 28.0),
+                if status_hov { C_TEXT_PRIMARY } else { st_col },
+            );
+            hits.push(HitRegion {
+                rect: status_rc,
+                hit: DashboardHit::InstallOrElevateService,
+            });
+        }
 
         // Card 1: QUESTO PC (`18..254`, `102..342`)
         let host_card = DipRect::new(18.0, 102.0, 236.0, 240.0);

@@ -259,6 +259,13 @@ impl Drop for TrayHandle {
     }
 }
 
+/// Requests graceful exit of any existing `VeloxHostDashboardClass` windows (owned by other PIDs)
+/// and waits up to 4 seconds for their processes to terminate before `VeloxService` binds UDP 47984.
+pub(crate) fn close_all_existing_dashboard_windows() {
+    #[cfg(windows)]
+    platform::close_all_existing_dashboard_windows();
+}
+
 /// Checks if another Velox Host Dashboard window is already running; if so, brings it to the front
 /// (works even when the running instance is elevated via `ChangeWindowMessageFilterEx`) and returns `true`.
 pub(crate) fn activate_existing_dashboard() -> bool {
@@ -383,8 +390,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.7.0";
-    const WINDOW_TITLE: &str = "Velox v0.7.0";
+    const APP_VERSION_TAG: &str = "v0.7.1";
+    const WINDOW_TITLE: &str = "Velox v0.7.1";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -818,6 +825,53 @@ mod platform {
             return (0, 0, 0);
         };
         crate::updater::parse_semver(rest).unwrap_or((0, 0, 0))
+    }
+
+    pub(super) fn close_all_existing_dashboard_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+
+        let class_name = encode_wide_null(DASHBOARD_CLASS_NAME);
+        let my_pid = std::process::id();
+        let mut prev = HWND::default();
+        let mut targets: Vec<(HWND, u32)> = Vec::new();
+
+        // Phase 1: enumerate all existing windows without mutating/closing them mid-walk.
+        for _ in 0..16 {
+            let hwnd = match unsafe {
+                FindWindowExW(
+                    HWND::default(),
+                    prev,
+                    PCWSTR::from_raw(class_name.as_ptr()),
+                    PCWSTR::null(),
+                )
+            } {
+                Ok(h) if !h.0.is_null() => h,
+                _ => break,
+            };
+            prev = hwnd;
+
+            let mut pid = 0u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid != 0 && pid != my_pid {
+                targets.push((hwnd, pid));
+            }
+        }
+
+        // Phase 2: open handles, post graceful exit, and wait for deterministic shutdown.
+        let mut guards: Vec<ProcessHandleGuard> = Vec::with_capacity(targets.len());
+        for (hwnd, pid) in targets {
+            if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+                guards.push(ProcessHandleGuard(h));
+            }
+            let _ = unsafe { PostMessageW(hwnd, WM_COMMAND, WPARAM(CMD_EXIT), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(hwnd, WM_VELOX_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+
+        for guard in guards {
+            let _ = unsafe { WaitForSingleObject(guard.0, 4_000) };
+        }
     }
 
     pub(super) fn activate_existing_dashboard() -> bool {
@@ -2992,11 +3046,11 @@ mod platform {
         let initial_feedback = if config.companion_service_mode {
             "Servizio SYSTEM+UAC attivo · UAC e Ctrl+Alt+Canc abilitati".to_owned()
         } else if !config.elevated {
-            "Non Admin: esegui install-host-elevated.ps1 per UAC & Lock Screen".to_owned()
+            "Clicca 'Attiva Admin + UAC' sopra per controllo totale (1-click)".to_owned()
         } else if config.initial_access_key.is_some() {
-            "Chiave fissa attiva · condividi o usa la chiave sui tuoi device".to_owned()
+            "Chiave fissa attiva · clicca sopra per abilitare anche UAC/Lock".to_owned()
         } else {
-            "Usa '+ Invita Amico' o imposta una Chiave Personale fissa".to_owned()
+            "Usa '+ Invita Amico' o clicca sopra per attivare SYSTEM+UAC".to_owned()
         };
         let initial_feedback_err = !config.elevated && !config.companion_service_mode;
 
@@ -3324,16 +3378,32 @@ mod platform {
             let st = ctx.state.borrow();
             let live = &st.live;
 
-            let is_system_active = (ctx.config.companion_service_mode && live.service_online)
-                || live.running_as_system;
-            let (host_status_label, host_status_tone) = if is_system_active {
-                ("SYSTEM+UAC · Controllo totale".to_owned(), HostStatusTone::Emerald)
-            } else if ctx.config.companion_service_mode && !live.service_online {
-                ("Servizio Velox fermo".to_owned(), HostStatusTone::Amber)
-            } else if ctx.config.elevated {
-                ("Admin attivo · UIPI abilitato".to_owned(), HostStatusTone::Emerald)
+            let is_system_active = if ctx.config.companion_service_mode {
+                live.service_online
             } else {
-                ("Non Admin · Solo app utente".to_owned(), HostStatusTone::Amber)
+                live.running_as_system
+            };
+            let host_status_clickable = !is_system_active;
+            let (host_status_label, host_status_tone) = if is_system_active {
+                (
+                    "SYSTEM+UAC · Controllo totale".to_owned(),
+                    HostStatusTone::Emerald,
+                )
+            } else if ctx.config.companion_service_mode && !live.service_online {
+                (
+                    "Riavvia Servizio SYSTEM+UAC".to_owned(),
+                    HostStatusTone::Amber,
+                )
+            } else if ctx.config.elevated {
+                (
+                    "Admin · Attiva SYSTEM+UAC".to_owned(),
+                    HostStatusTone::Amber,
+                )
+            } else {
+                (
+                    "Attiva Admin + UAC (1-click)".to_owned(),
+                    HostStatusTone::Amber,
+                )
             };
 
             let (host_right_meta, host_right_connected) = match connected_peer {
@@ -3396,6 +3466,7 @@ mod platform {
                 version_tag: APP_VERSION_TAG.to_owned(),
                 host_status_label,
                 host_status_tone,
+                host_status_clickable,
                 host_right_meta,
                 host_right_connected,
                 velox_id: live.velox_id.clone(),
@@ -3534,6 +3605,57 @@ mod platform {
 
     unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
         match hit {
+            DashboardHit::InstallOrElevateService => {
+                use std::sync::atomic::AtomicU64;
+                use std::time::{SystemTime, UNIX_EPOCH};
+                static LAST_ELEVATE_MS: AtomicU64 = AtomicU64::new(0);
+
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let prev_ms = LAST_ELEVATE_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev_ms) < 800 {
+                    return;
+                }
+                let Some(_guard) = ModalOpenGuard::try_enter(&ctx.modal_open) else {
+                    return;
+                };
+                LAST_ELEVATE_MS.store(now_ms, Ordering::Relaxed);
+
+                let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                let safe_args = crate::service::filter_safe_service_args(&raw_args);
+                match crate::service::launch_install_service_elevated(
+                    hwnd.0 as isize,
+                    &safe_args,
+                ) {
+                    Ok(()) => {
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback =
+                                "Installazione servizio SYSTEM+UAC in corso...".to_owned();
+                            st.host_feedback_is_err = false;
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                        ctx.hwnd_slot.store(0, Ordering::SeqCst);
+                        ctx.config.shutdown.store(true, Ordering::SeqCst);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    Err(err) => {
+                        let done_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(now_ms);
+                        LAST_ELEVATE_MS.store(done_ms, Ordering::Relaxed);
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = err;
+                            st.host_feedback_is_err = true;
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
             DashboardHit::CopyVeloxId => {
                 sync_live_status_from_sources(ctx);
                 let id = ctx.state.borrow().live.velox_id.clone();
@@ -4739,14 +4861,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.5.0"), (0, 5, 0));
             assert_eq!(parse_velox_window_version("Velox v0.6.0"), (0, 6, 0));
             assert_eq!(parse_velox_window_version("Velox v0.6.1"), (0, 6, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.7.0"), (0, 7, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 1));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.7.0")
-                    > parse_velox_window_version("Velox v0.6.1")
+                parse_velox_window_version("Velox v0.7.1")
+                    > parse_velox_window_version("Velox v0.7.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.7.1")
+                parse_velox_window_version("Velox v0.7.2")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

@@ -125,7 +125,7 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
 | **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~9.4 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
 | **Dimensione APK Android Release (R8 Full Mode)** | **`~5.87 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
-| **Qualità & Verifica automatica** | **`160/160` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Qualità & Verifica automatica** | **`161/161` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
 
 ---
 
@@ -146,14 +146,15 @@ Il client negozia automaticamente risoluzione, FPS, codec (`H.264`/`HEVC`) e bit
 
 Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cosminministeri/velox/releases/latest)**:
 
-### 1. Windows — PC da controllare (Host + Viewer)
-1. Scarica **`Velox-Windows-Installer.zip`**, estrai tutto in una cartella fissa (es. `C:\Velox`) e avvia **`Installa-Velox.bat`**.
-   - Configura avvio elevato come Amministratore (necessario su Windows UIPI per cliccare anche su Task Manager / terminali Admin), apre le regole Firewall (`UDP 47984` stream, `UDP 47986` discovery, `TCP 47987` auto-updater Tailscale/LAN), crea l'icona sul Desktop e avvia **`Velox v0.4.0`**.
-2. Imposta una **Chiave Personale** (min. 4 caratteri) nella card **QUESTO PC** e premi **Salva**.
+### 1. Windows — PC da controllare (Zero PowerShell · 1-Click Nativo!)
+1. Scarica direttamente il singolo file **`Velox.exe`** (`~9.5 MB`, zero installazione, zero PowerShell) e aprilo con doppio click.
+2. Clicca il badge **`Attiva Admin + UAC (1-click) →`** in alto a sinistra e premi **Sì** sul prompt UAC nativo di Windows:
+   - `Velox.exe` installa e avvia automaticamente **`VeloxService`** (`NT AUTHORITY\SYSTEM`) in `C:\Program Files\Velox\Velox.exe`, abilita UAC / Lock Screen / `Ctrl+Alt+Del` (`SoftwareSASGeneration`), apre il Firewall (`UDP 47984/47986`, `TCP 47987`), crea il collegamento sul Desktop e si riapre subito in **`● SYSTEM+UAC · Controllo totale`** — **permanente** anche dopo riavvii e futuri aggiornamenti in-app!
+3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**).
 
 ### 2. Windows — Secondo PC / Portatile (Portatile 1-Click)
-1. Scarica direttamente il singolo file **`Velox.exe`** (`~8 MB`, nessuna installazione richiesta) e fai doppio click.
-2. Seleziona il tuo PC dal menu **Tailscale** (o inserisci l'IP LAN), inserisci la tua **Chiave Personale** e premi **Connetti**.
+1. Scarica direttamente **`Velox.exe`** e fai doppio click (opzionalmente clicca **`Attiva Admin + UAC (1-click) →`** se vuoi controllarlo anche da remoto).
+2. Clicca **`Avvia ▶`** direttamente sulla card del tuo PC nella griglia dispositivi (o inserisci IP + **Chiave Personale** in *Connessione Rapida*).
 
 ### 3. Smartphone Android
 1. Installa **`Velox-Android.apk`** dalla Release.

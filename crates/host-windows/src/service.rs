@@ -196,6 +196,203 @@ pub fn is_velox_service_installed() -> bool {
     }
 }
 
+/// Returns the uppercase ASCII drive letter (e.g. `'C'`) of the real Windows system directory,
+/// resolved via `GetSystemDirectoryW` (immune to environment variable spoofing).
+#[cfg(windows)]
+pub(crate) fn system_drive_letter() -> u8 {
+    win::system_drive_letter()
+}
+
+/// Returns the canonical installation path for the `VeloxService` binary (`%ProgramFiles%\Velox\Velox.exe`).
+pub fn installed_service_exe_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        win::installed_service_exe_path()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(r"C:\Program Files\Velox\Velox.exe")
+    }
+}
+
+/// Launches the current executable elevated via the official Windows UAC prompt (`ShellExecuteW("runas")`)
+/// with `--install-service` to install/repair `VeloxService` (`NT AUTHORITY\SYSTEM`) in 1 click without PowerShell.
+pub fn launch_install_service_elevated(
+    parent_hwnd: isize,
+    extra_service_args: &[OsString],
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::launch_install_service_elevated(parent_hwnd, extra_service_args, true, false, false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent_hwnd, extra_service_args);
+        Err("Installazione servizio disponibile solo su Windows.".to_owned())
+    }
+}
+
+/// Executes the native `--install-service` workflow (copies `Velox.exe` to `C:\Program Files\Velox`,
+/// hardens ACLs, migrates config, sets `SoftwareSASGeneration = 3`, opens Firewall ports, registers
+/// and starts `VeloxService` as `LocalSystem`, updates Desktop shortcut, and reopens Companion UI).
+pub fn run_install_service_cli(rest_args: &[OsString]) -> ExitCode {
+    #[cfg(windows)]
+    {
+        win::run_install_service_cli(rest_args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rest_args;
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InstallServiceOptions {
+    caller_pid: Option<u32>,
+    elevated_attempt: bool,
+    no_relaunch: bool,
+    silent: bool,
+    has_explicit_service_args: bool,
+    service_args: Vec<OsString>,
+    port: u16,
+}
+
+fn fill_default_service_args(safe_args: &mut Vec<OsString>) -> u16 {
+    let port = extract_flag_u16(safe_args, "--port").unwrap_or(velox_core::DEFAULT_PORT);
+    if extract_flag_u16(safe_args, "--port").is_none() {
+        upsert_flag_pair(safe_args, "--port", &port.to_string());
+    }
+    if !safe_args.iter().any(|a| a == "--codec") {
+        upsert_flag_pair(safe_args, "--codec", "h264");
+    }
+    if !safe_args.iter().any(|a| a == "--fps") {
+        upsert_flag_pair(safe_args, "--fps", "60");
+    }
+    if !safe_args.iter().any(|a| a == "--bitrate-kbps") {
+        upsert_flag_pair(safe_args, "--bitrate-kbps", "15000");
+    }
+    port
+}
+
+fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
+    let mut caller_pid = None;
+    let mut elevated_attempt = false;
+    let mut no_relaunch = false;
+    let mut silent = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(token) = args[idx].to_str() else {
+            idx += 1;
+            continue;
+        };
+        match token {
+            "--caller-pid" => {
+                if let Some(pid) = args
+                    .get(idx + 1)
+                    .and_then(|v| v.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&p| p > 0)
+                {
+                    caller_pid = Some(pid);
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            "--elevated-attempt" => {
+                elevated_attempt = true;
+                idx += 1;
+            }
+            "--no-relaunch" => {
+                no_relaunch = true;
+                idx += 1;
+            }
+            "--silent" => {
+                silent = true;
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let mut safe_args = filter_safe_service_args(args);
+    let has_explicit_service_args = !safe_args.is_empty();
+    let port = fill_default_service_args(&mut safe_args);
+
+    InstallServiceOptions {
+        caller_pid,
+        elevated_attempt,
+        no_relaunch,
+        silent,
+        has_explicit_service_args,
+        service_args: safe_args,
+        port,
+    }
+}
+
+fn split_windows_command_line(cmdline: &str) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let chars: Vec<char> = cmdline.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_quotes && ch.is_whitespace() {
+            if has_token {
+                out.push(OsString::from(std::mem::take(&mut current)));
+                has_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        has_token = true;
+        if ch == '\\' {
+            let mut bs = 0usize;
+            while i < chars.len() && chars[i] == '\\' {
+                bs += 1;
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '"' {
+                for _ in 0..(bs / 2) {
+                    current.push('\\');
+                }
+                if bs % 2 == 1 {
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                i += 1;
+            } else {
+                for _ in 0..bs {
+                    current.push('\\');
+                }
+            }
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+            i += 1;
+        } else {
+            current.push(ch);
+            i += 1;
+        }
+    }
+    if has_token {
+        out.push(OsString::from(current));
+    }
+    out
+}
+
+fn extract_flag_u16(args: &[OsString], flag: &str) -> Option<u16> {
+    let pos = args.iter().position(|a| a == flag)?;
+    args.get(pos + 1)?.to_str()?.parse::<u16>().ok()
+}
+
 /// Stops `VeloxService` via the Win32 Service Control Manager and waits up to `timeout` for
 /// `SERVICE_STOPPED`.
 ///
@@ -867,49 +1064,80 @@ impl<'a> JsonParser<'a> {
 #[cfg(windows)]
 mod win {
     use super::{
-        filter_safe_service_args, DesktopSyncResult, SERVICE_MODE_MARKER, SERVICE_NAME,
-        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
+        fill_default_service_args, filter_safe_service_args, parse_install_service_options,
+        split_windows_command_line, DesktopSyncResult, InstallServiceOptions, SERVICE_MODE_MARKER,
+        SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
-    use std::os::windows::ffi::OsStrExt;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::ExitCode;
+    use std::process::{Command, ExitCode, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    use windows::core::{PCSTR, PCWSTR, PWSTR};
+    use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED,
         ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
-        FALSE, HANDLE, HLOCAL, HMODULE, NO_ERROR, WAIT_OBJECT_0, WIN32_ERROR,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ, HANDLE,
+        HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_OBJECT_0, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
         SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetSecurityDescriptorDacl,
-        SetTokenInformation, SecurityIdentification, TokenPrimary, TokenSessionId,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_MAX_SID_SIZE, TOKEN_ACCESS_MASK, TOKEN_ALL_ACCESS, WELL_KNOWN_SID_TYPE,
+        AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
+        EqualSid, GetSecurityDescriptorDacl, LookupPrivilegeValueW, SetTokenInformation,
+        SecurityIdentification, TokenPrimary, TokenSessionId, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
+        SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FindClose, FindFirstFileW, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WIN32_FIND_DATAW,
+        WRITE_DAC, WRITE_OWNER,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE,
+    };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+        CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
         SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP,
-        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+        SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
@@ -918,13 +1146,21 @@ mod win {
         DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
         HDESK, UOI_NAME,
     };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId,
-        GetExitCodeProcess, OpenEventW, OpenProcessToken, ResetEvent, SetEvent, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
-        STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
+        GetExitCodeProcess, OpenEventW, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+        PROCESS_SYNCHRONIZE, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, IShellLinkW,
+        SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+    };
 
     /// Full Control for SYSTEM (`SY`) and Built-in Administrators (`BA`),
     /// `SYNCHRONIZE` (`0x00100000`) read-only probe access for Authenticated Users (`AU`).
@@ -936,6 +1172,22 @@ mod win {
     /// Protected DACL (`D:P`) granting Full Control to SYSTEM and Administrators, and Read-Only (`GR`)
     /// to Authenticated Users (for non-secret IPC/cert files like `live_status.json` and `host_cert.der`).
     const FILE_AUTHENTICATED_USERS_READ_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
+    /// Protected directory DACL for `C:\Program Files\Velox`: SYSTEM & Admins Full, Builtin Users Read+Exec.
+    const PROGRAM_FILES_VELOX_DIR_SDDL: &str =
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+    /// Protected file DACL for `C:\Program Files\Velox\Velox.exe`.
+    const PROGRAM_FILES_VELOX_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)";
+    /// Protected directory DACL for `C:\ProgramData\Velox`: SYSTEM & Admins Full (inherited),
+    /// Authenticated Users Read/Traverse on directory ONLY (never inherited onto secret files).
+    const PROGRAM_DATA_VELOX_DIR_SDDL: &str =
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;AU)";
+    /// Protected directory DACL for `C:\ProgramData\Velox\updates`: SYSTEM & Admins ONLY.
+    const PROGRAM_DATA_UPDATES_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    const SERVICE_DISPLAY_NAME: &str = "Velox Remote Desktop Service";
+    const SERVICE_DESCRIPTION_TEXT: &str = "Velox native ultra-low-latency remote desktop host supervisor (NT AUTHORITY\\SYSTEM with UAC, Lock Screen & Ctrl+Alt+Del support).";
+    const DISCOVERY_PORT: u16 = 47986;
+    const UPDATES_HTTP_PORT: u16 = 47987;
+    const MIN_VALID_EXE_BYTES: u64 = 512 * 1024;
     const SCM_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
     const TOKEN_MAXIMUM_ALLOWED: TOKEN_ACCESS_MASK = TOKEN_ACCESS_MASK(0x0200_0000);
@@ -1074,6 +1326,26 @@ mod win {
         }
     }
 
+    /// RAII wrapper around a Win32 Registry `HKEY`.
+    struct RegKeyGuard(HKEY);
+
+    impl RegKeyGuard {
+        fn raw(&self) -> HKEY {
+            self.0
+        }
+    }
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `RegKeyGuard` exclusively owns this opened/created registry key handle.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
     /// RAII wrapper around a Win32 Service Control Manager / Service `SC_HANDLE`.
     struct ScHandleGuard(SC_HANDLE);
 
@@ -1192,11 +1464,7 @@ mod win {
     }
 
     pub(super) fn shared_service_config_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("PROGRAMDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let dir = base.join("Velox");
+        let dir = program_data_velox_dir();
         if is_running_as_system() || dir.join(SERVICE_MODE_MARKER).is_file() {
             Some(dir)
         } else {
@@ -1413,6 +1681,146 @@ mod win {
     }
 
     fn apply_protected_file_dacl(path: &Path, sddl: &str) -> Result<(), String> {
+        apply_protected_handle_security(path, sddl, false, false)
+    }
+
+    fn enable_admin_security_privileges() {
+        let mut token_raw = HANDLE::default();
+        // SAFETY: Opens current process token strictly to enable owner/backup/restore privileges.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token_raw,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let Some(token) = HandleGuard::new(token_raw) else {
+            return;
+        };
+        for priv_name in [SE_TAKE_OWNERSHIP_NAME, SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut luid = LUID::default();
+            if unsafe { LookupPrivilegeValueW(PCWSTR::null(), priv_name, &mut luid) }.is_err() {
+                continue;
+            }
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: `tp` is valid stack storage with `PrivilegeCount == 1`.
+            let _ = unsafe { AdjustTokenPrivileges(token.raw(), false, Some(&tp), 0, None, None) };
+        }
+    }
+
+    fn build_well_known_sid_buf(
+        sid_type: WELL_KNOWN_SID_TYPE,
+    ) -> Result<[u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)], String> {
+        let mut buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let mut sid_len = std::mem::size_of_val(&buf) as u32;
+        let sid = PSID(buf.as_mut_ptr().cast());
+        // SAFETY: `buf` is 4-byte aligned with capacity `SECURITY_MAX_SID_SIZE`.
+        unsafe { CreateWellKnownSid(sid_type, PSID::default(), sid, &mut sid_len) }
+            .map_err(|e| format!("CreateWellKnownSid failed: {e}"))?;
+        Ok(buf)
+    }
+
+    /// Returns `true` iff the open handle's NTFS owner SID is `NT AUTHORITY\SYSTEM` or
+    /// `BUILTIN\Administrators`. Fails closed (`false`) on any query error.
+    fn is_handle_owner_trusted(handle: HANDLE) -> bool {
+        let mut owner_sid = PSID::default();
+        let mut sd_raw = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: Queries owner SID from an open handle; `sd_raw` is freed by `SecurityDescriptorGuard`.
+        let err = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd_raw),
+            )
+        };
+        if err != NO_ERROR || sd_raw.0.is_null() || owner_sid.0.is_null() {
+            if !sd_raw.0.is_null() {
+                let _sd_guard = SecurityDescriptorGuard(sd_raw);
+            }
+            return false;
+        }
+        let _sd_guard = SecurityDescriptorGuard(sd_raw);
+
+        let Ok(mut sys_buf) = build_well_known_sid_buf(WinLocalSystemSid) else {
+            return false;
+        };
+        let Ok(mut adm_buf) = build_well_known_sid_buf(WinBuiltinAdministratorsSid) else {
+            return false;
+        };
+        let sys_sid = PSID(sys_buf.as_mut_ptr().cast());
+        let adm_sid = PSID(adm_buf.as_mut_ptr().cast());
+
+        // SAFETY: All SIDs are valid and alive (`owner_sid` lives in `_sd_guard`).
+        unsafe { EqualSid(owner_sid, sys_sid).is_ok() || EqualSid(owner_sid, adm_sid).is_ok() }
+    }
+
+    /// Inspects an existing non-reparse path's NTFS Owner without following symlinks/junctions.
+    /// Returns `Ok(true)` if owned by `SYSTEM`/`Administrators`, `Ok(false)` if owned by a
+    /// non-privileged user or if `Administrators` was stripped from its DACL (`ERROR_ACCESS_DENIED`).
+    fn is_existing_path_owner_trusted(path: &Path) -> Result<bool, String> {
+        let path_w = to_wide_null_os(path.as_os_str());
+        // SAFETY: Opens `path` with minimal `READ_CONTROL` and `FILE_FLAG_OPEN_REPARSE_POINT`.
+        match unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                READ_CONTROL.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        } {
+            Ok(raw) => {
+                let Some(handle) = HandleGuard::new(raw) else {
+                    return Ok(false);
+                };
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) }.is_err() {
+                    return Ok(false);
+                }
+                if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    return Err(format!("reparse point rilevato su {}", path.display()));
+                }
+                Ok(is_handle_owner_trusted(handle.raw()))
+            }
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_ACCESS_DENIED) => {
+                // If an elevated Admin cannot even read the security descriptor, an unprivileged
+                // creator stripped Administrators from the DACL => treat as untrusted.
+                Ok(false)
+            }
+            Err(err) => Err(format!("CreateFileW(READ_CONTROL, {}) failed: {err}", path.display())),
+        }
+    }
+
+    /// Applies a protected NTFS DACL (and optionally reassigns Owner to `SYSTEM` or `Administrators`)
+    /// strictly via an open non-reparse handle (`CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` +
+    /// `GetFileInformationByHandle` + `SetSecurityInfo`), eliminating path-based symlink TOCTOU.
+    ///
+    /// When `take_ownership` is `true` and a pre-created object stripped `Administrators` from its
+    /// DACL (`ERROR_ACCESS_DENIED`), performs the official 2-step Win32 Take Ownership flow:
+    /// Step 1 opens strictly with `WRITE_OWNER` to set Owner, Step 2 reopens with `READ_CONTROL | WRITE_DAC`.
+    fn apply_protected_handle_security(
+        path: &Path,
+        sddl: &str,
+        expect_dir: bool,
+        take_ownership: bool,
+    ) -> Result<(), String> {
         let sd = SecurityDescriptorGuard::from_sddl(sddl)?;
         let mut dacl_present = FALSE;
         let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
@@ -1433,14 +1841,153 @@ mod win {
             return Err("SDDL did not produce a non-null DACL".to_owned());
         }
 
+        let owner_sid_type = if is_running_as_system() {
+            WinLocalSystemSid
+        } else {
+            WinBuiltinAdministratorsSid
+        };
+        let mut owner_buf = if take_ownership {
+            Some(build_well_known_sid_buf(owner_sid_type)?)
+        } else {
+            None
+        };
+        let owner_sid = owner_buf
+            .as_mut()
+            .map_or(PSID::default(), |b| PSID(b.as_mut_ptr().cast()));
+
         let path_wide = to_wide_null_os(path.as_os_str());
-        // SAFETY: `path_wide` is null-terminated UTF-16 and `dacl_ptr` remains valid while `sd` is alive.
-        let win32_err = unsafe {
-            SetNamedSecurityInfoW(
+        let open_flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let share_flags = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+        let access_mask = if take_ownership {
+            READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0
+        } else {
+            READ_CONTROL.0 | WRITE_DAC.0
+        };
+
+        let mut owner_already_set = false;
+        let handle = match unsafe {
+            CreateFileW(
                 PCWSTR::from_raw(path_wide.as_ptr()),
-                SE_FILE_OBJECT,
+                access_mask,
+                share_flags,
+                None,
+                OPEN_EXISTING,
+                open_flags,
+                HANDLE::default(),
+            )
+        } {
+            Ok(raw) => HandleGuard::new(raw)
+                .ok_or_else(|| format!("CreateFileW({}) returned invalid handle", path.display()))?,
+            Err(err)
+                if take_ownership
+                    && WIN32_ERROR::from_error(&err) == Some(ERROR_ACCESS_DENIED) =>
+            {
+                // Step 1: open exclusively with `WRITE_OWNER` (enabled by `SeTakeOwnershipPrivilege`).
+                let raw_owner = unsafe {
+                    CreateFileW(
+                        PCWSTR::from_raw(path_wide.as_ptr()),
+                        WRITE_OWNER.0,
+                        share_flags,
+                        None,
+                        OPEN_EXISTING,
+                        open_flags,
+                        HANDLE::default(),
+                    )
+                }
+                .map_err(|e| format!("CreateFileW(WRITE_OWNER, {}) failed: {e}", path.display()))?;
+                let owner_guard = HandleGuard::new(raw_owner).ok_or_else(|| {
+                    format!("CreateFileW(WRITE_OWNER, {}) returned invalid handle", path.display())
+                })?;
+                // Verify non-reparse even before taking ownership.
+                let mut pre_info = BY_HANDLE_FILE_INFORMATION::default();
+                if unsafe { GetFileInformationByHandle(owner_guard.raw(), &mut pre_info) }.is_ok()
+                    && (pre_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                {
+                    return Err(format!(
+                        "rifiutato reparse point/symlink su {}",
+                        path.display()
+                    ));
+                }
+                let set_owner_err = unsafe {
+                    SetSecurityInfo(
+                        owner_guard.raw(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION,
+                        owner_sid,
+                        PSID::default(),
+                        None,
+                        None,
+                    )
+                };
+                set_owner_err.ok().map_err(|e| {
+                    format!("SetSecurityInfo(OWNER, {}) failed: {e}", path.display())
+                })?;
+                drop(owner_guard);
+                owner_already_set = true;
+
+                // Step 2: reopen with `READ_CONTROL | WRITE_DAC` (implicitly granted to new Owner).
+                let raw_dacl = unsafe {
+                    CreateFileW(
+                        PCWSTR::from_raw(path_wide.as_ptr()),
+                        READ_CONTROL.0 | WRITE_DAC.0,
+                        share_flags,
+                        None,
+                        OPEN_EXISTING,
+                        open_flags,
+                        HANDLE::default(),
+                    )
+                }
+                .map_err(|e| format!("CreateFileW(WRITE_DAC, {}) failed: {e}", path.display()))?;
+                HandleGuard::new(raw_dacl).ok_or_else(|| {
+                    format!("CreateFileW(WRITE_DAC, {}) returned invalid handle", path.display())
+                })?
+            }
+            Err(err) => {
+                return Err(format!("CreateFileW({}) failed: {err}", path.display()));
+            }
+        };
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is valid and `info` is valid out storage.
+        unsafe { GetFileInformationByHandle(handle.raw(), &mut info) }
+            .map_err(|e| format!("GetFileInformationByHandle({}) failed: {e}", path.display()))?;
+
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "rifiutato reparse point/symlink su {}",
+                path.display()
+            ));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if is_dir != expect_dir {
+            return Err(format!(
+                "tipo oggetto inatteso su {} (dir={is_dir}, atteso={expect_dir})",
+                path.display()
+            ));
+        }
+
+        let (sec_flags, final_owner_sid) = if take_ownership && !owner_already_set {
+            (
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid,
+            )
+        } else {
+            (
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 PSID::default(),
+            )
+        };
+
+        // SAFETY: `handle`, `owner_buf`, and `dacl_ptr` (owned by `sd`) remain alive during `SetSecurityInfo`.
+        let win32_err = unsafe {
+            SetSecurityInfo(
+                handle.raw(),
+                SE_FILE_OBJECT,
+                sec_flags,
+                final_owner_sid,
                 PSID::default(),
                 Some(dacl_ptr.cast_const()),
                 None,
@@ -1448,7 +1995,1214 @@ mod win {
         };
         win32_err
             .ok()
-            .map_err(|e| format!("SetNamedSecurityInfoW({}) failed: {e}", path.display()))
+            .map_err(|e| format!("SetSecurityInfo({}) failed: {e}", path.display()))
+    }
+
+    fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+        // SAFETY: Queries Windows Known Folder API directly (immune to environment variable spoofing).
+        unsafe {
+            let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+            let text = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            text.filter(|s| !s.is_empty()).map(PathBuf::from)
+        }
+    }
+
+    pub(super) fn installed_service_exe_path() -> PathBuf {
+        let base = known_folder_path(&FOLDERID_ProgramFiles)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        base.join("Velox").join("Velox.exe")
+    }
+
+    fn program_data_velox_dir() -> PathBuf {
+        let base = known_folder_path(&FOLDERID_ProgramData)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("Velox")
+    }
+
+    fn system32_dir() -> PathBuf {
+        let mut buf = [0u16; 320];
+        // SAFETY: `GetSystemDirectoryW` writes a null-terminated UTF-16 System32 path.
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if len > 0 && len < buf.len() {
+            PathBuf::from(OsString::from_wide(&buf[..len]))
+        } else {
+            PathBuf::from(r"C:\Windows\System32")
+        }
+    }
+
+    pub(super) fn system_drive_letter() -> u8 {
+        let dir = system32_dir();
+        if let Some(std::path::Component::Prefix(prefix)) = dir.components().next() {
+            match prefix.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                    return d.to_ascii_uppercase();
+                }
+                _ => {}
+            }
+        }
+        b'C'
+    }
+
+    fn system32_binary(name: &str) -> PathBuf {
+        system32_dir().join(name)
+    }
+
+    fn is_non_reparse_dir(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+    }
+
+    fn is_non_reparse_file(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+    }
+
+    /// Distinguishes dangerous NTFS symlinks/junctions from legitimate OneDrive Cloud Files
+    /// placeholders (`IO_REPARSE_TAG_CLOUD*`, matching `(tag & 0xFFFF_0FFF) == 0x9000_001A`).
+    /// Fails closed (returns `true`) on any unknown reparse tag or query error.
+    fn is_dangerous_reparse_point(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+            return false;
+        }
+        let path_w = to_wide_null_os(path.as_os_str());
+        let mut find_data = WIN32_FIND_DATAW::default();
+        // SAFETY: Reads reparse tag (`dwReserved0`) for `path` without following the reparse point.
+        let Ok(find_handle) =
+            (unsafe { FindFirstFileW(PCWSTR::from_raw(path_w.as_ptr()), &mut find_data) })
+        else {
+            return true;
+        };
+        unsafe {
+            let _ = FindClose(find_handle);
+        }
+        let tag = find_data.dwReserved0;
+        let is_onedrive_cloud = (tag & 0xFFFF_0FFF) == 0x9000_001A;
+        !is_onedrive_cloud
+    }
+
+    /// Safely removes an untrusted directory tree without ever following symlinks or junctions,
+    /// taking ownership + resetting DACL along the way so a non-privileged pre-creator cannot
+    /// block deletion by stripping Administrators from a child's DACL.
+    fn purge_untrusted_subtree(path: &Path, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err(format!(
+                "albero directory non attendibile troppo profondo: {}",
+                path.display()
+            ));
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        let is_reparse = meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+        if is_reparse {
+            if meta.is_dir() {
+                fs::remove_dir(path)
+                    .map_err(|e| format!("rimozione junction {} fallita: {e}", path.display()))?;
+            } else {
+                fs::remove_file(path)
+                    .map_err(|e| format!("rimozione symlink {} fallita: {e}", path.display()))?;
+            }
+            return Ok(());
+        }
+        if meta.is_dir() {
+            apply_protected_handle_security(path, PROGRAM_DATA_UPDATES_DIR_SDDL, true, true)?;
+            let entries = fs::read_dir(path)
+                .map_err(|e| format!("lettura directory {} fallita: {e}", path.display()))?;
+            for entry in entries.flatten() {
+                purge_untrusted_subtree(&entry.path(), depth + 1)?;
+            }
+            fs::remove_dir(path)
+                .map_err(|e| format!("rimozione directory {} fallita: {e}", path.display()))?;
+        } else {
+            apply_protected_handle_security(path, FILE_SYSTEM_AND_ADMINS_ONLY_SDDL, false, true)?;
+            fs::remove_file(path)
+                .map_err(|e| format!("rimozione file {} fallita: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_safe_dir_with_dacl(
+        dir: &Path,
+        sddl: &str,
+        harden_existing_children_sddl: Option<&str>,
+        allowed_trusted_subdir: Option<&str>,
+    ) -> Result<(), String> {
+        let existed = fs::symlink_metadata(dir).is_ok();
+        let dir_owner_was_trusted = if existed {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("metadati {} falliti: {e}", dir.display()))?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                return Err(format!(
+                    "cartella non sicura o reparse point: {}",
+                    dir.display()
+                ));
+            }
+            is_existing_path_owner_trusted(dir)?
+        } else {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("impossibile creare {}: {e}", dir.display()))?;
+            true
+        };
+
+        // First lock Owner (Administrators/SYSTEM) + Protected DACL via handle (2-step safe, zero TOCTOU)
+        // so no unprivileged user can race-create new children while we audit existing ones.
+        apply_protected_handle_security(dir, sddl, true, true)?;
+
+        // Audit every pre-existing child (files AND subdirectories!):
+        // - Reparse points/symlinks are always deleted immediately.
+        // - If the parent dir itself was pre-created by a non-privileged user OR a child is NOT
+        //   owned by SYSTEM/Administrators, purge the untrusted child so poisoned configs/trojans
+        //   (e.g. `friends.json`, `access.key`, `updates\Velox.exe`) can NEVER be inherited!
+        // - Trusted files owned by SYSTEM/Administrators are preserved and re-hardened.
+        if let Some(child_file_sddl) = harden_existing_children_sddl {
+            let entries = fs::read_dir(dir)
+                .map_err(|e| format!("read_dir({}) fallito: {e}", dir.display()))?;
+            for entry in entries.flatten() {
+                let child = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                {
+                    purge_untrusted_subtree(&child, 0)?;
+                    continue;
+                }
+
+                let child_trusted =
+                    dir_owner_was_trusted && is_existing_path_owner_trusted(&child).unwrap_or(false);
+
+                if meta.is_dir() {
+                    let is_allowed_subdir = allowed_trusted_subdir.is_some_and(|allowed| {
+                        child
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(allowed))
+                    });
+                    if !child_trusted || !is_allowed_subdir {
+                        tracing::warn!(
+                            path = %child.display(),
+                            trusted = child_trusted,
+                            "rimozione sottocartella non attendibile/imprevista in directory protetta"
+                        );
+                        purge_untrusted_subtree(&child, 0)?;
+                    }
+                    continue;
+                }
+
+                if meta.is_file() {
+                    if !child_trusted {
+                        tracing::warn!(
+                            path = %child.display(),
+                            "rimozione file pre-piantato da utente non privilegiato in directory protetta"
+                        );
+                        purge_untrusted_subtree(&child, 0)?;
+                    } else {
+                        apply_protected_handle_security(&child, child_file_sddl, false, true)?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        // SAFETY: Opens caller PID strictly for `PROCESS_SYNCHRONIZE` exit wait.
+        let Ok(raw) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+            return;
+        };
+        let Some(guard) = HandleGuard::new(raw) else {
+            return;
+        };
+        // SAFETY: `guard.raw()` is a valid process handle.
+        let _ = unsafe { WaitForSingleObject(guard.raw(), timeout_ms) };
+    }
+
+    /// Queries the kernel's true current image path via `QueryFullProcessImageNameW` (reflects any
+    /// directory/file renames unlike `GetModuleFileNameW`/PEB) and immediately opens a single
+    /// verified read handle (`size >= 512 KiB`, PE `"MZ"` header, non-symlink/non-mount-point).
+    fn open_verified_source_exe_handle() -> Result<(PathBuf, File, u64), String> {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: Queries the live kernel image path of the current process.
+        unsafe {
+            QueryFullProcessImageNameW(
+                GetCurrentProcess(),
+                PROCESS_NAME_FORMAT(0),
+                PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .map_err(|e| format!("QueryFullProcessImageNameW fallito: {e}"))?;
+        let real_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+
+        if is_dangerous_reparse_point(&real_path) {
+            return Err(format!(
+                "eseguibile sorgente non sicuro (symlink/junction): {}",
+                real_path.display()
+            ));
+        }
+
+        // For regular local files, open with `FILE_FLAG_OPEN_REPARSE_POINT` and no delete/write
+        // sharing so no concurrent process can swap or truncate the source file while reading.
+        // For OneDrive cloud placeholders, fall back to standard read open after tag verification.
+        let is_cloud = fs::symlink_metadata(&real_path)
+            .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0);
+        let mut file = if !is_cloud {
+            let path_w = to_wide_null_os(real_path.as_os_str());
+            // SAFETY: Opens `real_path` without following reparse points and wraps owned handle in `File`.
+            let raw = unsafe {
+                CreateFileW(
+                    PCWSTR::from_raw(path_w.as_ptr()),
+                    GENERIC_READ.0,
+                    FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    HANDLE::default(),
+                )
+            }
+            .map_err(|e| format!("apertura eseguibile sorgente fallita: {e}"))?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let check = unsafe { GetFileInformationByHandle(raw, &mut info) };
+            // SAFETY: Transfers unique ownership of `raw` to `std::fs::File`.
+            let owned = unsafe { File::from_raw_handle(raw.0) };
+            check.map_err(|e| format!("verifica handle sorgente fallita: {e}"))?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            {
+                return Err("eseguibile sorgente sostituito con reparse point/directory".to_owned());
+            }
+            owned
+        } else {
+            File::open(&real_path)
+                .map_err(|e| format!("apertura eseguibile sorgente (OneDrive) fallita: {e}"))?
+        };
+
+        let len = file
+            .metadata()
+            .map_err(|e| format!("lettura metadati sorgente fallita: {e}"))?
+            .len();
+        if len < MIN_VALID_EXE_BYTES {
+            return Err(format!("eseguibile sorgente troppo piccolo ({len} byte)"));
+        }
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic)
+            .map_err(|e| format!("lettura header PE fallita: {e}"))?;
+        if &magic != b"MZ" {
+            return Err("eseguibile sorgente non è un eseguibile Windows valido".to_owned());
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek sorgente fallito: {e}"))?;
+
+        Ok((real_path, file, len))
+    }
+
+    fn install_binary_from_open_handle(
+        src_path: &Path,
+        src_file: &mut File,
+        expected_len: u64,
+        dest: &Path,
+    ) -> Result<(), String> {
+        if let (Ok(c_src), Ok(c_dst)) = (fs::canonicalize(src_path), fs::canonicalize(dest)) {
+            if c_src == c_dst {
+                // Already executing from `C:\Program Files\Velox\Velox.exe`; still harden its Owner+DACL.
+                apply_protected_handle_security(dest, PROGRAM_FILES_VELOX_FILE_SDDL, false, true)?;
+                return Ok(());
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                return Err(format!(
+                    "file destinazione non sicuro o reparse point: {}",
+                    dest.display()
+                ));
+            }
+        }
+
+        let parent = dest
+            .parent()
+            .ok_or_else(|| "percorso destinazione servizio non valido".to_owned())?;
+        let dest_new = parent.join("Velox.exe.new");
+        let dest_bak = parent.join("Velox.exe.bak");
+        let _ = fs::remove_file(&dest_new);
+        let _ = fs::remove_file(&dest_bak);
+
+        let had_existing = fs::symlink_metadata(dest).is_ok();
+        if had_existing {
+            let mut moved = false;
+            for attempt in 0..15 {
+                if fs::rename(dest, &dest_bak).is_ok() {
+                    moved = true;
+                    break;
+                }
+                if attempt < 14 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            if !moved {
+                return Err(format!(
+                    "impossibile sostituire {} (file in uso)",
+                    dest.display()
+                ));
+            }
+        }
+
+        let write_res: Result<(), String> = (|| {
+            src_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek sorgente: {e}"))?;
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_new)
+                .map_err(|e| format!("creazione Velox.exe.new: {e}"))?;
+            let written = std::io::copy(src_file, &mut out)
+                .map_err(|e| format!("copia eseguibile: {e}"))?;
+            out.sync_all().map_err(|e| format!("sync eseguibile: {e}"))?;
+            drop(out);
+            if written != expected_len {
+                return Err(format!(
+                    "copia incompleta ({written} byte scritti su {expected_len})"
+                ));
+            }
+            apply_protected_handle_security(&dest_new, PROGRAM_FILES_VELOX_FILE_SDDL, false, true)?;
+            fs::rename(&dest_new, dest).map_err(|e| format!("rename finale: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&dest_new);
+            if had_existing {
+                let _ = fs::rename(&dest_bak, dest);
+            }
+            return Err(format!("installazione eseguibile in Program Files fallita: {err}"));
+        }
+
+        let _ = fs::remove_file(&dest_bak);
+        Ok(())
+    }
+
+    fn write_service_mode_marker_atomically(program_data_dir: &Path) -> Result<(), String> {
+        let marker_path = program_data_dir.join(SERVICE_MODE_MARKER);
+        if let Ok(meta) = fs::symlink_metadata(&marker_path) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                fs::remove_file(&marker_path)
+                    .map_err(|e| format!("rimozione symlink service.mode fallita: {e}"))?;
+            }
+        }
+        let tmp_path = program_data_dir.join(format!(
+            "{SERVICE_MODE_MARKER}.tmp.{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+        {
+            use std::io::Write as _;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("creazione service.mode temporaneo fallita: {e}"))?;
+            f.write_all(b"VeloxService\n")
+                .map_err(|e| format!("scrittura service.mode fallita: {e}"))?;
+        }
+        apply_protected_handle_security(&tmp_path, FILE_AUTHENTICATED_USERS_READ_SDDL, false, true)?;
+        if let Err(err) = fs::rename(&tmp_path, &marker_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("rename service.mode fallito: {err}"));
+        }
+        Ok(())
+    }
+
+    fn open_safe_non_reparse_read_file(path: &Path) -> Option<File> {
+        let path_w = to_wide_null_os(path.as_os_str());
+        // SAFETY: Opens `path` without following symlinks/junctions and wraps handle in `File`.
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        }
+        .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) }.is_ok();
+        let file = unsafe { File::from_raw_handle(raw.0) };
+        if !ok
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        {
+            return None;
+        }
+        Some(file)
+    }
+
+    fn migrate_user_config_to_program_data(program_data_dir: &Path) {
+        const MIGRATE_FILES: &[&str] = &[
+            "host_key.der",
+            "host_cert.der",
+            "access.key",
+            "friends.json",
+            "signaling.conf",
+            "last_target.txt",
+            "github.token",
+        ];
+        const SECRET_FILES: &[&str] = &[
+            "host_key.der",
+            "access.key",
+            "friends.json",
+            "live_pin.secret",
+            "github.token",
+        ];
+        const PUBLIC_READ_FILES: &[&str] = &[
+            "host_cert.der",
+            "live_status.json",
+            "signaling.conf",
+            "last_target.txt",
+            SERVICE_MODE_MARKER,
+        ];
+
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let src_dir = PathBuf::from(appdata).join("Velox");
+            let same_dir = fs::canonicalize(&src_dir)
+                .ok()
+                .zip(fs::canonicalize(program_data_dir).ok())
+                .is_some_and(|(a, b)| a == b);
+
+            if !same_dir && is_non_reparse_dir(&src_dir) {
+                for name in MIGRATE_FILES {
+                    let src = src_dir.join(name);
+                    let dst = program_data_dir.join(name);
+                    // Use `symlink_metadata().is_err()` (NEVER `!dst.exists()`, which returns
+                    // false for dangling symlinks!) and copy handle-to-handle via `create_new`.
+                    if fs::symlink_metadata(&dst).is_err() {
+                        if let Some(mut src_file) = open_safe_non_reparse_read_file(&src) {
+                            match OpenOptions::new().write(true).create_new(true).open(&dst) {
+                                Ok(mut dst_file) => {
+                                    if let Err(err) = std::io::copy(&mut src_file, &mut dst_file) {
+                                        drop(dst_file);
+                                        let _ = fs::remove_file(&dst);
+                                        tracing::warn!(
+                                            file = name,
+                                            error = %err,
+                                            "migrazione file config verso ProgramData fallita"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        file = name,
+                                        error = %err,
+                                        "creazione file migrato in ProgramData fallita"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for secret in SECRET_FILES {
+            let p = program_data_dir.join(secret);
+            if is_non_reparse_file(&p) {
+                let _ = apply_protected_handle_security(
+                    &p,
+                    FILE_SYSTEM_AND_ADMINS_ONLY_SDDL,
+                    false,
+                    true,
+                );
+            }
+        }
+        for pub_file in PUBLIC_READ_FILES {
+            let p = program_data_dir.join(pub_file);
+            if is_non_reparse_file(&p) {
+                let _ = apply_protected_handle_security(
+                    &p,
+                    FILE_AUTHENTICATED_USERS_READ_SDDL,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn enable_software_sas_policy() -> Result<(), String> {
+        let subkey = to_wide_null(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+        let value_name = to_wide_null("SoftwareSASGeneration");
+        let mut hkey_raw = HKEY::default();
+
+        // SAFETY: Opens/creates the official Windows Policies\System key with `KEY_SET_VALUE`.
+        let create_err = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey_raw,
+                None,
+            )
+        };
+        create_err
+            .ok()
+            .map_err(|e| format!("RegCreateKeyExW(Policies\\System) fallito: {e}"))?;
+        let key = RegKeyGuard(hkey_raw);
+
+        let dword_val = 3u32.to_le_bytes();
+        // SAFETY: `key.raw()` is valid and `dword_val` is 4 bytes (`REG_DWORD`).
+        let set_err = unsafe {
+            RegSetValueExW(
+                key.raw(),
+                PCWSTR::from_raw(value_name.as_ptr()),
+                0,
+                REG_DWORD,
+                Some(&dword_val),
+            )
+        };
+        set_err
+            .ok()
+            .map_err(|e| format!("RegSetValueExW(SoftwareSASGeneration=3) fallito: {e}"))
+    }
+
+    fn run_system32_silent(exe_name: &str, args: &[String]) -> Option<i32> {
+        let bin = system32_binary(exe_name);
+        Command::new(&bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    }
+
+    fn configure_firewall_rules_native(dest_exe: &Path, port: u16) {
+        let exe_str = dest_exe.to_string_lossy().into_owned();
+        let main_rule = format!("Velox Service (UDP {port})");
+        let legacy_main_rule = format!("Velox Host (UDP {port})");
+        let old_rules = [
+            main_rule.as_str(),
+            "Velox Service Discovery LAN (UDP 47986)",
+            "Velox Service Discovery Tailscale (UDP 47986)",
+            "Velox Service Updates Tailscale (TCP 47987)",
+            "Velox Service Updates LAN (TCP 47987)",
+            legacy_main_rule.as_str(),
+            "Velox Host (UDP 47984)",
+            "Velox Host Discovery LAN (UDP 47986)",
+            "Velox Host Discovery Tailscale (UDP 47986)",
+            "Velox Host Updater LAN (TCP 47987)",
+            "Velox Host Updater Tailscale (TCP 47987)",
+        ];
+        for rule in old_rules {
+            let _ = run_system32_silent(
+                "netsh.exe",
+                &[
+                    "advfirewall".to_owned(),
+                    "firewall".to_owned(),
+                    "delete".to_owned(),
+                    "rule".to_owned(),
+                    format!("name={rule}"),
+                ],
+            );
+        }
+
+        let add_rule = |name: &str,
+                        proto: &str,
+                        local_port: u16,
+                        profile: &str,
+                        remote_ip: Option<&str>| {
+            let mut args = vec![
+                "advfirewall".to_owned(),
+                "firewall".to_owned(),
+                "add".to_owned(),
+                "rule".to_owned(),
+                format!("name={name}"),
+                "dir=in".to_owned(),
+                "action=allow".to_owned(),
+                format!("protocol={proto}"),
+                format!("localport={local_port}"),
+                format!("program={exe_str}"),
+                format!("profile={profile}"),
+            ];
+            if let Some(rip) = remote_ip {
+                args.push(format!("remoteip={rip}"));
+            }
+            if let Some(code) = run_system32_silent("netsh.exe", &args) {
+                if code != 0 {
+                    tracing::warn!(rule = name, exit_code = code, "netsh add rule fallito");
+                }
+            } else {
+                tracing::warn!(rule = name, "impossibile avviare netsh.exe per regola firewall");
+            }
+        };
+
+        add_rule(&main_rule, "UDP", port, "any", None);
+        if port != DISCOVERY_PORT {
+            add_rule(
+                "Velox Service Discovery LAN (UDP 47986)",
+                "UDP",
+                DISCOVERY_PORT,
+                "private,domain",
+                None,
+            );
+            add_rule(
+                "Velox Service Discovery Tailscale (UDP 47986)",
+                "UDP",
+                DISCOVERY_PORT,
+                "any",
+                Some("100.64.0.0/10"),
+            );
+        }
+        add_rule(
+            "Velox Service Updates Tailscale (TCP 47987)",
+            "TCP",
+            UPDATES_HTTP_PORT,
+            "any",
+            Some("100.64.0.0/10"),
+        );
+        add_rule(
+            "Velox Service Updates LAN (TCP 47987)",
+            "TCP",
+            UPDATES_HTTP_PORT,
+            "private,domain",
+            None,
+        );
+    }
+
+    fn remove_legacy_scheduled_task() {
+        let _ = run_system32_silent(
+            "schtasks.exe",
+            &["/End".to_owned(), "/TN".to_owned(), "VeloxHost".to_owned()],
+        );
+        let _ = run_system32_silent(
+            "schtasks.exe",
+            &[
+                "/Delete".to_owned(),
+                "/TN".to_owned(),
+                "VeloxHost".to_owned(),
+                "/F".to_owned(),
+            ],
+        );
+    }
+
+    /// Reads the existing `VeloxService` SCM binary path to preserve any custom `--port`/`--codec`/
+    /// `--fps`/`--bitrate-kbps`/`--no-audio` flags when reinstalling/restarting without explicit flags.
+    fn query_existing_service_args() -> Option<Vec<OsString>> {
+        let scm = ScHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?,
+        );
+        let svc_name_wide = to_wide_null(SERVICE_NAME);
+        let svc = ScHandleGuard(
+            unsafe {
+                OpenServiceW(
+                    scm.raw(),
+                    PCWSTR::from_raw(svc_name_wide.as_ptr()),
+                    SERVICE_QUERY_CONFIG,
+                )
+            }
+            .ok()?,
+        );
+        let mut needed = 0u32;
+        let _ = unsafe { QueryServiceConfigW(svc.raw(), None, 0, &mut needed) };
+        if needed == 0 || needed > 32 * 1024 {
+            return None;
+        }
+        // Allocate an 8-byte aligned buffer (`align_of::<QUERY_SERVICE_CONFIGW>() == 8` on x86_64)
+        // so casting to `*const QUERY_SERVICE_CONFIGW` is strictly well-aligned (zero UB).
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        // SAFETY: `buf` is 8-byte aligned and has at least `needed` bytes capacity.
+        unsafe {
+            QueryServiceConfigW(
+                svc.raw(),
+                Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+                buf_bytes,
+                &mut needed,
+            )
+        }
+        .ok()?;
+        // SAFETY: `QueryServiceConfigW` initialized `QUERY_SERVICE_CONFIGW` at properly aligned `buf.as_ptr()`.
+        let cfg = unsafe { &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+        if cfg.lpBinaryPathName.is_null() {
+            return None;
+        }
+        let cmdline = unsafe { cfg.lpBinaryPathName.to_string().ok()? };
+        let tokens = split_windows_command_line(&cmdline);
+        if tokens.len() <= 1 {
+            return None;
+        }
+        let filtered = filter_safe_service_args(&tokens[1..]);
+        (!filtered.is_empty()).then_some(filtered)
+    }
+
+    fn register_or_update_velox_service(
+        dest_exe: &Path,
+        service_args: &[OsString],
+    ) -> Result<(), String> {
+        let mut full_args = Vec::with_capacity(1 + service_args.len());
+        full_args.push(OsString::from("--service"));
+        full_args.extend(service_args.iter().cloned());
+        let bin_path_wide = build_windows_command_line(dest_exe, &full_args);
+        let svc_name_wide = to_wide_null(SERVICE_NAME);
+        let disp_name_wide = to_wide_null(SERVICE_DISPLAY_NAME);
+        let local_system_wide = to_wide_null("LocalSystem");
+
+        // SAFETY: Connects to local SCM with administrative rights (caller verified elevated).
+        let scm = ScHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .map_err(|e| format!("OpenSCManagerW(ALL_ACCESS) fallito: {e}"))?,
+        );
+
+        let svc = match unsafe {
+            OpenServiceW(
+                scm.raw(),
+                PCWSTR::from_raw(svc_name_wide.as_ptr()),
+                SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+            )
+        } {
+            Ok(existing) => {
+                let guard = ScHandleGuard(existing);
+                // SAFETY: Updates existing VeloxService binary path, auto-start, and LocalSystem account.
+                unsafe {
+                    ChangeServiceConfigW(
+                        guard.raw(),
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR::from_raw(bin_path_wide.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::from_raw(local_system_wide.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::from_raw(disp_name_wide.as_ptr()),
+                    )
+                }
+                .map_err(|e| {
+                    if WIN32_ERROR::from_error(&e) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
+                        "VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.".to_owned()
+                    } else {
+                        format!("ChangeServiceConfigW({SERVICE_NAME}) fallito: {e}")
+                    }
+                })?;
+                guard
+            }
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                // SAFETY: Creates `VeloxService` running as `NT AUTHORITY\SYSTEM` (`LocalSystem`).
+                let created = unsafe {
+                    CreateServiceW(
+                        scm.raw(),
+                        PCWSTR::from_raw(svc_name_wide.as_ptr()),
+                        PCWSTR::from_raw(disp_name_wide.as_ptr()),
+                        SERVICE_ALL_ACCESS,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR::from_raw(bin_path_wide.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::from_raw(local_system_wide.as_ptr()),
+                        PCWSTR::null(),
+                    )
+                }
+                .map_err(|e| {
+                    if WIN32_ERROR::from_error(&e) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
+                        "VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.".to_owned()
+                    } else {
+                        format!("CreateServiceW({SERVICE_NAME}) fallito: {e}")
+                    }
+                })?;
+                ScHandleGuard(created)
+            }
+            Err(err) => {
+                return Err(format!("OpenServiceW({SERVICE_NAME}) fallito: {err}"));
+            }
+        };
+
+        let mut desc_wide = to_wide_null(SERVICE_DESCRIPTION_TEXT);
+        let desc = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR::from_raw(desc_wide.as_mut_ptr()),
+        };
+        // SAFETY: `desc` points to `desc_wide` which stays alive for the call.
+        let _ = unsafe {
+            ChangeServiceConfig2W(
+                svc.raw(),
+                SERVICE_CONFIG_DESCRIPTION,
+                Some((&desc as *const SERVICE_DESCRIPTIONW).cast()),
+            )
+        };
+
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+        ];
+        let failure_actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        // SAFETY: `failure_actions` references `actions` stack array for the call duration.
+        let _ = unsafe {
+            ChangeServiceConfig2W(
+                svc.raw(),
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast()),
+            )
+        };
+
+        let non_crash_flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: TRUE,
+        };
+        // SAFETY: Ensures SCM restarts `VeloxService` also on non-zero exit codes (not just crashes).
+        let _ = unsafe {
+            ChangeServiceConfig2W(
+                svc.raw(),
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                Some((&non_crash_flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast()),
+            )
+        };
+
+        Ok(())
+    }
+
+    fn update_desktop_shortcut_best_effort(dest_exe: &Path) {
+        // SAFETY: Best-effort COM `IShellLinkW` creation for `%USERPROFILE%\Desktop\Velox.lnk`.
+        unsafe {
+            let Some(desktop_dir) = known_folder_path(&FOLDERID_Desktop).filter(|p| p.is_dir())
+            else {
+                return;
+            };
+            let shortcut_path = desktop_dir.join("Velox.lnk");
+            if is_dangerous_reparse_point(&shortcut_path) {
+                return;
+            }
+
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let result: windows::core::Result<()> = (|| {
+                let shell_link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                let target_w = to_wide_null_os(dest_exe.as_os_str());
+                shell_link.SetPath(PCWSTR::from_raw(target_w.as_ptr()))?;
+                if let Some(work_dir) = dest_exe.parent() {
+                    let wd_w = to_wide_null_os(work_dir.as_os_str());
+                    let _ = shell_link.SetWorkingDirectory(PCWSTR::from_raw(wd_w.as_ptr()));
+                }
+                let desc_w = to_wide_null("Velox - Native Remote Desktop");
+                let _ = shell_link.SetDescription(PCWSTR::from_raw(desc_w.as_ptr()));
+                let persist: IPersistFile = shell_link.cast()?;
+                let lnk_w = to_wide_null_os(shortcut_path.as_os_str());
+                persist.Save(PCWSTR::from_raw(lnk_w.as_ptr()), true)?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "aggiornamento collegamento Desktop Velox.lnk saltato");
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    }
+
+    pub(super) fn launch_install_service_elevated(
+        parent_hwnd: isize,
+        extra_service_args: &[OsString],
+        include_elevated_attempt_flag: bool,
+        no_relaunch: bool,
+        silent: bool,
+    ) -> Result<(), String> {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("impossibile determinare percorso Velox.exe: {e}"))?;
+        let mut params_vec = Vec::with_capacity(extra_service_args.len() + 7);
+        params_vec.push(OsString::from("--install-service"));
+        params_vec.push(OsString::from("--caller-pid"));
+        params_vec.push(OsString::from(std::process::id().to_string()));
+        if include_elevated_attempt_flag {
+            params_vec.push(OsString::from("--elevated-attempt"));
+        }
+        if no_relaunch {
+            params_vec.push(OsString::from("--no-relaunch"));
+        }
+        if silent {
+            params_vec.push(OsString::from("--silent"));
+        }
+        params_vec.extend(filter_safe_service_args(extra_service_args));
+
+        let verb_w = to_wide_null("runas");
+        let file_w = to_wide_null_os(current_exe.as_os_str());
+        let mut params_w = Vec::with_capacity(128);
+        for (i, arg) in params_vec.iter().enumerate() {
+            if i > 0 {
+                params_w.push(b' ' as u16);
+            }
+            append_quoted_windows_arg(&mut params_w, arg.as_os_str(), false);
+        }
+        params_w.push(0);
+
+        let dir_w = current_exe
+            .parent()
+            .map(|p| to_wide_null_os(p.as_os_str()))
+            .unwrap_or_else(|| vec![0]);
+
+        let owner_hwnd = if parent_hwnd != 0 {
+            HWND(parent_hwnd as *mut c_void)
+        } else {
+            HWND::default()
+        };
+
+        // SAFETY: All UTF-16 buffers are null-terminated and stay alive during `ShellExecuteW`.
+        let res = unsafe {
+            ShellExecuteW(
+                owner_hwnd,
+                PCWSTR::from_raw(verb_w.as_ptr()),
+                PCWSTR::from_raw(file_w.as_ptr()),
+                PCWSTR::from_raw(params_w.as_ptr()),
+                PCWSTR::from_raw(dir_w.as_ptr()),
+                SW_HIDE,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(format!(
+                "Richiesta UAC annullata o fallita (codice {}).",
+                res.0 as isize
+            ));
+        }
+        Ok(())
+    }
+
+    fn show_install_error_dialog(message: &str) {
+        let title_w = to_wide_null("Velox — Installazione Servizio");
+        let body_w = to_wide_null(message);
+        // SAFETY: Null-terminated UTF-16 buffers for standard Win32 MessageBoxW.
+        unsafe {
+            let _ = MessageBoxW(
+                HWND::default(),
+                PCWSTR::from_raw(body_w.as_ptr()),
+                PCWSTR::from_raw(title_w.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    fn install_velox_service_native(
+        opts: &InstallServiceOptions,
+    ) -> Result<(PathBuf, u16), (String, bool, Option<PathBuf>)> {
+        if !(is_running_as_admin() || is_running_as_system()) {
+            return Err((
+                "Privilegi Amministratore richiesti per installare VeloxService.".to_owned(),
+                false,
+                None,
+            ));
+        }
+
+        enable_admin_security_privileges();
+
+        // Lock & verify the live kernel image immediately BEFORE waiting on caller PID or SCM
+        // to eliminate rename-swap TOCTOU attacks in user-writable folders (e.g. Downloads).
+        let (src_path, mut src_file, expected_len) =
+            open_verified_source_exe_handle().map_err(|e| (e, false, None))?;
+
+        if let Some(pid) = opts.caller_pid {
+            wait_for_pid_exit(pid, 8_000);
+        }
+        // Gracefully close any other running Velox GUI windows (e.g. tray instances holding UDP 47984).
+        crate::tray::close_all_existing_dashboard_windows();
+
+        // Stop any running VeloxService before swapping the binary in Program Files.
+        let was_installed = stop_velox_service(Duration::from_secs(10))
+            .map_err(|e| (e, true, Some(src_path.clone())))?;
+        remove_legacy_scheduled_task();
+
+        let (effective_args, effective_port) = if !opts.has_explicit_service_args && was_installed {
+            if let Some(mut existing_args) = query_existing_service_args() {
+                let port = fill_default_service_args(&mut existing_args);
+                (existing_args, port)
+            } else {
+                (opts.service_args.clone(), opts.port)
+            }
+        } else {
+            (opts.service_args.clone(), opts.port)
+        };
+
+        let result: Result<(PathBuf, u16), String> = (|| {
+            let dest_exe = installed_service_exe_path();
+            let install_dir = dest_exe
+                .parent()
+                .ok_or_else(|| "percorso Program Files\\Velox non valido".to_owned())?;
+            ensure_safe_dir_with_dacl(install_dir, PROGRAM_FILES_VELOX_DIR_SDDL, None, None)?;
+            install_binary_from_open_handle(&src_path, &mut src_file, expected_len, &dest_exe)?;
+
+            let program_data_dir = program_data_velox_dir();
+            ensure_safe_dir_with_dacl(
+                &program_data_dir,
+                PROGRAM_DATA_VELOX_DIR_SDDL,
+                Some(FILE_SYSTEM_AND_ADMINS_ONLY_SDDL),
+                Some("updates"),
+            )?;
+            let updates_dir = program_data_dir.join("updates");
+            ensure_safe_dir_with_dacl(
+                &updates_dir,
+                PROGRAM_DATA_UPDATES_DIR_SDDL,
+                Some(FILE_SYSTEM_AND_ADMINS_ONLY_SDDL),
+                None,
+            )?;
+
+            migrate_user_config_to_program_data(&program_data_dir);
+            write_service_mode_marker_atomically(&program_data_dir)?;
+
+            enable_software_sas_policy()?;
+            configure_firewall_rules_native(&dest_exe, effective_port);
+            register_or_update_velox_service(&dest_exe, &effective_args)?;
+            start_velox_service(Duration::from_secs(10))?;
+
+            // Verify `--system-host` actually comes online and publishes `Global\VeloxSystemHostAlive`.
+            let mut host_online = false;
+            for _ in 0..100 {
+                if is_system_host_running() {
+                    host_online = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !host_online {
+                return Err(format!(
+                    "VeloxService è avviato ma --system-host non ha risposto entro 10s (verifica se un'altra app occupa UDP {effective_port})."
+                ));
+            }
+
+            update_desktop_shortcut_best_effort(&dest_exe);
+            Ok((dest_exe, effective_port))
+        })();
+
+        result.map_err(|err| (err, was_installed, Some(src_path)))
+    }
+
+    pub(super) fn run_install_service_cli(rest_args: &[OsString]) -> ExitCode {
+        let opts = parse_install_service_options(rest_args);
+        if !(is_running_as_admin() || is_running_as_system()) {
+            let forward_args: &[OsString] = if opts.has_explicit_service_args {
+                &opts.service_args
+            } else {
+                &[]
+            };
+            if !opts.elevated_attempt
+                && launch_install_service_elevated(
+                    0,
+                    forward_args,
+                    true,
+                    opts.no_relaunch,
+                    opts.silent,
+                )
+                .is_ok()
+            {
+                return ExitCode::SUCCESS;
+            }
+            if !opts.silent {
+                show_install_error_dialog(
+                    "Impossibile ottenere i privilegi di Amministratore (UAC annullato o negato).",
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+
+        match install_velox_service_native(&opts) {
+            Ok((dest_exe, effective_port)) => {
+                tracing::info!(
+                    dest = %dest_exe.display(),
+                    port = effective_port,
+                    system_host_alive = is_system_host_running(),
+                    "VeloxService installato e avviato nativamente (zero PowerShell)"
+                );
+                if !opts.no_relaunch {
+                    let mut cmd = Command::new(&dest_exe);
+                    if let Some(parent) = dest_exe.parent() {
+                        cmd.current_dir(parent);
+                    }
+                    let _ = cmd
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+                ExitCode::SUCCESS
+            }
+            Err((err, was_installed, fallback_exe)) => {
+                tracing::error!(error = %err, "installazione nativa VeloxService fallita");
+                // Recover cleanly so a remote host never stays completely offline after a failed attempt.
+                if was_installed {
+                    let _ = start_velox_service(Duration::from_secs(5));
+                }
+                if !opts.no_relaunch {
+                    let relaunch = fallback_exe.or_else(|| std::env::current_exe().ok());
+                    if let Some(exe) = relaunch {
+                        let mut cmd = Command::new(&exe);
+                        if let Some(parent) = exe.parent() {
+                            cmd.current_dir(parent);
+                        }
+                        let _ = cmd
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
+                }
+                if !opts.silent {
+                    show_install_error_dialog(&format!(
+                        "Installazione del servizio Velox non riuscita:\n\n{err}"
+                    ));
+                }
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub(super) fn is_velox_service_installed() -> bool {
@@ -2316,6 +4070,61 @@ mod tests {
         assert_eq!(
             rendered,
             "\"C:\\Program Files\\Velox\\Velox.exe\" --system-host --port 47984"
+        );
+    }
+
+    #[test]
+    fn install_service_option_parser_applies_defaults_and_sanitizes() {
+        let opts = parse_install_service_options(&[
+            OsString::from("--caller-pid"),
+            OsString::from("4242"),
+            OsString::from("--port"),
+            OsString::from("50000"),
+            OsString::from("--codec"),
+            OsString::from("HEVC"),
+            OsString::from("--no-relaunch"),
+            OsString::from("--silent"),
+            OsString::from("--malicious"),
+            OsString::from("calc.exe"),
+        ]);
+        assert_eq!(opts.caller_pid, Some(4242));
+        assert_eq!(opts.port, 50_000);
+        assert!(opts.no_relaunch);
+        assert!(opts.silent);
+        assert!(!opts.elevated_attempt);
+        assert_eq!(
+            opts.service_args,
+            vec![
+                OsString::from("--port"),
+                OsString::from("50000"),
+                OsString::from("--codec"),
+                OsString::from("hevc"),
+                OsString::from("--fps"),
+                OsString::from("60"),
+                OsString::from("--bitrate-kbps"),
+                OsString::from("15000"),
+            ]
+        );
+
+        let defaults = parse_install_service_options(&[]);
+        assert_eq!(defaults.caller_pid, None);
+        assert_eq!(defaults.port, velox_core::DEFAULT_PORT);
+        assert!(!defaults.has_explicit_service_args);
+        assert!(!defaults.no_relaunch);
+        assert!(!defaults.silent);
+
+        let split = split_windows_command_line(
+            r#""C:\Program Files\Velox\Velox.exe" --service --port 50000 --codec hevc --no-audio"#,
+        );
+        assert_eq!(
+            filter_safe_service_args(&split[1..]),
+            vec![
+                OsString::from("--port"),
+                OsString::from("50000"),
+                OsString::from("--codec"),
+                OsString::from("hevc"),
+                OsString::from("--no-audio"),
+            ]
         );
     }
 }

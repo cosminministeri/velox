@@ -104,6 +104,7 @@ OPTIONS:
       --no-audio            Disable WASAPI loopback Opus audio streaming
     --service               Run as Windows SCM NT AUTHORITY\\SYSTEM service supervisor
     --system-host           Run headless interactive Session-1 SYSTEM host (spawned by --service)
+    --install-service       Install/repair VeloxService (NT AUTHORITY\\SYSTEM) natively without PowerShell
     -h, --help              Print this help message and exit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2509,6 +2510,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 enum ServiceDispatch {
     WindowsService(Vec<OsString>),
     SystemHost(Vec<OsString>),
+    InstallService(Vec<OsString>),
 }
 
 fn detect_service_dispatch(raw_args: &[OsString]) -> Option<ServiceDispatch> {
@@ -2516,6 +2518,7 @@ fn detect_service_dispatch(raw_args: &[OsString]) -> Option<ServiceDispatch> {
     match first {
         "--service" => Some(ServiceDispatch::WindowsService(raw_args[1..].to_vec())),
         "--system-host" => Some(ServiceDispatch::SystemHost(raw_args[1..].to_vec())),
+        "--install-service" => Some(ServiceDispatch::InstallService(raw_args[1..].to_vec())),
         _ => None,
     }
 }
@@ -2525,6 +2528,10 @@ fn try_dispatch_service_modes(raw_args: &[OsString]) -> Option<ExitCode> {
         ServiceDispatch::WindowsService(forwarded_args) => {
             init_tracing();
             Some(service::run_windows_service_dispatcher(forwarded_args))
+        }
+        ServiceDispatch::InstallService(rest_args) => {
+            init_tracing();
+            Some(service::run_install_service_cli(&rest_args))
         }
         ServiceDispatch::SystemHost(rest_args) => {
             init_tracing();
@@ -3145,6 +3152,15 @@ mod tests {
             ]),
             Some(ServiceDispatch::SystemHost(vec![OsString::from(
                 "--no-audio"
+            )]))
+        );
+        assert_eq!(
+            detect_service_dispatch(&[
+                OsString::from("--install-service"),
+                OsString::from("--no-relaunch"),
+            ]),
+            Some(ServiceDispatch::InstallService(vec![OsString::from(
+                "--no-relaunch"
             )]))
         );
         assert_eq!(

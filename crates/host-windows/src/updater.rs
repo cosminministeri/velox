@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.7.0";
+pub const APP_VERSION: &str = "0.7.1";
 
 /// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.7.0";
+const USER_AGENT: &str = "Velox-Updater/0.7.1";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -1882,7 +1882,24 @@ fn local_appdata_velox_dir() -> Option<PathBuf> {
         .map(|base| PathBuf::from(base).join("Velox"))
 }
 
-fn create_staging_file(current_exe: &Path) -> Result<(PathBuf, File, bool), String> {
+fn create_local_appdata_staging_file() -> Result<(PathBuf, File, bool), String> {
+    let fallback_dir = local_appdata_velox_dir()
+        .ok_or_else(|| "Cartella %LOCALAPPDATA%\\Velox non disponibile.".to_owned())?;
+    fs::create_dir_all(&fallback_dir)
+        .map_err(|_| "Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.".to_owned())?;
+    let fallback_staged = fallback_dir.join(STAGED_EXE_FILENAME);
+    let file = File::create(&fallback_staged)
+        .map_err(|_| "Impossibile scrivere file temporaneo di aggiornamento.".to_owned())?;
+    Ok((fallback_staged, file, true))
+}
+
+fn create_staging_file(
+    current_exe: &Path,
+    prefer_local_appdata: bool,
+) -> Result<(PathBuf, File, bool), String> {
+    if prefer_local_appdata {
+        return create_local_appdata_staging_file();
+    }
     let dir = current_exe
         .parent()
         .ok_or_else(|| "Cartella di installazione non scrivibile.".to_owned())?;
@@ -1890,14 +1907,7 @@ fn create_staging_file(current_exe: &Path) -> Result<(PathBuf, File, bool), Stri
     match File::create(&staged) {
         Ok(file) => Ok((staged, file, false)),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            let fallback_dir = local_appdata_velox_dir()
-                .ok_or_else(|| "Cartella %LOCALAPPDATA%\\Velox non disponibile.".to_owned())?;
-            fs::create_dir_all(&fallback_dir)
-                .map_err(|_| "Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.".to_owned())?;
-            let fallback_staged = fallback_dir.join(STAGED_EXE_FILENAME);
-            let file = File::create(&fallback_staged)
-                .map_err(|_| "Impossibile scrivere file temporaneo di aggiornamento.".to_owned())?;
-            Ok((fallback_staged, file, true))
+            create_local_appdata_staging_file()
         }
         Err(_) => Err("Cartella di installazione non scrivibile.".to_owned()),
     }
@@ -2051,7 +2061,10 @@ pub fn download_and_launch_updater(
 
     let service_installed = crate::service::is_velox_service_installed();
     let elevated = crate::input::win32::is_current_process_elevated();
-    let (staged_path, mut file, used_local_fallback) = create_staging_file(&current_exe)?;
+    // Always stage in `%LOCALAPPDATA%\Velox` when `VeloxService` is installed so secondary copies
+    // (e.g. Desktop\Velox.exe) never leave an orphaned `Velox-staged.exe` on the Desktop.
+    let (staged_path, mut file, used_local_fallback) =
+        create_staging_file(&current_exe, service_installed)?;
     let mut staged_guard = StagedFileGuard::new(staged_path.clone());
 
     let mut hasher = Sha256::new();
@@ -2232,6 +2245,65 @@ fn is_in_canonical_dir(file_path: &Path, allowed_dir: Option<&Path>) -> bool {
     ca == cb
 }
 
+/// Returns `true` iff `path` begins with a local disk prefix matching `expected_drive`
+/// (rejecting UNC, VerbatimUNC, relative, or non-system drive paths BEFORE touching the filesystem
+/// so malicious `--cleanup-staged \\attacker\share\...` never triggers outbound SMB/NTLM traffic).
+fn has_local_disk_prefix(path: &Path, expected_drive: u8) -> bool {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                d.eq_ignore_ascii_case(&expected_drive)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Validates `<SystemDrive>\Users\<single_user>\AppData\Local\Velox\Velox-staged.exe` (non-reparse,
+/// strictly on the real Windows system drive) so Over-The-Shoulder UAC (standard user approving
+/// with a separate Administrator account) works cleanly without accepting UNC or external drives.
+fn is_in_users_local_appdata_velox_dir(file_path: &Path) -> bool {
+    #[cfg(windows)]
+    let sys_drive = crate::service::system_drive_letter();
+    #[cfg(not(windows))]
+    let sys_drive = b'C';
+
+    // Pre-I/O prefix guard: reject UNC / external drives before any `symlink_metadata` / `canonicalize`.
+    if !has_local_disk_prefix(file_path, sys_drive) {
+        return false;
+    }
+    if !is_staged_exe_name(file_path) || !is_safe_non_reparse_file(file_path) {
+        return false;
+    }
+    let Some(velox_dir) = file_path.parent() else {
+        return false;
+    };
+    if !is_safe_non_reparse_dir(velox_dir) {
+        return false;
+    }
+    let Ok(canon_velox) = fs::canonicalize(velox_dir) else {
+        return false;
+    };
+    if !has_local_disk_prefix(&canon_velox, sys_drive) {
+        return false;
+    }
+    let comps: Vec<String> = canon_velox
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(|v| v.to_owned()),
+            _ => None,
+        })
+        .collect();
+    // Expect: ["Users", "<username>", "AppData", "Local", "Velox"]
+    comps.len() == 5
+        && comps[0].eq_ignore_ascii_case("Users")
+        && !comps[1].is_empty()
+        && comps[2].eq_ignore_ascii_case("AppData")
+        && comps[3].eq_ignore_ascii_case("Local")
+        && comps[4].eq_ignore_ascii_case("Velox")
+}
+
 fn validate_apply_update_paths_with(
     my_exe: &Path,
     target_exe: &Path,
@@ -2248,7 +2320,9 @@ fn validate_apply_update_paths_with(
     if canonical_parents_match(my_exe, target_exe) {
         return true;
     }
-    elevated && is_in_canonical_dir(my_exe, fallback_dir)
+    elevated
+        && (is_in_canonical_dir(my_exe, fallback_dir)
+            || is_in_users_local_appdata_velox_dir(my_exe))
 }
 
 fn validate_apply_update_paths(my_exe: &Path, target_exe: &Path) -> bool {
@@ -2350,6 +2424,9 @@ fn spawn_relaunched_target(
     cleanup_staged: Option<&Path>,
 ) -> bool {
     let mut relaunch = Command::new(target_exe);
+    if let Some(parent) = target_exe.parent() {
+        relaunch.current_dir(parent);
+    }
     relaunch
         .args(forwarded_args)
         .stdin(Stdio::null())
@@ -2365,6 +2442,30 @@ fn spawn_relaunched_target(
     }
     relaunch.spawn().is_ok()
 }
+
+#[cfg(windows)]
+fn schedule_delete_on_reboot_best_effort(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is null-terminated UTF-16; `PCWSTR::null()` schedules deletion on next reboot.
+    let _ = unsafe {
+        MoveFileExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn schedule_delete_on_reboot_best_effort(_path: &Path) {}
 
 /// Handles `--apply-update <old_pid> <target_exe_path> [-- <orig_args...>]` when launched from
 /// a staged updater binary (`Velox-staged.exe`).
@@ -2400,41 +2501,88 @@ pub fn run_apply_update_cli(args: &[OsString]) -> Option<ExitCode> {
     // Wait deterministically for the previous Velox process to exit and release its EXE lock.
     wait_for_pid_exit(old_pid, 10_000);
 
-    let stopped_service = if service_restart || crate::service::is_velox_service_installed() {
-        crate::service::stop_velox_service(Duration::from_secs(10)).unwrap_or(false)
+    let should_manage_service = service_restart || crate::service::is_velox_service_installed();
+    let stopped_service = if should_manage_service {
+        match crate::service::stop_velox_service(Duration::from_secs(10)) {
+            Ok(stopped) => stopped,
+            Err(err) => {
+                tracing::error!(error = %err, "stop_velox_service failed during --apply-update");
+                let _ = spawn_relaunched_target(&target_exe, &forwarded_args, None);
+                return Some(ExitCode::FAILURE);
+            }
+        }
     } else {
         false
     };
 
-    let swap_res =
-        apply_staged_binary_atomically(&my_exe, &target_exe, Duration::from_millis(200));
+    let service_exe = crate::service::installed_service_exe_path();
+    let service_exe_safe = service_exe
+        .parent()
+        .is_some_and(is_safe_non_reparse_dir)
+        && is_safe_non_reparse_file(&service_exe);
+    let target_is_service_exe = fs::canonicalize(&target_exe)
+        .ok()
+        .zip(fs::canonicalize(&service_exe).ok())
+        .is_some_and(|(a, b)| a == b);
 
+    // When `VeloxService` is installed, updating `C:\Program Files\Velox\Velox.exe` is mandatory
+    // so the SYSTEM service never stays stuck on an older version even if invoked from Desktop.
+    let (primary_ok, relaunch_exe) = if stopped_service && !target_is_service_exe && service_exe_safe
+    {
+        let svc_swap =
+            apply_staged_binary_atomically(&my_exe, &service_exe, Duration::from_millis(200));
+        if svc_swap.is_ok() {
+            let _ = apply_staged_binary_atomically(&my_exe, &target_exe, Duration::from_millis(200));
+            (true, service_exe.as_path())
+        } else {
+            (false, service_exe.as_path())
+        }
+    } else {
+        let swap_ok =
+            apply_staged_binary_atomically(&my_exe, &target_exe, Duration::from_millis(200))
+                .is_ok();
+        let chosen = if stopped_service && service_exe_safe {
+            service_exe.as_path()
+        } else {
+            target_exe.as_path()
+        };
+        (swap_ok, chosen)
+    };
+
+    let mut service_restart_ok = true;
     if stopped_service {
-        let _ = crate::service::start_velox_service(Duration::from_secs(10));
-        // Wait for `--system-host` to bind UDP 47984 and signal `Global\VeloxSystemHostAlive`
-        // before relaunching the Companion Dashboard so it never steals port 47984.
-        for _ in 0..50 {
-            if crate::service::is_system_host_running() {
-                break;
+        if let Err(err) = crate::service::start_velox_service(Duration::from_secs(10)) {
+            tracing::error!(error = %err, "start_velox_service failed after --apply-update");
+            service_restart_ok = false;
+        } else {
+            // Wait up to 10s for `--system-host` to bind UDP 47984 and signal `Global\VeloxSystemHostAlive`
+            // before relaunching the Companion Dashboard so it never steals port 47984.
+            for _ in 0..100 {
+                if crate::service::is_system_host_running() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    match swap_res {
-        Ok(()) => {
-            if spawn_relaunched_target(&target_exe, &forwarded_args, Some(&my_exe)) {
-                Some(ExitCode::SUCCESS)
-            } else {
-                Some(ExitCode::FAILURE)
-            }
-        }
-        Err(_) => {
-            // Relaunch the original (or rolled-back) executable with its preserved CLI args so
-            // a remote host never stays offline after a failed update attempt.
-            let _ = spawn_relaunched_target(&target_exe, &forwarded_args, None);
+    let cleanup_arg =
+        is_safe_staged_cleanup_path(&my_exe, relaunch_exe).then_some(my_exe.as_path());
+    if cleanup_arg.is_none() && is_staged_exe_name(&my_exe) {
+        // One-time transition fallback (e.g. upgrading v0.7.0 from Desktop into Program Files):
+        // schedule removal of the legacy Desktop `Velox-staged.exe` on next reboot.
+        schedule_delete_on_reboot_best_effort(&my_exe);
+    }
+    if primary_ok && service_restart_ok {
+        if spawn_relaunched_target(relaunch_exe, &forwarded_args, cleanup_arg) {
+            Some(ExitCode::SUCCESS)
+        } else {
             Some(ExitCode::FAILURE)
         }
+    } else {
+        // Relaunch the executable with preserved CLI args so a remote host never stays offline.
+        let _ = spawn_relaunched_target(relaunch_exe, &forwarded_args, cleanup_arg);
+        Some(ExitCode::FAILURE)
     }
 }
 
@@ -2443,9 +2591,18 @@ fn is_safe_staged_cleanup_path_with(
     current_exe: &Path,
     fallback_dir: Option<&Path>,
 ) -> bool {
+    // Reject UNC paths immediately before touching the filesystem (prevents outbound SMB/NTLM).
+    if matches!(
+        staged.components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
+    ) {
+        return false;
+    }
     is_staged_exe_name(staged)
         && (canonical_parents_match(staged, current_exe)
-            || is_in_canonical_dir(staged, fallback_dir))
+            || is_in_canonical_dir(staged, fallback_dir)
+            || is_in_users_local_appdata_velox_dir(staged))
 }
 
 fn is_safe_staged_cleanup_path(staged: &Path, current_exe: &Path) -> bool {
@@ -2995,12 +3152,29 @@ mod tests {
             r#"--apply-update 42 "C:\Program Files\Velox\Velox.exe" --service-restart"#
         );
 
-        // Non-reparse file & directory checks.
+        // Non-reparse file & directory checks + UNC / external-drive rejection before I/O.
         assert!(is_safe_non_reparse_dir(&base_dir));
         assert!(is_safe_non_reparse_file(&staged));
         assert!(!is_safe_non_reparse_file(&base_dir));
         assert!(!is_safe_non_reparse_dir(&staged));
         assert!(!is_safe_non_reparse_file(&base_dir.join("missing.bin")));
+        assert!(has_local_disk_prefix(
+            Path::new(r"C:\Users\Alice\AppData\Local\Velox\Velox-staged.exe"),
+            b'C'
+        ));
+        assert!(!has_local_disk_prefix(
+            Path::new(r"E:\Users\Alice\AppData\Local\Velox\Velox-staged.exe"),
+            b'C'
+        ));
+        assert!(!has_local_disk_prefix(
+            Path::new(r"\\attacker\share\Users\Alice\AppData\Local\Velox\Velox-staged.exe"),
+            b'C'
+        ));
+        assert!(!is_safe_staged_cleanup_path_with(
+            Path::new(r"\\attacker\share\Users\Alice\AppData\Local\Velox\Velox-staged.exe"),
+            &target_velox,
+            None
+        ));
 
         // Atomic backup + rename replacement succeeds and leaves no .bak/.new artifacts.
         apply_staged_binary_atomically(&staged, &target_velox, Duration::from_millis(10))
