@@ -18,6 +18,7 @@ path = "src/bin/velox_app.rs"
 
 [dependencies]
 velox-core = { path = "../core" }
+velox-client-windows = { path = "../client-windows" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }

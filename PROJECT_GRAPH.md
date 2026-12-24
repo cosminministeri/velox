@@ -4,7 +4,7 @@
 
 ## 0. Stato Progetto & Matrice Dispositivi
 - **Stato attuale:** **TUTTE LE FASI 1–5 IMPLEMENTATE, VERIFICATE & AUDITATE (PASS)**
-  - **Windows Desktop App & Host (`Velox.exe`, `~6.25 MB` GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista (`480×606` DIPs, zero WebView/Electron, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard essenziale a 2 card: `QUESTO PC` con IP Tailscale/LAN, `Copia Link` e `Chiave Personale`; `CONNETTI A UN DISPOSITIVO` con selettore peer Tailscale, input IP/URI, Chiave/PIN, qualità e launcher `velox-client.exe` con errori live), DXGI Desktop Duplication (SDR BGRA8 `DuplicateOutput1` + fallback HDR LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (CBR, 5s GOP, VUI BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
+  - **Windows Desktop App & Host (`Velox.exe`, `~7.74 MB` single-exe GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista all-in-one (`480×606` DIPs, zero WebView/Electron, zero dipendenze esterne, viewer `--viewer` integrato direttamente dentro lo stesso `.exe`, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard essenziale a 2 card: `QUESTO PC` con IP Tailscale/LAN, `Copia Link` e `Chiave Personale`; `CONNETTI A UN DISPOSITIVO` con selettore peer Tailscale, input IP/URI, Chiave/PIN, qualità e avvio viewer integrato con errori live), DXGI Desktop Duplication (SDR BGRA8 `DuplicateOutput1` + fallback HDR LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (CBR, 5s GOP, VUI BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
   - **Windows Client (`velox-client.exe`, `~5.92 MB`):** Viewer nativo Win32 zero-WebView (`RefCell<WindowState>` re-entrancy-safe, aspect-ratio letterboxing PC landscape + Android portrait, double-buffered GDI, HUD title, F11 fullscreen) + Media Foundation H.264/HEVC Decoder (BT.709) + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
   - **Android Dual-Mode App (`app-debug.apk` `17.96 MB` / `app-release-unsigned.apk` `5.15 MB` R8 Full Mode, `0` errori `lintDebug`):**
@@ -59,19 +59,20 @@ Parsec ma Meglio/
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
 │   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 22 test)
 │   │   └── src/
-│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, dispatch `--viewer` -> `velox_client_windows`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`
 │   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
-│   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-instance wakeup)
+│   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-exe host + embedded viewer, single-instance wakeup)
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer (`IDXGIOutput5::DuplicateOutput1` locked `B8G8R8A8_UNORM` + skip pointer-only `LastPresentTime==0` + fallback `DISPLAYCONFIG_SDR_WHITE_LEVEL` HDR LUT)
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT CBR + 5s GOP + VUI BT.709 limited-range + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
 │   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
-│   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`VeloxHostDashboardClass`, 480×606 DIPs, DWM dark titlebar, UIPI-safe wakeup, custom V icon, padding input `EM_SETMARGINS`, `DT_END_ELLIPSIS`, Chiave Personale fissa, selettore peer Tailscale, `velox-client.exe` launcher con errore live) + System Tray
-│   └── client-windows/                         # Crate `velox-client-windows` (bin `velox-client`, 27 test)
+│   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`VeloxHostDashboardClass`, 480×606 DIPs, DWM dark titlebar, UIPI-safe wakeup, custom V icon, padding input `EM_SETMARGINS`, `DT_END_ELLIPSIS`, Chiave Personale fissa, selettore peer Tailscale, viewer integrato via `current_exe() --viewer` con errore live) + System Tray
+│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 27 test)
 │       └── src/
-│           ├── main.rs                         # CLI (`--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`)
+│           ├── lib.rs                          # Core viewer runtime (`run_cli`, `run_cli_from_args`: `--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`) incorporato in `Velox.exe`
+│           ├── main.rs                         # Thin wrapper CLI `velox-client.exe` -> `velox_client_windows::run_cli()`
 │           ├── target.rs                       # TargetEndpoint, parse_target (IPv4/hostname/IPv6+%zone, filtro non-routable/IPv4-mapped)
 │           ├── probe.rs                        # DXGI hardware GPU preferita + mfplat.dll probe + DPI v2
 │           ├── decode/mf_hw.rs                 # MfVideoDecoder (H.264/HEVC -> NV12 -> BT.709 BGRA32 con crop aperture)
@@ -123,7 +124,10 @@ client-android (Viewer + Phone Host)      crates/client-windows (PC Viewer)
                          Opus, ABR, Proto)       │
                                 ▲                │
                                 │                │
-                     crates/host-windows   crates/signaling (STUN/Punch P2P)
+                     crates/host-windows ──► crates/client-windows (embedded --viewer)
+                              │
+                              ▼
+                        crates/core ◄─────────── crates/signaling (STUN/Punch P2P)
 ```
 
 ---

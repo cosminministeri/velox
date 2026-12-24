@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "velox_client_windows"
+path = "src/lib.rs"
+
 [[bin]]
 name = "velox-client"
 path = "src/main.rs"

@@ -616,13 +616,13 @@ mod platform {
         }
     }
 
-    fn locate_client_exe() -> Option<PathBuf> {
+    fn resolve_viewer_command(args: Vec<String>) -> Option<(PathBuf, Vec<String>)> {
         if let Ok(curr) = std::env::current_exe() {
-            if let Some(dir) = curr.parent() {
-                let sibling = dir.join("velox-client.exe");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
+            if curr.is_file() {
+                let mut embedded_args = Vec::with_capacity(args.len() + 1);
+                embedded_args.push("--viewer".to_owned());
+                embedded_args.extend(args);
+                return Some((curr, embedded_args));
             }
         }
         [
@@ -632,6 +632,7 @@ mod platform {
         ]
         .into_iter()
         .find(|candidate| candidate.is_file())
+        .map(|exe| (exe, args))
     }
 
     fn build_client_launch_args(
@@ -733,15 +734,15 @@ mod platform {
             }
         };
 
-        let Some(client_exe) = locate_client_exe() else {
-            set_client_feedback(ctx, "velox-client.exe non trovato.".to_owned(), true);
+        let Some((viewer_exe, viewer_args)) = resolve_viewer_command(args) else {
+            set_client_feedback(ctx, "Impossibile avviare il viewer integrato.".to_owned(), true);
             return;
         };
 
         save_last_target(&ctx.config.config_dir, &target_raw);
 
-        let spawn_res = Command::new(&client_exe)
-            .args(&args)
+        let spawn_res = Command::new(&viewer_exe)
+            .args(&viewer_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)

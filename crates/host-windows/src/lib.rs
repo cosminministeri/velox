@@ -1249,7 +1249,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
     })
 }
 
+fn try_dispatch_embedded_viewer() -> Option<ExitCode> {
+    let mut raw = std::env::args_os();
+    let argv0 = raw.next().unwrap_or_else(|| OsString::from("velox-client"));
+    let first = raw.next()?;
+    if first.to_str() != Some("--viewer") {
+        return None;
+    }
+    let mut forwarded = vec![argv0];
+    forwarded.extend(raw);
+    Some(velox_client_windows::run_cli_from_args(forwarded))
+}
+
 pub fn run_cli() -> ExitCode {
+    if let Some(code) = try_dispatch_embedded_viewer() {
+        return code;
+    }
     init_tracing();
 
     let mode = match parse_args(std::env::args_os()) {
@@ -1323,6 +1338,9 @@ pub fn run_cli() -> ExitCode {
 /// Entry point for the native Windows desktop GUI application (`Velox.exe`).
 /// If Velox is already running in the tray (even elevated), focuses the existing window and exits.
 pub fn run_gui_app() -> ExitCode {
+    if let Some(code) = try_dispatch_embedded_viewer() {
+        return code;
+    }
     init_tracing();
     init_dpi_awareness();
 
