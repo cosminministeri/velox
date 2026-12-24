@@ -476,7 +476,8 @@ mod tests {
         );
         let text = String::from_utf8(raw).expect("valid utf-8");
         assert!(text.len() <= MAX_RESPONSE_BYTES);
-        assert!(text.starts_with(r#"{"v":1,"host":{"name":"COSMIN-\"FISSO\"\\","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"0.4.0","update_port":47987},"peers":["#));
+        let ver = crate::updater::APP_VERSION;
+        assert!(text.starts_with(&format!(r#"{{"v":1,"host":{{"name":"COSMIN-\"FISSO\"\\","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":["#)));
         assert!(text.contains(r#""name":"cosmin\"pc\\1\n\t\u0001""#));
         assert!(text.ends_with("]}"));
 
@@ -491,7 +492,7 @@ mod tests {
         .expect("valid utf-8");
         assert_eq!(
             lan_only,
-            r#"{"v":1,"host":{"name":"HOST-LAN","os":"windows","ip":"192.168.1.50","lan_ip":"192.168.1.50","port":47984,"online":true,"velox":true,"app_version":"0.4.0","update_port":47987},"peers":[]}"#
+            format!(r#"{{"v":1,"host":{{"name":"HOST-LAN","os":"windows","ip":"192.168.1.50","lan_ip":"192.168.1.50","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[]}}"#)
         );
 
         // Stress test with 100 peers: must stay <= MAX_RESPONSE_BYTES and end cleanly with `]}`.
@@ -586,9 +587,10 @@ mod tests {
         assert_eq!(from, server_addr);
         assert!(len <= MAX_RESPONSE_BYTES);
         let body = std::str::from_utf8(&resp[..len]).expect("valid utf-8 reply");
+        let ver = crate::updater::APP_VERSION;
         assert_eq!(
             body,
-            r#"{"v":1,"host":{"name":"COSMIN-FISSO","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"0.4.0","update_port":47987},"peers":[{"name":"cosmin","os":"windows","ip":"100.95.240.45","online":true},{"name":"cosmin-pixel","os":"android","ip":"100.123.217.67","online":true}]}"#
+            format!(r#"{{"v":1,"host":{{"name":"COSMIN-FISSO","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[{{"name":"cosmin","os":"windows","ip":"100.95.240.45","online":true}},{{"name":"cosmin-pixel","os":"android","ip":"100.123.217.67","online":true}}]}}"#)
         );
 
         handle.stop();

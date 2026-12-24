@@ -1,8 +1,8 @@
 1 ICON "velox.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION 0,4,1,0
+PRODUCTVERSION 0,4,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Velox"
             VALUE "FileDescription", "Velox Native Windows Remote Viewer"
-            VALUE "FileVersion", "0.4.0.0"
+            VALUE "FileVersion", "0.4.1.0"
             VALUE "InternalName", "velox-client"
             VALUE "OriginalFilename", "velox-client.exe"
             VALUE "ProductName", "Velox"
-            VALUE "ProductVersion", "0.4.0"
+            VALUE "ProductVersion", "0.4.1"
         END
     END
     BLOCK "VarFileInfo"

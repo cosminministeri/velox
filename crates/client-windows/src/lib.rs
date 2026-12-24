@@ -903,6 +903,28 @@ pub fn run_cli() -> ExitCode {
     run_cli_from_args(std::env::args_os())
 }
 
+/// Runs a viewer session directly in-process (e.g. as an automatic fallback when `Velox.exe`
+/// cannot re-spawn itself due to OneDrive/reparse attributes, moved binaries, or antivirus rules).
+/// `args` must include the leading program-name element (`argv[0]`), matching `run_cli_from_args`.
+pub fn run_viewer_in_process<I, T>(args: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    init_tracing();
+    let mode = parse_args(args).map_err(|err| err.to_string())?;
+    match mode {
+        RunMode::Connect(opts) => run_connect_session(opts).map_err(|err| err.to_string()),
+        RunMode::Help => {
+            print_usage();
+            Ok(())
+        }
+        RunMode::Default | RunMode::Check => {
+            run_self_tests().map(|_| ()).map_err(|err| err.to_string())
+        }
+    }
+}
+
 pub fn run_cli_from_args<I, T>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = T>,
@@ -1233,5 +1255,13 @@ mod tests {
         ])
         .expect_err("invalid UTF-16 connect target should return InvalidTargetEncoding error");
         assert!(matches!(err, ClientError::InvalidTargetEncoding));
+    }
+
+    #[test]
+    fn run_viewer_in_process_handles_check_and_invalid_args_cleanly() {
+        assert!(run_viewer_in_process(["velox-viewer", "--check"]).is_ok());
+        let err = run_viewer_in_process(["velox-viewer", "--connect"])
+            .expect_err("missing connect target must return descriptive Err");
+        assert!(err.contains("--connect"));
     }
 }

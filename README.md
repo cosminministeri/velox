@@ -123,7 +123,7 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
 | **Dimensione `Velox.exe` (All-in-One Host + Viewer + Updater)** | **`~8.3 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
 | **Dimensione APK Android Release (R8 Full Mode)** | **`~5.3 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
-| **Qualità & Verifica automatica** | **`107/107` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Qualità & Verifica automatica** | **`109/109` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
 
 ---
 
@@ -227,7 +227,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (107 test)
+# 1. Lint rigoroso & suite completa test Rust (109 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

@@ -1201,7 +1201,10 @@ mod win_impl {
         })?;
         let hinstance = HINSTANCE::from(hmodule);
 
-        let class_name = to_wide_nul("VeloxNativeViewerWindowClass");
+        static VIEWER_CLASS_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let class_seq = VIEWER_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_name = to_wide_nul(&format!("VeloxNativeViewerWindowClass_{class_seq}"));
         let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or_default();
         let app_icon = unsafe { LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance(1))) }
             .unwrap_or_default();

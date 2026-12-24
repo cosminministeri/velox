@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.4.0";
+pub const APP_VERSION: &str = "0.4.1";
 
 /// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.4.0";
+const USER_AGENT: &str = "Velox-Updater/0.4.1";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -39,7 +39,8 @@ const MAX_JSON_DEPTH: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_ANDROID_VERSION_CODE: u32 = 5;
 
-const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
+const MAX_PARALLEL_PEER_PROBES: usize = 6;
 const PEER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_ACCEPT_POLL: Duration = Duration::from_millis(100);
@@ -865,22 +866,33 @@ fn stream_file_response(stream: &mut TcpStream, path: &Path) {
     let _ = stream.flush();
 }
 
+/// Checks whether `path` refers to a readable regular file, working around Windows cloud/OneDrive
+/// and antivirus reparse points where `Path::is_file()` can spuriously return `false`.
+pub(crate) fn is_readable_file(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    File::open(path)
+        .and_then(|f| f.metadata())
+        .is_ok_and(|m| !m.is_dir())
+}
+
 fn resolve_windows_serve_binary(
     updates_dir: &Path,
     override_current_exe: Option<&Path>,
 ) -> Option<PathBuf> {
     let staged_in_updates = updates_dir.join("Velox.exe");
-    if staged_in_updates.is_file() {
+    if is_readable_file(&staged_in_updates) {
         return Some(staged_in_updates);
     }
-    if let Some(p) = override_current_exe.filter(|p| p.is_file()) {
+    if let Some(p) = override_current_exe.filter(|p| is_readable_file(p)) {
         return Some(p.to_path_buf());
     }
-    std::env::current_exe().ok().filter(|p| p.is_file())
+    std::env::current_exe().ok().filter(|p| is_readable_file(p))
 }
 
 fn read_static_manifest(path: &Path) -> Option<Vec<u8>> {
-    if !path.is_file() {
+    if !is_readable_file(path) {
         return None;
     }
     let meta = fs::metadata(path).ok()?;
@@ -914,8 +926,7 @@ fn build_manifest_response(
     );
 
     let apk_path = updates_dir.join("Velox-Android.apk");
-    let apk_digest = apk_path
-        .is_file()
+    let apk_digest = is_readable_file(&apk_path)
         .then(|| compute_or_get_cached_sha256(cache, &apk_path).ok())
         .flatten();
     if let Some((apk_size, apk_sha256)) = apk_digest {
@@ -1003,7 +1014,7 @@ fn handle_update_client(
         }
         "/velox-update/Velox-Android.apk" => {
             let apk = updates_dir.join("Velox-Android.apk");
-            if apk.is_file() {
+            if is_readable_file(&apk) {
                 stream_file_response(&mut stream, &apk);
             } else {
                 write_http_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
@@ -1675,8 +1686,16 @@ pub fn check_for_update(
     let mut any_source_ok = false;
     let mut last_err: Option<String> = None;
 
-    // Source 1: Tailscale CGNAT / loopback peers on TCP 47987 (never untrusted shared LANs).
+    // Source 1: Tailscale CGNAT / loopback peers on TCP 47987 (never untrusted shared LANs),
+    // probed concurrently so offline devices never block reaching an active host over WAN.
     let mut seen_ips = HashSet::new();
+    let mut probe_ips: Vec<IpAddr> = Vec::new();
+    if is_readable_file(&config_dir.join("updates").join("manifest.json")) {
+        let lo = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        if seen_ips.insert(lo) {
+            probe_ips.push(lo);
+        }
+    }
     for raw_ip in candidate_peer_ips {
         let Ok(ip) = raw_ip.trim().parse::<IpAddr>() else {
             continue;
@@ -1684,7 +1703,33 @@ pub fn check_for_update(
         if !is_tailscale_or_loopback_source(ip) || !seen_ips.insert(ip) {
             continue;
         }
-        match check_peer_addr_for_update(SocketAddr::new(ip, UPDATE_HTTP_PORT)) {
+        probe_ips.push(ip);
+        if probe_ips.len() >= MAX_PARALLEL_PEER_PROBES {
+            break;
+        }
+    }
+
+    let probed_peers = !probe_ips.is_empty();
+    let peer_results: Vec<(IpAddr, Result<AvailableUpdate, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = probe_ips
+            .into_iter()
+            .map(|ip| {
+                scope.spawn(move || {
+                    (
+                        ip,
+                        check_peer_addr_for_update(SocketAddr::new(ip, UPDATE_HTTP_PORT)),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for (ip, res) in peer_results {
+        match res {
             Ok(candidate) => {
                 any_source_ok = true;
                 if is_newer_version(APP_VERSION, &candidate.version)
@@ -1719,7 +1764,13 @@ pub fn check_for_update(
         }
         Err(err) => {
             tracing::debug!(error = %err, "GitHub update check unavailable");
-            last_err = Some(err);
+            if probed_peers && err.contains("404") {
+                last_err = Some(
+                    "nessun PC host v0.4+ raggiungibile su Tailscale (GitHub privato)".to_owned(),
+                );
+            } else {
+                last_err = Some(err);
+            }
         }
     }
 
@@ -1976,9 +2027,9 @@ fn canonical_parents_match(a: &Path, b: &Path) -> bool {
 
 fn validate_apply_update_paths(my_exe: &Path, target_exe: &Path) -> bool {
     is_staged_exe_name(my_exe)
-        && my_exe.is_file()
+        && is_readable_file(my_exe)
         && is_allowed_target_exe_name(target_exe)
-        && target_exe.is_file()
+        && is_readable_file(target_exe)
         && canonical_parents_match(my_exe, target_exe)
 }
 

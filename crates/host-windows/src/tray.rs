@@ -313,12 +313,13 @@ mod platform {
     use super::TrayConfig;
     use crate::clipboard::write_clipboard_text;
     use crate::updater::{
-        check_for_update, download_and_launch_updater, AvailableUpdate, APP_VERSION,
+        check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
+        APP_VERSION,
     };
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
-    const APP_VERSION_TAG: &str = "v0.4.0";
-    const WINDOW_TITLE: &str = "Velox v0.4.0";
+    const APP_VERSION_TAG: &str = "v0.4.1";
+    const WINDOW_TITLE: &str = "Velox v0.4.1";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -837,7 +838,7 @@ mod platform {
 
     fn resolve_viewer_command(args: Vec<String>) -> Option<(PathBuf, Vec<String>)> {
         if let Ok(curr) = std::env::current_exe() {
-            if curr.is_file() {
+            if is_readable_file(&curr) {
                 let mut embedded_args = Vec::with_capacity(args.len() + 1);
                 embedded_args.push("--viewer".to_owned());
                 embedded_args.extend(args);
@@ -850,8 +851,23 @@ mod platform {
             PathBuf::from(r"target\debug\velox-client.exe"),
         ]
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_readable_file(candidate))
         .map(|exe| (exe, args))
+    }
+
+    fn extract_host_ip_from_target(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"velox://") {
+            return None;
+        }
+        let host = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.split(']').next()?
+        } else if trimmed.matches(':').count() == 1 {
+            trimmed.split(':').next()?
+        } else {
+            trimmed
+        };
+        host.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
     }
 
     fn build_client_launch_args(
@@ -1016,14 +1032,20 @@ mod platform {
             }
         }
 
-        let candidate_ips: Vec<String> = ctx
-            .state
-            .borrow()
-            .peers
-            .iter()
-            .take(8)
-            .map(|p| p.ip.clone())
-            .collect();
+        let candidate_ips: Vec<String> = {
+            let st = ctx.state.borrow();
+            let mut ips = Vec::with_capacity(9);
+            let typed_target = read_window_text(st.edit_target);
+            if let Some(ip) = extract_host_ip_from_target(&typed_target) {
+                ips.push(ip);
+            }
+            for peer in st.peers.iter().take(8) {
+                if !ips.iter().any(|existing| existing == &peer.ip) {
+                    ips.push(peer.ip.clone());
+                }
+            }
+            ips
+        };
         let config_dir = ctx.config.config_dir.clone();
         let self_ts_ip = ctx.config.tailscale_ip.clone();
         let shutdown = Arc::clone(&ctx.config.shutdown);
@@ -1197,6 +1219,55 @@ mod platform {
         }
     }
 
+    fn launch_viewer_in_process(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_label: &str,
+        args: Vec<String>,
+    ) {
+        set_client_feedback(ctx, format!("Connessione a {target_label}..."), false);
+        let fb_arc = Arc::clone(&ctx.client_feedback);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-viewer-inproc".to_owned())
+            .spawn(move || {
+                let mut full_args = Vec::with_capacity(args.len() + 1);
+                full_args.push("velox-viewer".to_owned());
+                full_args.extend(args);
+                match velox_client_windows::run_viewer_in_process(full_args) {
+                    Ok(()) => {
+                        if let Ok(mut fb) = fb_arc.lock() {
+                            fb.message = "Sessione chiusa.".to_owned();
+                            fb.is_err = false;
+                        }
+                    }
+                    Err(err) => {
+                        let summary = summarize_client_failure(&err);
+                        if let Ok(mut fb) = fb_arc.lock() {
+                            fb.message = summary;
+                            fb.is_err = true;
+                        }
+                    }
+                }
+                if hwnd_slot.load(Ordering::SeqCst) == hwnd_raw && hwnd_raw != 0 {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            target_hwnd,
+                            WM_VELOX_REFRESH_STATUS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+
+        if let Err(err) = spawn_res {
+            set_client_feedback(ctx, format!("Errore avvio viewer: {err}"), true);
+        }
+    }
+
     fn launch_client_from_ui(hwnd: HWND, ctx: &DashboardContext) {
         let (target_raw, pin_raw, access_key_raw, profile_idx) = {
             let st = ctx.state.borrow();
@@ -1228,12 +1299,14 @@ mod platform {
             }
         };
 
-        let Some((viewer_exe, viewer_args)) = resolve_viewer_command(args) else {
-            set_client_feedback(ctx, "Impossibile avviare il viewer integrato.".to_owned(), true);
+        save_last_target(&ctx.config.config_dir, &target_raw);
+
+        let target_label = target_raw.trim().to_owned();
+        let Some((viewer_exe, viewer_args)) = resolve_viewer_command(args.clone()) else {
+            tracing::warn!("current_exe unavailable on disk; launching embedded viewer in-process");
+            launch_viewer_in_process(hwnd, ctx, &target_label, args);
             return;
         };
-
-        save_last_target(&ctx.config.config_dir, &target_raw);
 
         let spawn_res = Command::new(&viewer_exe)
             .args(&viewer_args)
@@ -1244,7 +1317,7 @@ mod platform {
 
         match spawn_res {
             Ok(child) => {
-                set_client_feedback(ctx, format!("Connessione a {}...", target_raw.trim()), false);
+                set_client_feedback(ctx, format!("Connessione a {target_label}..."), false);
                 let fb_arc = Arc::clone(&ctx.client_feedback);
                 let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
                 let hwnd_raw = hwnd.0 as isize;
@@ -1283,7 +1356,12 @@ mod platform {
                     });
             }
             Err(err) => {
-                set_client_feedback(ctx, format!("Errore avvio client: {err}"), true);
+                tracing::warn!(
+                    error = %err,
+                    exe = %viewer_exe.display(),
+                    "viewer subprocess spawn failed; falling back to in-process viewer"
+                );
+                launch_viewer_in_process(hwnd, ctx, &target_label, args);
             }
         }
     }
@@ -2504,14 +2582,14 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.4"), (0, 4, 0));
             assert_eq!(parse_velox_window_version("Velox v0.4.0"), (0, 4, 0));
             assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 4, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 4, 1));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.4.0")
-                    > parse_velox_window_version("Velox v0.3")
+                parse_velox_window_version("Velox v0.4.1")
+                    > parse_velox_window_version("Velox v0.4.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.4.1")
+                parse_velox_window_version("Velox v0.4.2")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
@@ -2521,17 +2599,37 @@ mod platform {
 
             assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Idle, Some("v0.4.1")),
-                "⬆ v0.4.1"
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.4.2")),
+                "⬆ v0.4.2"
             );
             assert_eq!(
                 format_update_pill_label(UpdateBusy::Checking, None),
                 "Controllo..."
             );
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Downloading, Some("0.4.1")),
+                format_update_pill_label(UpdateBusy::Downloading, Some("0.4.2")),
                 "Download..."
             );
+        }
+
+        #[test]
+        fn extracts_host_ip_from_target_inputs_safely() {
+            use super::extract_host_ip_from_target;
+            assert_eq!(
+                extract_host_ip_from_target("100.70.188.79").as_deref(),
+                Some("100.70.188.79")
+            );
+            assert_eq!(
+                extract_host_ip_from_target(" 100.70.188.79:47984 ").as_deref(),
+                Some("100.70.188.79")
+            );
+            assert_eq!(
+                extract_host_ip_from_target("[::1]:47984").as_deref(),
+                Some("::1")
+            );
+            assert_eq!(extract_host_ip_from_target("velox://pair?host=100.70.188.79"), None);
+            assert_eq!(extract_host_ip_from_target("aaaaaaa€"), None);
+            assert_eq!(extract_host_ip_from_target(""), None);
         }
     }
 }
