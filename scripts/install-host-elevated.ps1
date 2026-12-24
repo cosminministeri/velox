@@ -33,6 +33,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $taskName = "VeloxHost"
+$discoveryPort = 47986
 $fwRuleName = "Velox Host (UDP $Port)"
 
 function Test-IsAdministrator {
@@ -117,18 +118,41 @@ if (Test-Path -LiteralPath $stagedAppExe) {
     $targetExe = $appExe
 }
 
-# Configure Windows Defender Firewall inbound UDP rule scoped specifically to Velox.exe.
-Write-Host "Configuring Windows Firewall inbound UDP rule '$fwRuleName'..." -ForegroundColor Cyan
+# Configure Windows Defender Firewall inbound UDP rules scoped specifically to Velox.exe.
+Write-Host "Configuring Windows Firewall inbound UDP rules..." -ForegroundColor Cyan
 Remove-NetFirewallRule -DisplayName "Velox Host*" -ErrorAction SilentlyContinue
 New-NetFirewallRule `
     -DisplayName $fwRuleName `
     -Direction Inbound `
     -Action Allow `
     -Protocol UDP `
-    -LocalPort $Port `
+    -LocalPort "$Port" `
     -Program $targetExe `
     -Profile Any `
     -Description "Allow Velox native QUIC remote desktop traffic on UDP $Port." | Out-Null
+
+if ($Port -ne $discoveryPort) {
+    New-NetFirewallRule `
+        -DisplayName "Velox Host Discovery LAN (UDP $discoveryPort)" `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol UDP `
+        -LocalPort "$discoveryPort" `
+        -Program $targetExe `
+        -Profile Private,Domain `
+        -Description "Allow Velox LAN peer discovery on Private/Domain networks (UDP $discoveryPort)." | Out-Null
+
+    New-NetFirewallRule `
+        -DisplayName "Velox Host Discovery Tailscale (UDP $discoveryPort)" `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol UDP `
+        -LocalPort "$discoveryPort" `
+        -RemoteAddress "100.64.0.0/10" `
+        -Program $targetExe `
+        -Profile Any `
+        -Description "Allow Velox Tailscale peer discovery exclusively from Tailscale CGNAT (UDP $discoveryPort)." | Out-Null
+}
 
 # Build arguments (Velox.exe opens dashboard on start unless --minimized is passed).
 $isGuiBin = [System.IO.Path]::GetFileName($targetExe).Equals("Velox.exe", [System.StringComparison]::OrdinalIgnoreCase)

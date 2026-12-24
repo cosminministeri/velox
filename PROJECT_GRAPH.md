@@ -7,7 +7,7 @@
   - **Windows Desktop App & Host (`Velox.exe`, `~7.96 MB` single-exe GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista all-in-one (`Velox v0.3`, `480×606` DIPs, zero WebView/Electron, zero dipendenze esterne, viewer D3D11 `--viewer` integrato direttamente dentro lo stesso `.exe`, handover deterministico versioni via `WaitForSingleObject`, icona `V` custom), DXGI Desktop Duplication (`DuplicateOutput1` SDR BGRA8) + **GPU `ID3D11VideoProcessor` resize + BT.709 BGRA→NV12 (`~4.5 ms`)** con negoziazione risoluzione/FPS client (`1080p60` Auto / `720p30` 4G / `1440p60` Ultra) + `HighResTimerGuard` (`timeBeginPeriod(1)`) -> Media Foundation Hardware NVENC H.264/HEVC MFT (`encode_nv12` `~2.4 ms`, CBR + VBV 250ms + `QualityVsSpeed=0` + 5s GOP) -> **Media-over-QUIC Per-GOP Uni-Streams + BBR** (`128 KB` datagram buffer); WASAPI Loopback -> Pure-Rust Opus datagrams; Win32 `SendInput` (UIPI-aware); Win32 Clipboard sync.
   - **Windows Client (`velox-client.exe` & embedded `Velox.exe --viewer`):** Viewer nativo Win32 zero-WebView con **renderer hardware Direct3D 11 (`IDXGISwapChain1` `FLIP_DISCARD`, `Present(0,0)` + `ID3D11VideoProcessor` diretto da NV12 `< 1 ms`, recovery TDR automatico e fallback GDI `COLORONCOLOR`)** + Media Foundation H.264/HEVC Decoder raw NV12 + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
-  - **Android Dual-Mode App (`app-debug.apk` `14.10 MB` / `app-release-unsigned.apk` `5.25 MB` R8 Full Mode, `v0.3.1`, `0` errori `lintDebug`):**
+  - **Android Dual-Mode App (`app-debug.apk` `14.16 MB` / `app-release-unsigned.apk` `5.26 MB` R8 Full Mode, `v0.3.2`, `0` errori `lintDebug`):**
     - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + latest-frame output drain + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto` 1080p60 / `4G` 720p30 / `Balanced` 1080p60 / `Ultra` 1440p60) su **MoQ QUIC + BBR**.
     - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, 4 Mbps CBR + `KEY_LATENCY=1` API 30+ + `KEY_I_FRAME_INTERVAL=5`, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
 - **Ambiente configurato (zero-UAC user-space):**
@@ -36,7 +36,7 @@ Parsec ma Meglio/
 ├── docs/assets/                                # `hero-banner.png`, `velox-icon.png`, `windows-dashboard.png`, `android-connect.png`, `android-share.png`
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
-│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (repo o cartella standalone) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
+│   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (repo o cartella standalone) + Firewall UDP 47984 + Discovery UDP 47986 (LAN Private/Domain + Tailscale 100.64.0.0/10) + shortcut Desktop + -Uninstall
 ├── crates/
 │   ├── core/                                   # Crate `velox-core` (25 unit/integration test)
 │   │   └── src/
@@ -59,12 +59,13 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register+auth_token, Lookup+requester_token, PeerFound, PunchNotify), cap 1024B
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 25 test)
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 28 test)
 │   │   ├── build.rs / assets/{velox.rc,velox.ico} # Compila risorsa PE Windows (icona multi-res 16..256px + VS_VERSION_INFO) via `llvm-windres`
 │   │   └── src/
 │   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, dispatch `--viewer` -> `velox_client_windows`, `HighResTimerGuard` `timeBeginPeriod(1)`, negoziazione dinamica risoluzione/FPS/bitrate, zero-sleep su DXGI Timeout, steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`)
 │   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
 │   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-exe host + embedded D3D11 viewer, version-aware single-instance handover)
+│   │       ├── discovery.rs                    # Responder UDP `0.0.0.0:47986` (`VLXDISC1`, `<=1150B` JSON zero-dipendenze, refresh dinamico IP+Tailscale ogni 10s, rate-limit per-IP, payload separato Tailscale/loopback con `peers[]` vs LAN senza inventario Tailnet)
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer (`IDXGIOutput5::DuplicateOutput1` locked `B8G8R8A8_UNORM` + `GpuNv12Pipeline` `ID3D11VideoProcessor` resize+BT.709 BGRA→NV12 su GPU `~4.5ms` + `compute_target_stream_dims` + fallback CPU bilineare/HDR LUT)
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (`encode_nv12` direct fast-path + `encode_bgra`, NVENC async MFT CBR + VBV 250ms + `QualityVsSpeed=0` + 5s GOP + VUI BT.709 limited-range + sync fallback, dynamic bitrate+VBV ABR/IDR)
@@ -95,7 +96,7 @@ Parsec ma Meglio/
             │   ├── VeloxBridge.kt              # Diagnostics async/retryable, parsePairingUriSafe, self-test
             │   ├── ActiveClientSession.kt      # Sink holder atomico (`sinkLock`), PTS unwrap, throttled IDR, off-UI teardown
             │   ├── ClipboardSync.kt            # ClipboardManager monitor sequenziato (`pendingRemoteSeq`) anti-loop
-            │   └── VeloxPrefs.kt               # Persistenza privata (`MODE_PRIVATE`) Chiave Personale Permanente + ultimo host salvato (1-tap reconnect)
+            │   └── VeloxPrefs.kt               # Persistenza privata (`MODE_PRIVATE`, `peersLock`) Chiave Personale, ultimo host, cache dispositivi Tailscale/LAN (`DiscoveredPeer`) e Tailscale API Key opzionale
             ├── video/HardwareDecoder.kt        # MediaCodec low-latency + KEY_MAX_INPUT_SIZE + crop-* + recovery
             ├── audio/AudioPlayer.kt            # AudioTrack low-latency + ERROR_DEAD_OBJECT recovery
             ├── input/
@@ -105,10 +106,11 @@ Parsec ma Meglio/
             │   ├── VeloxAccessibilityService.kt # Rootless PC->Android (`maximumWindowMetrics` / `Display.getRealMetrics`, API 28+ LockScreen guard)
             │   ├── ScreenEncoder.kt            # MediaProjection + MediaCodec H.264 HW surface encoder (SPS/PPS prepend, strict teardown)
             │   ├── VeloxScreenHostService.kt   # FGS mediaProjection (`teardownScope` off-main, `sessionGeneration`, RemoteInputRouter)
-            │   └── NetworkAddressProbe.kt      # LAN + Android VpnService `tun*` (Tailscale 100.64.0.0/10 & WireGuard privati) IPv4 discovery (filtra cellulare/dummy)
+            │   ├── NetworkAddressProbe.kt      # LAN + Android VpnService `tun*` (Tailscale 100.64.0.0/10 & WireGuard privati) IPv4 discovery (filtra cellulare/dummy)
+            │   └── TailscalePeerDiscovery.kt   # Discovery multi-sorgente (UDP `:47986` broadcast LAN + unicast Tailscale 2-round solo RFC1918/CGNAT + Tailscale REST API opzionale cancellabile + merge anti-collisione)
             └── ui/
                 ├── theme/VeloxTheme.kt         # Dark theme WCAG AA (>= 5.9:1)
-                ├── ConnectScreen.kt            # UI minimalista a 2 tab (`Connetti`: 1 card pulita con IP/URI + Chiave/PIN + auto-reset TLS pin + `Opzioni avanzate` collassate; `Condividi`: Share Phone, Controllo Touch e Chiave Personale)
+                ├── ConnectScreen.kt            # UI minimalista a 2 tab (`Connetti`: selettore live **Dispositivi Tailscale / LAN** con `↻ Aggiorna`, IP/URI + Chiave/PIN + auto-reset TLS pin + `Opzioni avanzate` con Tailscale API Key opzionale; `Condividi`: Share Phone, Controllo Touch e Chiave Personale)
                 ├── StreamScreen.kt             # TextureView frame-locked zoom/pan, decoder auto-recovery, VirtualCursor, StatsHUD
                 └── QuickKeyBar.kt              # Barra dev collassabile, sticky Ctrl/Alt, CompactImeInputBar, barra Android Host
 ```

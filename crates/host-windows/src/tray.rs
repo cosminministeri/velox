@@ -1,7 +1,136 @@
-use std::path::PathBuf;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Parsed entry from `tailscale status` shared between the desktop tray UI and UDP discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscalePeer {
+    pub name: String,
+    pub ip: String,
+    pub os: String,
+    pub online: bool,
+}
+
+/// Parses `tailscale status` stdout into structured peers, excluding `self_ip` and sorting
+/// online peers first.
+pub fn parse_tailscale_status_peers(output: &str, self_ip: Option<&str>) -> Vec<TailscalePeer> {
+    let mut peers = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Ok(ip) = parts[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let ip_str = ip.to_string();
+        if self_ip == Some(ip_str.as_str()) {
+            continue;
+        }
+        let name = parts[1].to_owned();
+        let os = parts[3].to_owned();
+        let status_rest = parts.get(4..).map(|s| s.join(" ")).unwrap_or_default();
+        let online = !status_rest.to_ascii_lowercase().contains("offline");
+        peers.push(TailscalePeer {
+            name,
+            ip: ip_str,
+            os,
+            online,
+        });
+    }
+    peers.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    peers
+}
+
+#[cfg(windows)]
+fn resolve_tailscale_exe() -> PathBuf {
+    for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let candidate = Path::new(&base).join("Tailscale").join("tailscale.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("tailscale.exe")
+}
+
+#[cfg(not(windows))]
+fn resolve_tailscale_exe() -> PathBuf {
+    PathBuf::from("tailscale")
+}
+
+/// Executes `tailscale status` with a bounded 2-second timeout without flashing a console window.
+pub fn discover_tailscale_status_peers(self_ip: Option<&str>) -> Vec<TailscalePeer> {
+    const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let exe = resolve_tailscale_exe();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(platform::CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+
+    // Drain stdout concurrently on a helper thread so the child can never block on a full pipe.
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::with_capacity(2048);
+        let _ = stdout_pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + TAILSCALE_STATUS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().unwrap_or_default();
+    if !status.is_some_and(|st| st.success()) {
+        return Vec::new();
+    }
+    parse_tailscale_status_peers(&String::from_utf8_lossy(&bytes), self_ip)
+}
 
 pub type AccessKeySaveCallback = Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync>;
 
@@ -129,7 +258,6 @@ pub fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
 #[cfg(windows)]
 mod platform {
     use std::cell::RefCell;
-    use std::net::Ipv4Addr;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -186,7 +314,7 @@ mod platform {
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const APP_VERSION_TAG: &str = "v0.3";
     const WINDOW_TITLE: &str = "Velox v0.3";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     pub(super) const WM_VELOX_SHOW_DASHBOARD: u32 = WM_APP + 2;
@@ -371,48 +499,28 @@ mod platform {
         true
     }
 
-    fn parse_tailscale_status_output(output: &str, self_ip: Option<&str>) -> Vec<PeerEntry> {
-        let mut peers = Vec::new();
-        for line in output.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() < 4 {
-                continue;
-            }
-            let Ok(ip) = parts[0].parse::<Ipv4Addr>() else {
-                continue;
-            };
-            let ip_str = ip.to_string();
-            if self_ip == Some(ip_str.as_str()) {
-                continue;
-            }
-            let host = parts[1];
-            let os = parts[3];
-            let status_rest = parts.get(4..).map(|s| s.join(" ")).unwrap_or_default();
-            let online = !status_rest.contains("offline");
-            let dot = if online { "●" } else { "○" };
-            let label = format!("{dot} {host} ({ip_str}) · {os}");
-            peers.push((online, PeerEntry { label, ip: ip_str }));
+    fn format_peer_entry(peer: super::TailscalePeer) -> PeerEntry {
+        let dot = if peer.online { "●" } else { "○" };
+        let label = format!("{dot} {} ({}) · {}", peer.name, peer.ip, peer.os);
+        PeerEntry {
+            label,
+            ip: peer.ip,
         }
-        peers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-        peers.into_iter().map(|(_, p)| p).collect()
+    }
+
+    #[cfg(test)]
+    fn parse_tailscale_status_output(output: &str, self_ip: Option<&str>) -> Vec<PeerEntry> {
+        super::parse_tailscale_status_peers(output, self_ip)
+            .into_iter()
+            .map(format_peer_entry)
+            .collect()
     }
 
     fn discover_tailscale_peers(self_ip: Option<&str>) -> Vec<PeerEntry> {
-        let Ok(out) = Command::new("tailscale")
-            .arg("status")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        parse_tailscale_status_output(&String::from_utf8_lossy(&out.stdout), self_ip)
+        super::discover_tailscale_status_peers(self_ip)
+            .into_iter()
+            .map(format_peer_entry)
+            .collect()
     }
 
     fn load_last_target(config_dir: &Path) -> Option<String> {

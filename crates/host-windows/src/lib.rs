@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 mod clipboard;
+mod discovery;
 mod encode;
 mod input;
 mod probe;
@@ -30,6 +31,7 @@ use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERS
 use crate::audio::wasapi::{start_wasapi_loopback, AudioPacket};
 use crate::capture::dxgi::{compute_target_stream_dims, DxgiCapturer, Nv12CaptureOutcome};
 use crate::clipboard::ClipboardSyncTracker;
+use crate::discovery::{start_discovery_responder, DiscoveryConfig};
 use crate::encode::mf_hw::{
     align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
 };
@@ -593,14 +595,14 @@ fn is_tailscale_cgnat(v4: Ipv4Addr) -> bool {
 }
 
 /// Discovers the local Tailscale overlay IPv4 (`100.64.0.0/10`) without transmitting packets.
-fn discover_tailscale_ipv4() -> Option<String> {
+pub(crate) fn discover_tailscale_ipv4() -> Option<String> {
     probe_outbound_ipv4("100.100.100.100:53")
         .filter(|&v4| is_tailscale_cgnat(v4))
         .map(|v4| v4.to_string())
 }
 
 /// Discovers local outbound LAN IPv4 address(es) without transmitting any packets.
-fn discover_local_lan_ips() -> Vec<String> {
+pub(crate) fn discover_local_lan_ips() -> Vec<String> {
     let mut ips = Vec::new();
     for probe_target in ["192.0.2.1:80", "8.8.8.8:80", "10.255.255.255:1"] {
         if let Some(v4) = probe_outbound_ipv4(probe_target) {
@@ -1138,6 +1140,20 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 Err(err) => Err(err.to_string()),
             });
 
+        let host_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Velox-PC".to_owned());
+
+        let discovery_handle = start_discovery_responder(DiscoveryConfig {
+            host_name,
+            lan_ip: primary_lan_ip.clone(),
+            tailscale_ip: tailscale_ip.clone(),
+            port: server.local_addr().port(),
+            shutdown: Arc::clone(&shutdown),
+        });
+
         let tray_handle = if opts.enable_tray {
             start_tray(TrayConfig {
                 pairing_uri: pairing_uri.clone(),
@@ -1417,6 +1433,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         audio_task.abort();
         video_task.abort();
 
+        if let Some(discovery) = discovery_handle {
+            discovery.stop();
+        }
         if let Some(tray) = tray_handle {
             tray.stop();
         }

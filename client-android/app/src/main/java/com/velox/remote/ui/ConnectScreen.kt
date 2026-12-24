@@ -67,6 +67,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -76,6 +77,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.CoreDiagnostics
+import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.PairingParseResult
 import com.velox.remote.bridge.SavedHostEndpoint
 import com.velox.remote.bridge.SelfTestResult
@@ -86,6 +88,7 @@ import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.host.NetworkAddressProbe
 import com.velox.remote.host.PhoneHostUiState
+import com.velox.remote.host.TailscalePeerDiscovery
 import com.velox.remote.host.VeloxAccessibilityService
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.ui.theme.VeloxColors
@@ -110,6 +113,13 @@ private sealed interface DiagnosticsState {
     data class Error(val message: String) : DiagnosticsState
 }
 
+private data class LoadedConnectPrefs(
+    val savedKey: String?,
+    val savedHost: SavedHostEndpoint?,
+    val savedPeers: List<DiscoveredPeer>,
+    val savedTsKey: String?,
+)
+
 @Composable
 fun ConnectScreen(
     onSessionConnected: (ActiveClientSession) -> Unit = {},
@@ -120,6 +130,7 @@ fun ConnectScreen(
     onDiscoverLocalIps: () -> List<String> = { NetworkAddressProbe.discoverLocalIpv4Addresses() },
     initialAccessibilityEnabled: Boolean? = null,
     initialModeIndex: Int = MODE_CONNECT,
+    initialPeers: List<DiscoveredPeer>? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -170,36 +181,118 @@ fun ConnectScreen(
     var isTesting by remember { mutableStateOf(false) }
     var selfTestResult by remember { mutableStateOf<SelfTestResult?>(null) }
 
-    // Persistent Personal Access Key & last host
+    // Persistent Personal Access Key, last host, Tailscale API key & discovered peers
     var prefsLoaded by rememberSaveable { mutableStateOf(false) }
     var personalKeyInput by rememberSaveable { mutableStateOf("") }
     var personalKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
     var keyNotice by remember { mutableStateOf<String?>(null) }
     var keyError by remember { mutableStateOf<String?>(null) }
+    var lastSavedHostIp by rememberSaveable { mutableStateOf<String?>(null) }
+
+    var peers by remember(initialPeers) { mutableStateOf(initialPeers.orEmpty()) }
+    var peersLoading by remember { mutableStateOf(false) }
+    var peerScanJob by remember { mutableStateOf<Job?>(null) }
+    var peerScanSeq by remember { mutableIntStateOf(0) }
+    var tailscaleApiKeyInput by rememberSaveable { mutableStateOf("") }
+    var tailscaleApiKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
+    var tailscaleKeyNotice by remember { mutableStateOf<String?>(null) }
+    var tailscaleKeyError by remember { mutableStateOf<String?>(null) }
+
+    fun refreshPeers(
+        extraSeeds: Set<String> = emptySet(),
+        cachedOverride: List<DiscoveredPeer>? = null,
+        apiKeyOverride: String? = tailscaleApiKeySaved,
+    ) {
+        if (initialPeers != null) return
+        peerScanJob?.cancel()
+        val scanToken = peerScanSeq + 1
+        peerScanSeq = scanToken
+        peersLoading = true
+        val currentHostSeed = extractHostAndPort(hostInput, portText)?.first
+        val baselineCached = cachedOverride ?: peers
+        val seeds = buildSet {
+            lastSavedHostIp?.let { add(it) }
+            currentHostSeed?.let { add(it) }
+            addAll(extraSeeds)
+        }
+        peerScanJob = scope.launch {
+            try {
+                val discovered = withContext(Dispatchers.IO) {
+                    val selfIps = onDiscoverLocalIps().toSet()
+                    TailscalePeerDiscovery.discoverPeers(
+                        selfIps = selfIps,
+                        seedIps = seeds,
+                        cachedPeers = baselineCached,
+                        tailscaleApiKey = apiKeyOverride,
+                    )
+                }
+                if (peerScanSeq == scanToken) {
+                    peers = discovered
+                    if (discovered.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            VeloxPrefs.savePeers(context, discovered)
+                        }
+                    }
+                }
+            } finally {
+                if (peerScanSeq == scanToken) {
+                    peersLoading = false
+                }
+            }
+        }
+    }
 
     LaunchedEffect(context) {
-        if (prefsLoaded) return@LaunchedEffect
-        prefsLoaded = true
-        val (savedKey, savedHost) = withContext(Dispatchers.IO) {
-            VeloxPrefs.getPersonalAccessKey(context) to VeloxPrefs.getLastHost(context)
+        val loaded = withContext(Dispatchers.IO) {
+            LoadedConnectPrefs(
+                savedKey = VeloxPrefs.getPersonalAccessKey(context),
+                savedHost = VeloxPrefs.getLastHost(context),
+                savedPeers = VeloxPrefs.getSavedPeers(context),
+                savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
+            )
         }
+        val savedKey = loaded.savedKey
+        val savedHost = loaded.savedHost
+        val savedPeers = loaded.savedPeers
+        val savedTsKey = loaded.savedTsKey
+
         personalKeySaved = savedKey
-        if (savedKey != null && personalKeyInput.isEmpty()) {
-            personalKeyInput = savedKey
-        }
-        if (savedHost != null && hostInput.isEmpty()) {
-            hostInput = savedHost.host
-            portText = savedHost.port.toString()
-            if (certPin == null) certPin = savedHost.certSha256
-            savedHost.codecName?.let { c ->
-                if (FfiCodec.entries.any { it.name == c }) selectedCodecName = c
+        lastSavedHostIp = savedHost?.host
+        tailscaleApiKeySaved = savedTsKey
+
+        if (!prefsLoaded) {
+            prefsLoaded = true
+            if (savedKey != null && personalKeyInput.isEmpty()) {
+                personalKeyInput = savedKey
             }
-            savedHost.profileName?.let { p ->
-                if (FfiQualityProfile.entries.any { it.name == p }) selectedProfileName = p
+            if (savedTsKey != null && tailscaleApiKeyInput.isEmpty()) {
+                tailscaleApiKeyInput = savedTsKey
+            }
+            if (savedHost != null && hostInput.isEmpty()) {
+                hostInput = savedHost.host
+                portText = savedHost.port.toString()
+                if (certPin == null) certPin = savedHost.certSha256
+                savedHost.codecName?.let { c ->
+                    if (FfiCodec.entries.any { it.name == c }) selectedCodecName = c
+                }
+                savedHost.profileName?.let { p ->
+                    if (FfiQualityProfile.entries.any { it.name == p }) selectedProfileName = p
+                }
+            }
+            if (savedKey != null && pinInput.isEmpty()) {
+                pinInput = savedKey
             }
         }
-        if (savedKey != null && pinInput.isEmpty()) {
-            pinInput = savedKey
+
+        if (initialPeers == null) {
+            if (peers.isEmpty() && savedPeers.isNotEmpty()) {
+                peers = savedPeers
+            }
+            refreshPeers(
+                extraSeeds = setOfNotNull(savedHost?.host),
+                cachedOverride = savedPeers,
+                apiKeyOverride = savedTsKey,
+            )
         }
     }
 
@@ -280,8 +373,14 @@ fun ConnectScreen(
                             profileName = selectedProfile.name,
                         ),
                     )
+                    VeloxPrefs.upsertConnectedPeer(
+                        context = context,
+                        host = targetHost,
+                        port = targetPort,
+                    )
                     connected
                 }
+                lastSavedHostIp = targetHost
                 pending = null
                 onSessionConnected(session)
             } catch (e: CancellationException) {
@@ -446,6 +545,28 @@ fun ConnectScreen(
         }
     }
 
+    val saveTailscaleApiKey: () -> Unit = {
+        val trimmed = tailscaleApiKeyInput.trim()
+        if (trimmed.isNotEmpty() && trimmed.length < 8) {
+            tailscaleKeyError = "Usa almeno 8 caratteri (o lascia vuoto per rimuovere)."
+            tailscaleKeyNotice = null
+        } else if (trimmed.length > 160 || trimmed.any { it.isISOControl() || it.isWhitespace() }) {
+            tailscaleKeyError = "Chiave non valida (8–160 caratteri, senza spazi)."
+            tailscaleKeyNotice = null
+        } else {
+            tailscaleKeyError = null
+            val saved = VeloxPrefs.saveTailscaleApiKey(context, trimmed.ifEmpty { null })
+            tailscaleApiKeySaved = saved
+            tailscaleApiKeyInput = saved.orEmpty()
+            tailscaleKeyNotice = if (saved != null) {
+                "API Key salvata · scansione avviata"
+            } else {
+                "API Key rimossa."
+            }
+            refreshPeers(apiKeyOverride = saved)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = VeloxColors.Obsidian,
@@ -479,7 +600,27 @@ fun ConnectScreen(
                 )
 
                 if (selectedMode == MODE_CONNECT) {
+                    val currentSelectedHost = parsedEndpoint?.first ?: hostInput.trim().takeIf { it.isNotEmpty() }
                     ConnectCard(
+                        peers = peers,
+                        peersLoading = peersLoading,
+                        selectedPeerIp = currentSelectedHost,
+                        onRefreshPeers = { refreshPeers() },
+                        onSelectPeer = { peer ->
+                            parseJob?.cancel()
+                            val previous = extractHostAndPort(hostInput, portText)
+                            val previousHost = previous?.first ?: hostInput.trim()
+                            val previousPort = previous?.second
+                            if (!peer.ip.equals(previousHost, ignoreCase = true) ||
+                                previousPort != peer.port
+                            ) {
+                                certPin = null
+                            }
+                            hostInput = peer.ip
+                            portText = peer.port.toString()
+                            autoFillNotice = "Selezionato: ${peer.name} (${peer.ip})"
+                            connectError = null
+                        },
                         hostInput = hostInput,
                         onHostChange = { raw ->
                             val clean = raw.replace("\r", "").replace("\n", "")
@@ -516,6 +657,16 @@ fun ConnectScreen(
                         onSelectCodec = { selectedCodecName = it.name },
                         selectedProfile = selectedProfile,
                         onSelectProfile = { selectedProfileName = it.name },
+                        tailscaleApiKeyInput = tailscaleApiKeyInput,
+                        tailscaleApiKeySaved = tailscaleApiKeySaved != null,
+                        tailscaleKeyNotice = tailscaleKeyNotice,
+                        tailscaleKeyError = tailscaleKeyError,
+                        onTailscaleApiKeyChange = {
+                            tailscaleApiKeyInput = it.replace("\r", "").replace("\n", "").take(160)
+                            tailscaleKeyError = null
+                            tailscaleKeyNotice = null
+                        },
+                        onSaveTailscaleApiKey = saveTailscaleApiKey,
                         isTesting = isTesting,
                         selfTestResult = selfTestResult,
                         canSelfTest = diagState is DiagnosticsState.Ready,
@@ -701,6 +852,11 @@ private fun ModePillSwitch(
 
 @Composable
 private fun ConnectCard(
+    peers: List<DiscoveredPeer>,
+    peersLoading: Boolean,
+    selectedPeerIp: String?,
+    onRefreshPeers: () -> Unit,
+    onSelectPeer: (DiscoveredPeer) -> Unit,
     hostInput: String,
     onHostChange: (String) -> Unit,
     pinInput: String,
@@ -720,11 +876,19 @@ private fun ConnectCard(
     onSelectCodec: (FfiCodec) -> Unit,
     selectedProfile: FfiQualityProfile,
     onSelectProfile: (FfiQualityProfile) -> Unit,
+    tailscaleApiKeyInput: String,
+    tailscaleApiKeySaved: Boolean,
+    tailscaleKeyNotice: String?,
+    tailscaleKeyError: String?,
+    onTailscaleApiKeyChange: (String) -> Unit,
+    onSaveTailscaleApiKey: () -> Unit,
     isTesting: Boolean,
     selfTestResult: SelfTestResult?,
     canSelfTest: Boolean,
     onRunSelfTest: () -> Unit,
 ) {
+    var showAllPeers by remember { mutableStateOf(false) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -737,6 +901,85 @@ private fun ConnectCard(
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Dispositivi Tailscale / LAN",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onRefreshPeers,
+                        enabled = !peersLoading,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (peersLoading) "Scansione..." else "↻ Aggiorna",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (peersLoading) VeloxColors.TextMuted else VeloxColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (peers.isNotEmpty()) {
+                    val visiblePeers = if (showAllPeers || peers.size <= 4) peers else peers.take(4)
+                    visiblePeers.forEach { peer ->
+                        val isSelected = selectedPeerIp != null &&
+                            peer.ip.equals(selectedPeerIp, ignoreCase = true)
+                        PeerRow(
+                            peer = peer,
+                            selected = isSelected,
+                            onClick = { onSelectPeer(peer) },
+                        )
+                    }
+                    if (peers.size > 4) {
+                        TextButton(
+                            onClick = { showAllPeers = !showAllPeers },
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (showAllPeers) {
+                                    "Mostra meno"
+                                } else {
+                                    "Mostra tutti (${peers.size})"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextSecondary,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = if (peersLoading) {
+                            "Ricerca dispositivi su Tailscale e LAN..."
+                        } else {
+                            "Nessun dispositivo trovato · tocca Aggiorna o inserisci l'IP"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             OutlinedTextField(
                 value = hostInput,
                 onValueChange = onHostChange,
@@ -939,6 +1182,83 @@ private fun ConnectCard(
                             selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
                             onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
                             modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Tailscale API Key (opzionale)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (tailscaleApiKeySaved) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Attiva",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.Emerald,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = tailscaleApiKeyInput,
+                            onValueChange = onTailscaleApiKeyChange,
+                            singleLine = true,
+                            placeholder = { Text("tskey-api-...") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { onSaveTailscaleApiKey() }),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = veloxFieldColors(),
+                        )
+                        Button(
+                            onClick = onSaveTailscaleApiKey,
+                            modifier = Modifier.heightIn(min = 54.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.SlateElevated,
+                                contentColor = VeloxColors.TextPrimary,
+                            ),
+                        ) {
+                            Text("Salva", maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    Text(
+                        text = "Facoltativa: mostra tutti i dispositivi Tailscale anche a PC spenti",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextMuted,
+                    )
+
+                    if (tailscaleKeyError != null) {
+                        Text(
+                            text = tailscaleKeyError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Rose,
+                        )
+                    } else if (tailscaleKeyNotice != null) {
+                        Text(
+                            text = tailscaleKeyNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.Emerald,
                         )
                     }
 
@@ -1253,6 +1573,97 @@ private fun ShareCard(
 }
 
 @Composable
+private fun PeerRow(
+    peer: DiscoveredPeer,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val dotColor = if (peer.veloxActive || peer.online) VeloxColors.Emerald else VeloxColors.TextMuted
+    val badgeText: String
+    val badgeTextColor: Color
+    val badgeBg: Color
+    val badgeBorder: Color
+    when {
+        peer.veloxActive -> {
+            badgeText = "Velox"
+            badgeTextColor = VeloxColors.Cyan
+            badgeBg = VeloxColors.CyanContainer
+            badgeBorder = VeloxColors.CyanBorder
+        }
+
+        peer.online -> {
+            badgeText = "Online"
+            badgeTextColor = VeloxColors.Emerald
+            badgeBg = VeloxColors.EmeraldContainer
+            badgeBorder = VeloxColors.EmeraldBorder
+        }
+
+        else -> {
+            badgeText = "Offline"
+            badgeTextColor = VeloxColors.TextMuted
+            badgeBg = VeloxColors.SlateElevated
+            badgeBorder = VeloxColors.SlateBorderSubtle
+        }
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
+        border = BorderStroke(
+            1.dp,
+            if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(dotColor, CircleShape),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = peer.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = VeloxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${peer.ip} · ${peer.os}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VeloxColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = badgeBg,
+                border = BorderStroke(1.dp, badgeBorder),
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeTextColor,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChoiceChipButton(
     label: String,
     selected: Boolean,
@@ -1342,6 +1753,17 @@ private fun ConnectMinimalPreview() {
             initialDiagnostics = CoreDiagnostics(true, "0.1.0", 1, 1120, 47984, null),
             initialLocalIps = listOf("100.123.217.67"),
             initialAccessibilityEnabled = true,
+            initialPeers = listOf(
+                DiscoveredPeer(
+                    name = "DESKTOP-RTX3090",
+                    ip = "100.70.188.79",
+                    lanIp = "192.168.1.10",
+                    os = "windows",
+                    port = 47984,
+                    online = true,
+                    veloxActive = true,
+                ),
+            ),
         )
     }
 }
