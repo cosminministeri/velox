@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.4.1";
+pub const APP_VERSION: &str = "0.5.0";
 
 /// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.4.1";
+const USER_AGENT: &str = "Velox-Updater/0.5.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -37,7 +37,7 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 5;
+const DEFAULT_ANDROID_VERSION_CODE: u32 = 6;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -827,7 +827,11 @@ fn write_http_simple_response(
     let _ = stream.flush();
 }
 
-fn stream_file_response(stream: &mut TcpStream, path: &Path) {
+fn stream_file_response(stream: &mut TcpStream, path: &Path, require_non_reparse: bool) {
+    if require_non_reparse && !is_safe_non_reparse_file(path) {
+        write_http_simple_response(stream, "404 Not Found", "text/plain", b"Not Found");
+        return;
+    }
     let Ok(file) = File::open(path) else {
         write_http_simple_response(stream, "404 Not Found", "text/plain", b"Not Found");
         return;
@@ -841,6 +845,21 @@ fn stream_file_response(stream: &mut TcpStream, path: &Path) {
         );
         return;
     };
+    if require_non_reparse {
+        if !meta.is_file() {
+            write_http_simple_response(stream, "404 Not Found", "text/plain", b"Not Found");
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                write_http_simple_response(stream, "404 Not Found", "text/plain", b"Not Found");
+                return;
+            }
+        }
+    }
     let len = meta.len();
     let _ = stream.set_write_timeout(Some(DOWNLOAD_IO_TIMEOUT));
     let header = format!(
@@ -877,29 +896,76 @@ pub(crate) fn is_readable_file(path: &Path) -> bool {
         .is_ok_and(|m| !m.is_dir())
 }
 
+/// Rejects symlinks and Windows NTFS reparse points / junctions on directories served by the
+/// SYSTEM-privileged update HTTP server.
+fn is_safe_non_reparse_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rejects symlinks and Windows NTFS reparse points on files served out of `updates_dir`
+/// (prevents arbitrary file read escalation via symlink/junction when running as `SYSTEM`).
+fn is_safe_non_reparse_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn resolve_windows_serve_binary(
     updates_dir: &Path,
     override_current_exe: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, bool)> {
     let staged_in_updates = updates_dir.join("Velox.exe");
-    if is_readable_file(&staged_in_updates) {
-        return Some(staged_in_updates);
+    if is_safe_non_reparse_dir(updates_dir) && is_safe_non_reparse_file(&staged_in_updates) {
+        return Some((staged_in_updates, true));
     }
     if let Some(p) = override_current_exe.filter(|p| is_readable_file(p)) {
-        return Some(p.to_path_buf());
+        return Some((p.to_path_buf(), false));
     }
-    std::env::current_exe().ok().filter(|p| is_readable_file(p))
+    std::env::current_exe()
+        .ok()
+        .filter(|p| is_readable_file(p))
+        .map(|p| (p, false))
 }
 
-fn read_static_manifest(path: &Path) -> Option<Vec<u8>> {
-    if !is_readable_file(path) {
+fn read_static_manifest(updates_dir: &Path) -> Option<Vec<u8>> {
+    if !is_safe_non_reparse_dir(updates_dir) {
         return None;
     }
-    let meta = fs::metadata(path).ok()?;
+    let path = updates_dir.join("manifest.json");
+    if !is_safe_non_reparse_file(&path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
     if meta.len() == 0 || meta.len() > MAX_STATIC_MANIFEST_BYTES {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
     json_get_string(&raw, "version")?;
     Some(raw.into_bytes())
 }
@@ -909,11 +975,11 @@ fn build_manifest_response(
     cache: &DigestCache,
     override_current_exe: Option<&Path>,
 ) -> Option<Vec<u8>> {
-    if let Some(static_bytes) = read_static_manifest(&updates_dir.join("manifest.json")) {
+    if let Some(static_bytes) = read_static_manifest(updates_dir) {
         return Some(static_bytes);
     }
 
-    let win_path = resolve_windows_serve_binary(updates_dir, override_current_exe)?;
+    let (win_path, _) = resolve_windows_serve_binary(updates_dir, override_current_exe)?;
     let (win_size, win_sha256) = compute_or_get_cached_sha256(cache, &win_path).ok()?;
 
     let mut json = String::with_capacity(384);
@@ -926,7 +992,7 @@ fn build_manifest_response(
     );
 
     let apk_path = updates_dir.join("Velox-Android.apk");
-    let apk_digest = is_readable_file(&apk_path)
+    let apk_digest = (is_safe_non_reparse_dir(updates_dir) && is_safe_non_reparse_file(&apk_path))
         .then(|| compute_or_get_cached_sha256(cache, &apk_path).ok())
         .flatten();
     if let Some((apk_size, apk_sha256)) = apk_digest {
@@ -1006,16 +1072,18 @@ fn handle_update_client(
             }
         }
         "/velox-update/Velox.exe" => {
-            if let Some(bin) = resolve_windows_serve_binary(updates_dir, override_current_exe) {
-                stream_file_response(&mut stream, &bin);
+            if let Some((bin, from_updates_dir)) =
+                resolve_windows_serve_binary(updates_dir, override_current_exe)
+            {
+                stream_file_response(&mut stream, &bin, from_updates_dir);
             } else {
                 write_http_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
             }
         }
         "/velox-update/Velox-Android.apk" => {
             let apk = updates_dir.join("Velox-Android.apk");
-            if is_readable_file(&apk) {
-                stream_file_response(&mut stream, &apk);
+            if is_safe_non_reparse_dir(updates_dir) && is_safe_non_reparse_file(&apk) {
+                stream_file_response(&mut stream, &apk, true);
             } else {
                 write_http_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
             }
@@ -1808,14 +1876,130 @@ impl Drop for StagedFileGuard {
     }
 }
 
-fn create_staging_file(current_exe: &Path) -> Result<(PathBuf, File), String> {
+fn local_appdata_velox_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("Velox"))
+}
+
+fn create_staging_file(current_exe: &Path) -> Result<(PathBuf, File, bool), String> {
     let dir = current_exe
         .parent()
         .ok_or_else(|| "Cartella di installazione non scrivibile.".to_owned())?;
     let staged = dir.join(STAGED_EXE_FILENAME);
-    let file = File::create(&staged)
-        .map_err(|_| "Cartella di installazione non scrivibile.".to_owned())?;
-    Ok((staged, file))
+    match File::create(&staged) {
+        Ok(file) => Ok((staged, file, false)),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            let fallback_dir = local_appdata_velox_dir()
+                .ok_or_else(|| "Cartella %LOCALAPPDATA%\\Velox non disponibile.".to_owned())?;
+            fs::create_dir_all(&fallback_dir)
+                .map_err(|_| "Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.".to_owned())?;
+            let fallback_staged = fallback_dir.join(STAGED_EXE_FILENAME);
+            let file = File::create(&fallback_staged)
+                .map_err(|_| "Impossibile scrivere file temporaneo di aggiornamento.".to_owned())?;
+            Ok((fallback_staged, file, true))
+        }
+        Err(_) => Err("Cartella di installazione non scrivibile.".to_owned()),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn quote_windows_cmdline_arg(arg: &std::ffi::OsStr) -> String {
+    let s = arg.to_string_lossy();
+    let needs_quotes = s.is_empty()
+        || s.bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'"'));
+    if !needs_quotes {
+        return s.into_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(windows, test))]
+fn join_windows_cmdline_args(args: &[OsString]) -> String {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&quote_windows_cmdline_arg(arg.as_os_str()));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn spawn_staged_updater_elevated(staged_path: &Path, args: &[OsString]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let file_w: Vec<u16> = staged_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params = join_windows_cmdline_args(args);
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w: Vec<u16> = staged_path
+        .parent()
+        .map(|p| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![0]);
+
+    // SAFETY: All UTF-16 pointers are null-terminated and valid for the duration of `ShellExecuteW`.
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::from_raw(verb_w.as_ptr()),
+            PCWSTR::from_raw(file_w.as_ptr()),
+            PCWSTR::from_raw(params_w.as_ptr()),
+            PCWSTR::from_raw(dir_w.as_ptr()),
+            SW_HIDE,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!(
+            "elevazione UAC rifiutata o fallita (codice {})",
+            res.0 as isize
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_staged_updater_elevated(_staged_path: &Path, _args: &[OsString]) -> Result<(), String> {
+    Err("elevazione UAC disponibile solo su Windows".to_owned())
 }
 
 /// Strips `--cleanup-staged <path>` pairs from CLI arguments while preserving all other arguments.
@@ -1865,7 +2049,9 @@ pub fn download_and_launch_updater(
         }
     }
 
-    let (staged_path, mut file) = create_staging_file(&current_exe)?;
+    let service_installed = crate::service::is_velox_service_installed();
+    let elevated = crate::input::win32::is_current_process_elevated();
+    let (staged_path, mut file, used_local_fallback) = create_staging_file(&current_exe)?;
     let mut staged_guard = StagedFileGuard::new(staged_path.clone());
 
     let mut hasher = Sha256::new();
@@ -1960,22 +2146,33 @@ pub fn download_and_launch_updater(
     let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let preserved_args = strip_cleanup_staged_args(&orig_args);
 
-    let mut cmd = Command::new(&staged_path);
-    cmd.arg("--apply-update")
-        .arg(std::process::id().to_string())
-        .arg(&current_exe)
-        .arg("--")
-        .args(&preserved_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    let needs_service_restart = service_installed || used_local_fallback;
+    let mut apply_args = Vec::with_capacity(preserved_args.len() + 5);
+    apply_args.push(OsString::from("--apply-update"));
+    apply_args.push(OsString::from(std::process::id().to_string()));
+    apply_args.push(current_exe.as_os_str().to_os_string());
+    if needs_service_restart {
+        apply_args.push(OsString::from("--service-restart"));
     }
-    cmd.spawn()
-        .map_err(|e| format!("avvio updater staged fallito: {e}"))?;
+    apply_args.push(OsString::from("--"));
+    apply_args.extend(preserved_args);
+
+    if !elevated && needs_service_restart {
+        spawn_staged_updater_elevated(&staged_path, &apply_args)?;
+    } else {
+        let mut cmd = Command::new(&staged_path);
+        cmd.args(&apply_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("avvio updater staged fallito: {e}"))?;
+    }
 
     staged_guard.disarm();
     Ok(())
@@ -2025,12 +2222,51 @@ fn canonical_parents_match(a: &Path, b: &Path) -> bool {
     ca == cb
 }
 
-fn validate_apply_update_paths(my_exe: &Path, target_exe: &Path) -> bool {
-    is_staged_exe_name(my_exe)
+fn is_in_canonical_dir(file_path: &Path, allowed_dir: Option<&Path>) -> bool {
+    let (Some(parent), Some(dir)) = (file_path.parent(), allowed_dir) else {
+        return false;
+    };
+    let (Ok(ca), Ok(cb)) = (fs::canonicalize(parent), fs::canonicalize(dir)) else {
+        return false;
+    };
+    ca == cb
+}
+
+fn validate_apply_update_paths_with(
+    my_exe: &Path,
+    target_exe: &Path,
+    elevated: bool,
+    fallback_dir: Option<&Path>,
+) -> bool {
+    let basic_ok = is_staged_exe_name(my_exe)
         && is_readable_file(my_exe)
         && is_allowed_target_exe_name(target_exe)
-        && is_readable_file(target_exe)
-        && canonical_parents_match(my_exe, target_exe)
+        && is_readable_file(target_exe);
+    if !basic_ok {
+        return false;
+    }
+    if canonical_parents_match(my_exe, target_exe) {
+        return true;
+    }
+    elevated && is_in_canonical_dir(my_exe, fallback_dir)
+}
+
+fn validate_apply_update_paths(my_exe: &Path, target_exe: &Path) -> bool {
+    let fallback_dir = local_appdata_velox_dir();
+    let elevated = crate::input::win32::is_current_process_elevated()
+        || crate::service::is_running_as_system();
+    validate_apply_update_paths_with(my_exe, target_exe, elevated, fallback_dir.as_deref())
+}
+
+fn has_service_restart_flag(args: &[OsString]) -> bool {
+    let end = args
+        .iter()
+        .skip(3)
+        .position(|a| a.to_str() == Some("--"))
+        .map_or(args.len(), |pos| 3 + pos);
+    args[3.min(args.len())..end]
+        .iter()
+        .any(|a| a.to_str() == Some("--service-restart"))
 }
 
 fn extract_forwarded_apply_args(args: &[OsString]) -> Vec<OsString> {
@@ -2158,12 +2394,34 @@ pub fn run_apply_update_cli(args: &[OsString]) -> Option<ExitCode> {
         return Some(ExitCode::FAILURE);
     }
 
+    let service_restart = has_service_restart_flag(args);
     let forwarded_args = extract_forwarded_apply_args(args);
 
     // Wait deterministically for the previous Velox process to exit and release its EXE lock.
     wait_for_pid_exit(old_pid, 10_000);
 
-    match apply_staged_binary_atomically(&my_exe, &target_exe, Duration::from_millis(200)) {
+    let stopped_service = if service_restart || crate::service::is_velox_service_installed() {
+        crate::service::stop_velox_service(Duration::from_secs(10)).unwrap_or(false)
+    } else {
+        false
+    };
+
+    let swap_res =
+        apply_staged_binary_atomically(&my_exe, &target_exe, Duration::from_millis(200));
+
+    if stopped_service {
+        let _ = crate::service::start_velox_service(Duration::from_secs(10));
+        // Wait for `--system-host` to bind UDP 47984 and signal `Global\VeloxSystemHostAlive`
+        // before relaunching the Companion Dashboard so it never steals port 47984.
+        for _ in 0..50 {
+            if crate::service::is_system_host_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    match swap_res {
         Ok(()) => {
             if spawn_relaunched_target(&target_exe, &forwarded_args, Some(&my_exe)) {
                 Some(ExitCode::SUCCESS)
@@ -2180,8 +2438,19 @@ pub fn run_apply_update_cli(args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
+fn is_safe_staged_cleanup_path_with(
+    staged: &Path,
+    current_exe: &Path,
+    fallback_dir: Option<&Path>,
+) -> bool {
+    is_staged_exe_name(staged)
+        && (canonical_parents_match(staged, current_exe)
+            || is_in_canonical_dir(staged, fallback_dir))
+}
+
 fn is_safe_staged_cleanup_path(staged: &Path, current_exe: &Path) -> bool {
-    is_staged_exe_name(staged) && canonical_parents_match(staged, current_exe)
+    let fallback_dir = local_appdata_velox_dir();
+    is_safe_staged_cleanup_path_with(staged, current_exe, fallback_dir.as_deref())
 }
 
 /// Removes the temporary `Velox-staged.exe` file in the current executable's directory when
@@ -2573,12 +2842,12 @@ mod tests {
 
         // 5. Static manifest.json override advertises newer version cleanly to check_peer_addr_for_update.
         let override_manifest = format!(
-            r#"{{"version":"0.5.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            r#"{{"version":"0.6.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
             fake_exe_bytes.len()
         );
         fs::write(updates_dir.join("manifest.json"), override_manifest).expect("write override");
         let detected = check_peer_addr_for_update(addr).expect("check loopback peer");
-        assert_eq!(detected.version, "0.5.0");
+        assert_eq!(detected.version, "0.6.0");
         assert!(is_newer_version(APP_VERSION, &detected.version));
 
         handle.stop();
@@ -2644,19 +2913,48 @@ mod tests {
         assert!(!validate_apply_update_paths(&staged, &target_bad));
         // Wrong staged filename => rejected.
         assert!(!validate_apply_update_paths(&wrong_staged, &target_velox));
-        // Different parent dir => rejected.
-        assert!(!validate_apply_update_paths(&other_staged, &target_velox));
+        // Different parent dir => rejected when non-elevated or outside fallback dir.
+        assert!(!validate_apply_update_paths_with(
+            &other_staged,
+            &target_velox,
+            false,
+            Some(&other_dir)
+        ));
+        // Elevated process with staged file in allowed %LOCALAPPDATA%\Velox fallback dir => valid.
+        assert!(validate_apply_update_paths_with(
+            &other_staged,
+            &target_velox,
+            true,
+            Some(&other_dir)
+        ));
+        // Even when elevated, an arbitrary unrelated dir is still rejected.
+        assert!(!validate_apply_update_paths_with(
+            &other_staged,
+            &target_velox,
+            true,
+            None
+        ));
 
-        // Cleanup dir check: same parent dir only.
+        // Cleanup dir check: same parent dir or %LOCALAPPDATA%\Velox fallback dir only.
         assert!(is_safe_staged_cleanup_path(&staged, &target_velox));
-        assert!(!is_safe_staged_cleanup_path(&other_staged, &target_velox));
+        assert!(is_safe_staged_cleanup_path_with(
+            &other_staged,
+            &target_velox,
+            Some(&other_dir)
+        ));
+        assert!(!is_safe_staged_cleanup_path_with(
+            &other_staged,
+            &target_velox,
+            None
+        ));
         assert!(!is_safe_staged_cleanup_path(&wrong_staged, &target_velox));
 
-        // Forwarded CLI args extraction & stripping --cleanup-staged.
+        // Forwarded CLI args extraction, --service-restart flag, & stripping --cleanup-staged.
         let cli_args = vec![
             OsString::from("--apply-update"),
             OsString::from("1234"),
             OsString::from(target_velox.as_os_str()),
+            OsString::from("--service-restart"),
             OsString::from("--"),
             OsString::from("--serve"),
             OsString::from("--port"),
@@ -2665,6 +2963,7 @@ mod tests {
             OsString::from("C:\\old\\Velox-staged.exe"),
             OsString::from("--no-audio"),
         ];
+        assert!(has_service_restart_flag(&cli_args));
         assert_eq!(
             extract_forwarded_apply_args(&cli_args),
             vec![
@@ -2674,6 +2973,34 @@ mod tests {
                 OsString::from("--no-audio"),
             ]
         );
+        // `--service-restart` appearing AFTER `--` must NOT be treated as an apply flag.
+        let cli_without_restart = vec![
+            OsString::from("--apply-update"),
+            OsString::from("1234"),
+            OsString::from(target_velox.as_os_str()),
+            OsString::from("--"),
+            OsString::from("--service-restart"),
+        ];
+        assert!(!has_service_restart_flag(&cli_without_restart));
+
+        // Windows command-line quoting preserves paths with spaces cleanly.
+        let quoted = join_windows_cmdline_args(&[
+            OsString::from("--apply-update"),
+            OsString::from("42"),
+            OsString::from(r"C:\Program Files\Velox\Velox.exe"),
+            OsString::from("--service-restart"),
+        ]);
+        assert_eq!(
+            quoted,
+            r#"--apply-update 42 "C:\Program Files\Velox\Velox.exe" --service-restart"#
+        );
+
+        // Non-reparse file & directory checks.
+        assert!(is_safe_non_reparse_dir(&base_dir));
+        assert!(is_safe_non_reparse_file(&staged));
+        assert!(!is_safe_non_reparse_file(&base_dir));
+        assert!(!is_safe_non_reparse_dir(&staged));
+        assert!(!is_safe_non_reparse_file(&base_dir.join("missing.bin")));
 
         // Atomic backup + rename replacement succeeds and leaves no .bak/.new artifacts.
         apply_staged_binary_atomically(&staged, &target_velox, Duration::from_millis(10))

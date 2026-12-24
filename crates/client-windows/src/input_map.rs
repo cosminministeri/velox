@@ -1,11 +1,250 @@
 use velox_core::protocol::{AndroidAction, InputEvent, MouseButton, PlatformKind, TouchPhase};
 use velox_core::stats::SessionStats;
 
+pub const VK_TAB_CODE: u16 = 0x09;
+pub const VK_SHIFT_CODE: u16 = 0x10;
+pub const VK_CONTROL_CODE: u16 = 0x11;
+pub const VK_MENU_CODE: u16 = 0x12;
 pub const VK_ESCAPE_CODE: u16 = 0x1B;
+pub const VK_END_CODE: u16 = 0x23;
+pub const VK_G_CODE: u16 = 0x47;
 pub const VK_H_CODE: u16 = 0x48;
 pub const VK_L_CODE: u16 = 0x4C;
 pub const VK_N_CODE: u16 = 0x4E;
+pub const VK_Q_CODE: u16 = 0x51;
 pub const VK_R_CODE: u16 = 0x52;
+pub const VK_LWIN_CODE: u16 = 0x5B;
+pub const VK_RWIN_CODE: u16 = 0x5C;
+pub const VK_F4_CODE: u16 = 0x73;
+pub const VK_LSHIFT_CODE: u16 = 0xA0;
+pub const VK_RSHIFT_CODE: u16 = 0xA1;
+pub const VK_LCONTROL_CODE: u16 = 0xA2;
+pub const VK_RCONTROL_CODE: u16 = 0xA3;
+pub const VK_LMENU_CODE: u16 = 0xA4;
+pub const VK_RMENU_CODE: u16 = 0xA5;
+
+pub const SCANCODE_ESCAPE: u16 = 0x01;
+pub const SCANCODE_TAB: u16 = 0x0F;
+pub const SCANCODE_CTRL: u16 = 0x1D;
+pub const SCANCODE_LSHIFT: u16 = 0x2A;
+pub const SCANCODE_RSHIFT: u16 = 0x36;
+pub const SCANCODE_ALT: u16 = 0x38;
+pub const SCANCODE_F4: u16 = 0x3E;
+pub const SCANCODE_LWIN: u16 = 0x5B;
+pub const SCANCODE_RWIN: u16 = 0x5C;
+
+pub const REMOTE_MOD_LCTRL: u8 = 1 << 0;
+pub const REMOTE_MOD_RCTRL: u8 = 1 << 1;
+pub const REMOTE_MOD_LALT: u8 = 1 << 2;
+pub const REMOTE_MOD_RALT: u8 = 1 << 3;
+pub const REMOTE_MOD_LSHIFT: u8 = 1 << 4;
+pub const REMOTE_MOD_RSHIFT: u8 = 1 << 5;
+pub const REMOTE_MOD_LWIN: u8 = 1 << 6;
+pub const REMOTE_MOD_RWIN: u8 = 1 << 7;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const REMOTE_MODIFIER_TABLE: [(u8, u16, bool); 8] = [
+    (REMOTE_MOD_LCTRL, SCANCODE_CTRL, false),
+    (REMOTE_MOD_RCTRL, SCANCODE_CTRL, true),
+    (REMOTE_MOD_LALT, SCANCODE_ALT, false),
+    (REMOTE_MOD_RALT, SCANCODE_ALT, true),
+    (REMOTE_MOD_LSHIFT, SCANCODE_LSHIFT, false),
+    (REMOTE_MOD_RSHIFT, SCANCODE_RSHIFT, true),
+    (REMOTE_MOD_LWIN, SCANCODE_LWIN, true),
+    (REMOTE_MOD_RWIN, SCANCODE_RWIN, true),
+];
+
+/// Tracks all 8 modifier keys (`L/R Ctrl`, `L/R Alt`, `L/R Shift`, `L/R Win`) currently held down
+/// on the remote Windows host so focus loss, `SendCtrlAltDel`, or viewer close (`Ctrl+Alt+Shift+Q`)
+/// can reliably emit matching `KEYUP` events and never leave stuck modifiers.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteModifierTracker {
+    held_mask: u8,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl RemoteModifierTracker {
+    /// Maps a Set-1 `(scan_code, extended)` pair to its bit in the 8-modifier bitmask, or `0`.
+    pub const fn bit_for_key(scan_code: u16, extended: bool) -> u8 {
+        match (scan_code, extended) {
+            (SCANCODE_CTRL, false) => REMOTE_MOD_LCTRL,
+            (SCANCODE_CTRL, true) => REMOTE_MOD_RCTRL,
+            (SCANCODE_ALT, false) => REMOTE_MOD_LALT,
+            (SCANCODE_ALT, true) => REMOTE_MOD_RALT,
+            (SCANCODE_LSHIFT, _) => REMOTE_MOD_LSHIFT,
+            (SCANCODE_RSHIFT, _) => REMOTE_MOD_RSHIFT,
+            (SCANCODE_LWIN, true) => REMOTE_MOD_LWIN,
+            (SCANCODE_RWIN, true) => REMOTE_MOD_RWIN,
+            _ => 0,
+        }
+    }
+
+    /// Updates the tracked remote modifier bitmask when a key event is forwarded to Windows.
+    pub fn record_key(&mut self, scan_code: u16, extended: bool, pressed: bool) {
+        let bit = Self::bit_for_key(scan_code, extended);
+        if bit != 0 {
+            if pressed {
+                self.held_mask |= bit;
+            } else {
+                self.held_mask &= !bit;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn held_mask(&self) -> u8 {
+        self.held_mask
+    }
+
+    /// Drains all held modifiers and returns matching `InputEvent::Key` release (`pressed: false`)
+    /// events using canonical Set-1 scancodes.
+    pub fn take_release_events(&mut self) -> Vec<InputEvent> {
+        let mask = std::mem::take(&mut self.held_mask);
+        if mask == 0 {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(mask.count_ones() as usize);
+        for &(bit, scan_code, extended) in &REMOTE_MODIFIER_TABLE {
+            if (mask & bit) != 0 {
+                events.push(InputEvent::Key {
+                    scan_code,
+                    extended,
+                    pressed: false,
+                });
+            }
+        }
+        events
+    }
+}
+
+pub const MOD_LCTRL: u32 = 1 << 0;
+pub const MOD_RCTRL: u32 = 1 << 1;
+pub const MOD_LALT: u32 = 1 << 2;
+pub const MOD_RALT: u32 = 1 << 3;
+pub const MOD_LSHIFT: u32 = 1 << 4;
+pub const MOD_RSHIFT: u32 = 1 << 5;
+
+pub const MOD_CTRL_MASK: u32 = MOD_LCTRL | MOD_RCTRL;
+pub const MOD_ALT_MASK: u32 = MOD_LALT | MOD_RALT;
+pub const MOD_SHIFT_MASK: u32 = MOD_LSHIFT | MOD_RSHIFT;
+
+/// Decision produced by the low-level keyboard hook for Windows remote sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemKeyDecision {
+    /// Let Windows and the regular viewer WndProc process the key normally.
+    PassThrough,
+    /// Consume locally and forward the key event directly to the remote Windows PC.
+    ForwardToRemote,
+    /// Local viewer hotkey (`Ctrl+Alt+End`): send `SystemCommand::SendCtrlAltDel`.
+    LocalSendCtrlAltDel,
+    /// Local viewer hotkey (`Ctrl+Alt+Shift+Q`): close the viewer window cleanly.
+    LocalCloseViewer,
+    /// Local viewer hotkey (`Ctrl+Alt+Shift+G`): toggle system-key grab mode.
+    LocalToggleSystemKeyGrab,
+}
+
+/// Maps a modifier virtual-key code to its bit in the lock-free hook modifier mask.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn modifier_bit_for_vk(vk: u16) -> u32 {
+    match vk {
+        VK_LCONTROL_CODE | VK_CONTROL_CODE => MOD_LCTRL,
+        VK_RCONTROL_CODE => MOD_RCTRL,
+        VK_LMENU_CODE | VK_MENU_CODE => MOD_LALT,
+        VK_RMENU_CODE => MOD_RALT,
+        VK_LSHIFT_CODE | VK_SHIFT_CODE => MOD_LSHIFT,
+        VK_RSHIFT_CODE => MOD_RSHIFT,
+        _ => 0,
+    }
+}
+
+/// Decides whether `WH_KEYBOARD_LL` should intercept a key event when system-key grab is active
+/// on a foreground Windows viewer window.
+///
+/// Local viewer shortcuts always take precedence so the user is never trapped inside remote grab.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn should_intercept_system_key(
+    vk: u16,
+    ctrl_down: bool,
+    alt_down: bool,
+    shift_down: bool,
+) -> SystemKeyDecision {
+    // 1. Local viewer escape-hatch & control hotkeys (always handled locally).
+    if ctrl_down && alt_down && shift_down {
+        if vk == VK_Q_CODE {
+            return SystemKeyDecision::LocalCloseViewer;
+        }
+        if vk == VK_G_CODE {
+            return SystemKeyDecision::LocalToggleSystemKeyGrab;
+        }
+    }
+    if ctrl_down && alt_down && vk == VK_END_CODE {
+        return SystemKeyDecision::LocalSendCtrlAltDel;
+    }
+
+    // 2. Windows system keys forwarded directly to the remote PC.
+    if vk == VK_LWIN_CODE || vk == VK_RWIN_CODE {
+        return SystemKeyDecision::ForwardToRemote;
+    }
+    if alt_down && (vk == VK_TAB_CODE || vk == VK_ESCAPE_CODE || vk == VK_F4_CODE) {
+        return SystemKeyDecision::ForwardToRemote;
+    }
+    if ctrl_down && shift_down && vk == VK_ESCAPE_CODE {
+        return SystemKeyDecision::ForwardToRemote;
+    }
+
+    SystemKeyDecision::PassThrough
+}
+
+/// Resolves the Set-1 hardware `(scan_code, extended)` pair for an intercepted system key,
+/// guaranteeing canonical extended scancodes for `VK_LWIN`/`VK_RWIN` and fallbacks if a driver
+/// reports `scanCode == 0`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn resolve_hook_scancode(
+    vk: u16,
+    raw_scan_code: u16,
+    raw_extended: bool,
+) -> (u16, bool) {
+    match vk {
+        VK_LWIN_CODE => (
+            if raw_scan_code != 0 {
+                raw_scan_code
+            } else {
+                SCANCODE_LWIN
+            },
+            true,
+        ),
+        VK_RWIN_CODE => (
+            if raw_scan_code != 0 {
+                raw_scan_code
+            } else {
+                SCANCODE_RWIN
+            },
+            true,
+        ),
+        _ if raw_scan_code != 0 => (raw_scan_code, raw_extended),
+        VK_TAB_CODE => (SCANCODE_TAB, false),
+        VK_ESCAPE_CODE => (SCANCODE_ESCAPE, false),
+        VK_F4_CODE => (SCANCODE_F4, false),
+        _ => (0, raw_extended),
+    }
+}
+
+/// Packs `(scan_code, extended, pressed)` into a lightweight `WPARAM` for `WM_APP_HOOK_KEY`:
+/// `scan_code | (extended << 16) | (pressed << 17)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn pack_hook_key_wparam(scan_code: u16, extended: bool, pressed: bool) -> usize {
+    (scan_code as usize) | ((extended as usize) << 16) | ((pressed as usize) << 17)
+}
+
+/// Unpacks `(scan_code, extended, pressed)` from a `WM_APP_HOOK_KEY` `WPARAM`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn unpack_hook_key_wparam(raw: usize) -> (u16, bool, bool) {
+    let scan_code = (raw & 0xFFFF) as u16;
+    let extended = ((raw >> 16) & 1) != 0;
+    let pressed = ((raw >> 17) & 1) != 0;
+    (scan_code, extended, pressed)
+}
 
 /// Target rectangle inside the viewer client area where the remote video stream is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -231,18 +470,31 @@ pub fn compute_initial_window_size(
     (fit.width.max(320), fit.height.max(240))
 }
 
-/// Formats the live viewer window title HUD string.
+/// Formats the live viewer window title HUD string using the default system-key grab state.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn format_hud_title(
     platform: PlatformKind,
     width: u32,
     height: u32,
     stats: Option<SessionStats>,
 ) -> String {
+    format_hud_title_with_grab(platform, width, height, stats, true)
+}
+
+/// Formats the live viewer window title HUD string, including the Windows system-key grab
+/// indicator (`[Keys: Remote]` / `[Keys: Local]`) and quick shortcut hints.
+pub fn format_hud_title_with_grab(
+    platform: PlatformKind,
+    width: u32,
+    height: u32,
+    stats: Option<SessionStats>,
+    system_key_grab: bool,
+) -> String {
     let platform_label = match platform {
         PlatformKind::Windows => "Windows",
         PlatformKind::Android => "Android",
     };
-    match stats {
+    let base = match stats {
         Some(s) => {
             let mbps = f64::from(s.bitrate_kbps) / 1000.0;
             format!(
@@ -251,6 +503,16 @@ pub fn format_hud_title(
             )
         }
         None => format!("Velox Viewer [{platform_label}] - {width}x{height} | Waiting for stream..."),
+    };
+
+    match platform {
+        PlatformKind::Windows if system_key_grab => {
+            format!("{base} | [Keys: Remote] Ctrl+Alt+End=CAD · Ctrl+Alt+Shift+Q=Esci")
+        }
+        PlatformKind::Windows => {
+            format!("{base} | [Keys: Local] Ctrl+Alt+Shift+G=Grab")
+        }
+        PlatformKind::Android => base,
     }
 }
 
@@ -567,5 +829,227 @@ mod tests {
 
         let initial_title = format_hud_title(PlatformKind::Windows, 2560, 1440, None);
         assert!(initial_title.starts_with("Velox Viewer [Windows] - 2560x1440 |"));
+        assert!(initial_title.contains("[Keys: Remote]"));
+        assert!(initial_title.contains("Ctrl+Alt+End=CAD"));
+        assert!(initial_title.contains("Ctrl+Alt+Shift+Q=Esci"));
+
+        let local_title = format_hud_title_with_grab(PlatformKind::Windows, 2560, 1440, None, false);
+        assert!(local_title.contains("[Keys: Local]"));
+        assert!(local_title.contains("Ctrl+Alt+Shift+G=Grab"));
+    }
+
+    #[test]
+    fn system_key_hook_decision_handles_win_shortcuts_and_local_hotkeys() {
+        // Left/Right Win keys always forward to remote Windows PC.
+        assert_eq!(
+            should_intercept_system_key(VK_LWIN_CODE, false, false, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_RWIN_CODE, false, false, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_LWIN_CODE, true, false, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+
+        // Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4 forward to remote PC.
+        assert_eq!(
+            should_intercept_system_key(VK_TAB_CODE, false, true, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_TAB_CODE, false, true, true),
+            SystemKeyDecision::ForwardToRemote
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_ESCAPE_CODE, false, true, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_F4_CODE, false, true, false),
+            SystemKeyDecision::ForwardToRemote
+        );
+
+        // Ctrl+Shift+Esc opens remote Task Manager.
+        assert_eq!(
+            should_intercept_system_key(VK_ESCAPE_CODE, true, false, true),
+            SystemKeyDecision::ForwardToRemote
+        );
+
+        // Local viewer hotkeys: Ctrl+Alt+End -> CAD, Ctrl+Alt+Shift+Q -> Close, Ctrl+Alt+Shift+G -> Toggle Grab.
+        assert_eq!(
+            should_intercept_system_key(VK_END_CODE, true, true, false),
+            SystemKeyDecision::LocalSendCtrlAltDel
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_END_CODE, true, true, true),
+            SystemKeyDecision::LocalSendCtrlAltDel
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_Q_CODE, true, true, true),
+            SystemKeyDecision::LocalCloseViewer
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_G_CODE, true, true, true),
+            SystemKeyDecision::LocalToggleSystemKeyGrab
+        );
+
+        // Non-system keys & plain Tab/Esc/F4/Q/G/End pass through normally.
+        assert_eq!(
+            should_intercept_system_key(VK_TAB_CODE, false, false, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_ESCAPE_CODE, false, false, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_F4_CODE, false, false, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_Q_CODE, true, true, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_G_CODE, true, true, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_END_CODE, true, false, false),
+            SystemKeyDecision::PassThrough
+        );
+        assert_eq!(
+            should_intercept_system_key(0x41, false, false, false),
+            SystemKeyDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn hook_scancode_and_wparam_packing_roundtrip() {
+        assert_eq!(
+            resolve_hook_scancode(VK_LWIN_CODE, 0, false),
+            (SCANCODE_LWIN, true)
+        );
+        assert_eq!(
+            resolve_hook_scancode(VK_RWIN_CODE, 0x5C, false),
+            (SCANCODE_RWIN, true)
+        );
+        assert_eq!(
+            resolve_hook_scancode(VK_TAB_CODE, 0, false),
+            (SCANCODE_TAB, false)
+        );
+        assert_eq!(
+            resolve_hook_scancode(VK_ESCAPE_CODE, 0, false),
+            (SCANCODE_ESCAPE, false)
+        );
+        assert_eq!(
+            resolve_hook_scancode(VK_F4_CODE, 0, false),
+            (SCANCODE_F4, false)
+        );
+
+        for (scan, ext, pressed) in [
+            (SCANCODE_LWIN, true, true),
+            (SCANCODE_LWIN, true, false),
+            (SCANCODE_RWIN, true, true),
+            (SCANCODE_TAB, false, true),
+            (SCANCODE_F4, false, false),
+        ] {
+            let packed = pack_hook_key_wparam(scan, ext, pressed);
+            assert_eq!(unpack_hook_key_wparam(packed), (scan, ext, pressed));
+        }
+
+        assert_eq!(modifier_bit_for_vk(VK_LCONTROL_CODE), MOD_LCTRL);
+        assert_eq!(modifier_bit_for_vk(VK_RCONTROL_CODE), MOD_RCTRL);
+        assert_eq!(modifier_bit_for_vk(VK_LMENU_CODE), MOD_LALT);
+        assert_eq!(modifier_bit_for_vk(VK_RMENU_CODE), MOD_RALT);
+        assert_eq!(modifier_bit_for_vk(VK_LSHIFT_CODE), MOD_LSHIFT);
+        assert_eq!(modifier_bit_for_vk(VK_RSHIFT_CODE), MOD_RSHIFT);
+        assert_eq!(modifier_bit_for_vk(0x41), 0);
+    }
+
+    #[test]
+    fn remote_modifier_tracker_tracks_all_eight_modifiers_and_drains_clean_releases() {
+        let mut tracker = RemoteModifierTracker::default();
+        assert_eq!(tracker.held_mask(), 0);
+        assert!(tracker.take_release_events().is_empty());
+
+        // Non-modifier keys are ignored.
+        tracker.record_key(0x1E, false, true); // 'A'
+        assert_eq!(tracker.held_mask(), 0);
+
+        // Simulate Ctrl+Alt+Shift+Q exit flow: LCtrl + LAlt + LShift pressed before WM_CLOSE.
+        tracker.record_key(SCANCODE_CTRL, false, true);
+        tracker.record_key(SCANCODE_ALT, false, true);
+        tracker.record_key(SCANCODE_LSHIFT, false, true);
+        assert_eq!(
+            tracker.held_mask(),
+            REMOTE_MOD_LCTRL | REMOTE_MOD_LALT | REMOTE_MOD_LSHIFT
+        );
+
+        let releases = tracker.take_release_events();
+        assert_eq!(tracker.held_mask(), 0);
+        assert_eq!(
+            releases,
+            vec![
+                InputEvent::Key {
+                    scan_code: SCANCODE_CTRL,
+                    extended: false,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    scan_code: SCANCODE_ALT,
+                    extended: false,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    scan_code: SCANCODE_LSHIFT,
+                    extended: false,
+                    pressed: false,
+                },
+            ]
+        );
+        // Second drain is a no-op.
+        assert!(tracker.take_release_events().is_empty());
+
+        // Press all 8 modifiers (including RShift reported with extended=false by Win32 WM_KEYDOWN).
+        tracker.record_key(SCANCODE_CTRL, false, true);
+        tracker.record_key(SCANCODE_CTRL, true, true);
+        tracker.record_key(SCANCODE_ALT, false, true);
+        tracker.record_key(SCANCODE_ALT, true, true);
+        tracker.record_key(SCANCODE_LSHIFT, false, true);
+        tracker.record_key(SCANCODE_RSHIFT, false, true);
+        tracker.record_key(SCANCODE_LWIN, true, true);
+        tracker.record_key(SCANCODE_RWIN, true, true);
+        assert_eq!(tracker.held_mask(), 0xFF);
+
+        // Releasing RCtrl + RWin individually clears only those bits.
+        tracker.record_key(SCANCODE_CTRL, true, false);
+        tracker.record_key(SCANCODE_RWIN, true, false);
+        assert_eq!(
+            tracker.held_mask(),
+            !(REMOTE_MOD_RCTRL | REMOTE_MOD_RWIN)
+        );
+
+        let remaining = tracker.take_release_events();
+        assert_eq!(tracker.held_mask(), 0);
+        assert_eq!(remaining.len(), 6);
+        assert!(remaining.contains(&InputEvent::Key {
+            scan_code: SCANCODE_RSHIFT,
+            extended: true,
+            pressed: false,
+        }));
+        assert!(remaining.contains(&InputEvent::Key {
+            scan_code: SCANCODE_LWIN,
+            extended: true,
+            pressed: false,
+        }));
+        assert!(remaining.contains(&InputEvent::Key {
+            scan_code: SCANCODE_ALT,
+            extended: true,
+            pressed: false,
+        }));
     }
 }

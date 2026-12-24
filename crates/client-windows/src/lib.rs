@@ -7,8 +7,9 @@ mod render_d3d11;
 mod target;
 mod window;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -22,11 +23,15 @@ use velox_core::abr::QualityProfile;
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
     decode_message, encode_message, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
-    InputEvent, MediaKind, PlatformKind, ProtocolError, TouchPhase,
+    InputEvent, MediaKind, PlatformKind, ProtocolError, SystemCommand, TouchPhase,
 };
 use velox_core::security::{decode_pairing_uri, normalize_fingerprint, SecurityError};
 use velox_core::transport::{ClientEvent, QuicClientSession, TransportError};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
+use velox_signaling::client::{punch_and_lookup_on_socket, register_peer};
+use velox_signaling::protocol::{
+    generate_auth_token, validate_peer_id, SignalingError, DEFAULT_SIGNALING_PORT,
+};
 
 use crate::audio::AudioPlayer;
 use crate::clipboard::ClipboardSync;
@@ -41,6 +46,9 @@ const SELF_TEST_TIMESTAMP_US: u32 = 16_667;
 const VIDEO_DECODE_QUEUE_CAP: usize = 8;
 const KEYFRAME_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
 const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1000);
+const MAX_CANDIDATE_ENDPOINTS: usize = 8;
+const LAN_FAST_TIMEOUT: Duration = Duration::from_millis(2_500);
+const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
 
 const USAGE: &str = "\
 velox-client - Velox native Windows remote viewer client (PC->PC & PC->Android)
@@ -51,6 +59,9 @@ USAGE:
 OPTIONS:
     --check                       Run GPU/Media Foundation probe and protocol self-test (default)
     --connect <host[:port]>       Connect to a remote Windows PC or Android Phone host
+    --endpoints <ep1,ep2,...>     Ordered comma-separated fallback endpoints (max 8; LAN tried first)
+    --signaling <host[:port]>     Optional P2P signaling server (default port: 47985)
+    --peer-id <VLX-XXXX-XXXX>     Remote Velox peer ID for P2P UDP hole-punching via signaling
     --pair <velox://pair?...>     Connect using a full Velox QR pairing URI
     --pin <XXXX-XXXX>             Pairing code for host authentication
     --fp <64hex>                  Expected host TLS 1.3 SHA-256 certificate fingerprint
@@ -63,7 +74,10 @@ OPTIONS:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectOptions {
-    endpoint: TargetEndpoint,
+    endpoint: Option<TargetEndpoint>,
+    endpoints: Vec<TargetEndpoint>,
+    signaling: Option<TargetEndpoint>,
+    peer_id: Option<String>,
     pairing_code: Option<String>,
     cert_sha256: Option<String>,
     preferred_codec: CodecId,
@@ -76,7 +90,10 @@ struct ConnectOptions {
 impl ConnectOptions {
     fn from_endpoint(endpoint: TargetEndpoint) -> Self {
         Self {
-            endpoint,
+            endpoint: Some(endpoint),
+            endpoints: Vec::new(),
+            signaling: None,
+            peer_id: None,
             pairing_code: None,
             cert_sha256: None,
             preferred_codec: CodecId::H264,
@@ -131,6 +148,12 @@ enum ClientError {
     ConflictingTarget,
     #[error("invalid connect target: {0}")]
     InvalidTarget(#[from] TargetParseError),
+    #[error("invalid --endpoints list: {0}")]
+    InvalidEndpoints(&'static str),
+    #[error("too many --endpoints candidates ({count}); maximum allowed is {max}")]
+    TooManyEndpoints { count: usize, max: usize },
+    #[error("P2P signaling error: {0}")]
+    Signaling(#[from] SignalingError),
     #[error("invalid pairing URI or fingerprint: {0}")]
     Security(#[from] SecurityError),
     #[error("invalid --pin value (must be non-empty without control characters)")]
@@ -196,6 +219,36 @@ fn validate_pin(raw: &str) -> Result<String, ClientError> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_endpoints_arg(raw: &str) -> Result<(usize, Vec<TargetEndpoint>), ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidEndpoints(
+            "--endpoints list must not be empty",
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() > MAX_CANDIDATE_ENDPOINTS {
+        return Err(ClientError::TooManyEndpoints {
+            count: parts.len(),
+            max: MAX_CANDIDATE_ENDPOINTS,
+        });
+    }
+    let mut parsed = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let ep = parse_target(part, DEFAULT_PORT)?;
+        if !parsed.contains(&ep) {
+            parsed.push(ep);
+        }
+    }
+    Ok((parts.len(), parsed))
+}
+
+fn parse_peer_id_arg(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    validate_peer_id(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
 fn take_opt_str<I>(
     iter: &mut I,
     flag: &'static str,
@@ -255,6 +308,10 @@ where
     }
 
     let mut endpoint: Option<TargetEndpoint> = None;
+    let mut endpoints: Vec<TargetEndpoint> = Vec::new();
+    let mut raw_endpoints_count: usize = 0;
+    let mut signaling: Option<TargetEndpoint> = None;
+    let mut peer_id: Option<String> = None;
     let mut pairing_code: Option<String> = None;
     let mut cert_sha256: Option<String> = None;
     let mut preferred_codec = CodecId::H264;
@@ -281,6 +338,45 @@ where
                 return Err(ClientError::ConflictingTarget);
             }
             endpoint = Some(parse_target(raw, DEFAULT_PORT)?);
+        } else if arg == "--endpoints" {
+            let raw = take_opt_str(&mut iter, "--endpoints", false)?;
+            let (raw_count, batch) = parse_endpoints_arg(&raw)?;
+            raw_endpoints_count = raw_endpoints_count.saturating_add(raw_count);
+            if raw_endpoints_count > MAX_CANDIDATE_ENDPOINTS {
+                return Err(ClientError::TooManyEndpoints {
+                    count: raw_endpoints_count,
+                    max: MAX_CANDIDATE_ENDPOINTS,
+                });
+            }
+            for ep in batch {
+                if !endpoints.contains(&ep) {
+                    endpoints.push(ep);
+                }
+            }
+        } else if let Some(raw) = arg.strip_prefix("--endpoints=") {
+            let (raw_count, batch) = parse_endpoints_arg(raw)?;
+            raw_endpoints_count = raw_endpoints_count.saturating_add(raw_count);
+            if raw_endpoints_count > MAX_CANDIDATE_ENDPOINTS {
+                return Err(ClientError::TooManyEndpoints {
+                    count: raw_endpoints_count,
+                    max: MAX_CANDIDATE_ENDPOINTS,
+                });
+            }
+            for ep in batch {
+                if !endpoints.contains(&ep) {
+                    endpoints.push(ep);
+                }
+            }
+        } else if arg == "--signaling" {
+            let raw = take_opt_str(&mut iter, "--signaling", false)?;
+            signaling = Some(parse_target(&raw, DEFAULT_SIGNALING_PORT)?);
+        } else if let Some(raw) = arg.strip_prefix("--signaling=") {
+            signaling = Some(parse_target(raw, DEFAULT_SIGNALING_PORT)?);
+        } else if arg == "--peer-id" {
+            let raw = take_opt_str(&mut iter, "--peer-id", false)?;
+            peer_id = Some(parse_peer_id_arg(&raw)?);
+        } else if let Some(raw) = arg.strip_prefix("--peer-id=") {
+            peer_id = Some(parse_peer_id_arg(raw)?);
         } else if arg == "--pair" {
             if endpoint.is_some() {
                 return Err(ClientError::ConflictingTarget);
@@ -343,9 +439,17 @@ where
         }
     }
 
-    let endpoint = endpoint.ok_or(ClientError::MissingConnectTarget)?;
+    let has_direct = endpoint.is_some() || !endpoints.is_empty();
+    let has_p2p = signaling.is_some() && peer_id.is_some();
+    if !has_direct && !has_p2p {
+        return Err(ClientError::MissingConnectTarget);
+    }
+
     Ok(RunMode::Connect(ConnectOptions {
         endpoint,
+        endpoints,
+        signaling,
+        peer_id,
         pairing_code,
         cert_sha256,
         preferred_codec,
@@ -470,6 +574,9 @@ fn verify_protocol_roundtrip() -> Result<(usize, usize), ClientError> {
         },
         InputEvent::AndroidAction {
             action: AndroidAction::Home,
+        },
+        InputEvent::SystemCommand {
+            command: SystemCommand::SendCtrlAltDel,
         },
     ];
 
@@ -657,6 +764,385 @@ fn negotiate_client_resolution(
     (max_width, max_height)
 }
 
+/// Returns `true` when `host` is a local LAN / RFC 1918 / loopback / link-local IP literal
+/// (explicitly excluding Tailscale CGNAT `100.64.0.0/10` and public Internet addresses).
+fn is_lan_host(host: &str) -> bool {
+    let ip_part = host.split_once('%').map_or(host, |(ip, _)| ip);
+    if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
+        return v4.is_private() || v4.is_loopback() || v4.is_link_local();
+    }
+    if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            return mapped.is_private() || mapped.is_loopback() || mapped.is_link_local();
+        }
+        let seg0 = v6.segments()[0];
+        return v6.is_loopback() || (seg0 & 0xFE00) == 0xFC00 || (seg0 & 0xFFC0) == 0xFE80;
+    }
+    false
+}
+
+/// Ordered multi-path connection plan:
+/// 1. First LAN RFC1918 candidate (fast 2.5s timeout if fallbacks exist)
+/// 2. Optional P2P signaling + UDP hole-punching (`--signaling` + `--peer-id`)
+/// 3. Remaining direct candidates in order (e.g. Public UPnP -> Tailscale)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectionPlan {
+    lan_fast_candidate: Option<TargetEndpoint>,
+    p2p_signaling: Option<(TargetEndpoint, String)>,
+    remaining_candidates: Vec<TargetEndpoint>,
+}
+
+impl ConnectionPlan {
+    fn has_fallbacks_after_lan(&self) -> bool {
+        self.p2p_signaling.is_some() || !self.remaining_candidates.is_empty()
+    }
+}
+
+fn build_connection_plan(opts: &ConnectOptions) -> ConnectionPlan {
+    let mut direct: Vec<TargetEndpoint> = Vec::with_capacity(1 + opts.endpoints.len());
+    if let Some(ref ep) = opts.endpoint {
+        direct.push(ep.clone());
+    }
+    for ep in &opts.endpoints {
+        if !direct.contains(ep) {
+            direct.push(ep.clone());
+        }
+    }
+
+    let lan_fast_candidate = direct
+        .iter()
+        .position(|ep| is_lan_host(&ep.host))
+        .map(|idx| direct.remove(idx));
+
+    let p2p_signaling = match (&opts.signaling, &opts.peer_id) {
+        (Some(sig), Some(pid)) => Some((sig.clone(), pid.clone())),
+        _ => None,
+    };
+
+    ConnectionPlan {
+        lan_fast_candidate,
+        p2p_signaling,
+        remaining_candidates: direct,
+    }
+}
+
+/// Returns `true` when the remote host explicitly rejected authentication, denied approval,
+/// failed TLS certificate/fingerprint pinning, or rate-limited the client. Callers must stop
+/// immediately without retrying fallback IPs so we never spam approval popups or worsen host
+/// rate-limit lockouts.
+fn is_non_retryable_auth_error(err: &TransportError) -> bool {
+    match err {
+        TransportError::PairingRejected | TransportError::Security(_) => true,
+        TransportError::Handshake(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("invalid pairing code")
+                || lower.contains("rejected by host")
+                || lower.contains("rate limited")
+                || lower.contains("too many failed")
+                || lower.contains("access denied")
+                || lower.contains("approval timed out")
+                || lower.contains("denied by host")
+                || lower.contains("another approval prompt")
+                || lower.contains("certificate")
+                || lower.contains("fingerprint")
+        }
+        TransportError::Connection(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("certificate") || lower.contains("fingerprint")
+        }
+        _ => false,
+    }
+}
+
+fn detect_local_socket_addr_for(remote: SocketAddr, port: u16) -> Option<SocketAddr> {
+    if port == 0 {
+        return None;
+    }
+    let probe_bind: SocketAddr = if remote.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let probe = std::net::UdpSocket::bind(probe_bind).ok()?;
+    probe.connect(remote).ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    Some(SocketAddr::new(ip, port))
+}
+
+async fn connect_via_p2p_signaling(
+    signaling_ep: &TargetEndpoint,
+    target_peer_id: &str,
+    cert_sha256: Option<&str>,
+    hello: &ControlMessage,
+    profile: QualityProfile,
+    tried_direct_addrs: &HashSet<SocketAddr>,
+) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
+    let signaling_addr = resolve_endpoint(signaling_ep).await?;
+    let bind_addr: SocketAddr = if signaling_addr.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let std_socket = std::net::UdpSocket::bind(bind_addr).map_err(TransportError::Io)?;
+    std_socket.set_nonblocking(true).map_err(TransportError::Io)?;
+    let bound_local = std_socket.local_addr().map_err(TransportError::Io)?;
+    let advertised_local =
+        detect_local_socket_addr_for(signaling_addr, bound_local.port()).unwrap_or(bound_local);
+    let tokio_socket = tokio::net::UdpSocket::from_std(std_socket).map_err(TransportError::Io)?;
+
+    let auth_token = generate_auth_token()?;
+    let requester_id = format!(
+        "velox-viewer-{:02x}{:02x}{:02x}{:02x}",
+        auth_token[0], auth_token[1], auth_token[2], auth_token[3]
+    );
+
+    let observed_addr = register_peer(
+        &tokio_socket,
+        signaling_addr,
+        &requester_id,
+        advertised_local,
+        auth_token,
+        SIGNALING_TIMEOUT,
+    )
+    .await?;
+
+    tracing::info!(
+        signaling = %signaling_addr,
+        requester_id = %requester_id,
+        observed_addr = %observed_addr,
+        target_peer_id = %target_peer_id,
+        "registered on Velox signaling server; punching UDP pinhole"
+    );
+
+    let candidates = punch_and_lookup_on_socket(
+        &tokio_socket,
+        signaling_addr,
+        &requester_id,
+        auth_token,
+        target_peer_id,
+        SIGNALING_TIMEOUT,
+    )
+    .await?;
+
+    let punched_socket = tokio_socket.into_std().map_err(TransportError::Io)?;
+    let socket_is_v6 = punched_socket
+        .local_addr()
+        .map_err(TransportError::Io)?
+        .is_ipv6();
+    let mut punched_slot = Some(punched_socket);
+    let mut last_err: Option<ClientError> = None;
+
+    for candidate in candidates {
+        let punched_for_attempt = if candidate.is_ipv6() == socket_is_v6 {
+            punched_slot.take()
+        } else {
+            None
+        };
+        let reused_punched_socket = punched_for_attempt.is_some();
+        if !reused_punched_socket && tried_direct_addrs.contains(&candidate) {
+            continue;
+        }
+        tracing::info!(
+            target_peer_id = %target_peer_id,
+            candidate = %candidate,
+            reused_punched_socket,
+            "attempting P2P QUIC connection to signaled peer"
+        );
+        let attempt = match punched_for_attempt {
+            Some(sock) => {
+                QuicClientSession::connect_with_socket(
+                    sock,
+                    candidate,
+                    cert_sha256,
+                    hello.clone(),
+                    profile,
+                )
+                .await
+            }
+            None => {
+                QuicClientSession::connect(candidate, cert_sha256, hello.clone(), profile).await
+            }
+        };
+
+        match attempt {
+            Ok(pair) => return Ok(pair),
+            Err(err) => {
+                if is_non_retryable_auth_error(&err) {
+                    return Err(ClientError::Transport(err));
+                }
+                tracing::warn!(
+                    target_peer_id = %target_peer_id,
+                    candidate = %candidate,
+                    error = %err,
+                    "signaled P2P candidate failed"
+                );
+                last_err = Some(ClientError::Transport(err));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ClientError::Signaling(SignalingError::PeerNotFound(target_peer_id.to_owned()))
+    }))
+}
+
+async fn connect_with_fallbacks(
+    opts: &ConnectOptions,
+    hello: &ControlMessage,
+) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
+    let plan = build_connection_plan(opts);
+    let mut tried_direct_addrs: HashSet<SocketAddr> = HashSet::new();
+    let mut last_err: Option<ClientError> = None;
+
+    // 1. First LAN (RFC1918/local) candidate: fast 2.5s probe when fallbacks exist, normal otherwise.
+    if let Some(ref lan_ep) = plan.lan_fast_candidate {
+        let has_fallbacks = plan.has_fallbacks_after_lan();
+        match resolve_endpoint(lan_ep).await {
+            Ok(addr) => {
+                tried_direct_addrs.insert(addr);
+                tracing::info!(
+                    target = %lan_ep,
+                    resolved = %addr,
+                    fast_lan_timeout_ms = if has_fallbacks { LAN_FAST_TIMEOUT.as_millis() as u64 } else { 0 },
+                    codec = ?opts.preferred_codec,
+                    profile = ?opts.profile,
+                    pinned_tls = opts.cert_sha256.is_some(),
+                    "connecting to Velox host over LAN QUIC"
+                );
+                let attempt = if has_fallbacks {
+                    // Bounds ONLY QUIC connect + Hello to 2.5s while preserving the full 35s
+                    // interactive host approval window when the LAN host IS reachable.
+                    QuicClientSession::connect_with_options(
+                        None,
+                        addr,
+                        opts.cert_sha256.as_deref(),
+                        hello.clone(),
+                        opts.profile,
+                        LAN_FAST_TIMEOUT,
+                    )
+                    .await
+                } else {
+                    QuicClientSession::connect(
+                        addr,
+                        opts.cert_sha256.as_deref(),
+                        hello.clone(),
+                        opts.profile,
+                    )
+                    .await
+                };
+
+                match attempt {
+                    Ok(pair) => return Ok(pair),
+                    Err(err) => {
+                        if is_non_retryable_auth_error(&err) {
+                            return Err(ClientError::Transport(err));
+                        }
+                        if has_fallbacks {
+                            tracing::warn!(
+                                target = %lan_ep,
+                                resolved = %addr,
+                                error = %err,
+                                "LAN candidate unreachable; continuing with fallback path"
+                            );
+                        }
+                        last_err = Some(ClientError::Transport(err));
+                    }
+                }
+            }
+            Err(err) => {
+                if !has_fallbacks {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    target = %lan_ep,
+                    error = %err,
+                    "LAN target resolution failed; continuing with fallback path"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // 2. P2P Signaling + UDP hole-punching (if --signaling and --peer-id are both provided).
+    if let Some((ref signaling_ep, ref target_peer_id)) = plan.p2p_signaling {
+        match connect_via_p2p_signaling(
+            signaling_ep,
+            target_peer_id,
+            opts.cert_sha256.as_deref(),
+            hello,
+            opts.profile,
+            &tried_direct_addrs,
+        )
+        .await
+        {
+            Ok(pair) => return Ok(pair),
+            Err(ClientError::Transport(err)) if is_non_retryable_auth_error(&err) => {
+                return Err(ClientError::Transport(err));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    signaling = %signaling_ep,
+                    peer_id = %target_peer_id,
+                    error = %err,
+                    "P2P signaling path failed; trying remaining endpoints"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // 3. Remaining direct candidates in order (e.g. Public UPnP -> Tailscale).
+    for ep in &plan.remaining_candidates {
+        let addr = match resolve_endpoint(ep).await {
+            Ok(addr) => addr,
+            Err(err) => {
+                tracing::warn!(
+                    target = %ep,
+                    error = %err,
+                    "candidate endpoint resolution failed; trying next fallback"
+                );
+                last_err = Some(err);
+                continue;
+            }
+        };
+        if !tried_direct_addrs.insert(addr) {
+            continue;
+        }
+        tracing::info!(
+            target = %ep,
+            resolved = %addr,
+            codec = ?opts.preferred_codec,
+            profile = ?opts.profile,
+            pinned_tls = opts.cert_sha256.is_some(),
+            "connecting to Velox host over QUIC"
+        );
+        match QuicClientSession::connect(
+            addr,
+            opts.cert_sha256.as_deref(),
+            hello.clone(),
+            opts.profile,
+        )
+        .await
+        {
+            Ok(pair) => return Ok(pair),
+            Err(err) => {
+                if is_non_retryable_auth_error(&err) {
+                    return Err(ClientError::Transport(err));
+                }
+                tracing::warn!(
+                    target = %ep,
+                    resolved = %addr,
+                    error = %err,
+                    "candidate endpoint failed; trying next fallback"
+                );
+                last_err = Some(ClientError::Transport(err));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or(ClientError::MissingConnectTarget))
+}
+
 fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     init_dpi_awareness();
     let caps = probe_capabilities();
@@ -664,12 +1150,26 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     let dxgi_adapter = caps.dxgi_adapter_name.as_deref().unwrap_or("unavailable");
 
     if opts.dry_run {
+        let primary_target = opts
+            .endpoint
+            .as_ref()
+            .or_else(|| opts.endpoints.first())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "p2p-only".to_owned());
+        let signaling_str = opts
+            .signaling
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "none".to_owned());
         tracing::info!(
             mode = "connect",
             dry_run = true,
             version = CORE_VERSION,
             protocol = PROTOCOL_VERSION,
-            target = %opts.endpoint,
+            target = %primary_target,
+            candidate_endpoints = opts.endpoints.len(),
+            signaling = %signaling_str,
+            peer_id = opts.peer_id.as_deref().unwrap_or("none"),
             codec = ?opts.preferred_codec,
             profile = ?opts.profile,
             audio_enabled = opts.enable_audio,
@@ -704,25 +1204,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         pairing_code: opts.pairing_code.clone(),
     };
 
-    let (session, mut client_events) = rt.block_on(async {
-        let addr = resolve_endpoint(&opts.endpoint).await?;
-        tracing::info!(
-            target = %opts.endpoint,
-            resolved = %addr,
-            codec = ?opts.preferred_codec,
-            profile = ?opts.profile,
-            pinned_tls = opts.cert_sha256.is_some(),
-            "connecting to Velox host over QUIC"
-        );
-        let pair = QuicClientSession::connect(
-            addr,
-            opts.cert_sha256.as_deref(),
-            hello,
-            opts.profile,
-        )
-        .await?;
-        Ok::<_, ClientError>(pair)
-    })?;
+    let (session, mut client_events) =
+        rt.block_on(async { connect_with_fallbacks(&opts, &hello).await })?;
 
     let session = Arc::new(session);
     let welcome = session.welcome().clone();
@@ -1140,10 +1623,13 @@ mod tests {
         assert_eq!(
             paired,
             RunMode::Connect(ConnectOptions {
-                endpoint: TargetEndpoint {
+                endpoint: Some(TargetEndpoint {
                     host: "192.168.1.77".to_owned(),
                     port: 47984,
-                },
+                }),
+                endpoints: Vec::new(),
+                signaling: None,
+                peer_id: None,
                 pairing_code: Some("ABCD-2345".to_owned()),
                 cert_sha256: Some(fp.clone()),
                 preferred_codec: CodecId::Hevc,
@@ -1166,10 +1652,13 @@ mod tests {
         assert_eq!(
             manual,
             RunMode::Connect(ConnectOptions {
-                endpoint: TargetEndpoint {
+                endpoint: Some(TargetEndpoint {
                     host: "10.0.0.5".to_owned(),
                     port: 48000,
-                },
+                }),
+                endpoints: Vec::new(),
+                signaling: None,
+                peer_id: None,
                 pairing_code: Some("WXYZ-9876".to_owned()),
                 cert_sha256: Some(fp),
                 preferred_codec: CodecId::H264,
@@ -1263,5 +1752,236 @@ mod tests {
         let err = run_viewer_in_process(["velox-viewer", "--connect"])
             .expect_err("missing connect target must return descriptive Err");
         assert!(err.contains("--connect"));
+    }
+
+    #[test]
+    fn parse_args_handles_multi_endpoints_signaling_and_peer_id() {
+        let multi = parse_args([
+            "velox-client",
+            "--endpoints",
+            "192.168.1.3:47984,95.245.10.20:47984,100.70.188.79",
+            "--signaling",
+            "signal.velox.example:47985",
+            "--peer-id",
+            "VLX-ABCD-1234",
+            "--pin",
+            "1234-5678",
+        ])
+        .expect("parse multi-endpoint + P2P signaling options");
+
+        assert_eq!(
+            multi,
+            RunMode::Connect(ConnectOptions {
+                endpoint: None,
+                endpoints: vec![
+                    TargetEndpoint {
+                        host: "192.168.1.3".to_owned(),
+                        port: 47984,
+                    },
+                    TargetEndpoint {
+                        host: "95.245.10.20".to_owned(),
+                        port: 47984,
+                    },
+                    TargetEndpoint {
+                        host: "100.70.188.79".to_owned(),
+                        port: DEFAULT_PORT,
+                    },
+                ],
+                signaling: Some(TargetEndpoint {
+                    host: "signal.velox.example".to_owned(),
+                    port: 47985,
+                }),
+                peer_id: Some("VLX-ABCD-1234".to_owned()),
+                pairing_code: Some("1234-5678".to_owned()),
+                cert_sha256: None,
+                preferred_codec: CodecId::H264,
+                profile: QualityProfile::Auto,
+                enable_audio: true,
+                dry_run: false,
+            })
+        );
+
+        // Pure P2P signaling mode (no --connect and no --endpoints) with default signaling port.
+        let p2p_only = parse_args([
+            "velox-client",
+            "--signaling=203.0.113.5",
+            "--peer-id=VLX-9999-AAAA",
+        ])
+        .expect("parse pure P2P options");
+        assert_eq!(
+            p2p_only,
+            RunMode::Connect(ConnectOptions {
+                endpoint: None,
+                endpoints: Vec::new(),
+                signaling: Some(TargetEndpoint {
+                    host: "203.0.113.5".to_owned(),
+                    port: DEFAULT_SIGNALING_PORT,
+                }),
+                peer_id: Some("VLX-9999-AAAA".to_owned()),
+                pairing_code: None,
+                cert_sha256: None,
+                preferred_codec: CodecId::H264,
+                profile: QualityProfile::Auto,
+                enable_audio: true,
+                dry_run: false,
+            })
+        );
+
+        // Exactly 8 endpoints succeeds; 9 endpoints fails max limit.
+        let eight = (1..=8)
+            .map(|i| format!("192.168.1.{i}:47984"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let parsed_eight =
+            parse_args(["velox-client", &format!("--endpoints={eight}")]).expect("8 endpoints valid");
+        if let RunMode::Connect(opts) = parsed_eight {
+            assert_eq!(opts.endpoints.len(), 8);
+        } else {
+            panic!("expected RunMode::Connect");
+        }
+
+        let nine = (1..=9)
+            .map(|i| format!("192.168.1.{i}:47984"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            parse_args(["velox-client", "--endpoints", &nine]),
+            Err(ClientError::TooManyEndpoints { count: 9, max: 8 })
+        ));
+
+        // Invalid/empty endpoints, invalid peer-id, and incomplete P2P-only flags fail cleanly.
+        assert!(matches!(
+            parse_args(["velox-client", "--endpoints", ""]),
+            Err(ClientError::InvalidEndpoints(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--endpoints", "192.168.1.3,"]),
+            Err(ClientError::InvalidTarget(TargetParseError::EmptyHost))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--signaling",
+                "203.0.113.5:47985",
+                "--peer-id",
+                "bad peer!"
+            ]),
+            Err(ClientError::Signaling(SignalingError::InvalidPeerId(_)))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--signaling", "203.0.113.5:47985"]),
+            Err(ClientError::MissingConnectTarget)
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--peer-id", "VLX-1111-2222"]),
+            Err(ClientError::MissingConnectTarget)
+        ));
+    }
+
+    #[test]
+    fn connection_plan_orders_lan_then_p2p_then_remaining_candidates() {
+        let RunMode::Connect(opts) = parse_args([
+            "velox-client",
+            "--endpoints",
+            "95.245.10.20:47984,192.168.1.3:47984,100.70.188.79:47984",
+            "--signaling",
+            "203.0.113.5:47985",
+            "--peer-id",
+            "VLX-ABCD-1234",
+        ])
+        .expect("parse multi-path opts") else {
+            panic!("expected Connect");
+        };
+
+        let plan = build_connection_plan(&opts);
+        assert_eq!(
+            plan.lan_fast_candidate,
+            Some(TargetEndpoint {
+                host: "192.168.1.3".to_owned(),
+                port: 47984,
+            })
+        );
+        assert!(plan.has_fallbacks_after_lan());
+        assert_eq!(
+            plan.p2p_signaling,
+            Some((
+                TargetEndpoint {
+                    host: "203.0.113.5".to_owned(),
+                    port: 47985,
+                },
+                "VLX-ABCD-1234".to_owned(),
+            ))
+        );
+        assert_eq!(
+            plan.remaining_candidates,
+            vec![
+                TargetEndpoint {
+                    host: "95.245.10.20".to_owned(),
+                    port: 47984,
+                },
+                TargetEndpoint {
+                    host: "100.70.188.79".to_owned(),
+                    port: 47984,
+                },
+            ]
+        );
+
+        // Single LAN endpoint has no fallbacks (uses full normal handshake timeout).
+        let single_lan = ConnectOptions::from_endpoint(TargetEndpoint {
+            host: "192.168.1.3".to_owned(),
+            port: 47984,
+        });
+        let lan_plan = build_connection_plan(&single_lan);
+        assert!(lan_plan.lan_fast_candidate.is_some());
+        assert!(!lan_plan.has_fallbacks_after_lan());
+
+        // Tailscale CGNAT (100.64.0.0/10) is NOT classified as RFC1918 LAN.
+        assert!(!is_lan_host("100.70.188.79"));
+        assert!(!is_lan_host("95.245.10.20"));
+        assert!(is_lan_host("192.168.1.3"));
+        assert!(is_lan_host("10.0.0.5"));
+        assert!(is_lan_host("172.16.4.2"));
+        assert!(is_lan_host("127.0.0.1"));
+        assert!(is_lan_host("fe80::1%wlan0"));
+    }
+
+    #[test]
+    fn auth_rejection_classifier_stops_fallback_on_credentials_but_retries_network() {
+        assert!(is_non_retryable_auth_error(&TransportError::PairingRejected));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "invalid pairing code".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "Connection rejected by host".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "pairing rate limited".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "host approval timed out".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "another approval prompt is already active".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "peer certificate mismatch".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Handshake(
+            "unexpected host fingerprint".to_owned()
+        )));
+        assert!(is_non_retryable_auth_error(&TransportError::Connection(
+            "invalid peer certificate: fingerprint mismatch".to_owned()
+        )));
+
+        // Network/timeout failures MUST remain retryable across fallback endpoints.
+        assert!(!is_non_retryable_auth_error(&TransportError::Handshake(
+            "QUIC client handshake timed out".to_owned()
+        )));
+        assert!(!is_non_retryable_auth_error(&TransportError::Handshake(
+            "LAN fast-path timed out".to_owned()
+        )));
+        assert!(!is_non_retryable_auth_error(&TransportError::Connection(
+            "timed out".to_owned()
+        )));
     }
 }

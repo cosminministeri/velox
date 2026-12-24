@@ -7,6 +7,7 @@ use thiserror::Error;
 pub const MAX_SIGNAL_PACKET_BYTES: usize = 1024;
 pub const MAX_PEER_ID_LEN: usize = 64;
 pub const MAX_ERROR_MESSAGE_LEN: usize = 256;
+pub const MAX_PRESENCE_QUERY_PEERS: usize = 32;
 pub const SIGNAL_AUTH_TOKEN_LEN: usize = 16;
 pub const DEFAULT_SIGNALING_PORT: u16 = 47985;
 pub const PUNCH_DATAGRAM_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
@@ -139,6 +140,14 @@ pub enum SignalMessage {
     Error {
         message: String,
     },
+    CheckPresence {
+        requester_id: String,
+        requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+        peer_ids: Vec<String>,
+    },
+    PresenceStatus {
+        online_peers: Vec<(String, SocketAddr)>,
+    },
 }
 
 impl SignalMessage {
@@ -201,6 +210,34 @@ impl SignalMessage {
                     return Err(SignalingError::InvalidField(
                         "error message must be 1..=256 non-control characters",
                     ));
+                }
+                Ok(())
+            }
+            Self::CheckPresence {
+                requester_id,
+                requester_token,
+                peer_ids,
+            } => {
+                validate_peer_id(requester_id)?;
+                validate_auth_token(requester_token)?;
+                if peer_ids.len() > MAX_PRESENCE_QUERY_PEERS {
+                    return Err(SignalingError::InvalidField(
+                        "peer_ids exceeds maximum of 32 entries",
+                    ));
+                }
+                for peer_id in peer_ids {
+                    validate_peer_id(peer_id)?;
+                }
+                Ok(())
+            }
+            Self::PresenceStatus { online_peers } => {
+                if online_peers.len() > MAX_PRESENCE_QUERY_PEERS {
+                    return Err(SignalingError::InvalidField(
+                        "online_peers exceeds maximum of 32 entries",
+                    ));
+                }
+                for (peer_id, _addr) in online_peers {
+                    validate_peer_id(peer_id)?;
                 }
                 Ok(())
             }
@@ -297,6 +334,14 @@ mod tests {
             },
             SignalMessage::Error {
                 message: "peer table capacity reached".to_owned(),
+            },
+            SignalMessage::CheckPresence {
+                requester_id: "VLX-1111-2222".to_owned(),
+                requester_token: token_a,
+                peer_ids: vec!["VLX-AAAA-BBBB".to_owned(), "VLX-CCCC-DDDD".to_owned()],
+            },
+            SignalMessage::PresenceStatus {
+                online_peers: vec![("VLX-AAAA-BBBB".to_owned(), sample_v4(52341))],
             },
         ];
 
@@ -400,6 +445,34 @@ mod tests {
         assert!(matches!(
             bad_error.validate(),
             Err(SignalingError::InvalidField(_))
+        ));
+
+        let too_many_presence = SignalMessage::CheckPresence {
+            requester_id: "peer-a".to_owned(),
+            requester_token: [1u8; SIGNAL_AUTH_TOKEN_LEN],
+            peer_ids: (0..=MAX_PRESENCE_QUERY_PEERS)
+                .map(|i| format!("peer-{i}"))
+                .collect(),
+        };
+        assert!(matches!(
+            too_many_presence.validate(),
+            Err(SignalingError::InvalidField(_))
+        ));
+
+        let masked_presence = SignalMessage::PresenceStatus {
+            online_peers: vec![(
+                "peer-b".to_owned(),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            )],
+        };
+        assert!(masked_presence.validate().is_ok());
+
+        let bad_peer_presence = SignalMessage::PresenceStatus {
+            online_peers: vec![("bad peer".to_owned(), sample_v4(0))],
+        };
+        assert!(matches!(
+            bad_peer_presence.validate(),
+            Err(SignalingError::InvalidPeerId(_))
         ));
     }
 }

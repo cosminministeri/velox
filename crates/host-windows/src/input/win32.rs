@@ -4,11 +4,12 @@ pub const MAX_TEXT_INPUT_UNITS: usize = 512;
 
 #[cfg(windows)]
 mod platform {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use velox_core::protocol::{InputEvent, MouseButton, TouchPhase};
+    use velox_core::protocol::{InputEvent, MouseButton, SystemCommand, TouchPhase};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -32,9 +33,42 @@ mod platform {
 
     const SEND_BATCH_SIZE: usize = 64;
     const UIPI_WARN_COOLDOWN_MS: u64 = 3_000;
+    const SYSTEM_DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(250);
     const SCANCODE_BACKSPACE: u16 = 0x000E;
     const SCANCODE_TAB: u16 = 0x000F;
     const SCANCODE_ENTER: u16 = 0x001C;
+
+    thread_local! {
+        static LAST_DESKTOP_SYNC: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn sync_input_desktop_if_system(force: bool) {
+        if !crate::service::is_running_as_system() {
+            return;
+        }
+        let now = Instant::now();
+        let should_sync = force
+            || LAST_DESKTOP_SYNC.with(|cell| {
+                cell.get()
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= SYSTEM_DESKTOP_SYNC_INTERVAL)
+            });
+        if !should_sync {
+            return;
+        }
+        LAST_DESKTOP_SYNC.with(|cell| cell.set(Some(now)));
+        match crate::service::sync_thread_to_active_input_desktop() {
+            crate::service::DesktopSyncResult::Switched(desktop) => {
+                tracing::info!(
+                    desktop = %desktop,
+                    "input thread switched to active Windows desktop (UAC / Lock Screen)"
+                );
+            }
+            crate::service::DesktopSyncResult::Failed(err) => {
+                tracing::debug!(error = %err, "input thread desktop sync failed transiently");
+            }
+            crate::service::DesktopSyncResult::Unchanged => {}
+        }
+    }
 
     struct OwnedHandle(HANDLE);
 
@@ -106,7 +140,7 @@ mod platform {
     }
 
     fn maybe_warn_uipi_block(event: &InputEvent) {
-        if is_current_process_elevated() {
+        if is_current_process_elevated() || crate::service::is_running_as_system() {
             return;
         }
         // Only probe on discrete actions (clicks, keys, touch) to keep high-rate mouse moves zero-overhead.
@@ -312,7 +346,7 @@ mod platform {
                     }
                 }
             }
-            InputEvent::AndroidAction { .. } => {}
+            InputEvent::AndroidAction { .. } | InputEvent::SystemCommand { .. } => {}
         }
         out
     }
@@ -370,17 +404,90 @@ mod platform {
         batches
     }
 
-    /// Injects a validated protocol `InputEvent` into the active Windows desktop via `SendInput`.
+    /// Builds Win32 `INPUT` key-up events for all 8 standard keyboard modifier keys so a
+    /// client disconnect can never leave Ctrl/Alt/Shift/Win stuck down on the host.
+    pub fn build_release_all_modifiers_inputs() -> Vec<INPUT> {
+        const MODIFIER_SCANCODES: [(u16, bool); 8] = [
+            (0x001D, false), // LCTRL
+            (0x001D, true),  // RCTRL
+            (0x0038, false), // LALT
+            (0x0038, true),  // RALT
+            (0x002A, false), // LSHIFT
+            (0x0036, true),  // RSHIFT
+            (0x005B, true),  // LWIN
+            (0x005C, true),  // RWIN
+        ];
+        MODIFIER_SCANCODES
+            .iter()
+            .map(|&(scan, extended)| {
+                let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                key_input(scan, flags)
+            })
+            .collect()
+    }
+
+    /// Releases all keyboard modifiers on the active Windows desktop (called on client disconnect).
+    pub fn release_all_modifiers() {
+        let inputs = build_release_all_modifiers_inputs();
+        if inputs.is_empty() {
+            return;
+        }
+        sync_input_desktop_if_system(false);
+        let cb_size = std::mem::size_of::<INPUT>() as i32;
+        let is_system = crate::service::is_running_as_system();
+        // SAFETY: `inputs` is a valid slice of initialized `INPUT` structs with exact `cb_size`.
+        let mut sent = unsafe { SendInput(&inputs, cb_size) };
+        if sent == 0 && is_system {
+            sync_input_desktop_if_system(true);
+            // SAFETY: Retrying the same valid `inputs` after attaching to the active input desktop.
+            sent = unsafe { SendInput(&inputs, cb_size) };
+        }
+        if sent == 0 {
+            tracing::debug!("release_all_modifiers SendInput returned 0");
+        }
+    }
+
+    /// Injects a validated protocol `InputEvent` into the active Windows desktop via `SendInput`,
+    /// handling `SystemCommand::SendCtrlAltDel` via `sas.dll!SendSAS` and syncing to Secure Desktop
+    /// (`Winlogon`) automatically when running as `NT AUTHORITY\SYSTEM`.
     pub fn inject_input(event: &InputEvent) {
+        if let InputEvent::SystemCommand { command } = event {
+            match command {
+                SystemCommand::SendCtrlAltDel => {
+                    if let Err(err) = crate::service::inject_ctrl_alt_del_sas() {
+                        tracing::warn!(
+                            error = %err,
+                            "SendCtrlAltDel (SendSAS) failed; requires NT AUTHORITY\\SYSTEM service mode"
+                        );
+                    } else {
+                        tracing::info!(
+                            "injected Ctrl+Alt+Del Secure Attention Sequence via SendSAS"
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
         let inputs = build_inputs(event);
         if inputs.is_empty() {
             return;
         }
+        sync_input_desktop_if_system(false);
         maybe_warn_uipi_block(event);
         let cb_size = std::mem::size_of::<INPUT>() as i32;
+        let is_system = crate::service::is_running_as_system();
         for chunk in split_send_input_batches(&inputs) {
             // SAFETY: `chunk` is a valid slice of initialized `INPUT` structs with exact `cb_size`.
-            let sent = unsafe { SendInput(chunk, cb_size) };
+            let mut sent = unsafe { SendInput(chunk, cb_size) };
+            if sent == 0 && is_system {
+                sync_input_desktop_if_system(true);
+                // SAFETY: Retrying the same valid `chunk` after attaching to the active input desktop.
+                sent = unsafe { SendInput(chunk, cb_size) };
+            }
             if sent == 0 {
                 tracing::warn!(
                     batch_len = chunk.len(),
@@ -400,13 +507,15 @@ mod platform {
     }
 
     pub fn inject_input(_event: &InputEvent) {}
+
+    pub fn release_all_modifiers() {}
 }
 
-pub use platform::{inject_input, is_current_process_elevated};
+pub use platform::{inject_input, is_current_process_elevated, release_all_modifiers};
 
 #[cfg(all(test, windows))]
 mod tests {
-    use velox_core::protocol::{AndroidAction, InputEvent, MouseButton, TouchPhase};
+    use velox_core::protocol::{AndroidAction, InputEvent, MouseButton, SystemCommand, TouchPhase};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -416,7 +525,9 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
-    use super::platform::{build_inputs, split_send_input_batches};
+    use super::platform::{
+        build_inputs, build_release_all_modifiers_inputs, split_send_input_batches,
+    };
     use super::MAX_TEXT_INPUT_UNITS;
 
     #[test]
@@ -771,5 +882,43 @@ mod tests {
         let first = super::is_current_process_elevated();
         let second = super::is_current_process_elevated();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn system_command_send_ctrl_alt_del_produces_no_send_input_events() {
+        let built = build_inputs(&InputEvent::SystemCommand {
+            command: SystemCommand::SendCtrlAltDel,
+        });
+        assert!(
+            built.is_empty(),
+            "SendCtrlAltDel must be dispatched via SendSAS instead of SendInput"
+        );
+    }
+
+    #[test]
+    fn build_release_all_modifiers_inputs_emits_all_eight_modifier_keyups() {
+        let inputs = build_release_all_modifiers_inputs();
+        let expected: [(u16, bool); 8] = [
+            (0x001D, false),
+            (0x001D, true),
+            (0x0038, false),
+            (0x0038, true),
+            (0x002A, false),
+            (0x0036, true),
+            (0x005B, true),
+            (0x005C, true),
+        ];
+        assert_eq!(inputs.len(), expected.len());
+        for (inp, &(scan, extended)) in inputs.iter().zip(expected.iter()) {
+            assert_eq!(inp.r#type, INPUT_KEYBOARD);
+            let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            unsafe {
+                assert_eq!(inp.Anonymous.ki.wScan, scan);
+                assert_eq!(inp.Anonymous.ki.dwFlags, flags);
+            }
+        }
     }
 }

@@ -27,10 +27,11 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.4** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.5** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **Runtime** | **100% nativo** (`Velox.exe` singolo ~8.3 MB, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
-| **Account / Cloud** | **Zero account**, connessione diretta LAN / Tailscale / WireGuard / P2P | Account obbligatorio e relay proprietari |
+| **Runtime** | **100% nativo** (`Velox.exe` singolo ~9.4 MB, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
+| **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
+| **Controllo Admin & UAC** | **Servizio Windows `SYSTEM` (`VeloxService`)**: clicca finestre Admin, popup UAC, Lock Screen + `Ctrl+Alt+Del` (`SendSAS`) + hook `Win`/`Alt+Tab` | Spesso bloccato su UAC o richiede versioni a pagamento |
 | **Aggiornamenti** | **Auto-Updater In-App 1-click** via Tailscale/LAN P2P (zero download manuali) + GitHub Releases | Download manuali o updater Electron pesanti |
 | **Trasporto Video** | **Media-over-QUIC Per-GOP Uni-Streams + BBR** (zero spirale keyframe su WAN/4G) | TCP HoL-blocking o UDP raw vulnerabile al packet loss |
 | **Pipeline Host PC** | **DXGI `DuplicateOutput1` + `ID3D11VideoProcessor` GPU NV12 + NVENC** (`6.86 ms`) | Cattura CPU / conversioni software pesanti |
@@ -102,12 +103,12 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.4)
-- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`). Su reti WAN / Tailscale / 4G la perdita di un singolo pacchetto viene recuperata da QUIC RACK in ~1 RTT senza distruggere l'intero keyframe né innescare spirali IDR; in caso di congestione, il vecchio GOP viene resettato istantaneamente con cutover atomico (`delivery_gate`) al nuovo keyframe.
-- **Zero Bufferbloat:** congestion control **BBR**, `initial_rtt = 20ms`, buffer datagrammi stretto (`128 KiB`), `send_window = 512 KiB`, `HighResTimerGuard` (`timeBeginPeriod(1)`) attivo solo durante lo streaming e zero sleep su timeout DXGI idle.
-- **Tutto su GPU (Host + Client):** l'host ridimensiona e converte `BGRA → NV12 BT.709` direttamente su GPU (`ID3D11VideoProcessor`) prima di NVENC; il client Windows presenta direttamente l'NV12 sulla GPU (`IDXGISwapChain1` + `ID3D11VideoProcessor`, `Present(0, 0)`) eliminando conversioni CPU e `StretchDIBits`.
-- **Singolo eseguibile `Velox.exe` + Aggiornamenti In-App 1-Click:** il viewer client è incorporato in `Velox.exe` (`--viewer`), e l'host integra un micro-server di aggiornamento sulla porta privata `TCP 47987` (accessibile solo da Tailscale/LAN, con checksum SHA-256 obbligatorio). Portatili Windows (sostituzione atomica `.bak`/`.new` con rollback) e smartphone Android (`FileProvider` + verifica certificato firma) si aggiornano con 1 tap direttamente dall'app senza tornare su GitHub, con fallback opzionale su GitHub Releases API.
-- **Tastiera Smartphone Nativa (`RemoteImeEditText`):** pulsante `Tastiera` sempre visibile in 1 tap durante lo streaming; `InputConnection` nativo Android con autocorrezione/swipe Gboard, diff grapheme-safe (`BreakIterator`) per accenti italiani ed emoji, e scancode hardware Win32 (`Enter`, `Tab`, `Backspace`) + batching `SendInput` surrogate-safe lato PC.
+### Scelte tecniche chiave (Velox v0.5)
+- **Servizio Windows `SYSTEM` + Secure Desktop UAC + `WH_KEYBOARD_LL`:** `VeloxService` (`NT AUTHORITY\SYSTEM` in `C:\Program Files\Velox` con ACL bloccate e `C:\ProgramData\Velox` blindato) avvia `--system-host` nella sessione console attiva con switch dinamico `OpenInputDesktop`/`SetThreadDesktop` (`Default` ↔ `Winlogon` UAC & Lock Screen) e `sas.dll!SendSAS` per `Ctrl+Alt+Del`. Lato viewer Windows, un hook `WH_KEYBOARD_LL` lock-free inoltra `Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc` e `Alt+F4` al PC remoto.
+- **Lista Amici stile Parsec & P2P senza Tailscale:** ogni dispositivo genera un `Velox ID` permanente (`VLX-XXXX-XXXX`) derivato dal certificato ECDSA P-256. Con **Invita Amico** (`velox://friend?...`) imposti permessi per amico (**Libero**, **Chiedi conferma** con popup nativo stile Parsec 25s, o **Solo vista** con blocco input e clipboard). La connessione sceglie automaticamente **LAN → Signaling P2P hole-punching (`VeloxMuxUdpSocket` sulla stessa porta `47984`) → Pubblico (STUN RFC 5389 + UPnP IGD) → Tailscale (fallback opzionale)**.
+- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`) + BBR + GPU `ID3D11VideoProcessor` su host (`6.86 ms`) e client (`< 1 ms`).
+- **Singolo eseguibile `Velox.exe` + Aggiornamenti In-App 1-Click:** viewer incorporato (`--viewer` + fallback in-process), server aggiornamenti privato `TCP 47987` anti-reparse con SHA-256 obbligatorio e swap atomico con stop/start automatico di `VeloxService`.
+- **Tastiera Smartphone Nativa (`RemoteImeEditText`):** pulsante `Tastiera` 1-tap con autocorrezione/swipe Gboard, `BreakIterator` grapheme per accenti italiani ed emoji, scancode hardware Win32 + tasti Admin **`Win+X`** e **`Ctrl+Alt+Del`**.
 
 ---
 
@@ -121,9 +122,9 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Encoding Hardware NVENC H.264 (1080p60 CBR)** | **`2.37 ms`** | Media Foundation Async MFT, 0 B-frames, VBV 250 ms |
 | **Totale pipeline Host (Capture → Bitstream)** | **`6.86 ms`** | Ampio margine per 60–120 FPS stabili |
 | **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
-| **Dimensione `Velox.exe` (All-in-One Host + Viewer + Updater)** | **`~8.3 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.3 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
-| **Qualità & Verifica automatica** | **`109/109` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~9.4 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.8 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
+| **Qualità & Verifica automatica** | **`151/151` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
 
 ---
 
@@ -174,14 +175,17 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 | **Modalità Trackpad** *(default)* | 1 dito muove il cursore · Tap 1 dito = Click sinistro · Tap 2 dita = Click destro · Scroll 2 dita = Rotella · Doppio tap + trascina = Drag |
 | **Modalità Touch Diretto** | Tocco diretto sulle coordinate esatte dello schermo del PC |
 | **Pinch-to-Zoom & Pan** | Zoom fluido **1× – 5×** con due dita per leggere codice, terminali e UI piccole |
-| **Tastiera & Barra Dev** | Pill **`Tastiera`** sempre visibile in 1 tap (Gboard con autocorrezione, accenti italiani, emoji e tastiere Bluetooth/USB) · Tasti `Esc`, `Tab`, `Ctrl`/`Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C`/`Ctrl+V` e stats HUD |
+| **Tastiera & Tasti Admin** | Pill **`Tastiera`** 1-tap (Gboard, accenti, emoji, Bluetooth/USB) · **`Win+X`** (menu Admin) · **`Ctrl+Alt+Del`** (`SendSAS`) · `Esc`, `Tab`, `Ctrl`/`Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C`/`Ctrl+V` |
 
 ### Viewer Windows (`Velox.exe --viewer` / `velox-client.exe`)
 | Scorciatoia | Azione |
 |---|---|
+| **`Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc`, `Alt+F4`** | Inoltrati direttamente al **PC remoto** mentre il viewer è in primo piano (`WH_KEYBOARD_LL`) |
+| **`Ctrl + Alt + End`** | Invia **`Ctrl + Alt + Del`** (`SendSAS`) al PC remoto |
+| **`Ctrl + Alt + Shift + G`** | Attiva/disattiva la cattura tasti sistema (`[Keys: Remote]` / `[Keys: Local]`) |
+| **`Ctrl + Alt + Shift + Q`** | Chiude la finestra viewer rilasciando tutti i modificatori |
 | **`F11`** | Attiva/disattiva schermo intero borderless |
 | **`Ctrl + Alt + K`** | Forza un keyframe IDR istantaneo |
-| **`Alt + F4`** | Chiude la finestra viewer |
 | **PC → Android** | Click/drag tradotti in gesture touch reali (`dispatchGesture`), tasto destro = *Indietro*, tasto centrale / shortcut = *Home / Recenti*, digitazione diretta via `TextInput` |
 
 ---
@@ -227,7 +231,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (109 test)
+# 1. Lint rigoroso & suite completa test Rust (151 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

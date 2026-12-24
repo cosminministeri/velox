@@ -8,7 +8,7 @@ use velox_core::transport::QuicClientSession;
 
 use crate::clipboard::ClipboardSync;
 use crate::decode::mf_hw::DecodedFrame;
-use crate::input_map::format_hud_title;
+use crate::input_map::format_hud_title_with_grab;
 
 #[derive(Debug, Error)]
 pub enum WindowError {
@@ -37,9 +37,11 @@ struct SharedWindowState {
     host_platform: PlatformKind,
     hwnd_raw: AtomicIsize,
     close_requested: AtomicBool,
+    system_key_grab_enabled: AtomicBool,
     latest_frame: Mutex<Option<DecodedFrame>>,
     latest_title: Mutex<Option<String>>,
     last_video_dims: Mutex<(u32, u32)>,
+    last_stats: Mutex<Option<SessionStats>>,
 }
 
 /// Thread-safe handle allowing decoder and network tasks to push frames, HUD stats, and
@@ -56,12 +58,14 @@ impl WindowHandle {
                 host_platform,
                 hwnd_raw: AtomicIsize::new(0),
                 close_requested: AtomicBool::new(false),
+                system_key_grab_enabled: AtomicBool::new(true),
                 latest_frame: Mutex::new(None),
                 latest_title: Mutex::new(None),
                 last_video_dims: Mutex::new((
                     u32::from(initial_width),
                     u32::from(initial_height),
                 )),
+                last_stats: Mutex::new(None),
             }),
         }
     }
@@ -84,13 +88,23 @@ impl WindowHandle {
 
     /// Updates the live HUD window title from the latest `ClientEvent::Stats`.
     pub fn update_stats(&self, stats: SessionStats) {
+        if let Ok(mut slot) = self.shared.last_stats.lock() {
+            *slot = Some(stats);
+        }
         let (w, h) = self
             .shared
             .last_video_dims
             .lock()
             .map(|g| *g)
             .unwrap_or((0, 0));
-        let title = format_hud_title(self.shared.host_platform, w, h, Some(stats));
+        let grab_enabled = self.shared.system_key_grab_enabled.load(Ordering::Acquire);
+        let title = format_hud_title_with_grab(
+            self.shared.host_platform,
+            w,
+            h,
+            Some(stats),
+            grab_enabled,
+        );
         if let Ok(mut slot) = self.shared.latest_title.lock() {
             *slot = Some(title);
         }
@@ -132,11 +146,11 @@ pub fn run_viewer_window(
 mod win_impl {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
 
     use velox_core::protocol::{
-        DeviceCapabilities, InputEvent, MouseButton, PlatformKind, TouchPhase,
+        DeviceCapabilities, InputEvent, MouseButton, PlatformKind, SystemCommand, TouchPhase,
     };
     use velox_core::transport::QuicClientSession;
     use windows::core::PCWSTR;
@@ -152,21 +166,26 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F11, VK_F4, VK_K, VK_MENU,
+        GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_END, VK_F11,
+        VK_F4, VK_G, VK_K, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_Q, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, KillTimer, LoadCursorW,
-        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-        SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+        AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+        GetWindowPlacement, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+        SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
         UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-        HMENU, HWND_TOP, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1, XBUTTON2,
+        HC_ACTION, HHOOK, HMENU, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+        LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        XBUTTON1, XBUTTON2,
     };
 
     use super::{SharedWindowState, ViewerWindowConfig, WindowError, WindowHandle};
@@ -174,20 +193,36 @@ mod win_impl {
     use crate::decode::mf_hw::DecodedFrame;
     use crate::input_map::{
         compute_initial_window_size, compute_letterbox_rect, format_hud_title,
-        translate_android_shortcut, translate_win32_pointer_for_platform, PointerEventKind,
-        VideoRect,
+        format_hud_title_with_grab, modifier_bit_for_vk, pack_hook_key_wparam,
+        resolve_hook_scancode, should_intercept_system_key, translate_android_shortcut,
+        translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
+        RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
+        MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
     };
     use crate::render_d3d11::D3d11VideoRenderer;
 
     pub const WM_APP_NEW_FRAME: u32 = WM_USER + 1;
     pub const WM_APP_UPDATE_TITLE: u32 = WM_USER + 2;
     pub const WM_APP_SHUTDOWN: u32 = WM_USER + 3;
+    const WM_APP_HOOK_KEY: u32 = WM_USER + 4;
+    const WM_APP_SEND_CTRL_ALT_DEL: u32 = WM_USER + 5;
+    const WM_APP_TOGGLE_GRAB: u32 = WM_USER + 6;
+
+    const SHORTCUT_BIT_CAD: u8 = 1 << 0;
+    const SHORTCUT_BIT_CLOSE: u8 = 1 << 1;
+    const SHORTCUT_BIT_GRAB: u8 = 1 << 2;
 
     const TIMER_CLIPBOARD_ID: usize = 1;
     const TIMER_CLIPBOARD_MS: u32 = 350;
 
     /// Dark Velox slate background `#0B111E` encoded as Win32 `COLORREF` (`0x00BBGGRR`).
     const BG_COLORREF: COLORREF = COLORREF(0x001E_110B);
+
+    /// Lock-free state accessed by `low_level_keyboard_proc` (zero mutexes inside hook callback).
+    static ACTIVE_GRAB_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ACTIVE_GRAB_ENABLED: AtomicBool = AtomicBool::new(false);
+    static GRAB_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+    static HOOK_SHORTCUT_HELD: AtomicU8 = AtomicU8::new(0);
 
     pub fn post_to_hwnd(raw: isize, msg: u32) {
         if raw == 0 {
@@ -211,6 +246,254 @@ mod win_impl {
     fn key_down(vk: u16) -> bool {
         // SAFETY: `GetKeyState` queries the synchronous key state on the message thread.
         unsafe { GetKeyState(i32::from(vk)) < 0 }
+    }
+
+    fn async_key_down(vk: u16) -> bool {
+        // SAFETY: `GetAsyncKeyState` is a side-effect-free query of current physical key state.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }
+
+    fn sample_async_modifiers() -> u32 {
+        let mut mask = 0u32;
+        if async_key_down(VK_LCONTROL.0) {
+            mask |= MOD_LCTRL;
+        }
+        if async_key_down(VK_RCONTROL.0) {
+            mask |= MOD_RCTRL;
+        }
+        if async_key_down(VK_LMENU.0) {
+            mask |= MOD_LALT;
+        }
+        if async_key_down(VK_RMENU.0) {
+            mask |= MOD_RALT;
+        }
+        if async_key_down(VK_LSHIFT.0) {
+            mask |= MOD_LSHIFT;
+        }
+        if async_key_down(VK_RSHIFT.0) {
+            mask |= MOD_RSHIFT;
+        }
+        mask
+    }
+
+    fn clear_grab_globals_if_owner(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        if ACTIVE_GRAB_HWND
+            .compare_exchange(hwnd_raw, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            ACTIVE_GRAB_ENABLED.store(false, Ordering::Release);
+            GRAB_MODIFIERS.store(0, Ordering::Release);
+            HOOK_SHORTCUT_HELD.store(0, Ordering::Release);
+        }
+    }
+
+    /// RAII guard for a thread-scoped `WH_KEYBOARD_LL` hook ensuring zero leaked hooks even on
+    /// focus loss, early exit, or in-process viewer teardown.
+    struct KeyboardHookGuard {
+        hhook: HHOOK,
+        hwnd_raw: isize,
+    }
+
+    impl KeyboardHookGuard {
+        fn install(hwnd: HWND, hinstance: HINSTANCE) -> Option<Self> {
+            let raw = hwnd.0 as isize;
+            if raw == 0 {
+                return None;
+            }
+            let init_mods = sample_async_modifiers();
+            // If the user just re-enabled grab via Ctrl+Alt+Shift+G and is still holding G,
+            // pre-mark the shortcut bit so key-repeat does not immediately toggle grab off again.
+            let init_held = if (init_mods & MOD_CTRL_MASK) != 0
+                && (init_mods & MOD_ALT_MASK) != 0
+                && (init_mods & MOD_SHIFT_MASK) != 0
+                && async_key_down(VK_G.0)
+            {
+                SHORTCUT_BIT_GRAB
+            } else {
+                0
+            };
+            GRAB_MODIFIERS.store(init_mods, Ordering::Release);
+            HOOK_SHORTCUT_HELD.store(init_held, Ordering::Release);
+            ACTIVE_GRAB_HWND.store(raw, Ordering::Release);
+            ACTIVE_GRAB_ENABLED.store(true, Ordering::Release);
+
+            // SAFETY: Installed on the UI thread that actively pumps `GetMessageW`; always
+            // removed by `UnhookWindowsHookEx` in `Drop`.
+            match unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
+            } {
+                Ok(hhook) if !hhook.is_invalid() => Some(Self {
+                    hhook,
+                    hwnd_raw: raw,
+                }),
+                Ok(_) => {
+                    clear_grab_globals_if_owner(raw);
+                    tracing::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) returned invalid handle");
+                    None
+                }
+                Err(err) => {
+                    clear_grab_globals_if_owner(raw);
+                    tracing::warn!(
+                        error = %err,
+                        "failed to install WH_KEYBOARD_LL system-key hook"
+                    );
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for KeyboardHookGuard {
+        fn drop(&mut self) {
+            clear_grab_globals_if_owner(self.hwnd_raw);
+            if !self.hhook.is_invalid() {
+                // SAFETY: `self.hhook` was returned by `SetWindowsHookExW` on this thread.
+                let _ = unsafe { UnhookWindowsHookEx(self.hhook) };
+                self.hhook = HHOOK::default();
+            }
+        }
+    }
+
+    /// Stack RAII guard guaranteeing `ACTIVE_GRAB_*` globals never point to a destroyed HWND.
+    struct ActiveHwndCleanupGuard(isize);
+
+    impl Drop for ActiveHwndCleanupGuard {
+        fn drop(&mut self) {
+            clear_grab_globals_if_owner(self.0);
+        }
+    }
+
+    unsafe extern "system" fn low_level_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code != HC_ACTION as i32 || lparam.0 == 0 {
+            return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
+        }
+
+        // SAFETY: For `HC_ACTION`, Windows guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT`.
+        let kbd = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+
+        // Never intercept synthetic/injected events (avoids feedback loops on localhost sessions).
+        if (kbd.flags.0 & LLKHF_INJECTED.0) != 0 {
+            return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
+        }
+
+        let msg = wparam.0 as u32;
+        let pressed = match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) },
+        };
+
+        let vk = (kbd.vkCode & 0xFFFF) as u16;
+        let mod_bit = modifier_bit_for_vk(vk);
+        if mod_bit != 0 {
+            if pressed {
+                GRAB_MODIFIERS.fetch_or(mod_bit, Ordering::AcqRel);
+            } else {
+                GRAB_MODIFIERS.fetch_and(!mod_bit, Ordering::AcqRel);
+            }
+        }
+
+        if !ACTIVE_GRAB_ENABLED.load(Ordering::Acquire) {
+            return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
+        }
+        let target_raw = ACTIVE_GRAB_HWND.load(Ordering::Acquire);
+        if target_raw == 0 {
+            return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
+        }
+
+        // SAFETY: `GetForegroundWindow` is a fast lock-free user32 query verifying foreground focus.
+        if unsafe { GetForegroundWindow() }.0 as isize != target_raw {
+            return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
+        }
+
+        // Swallow key-up of a previously triggered local viewer hotkey even if modifiers were released first.
+        if !pressed {
+            let shortcut_bit = if vk == VK_END.0 {
+                SHORTCUT_BIT_CAD
+            } else if vk == VK_Q.0 {
+                SHORTCUT_BIT_CLOSE
+            } else if vk == VK_G.0 {
+                SHORTCUT_BIT_GRAB
+            } else {
+                0
+            };
+            if shortcut_bit != 0
+                && (HOOK_SHORTCUT_HELD.fetch_and(!shortcut_bit, Ordering::AcqRel) & shortcut_bit)
+                    != 0
+            {
+                return LRESULT(1);
+            }
+        }
+
+        let mods = GRAB_MODIFIERS.load(Ordering::Acquire);
+        let ctrl_down = (mods & MOD_CTRL_MASK) != 0;
+        let alt_down = (mods & MOD_ALT_MASK) != 0 || (kbd.flags.0 & LLKHF_ALTDOWN.0) != 0;
+        let shift_down = (mods & MOD_SHIFT_MASK) != 0;
+        let target_hwnd = HWND(target_raw as *mut c_void);
+
+        match should_intercept_system_key(vk, ctrl_down, alt_down, shift_down) {
+            SystemKeyDecision::PassThrough => unsafe {
+                CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+            },
+            SystemKeyDecision::ForwardToRemote => {
+                let raw_scan = (kbd.scanCode & 0xFFFF) as u16;
+                let raw_ext = (kbd.flags.0 & LLKHF_EXTENDED.0) != 0;
+                let (scan_code, extended) = resolve_hook_scancode(vk, raw_scan, raw_ext);
+                let packed = pack_hook_key_wparam(scan_code, extended, pressed);
+                // SAFETY: `PostMessageW` is non-blocking and safe from `WH_KEYBOARD_LL`.
+                let _ = unsafe {
+                    PostMessageW(
+                        target_hwnd,
+                        WM_APP_HOOK_KEY,
+                        WPARAM(packed),
+                        LPARAM(vk as isize),
+                    )
+                };
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalSendCtrlAltDel => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_CAD, Ordering::AcqRel)
+                        & SHORTCUT_BIT_CAD)
+                        == 0
+                {
+                    let _ = unsafe {
+                        PostMessageW(target_hwnd, WM_APP_SEND_CTRL_ALT_DEL, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalCloseViewer => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_CLOSE, Ordering::AcqRel)
+                        & SHORTCUT_BIT_CLOSE)
+                        == 0
+                {
+                    let _ =
+                        unsafe { PostMessageW(target_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalToggleSystemKeyGrab => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_GRAB, Ordering::AcqRel)
+                        & SHORTCUT_BIT_GRAB)
+                        == 0
+                {
+                    let _ = unsafe {
+                        PostMessageW(target_hwnd, WM_APP_TOGGLE_GRAB, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+        }
     }
 
     struct Backbuffer {
@@ -403,6 +686,7 @@ mod win_impl {
         session: Arc<QuicClientSession>,
         clipboard: Arc<Mutex<ClipboardSync>>,
         shared: Arc<SharedWindowState>,
+        hinstance: HINSTANCE,
         current_frame: Option<Arc<DecodedFrame>>,
         video_w: u16,
         video_h: u16,
@@ -414,6 +698,10 @@ mod win_impl {
         is_fullscreen: bool,
         saved_style: WINDOW_STYLE,
         saved_placement: WINDOWPLACEMENT,
+        system_key_grab_enabled: bool,
+        has_focus: bool,
+        keyboard_hook: Option<KeyboardHookGuard>,
+        held_modifiers: RemoteModifierTracker,
         d3d11: Option<D3d11VideoRenderer>,
         d3d11_in_use: bool,
         d3d11_retry_after: Option<std::time::Instant>,
@@ -424,7 +712,117 @@ mod win_impl {
     enum KeyAction {
         Handled,
         ToggleFullscreen,
+        SendCtrlAltDel,
+        CloseViewer,
+        ToggleSystemKeyGrab,
         PassToDefWindowProc,
+    }
+
+    enum HookSyncAction {
+        Noop,
+        Install(HINSTANCE),
+        Uninstall(Option<KeyboardHookGuard>),
+    }
+
+    /// Emits `KEYUP` events for every modifier currently held down on the remote Windows host,
+    /// clears `state.held_modifiers`, and resets `GRAB_MODIFIERS`.
+    /// Returns the number of modifier release events queued.
+    fn release_held_modifiers(state: &mut WindowState) -> usize {
+        GRAB_MODIFIERS.store(0, Ordering::Release);
+        let releases = state.held_modifiers.take_release_events();
+        let count = releases.len();
+        if state.host_platform == PlatformKind::Windows {
+            for ev in releases {
+                let _ = state.session.send_input(ev);
+            }
+        }
+        count
+    }
+
+    /// Synchronizes the `WH_KEYBOARD_LL` hook lifecycle with focus and `system_key_grab_enabled`
+    /// without holding any `RefCell<WindowState>` borrow across Win32 API calls.
+    fn sync_keyboard_hook(hwnd: HWND) {
+        let action = with_state_mut(hwnd, |state| {
+            let should_grab = state.host_platform == PlatformKind::Windows
+                && state.system_key_grab_enabled
+                && state.has_focus;
+            if should_grab {
+                if state.keyboard_hook.is_none() {
+                    HookSyncAction::Install(state.hinstance)
+                } else {
+                    HookSyncAction::Noop
+                }
+            } else {
+                let guard = state.keyboard_hook.take();
+                let _ = release_held_modifiers(state);
+                if guard.is_some() {
+                    HookSyncAction::Uninstall(guard)
+                } else {
+                    HookSyncAction::Noop
+                }
+            }
+        })
+        .unwrap_or(HookSyncAction::Noop);
+
+        match action {
+            HookSyncAction::Noop => {}
+            HookSyncAction::Install(hinstance) => {
+                if let Some(guard) = KeyboardHookGuard::install(hwnd, hinstance) {
+                    let mut guard_slot = Some(guard);
+                    let _ = with_state_mut(hwnd, |state| {
+                        let still_valid = state.host_platform == PlatformKind::Windows
+                            && state.system_key_grab_enabled
+                            && state.has_focus
+                            && state.keyboard_hook.is_none();
+                        if still_valid {
+                            state.keyboard_hook = guard_slot.take();
+                        }
+                    });
+                    // Drop outside any `RefCell<WindowState>` borrow if state changed or vanished.
+                    drop(guard_slot);
+                }
+            }
+            HookSyncAction::Uninstall(guard) => {
+                drop(guard);
+                clear_grab_globals_if_owner(hwnd.0 as isize);
+            }
+        }
+    }
+
+    /// Toggles Windows system-key grab (`Ctrl+Alt+Shift+G`), updates the hook immediately, and
+    /// refreshes the HUD window title (`[Keys: Remote]` / `[Keys: Local]`).
+    fn toggle_system_key_grab(hwnd: HWND) {
+        let updated = with_state_mut(hwnd, |state| {
+            if state.host_platform != PlatformKind::Windows {
+                return None;
+            }
+            state.system_key_grab_enabled = !state.system_key_grab_enabled;
+            let enabled = state.system_key_grab_enabled;
+            state
+                .shared
+                .system_key_grab_enabled
+                .store(enabled, Ordering::Release);
+            let stats = state.shared.last_stats.lock().ok().and_then(|g| *g);
+            let title = format_hud_title_with_grab(
+                state.host_platform,
+                u32::from(state.video_w),
+                u32::from(state.video_h),
+                stats,
+                enabled,
+            );
+            Some((enabled, title))
+        })
+        .flatten();
+
+        if let Some((enabled, title)) = updated {
+            tracing::info!(
+                system_key_grab_enabled = enabled,
+                "toggled Windows system-key grab mode via Ctrl+Alt+Shift+G"
+            );
+            sync_keyboard_hook(hwnd);
+            let wide = to_wide_nul(&title);
+            let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+        }
     }
 
     /// Borrows `WindowState` immutably from `GWLP_USERDATA` for the duration of `f`.
@@ -714,24 +1112,57 @@ mod win_impl {
         }
 
         fn handle_key(
-            &self,
+            &mut self,
             wparam: WPARAM,
             lparam: LPARAM,
             pressed: bool,
             ctrl_down: bool,
             alt_down: bool,
+            shift_down: bool,
         ) -> KeyAction {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = ((lparam.0 >> 24) & 1) != 0;
             let is_repeat = ((lparam.0 >> 30) & 1) != 0;
 
-            // Allow standard Alt+F4 window close.
-            if vk == VK_F4.0 && alt_down {
+            // Local viewer hotkeys (also work when system-key grab is disabled or on Android).
+            if ctrl_down && alt_down && shift_down && vk == VK_Q.0 {
+                return if pressed && !is_repeat {
+                    KeyAction::CloseViewer
+                } else {
+                    KeyAction::Handled
+                };
+            }
+            if self.host_platform == PlatformKind::Windows
+                && ctrl_down
+                && alt_down
+                && shift_down
+                && vk == VK_G.0
+            {
+                return if pressed && !is_repeat {
+                    KeyAction::ToggleSystemKeyGrab
+                } else {
+                    KeyAction::Handled
+                };
+            }
+            if self.host_platform == PlatformKind::Windows && ctrl_down && alt_down && vk == VK_END.0
+            {
+                return if pressed && !is_repeat {
+                    KeyAction::SendCtrlAltDel
+                } else {
+                    KeyAction::Handled
+                };
+            }
+
+            // Allow standard local Alt+F4 window close only when remote system-key grab is off.
+            if vk == VK_F4.0
+                && alt_down
+                && !(self.host_platform == PlatformKind::Windows && self.system_key_grab_enabled)
+            {
                 return KeyAction::PassToDefWindowProc;
             }
 
-            // Local viewer hotkeys.
+            // Existing local viewer hotkeys (F11 fullscreen, Ctrl+Alt+K keyframe IDR).
             if pressed && !is_repeat && vk == VK_F11.0 {
                 return KeyAction::ToggleFullscreen;
             }
@@ -743,6 +1174,7 @@ mod win_impl {
 
             match self.host_platform {
                 PlatformKind::Windows => {
+                    self.held_modifiers.record_key(scan_code, extended, pressed);
                     let _ = self.session.send_input(InputEvent::Key {
                         scan_code,
                         extended,
@@ -879,7 +1311,47 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
+                let _ = with_state_mut(hwnd, |state| {
+                    state.has_focus = false;
+                    let _ = release_held_modifiers(state);
+                });
+                sync_keyboard_hook(hwnd);
                 let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_APP_HOOK_KEY => {
+                let (scan_code, extended, pressed) = unpack_hook_key_wparam(wparam.0);
+                let _ = with_state_mut(hwnd, |state| {
+                    if state.host_platform != PlatformKind::Windows || scan_code == 0 {
+                        return;
+                    }
+                    state.held_modifiers.record_key(scan_code, extended, pressed);
+                    let _ = state.session.send_input(InputEvent::Key {
+                        scan_code,
+                        extended,
+                        pressed,
+                    });
+                });
+                LRESULT(0)
+            }
+            WM_APP_SEND_CTRL_ALT_DEL => {
+                let _ = with_state_mut(hwnd, |state| {
+                    if state.host_platform == PlatformKind::Windows {
+                        // Release held modifiers (Ctrl+Alt from Ctrl+Alt+End) BEFORE SAS so the
+                        // remote Windows desktop never wakes with stuck modifiers.
+                        let _ = release_held_modifiers(state);
+                        tracing::info!(
+                            "sending Ctrl+Alt+Del (SAS) to remote Windows host via Ctrl+Alt+End"
+                        );
+                        let _ = state.session.send_input(InputEvent::SystemCommand {
+                            command: SystemCommand::SendCtrlAltDel,
+                        });
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_APP_TOGGLE_GRAB => {
+                toggle_system_key_grab(hwnd);
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1076,8 +1548,9 @@ mod win_impl {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let ctrl_down = key_down(VK_CONTROL.0);
                 let alt_down = key_down(VK_MENU.0);
-                let action = with_state(hwnd, |state| {
-                    state.handle_key(wparam, lparam, pressed, ctrl_down, alt_down)
+                let shift_down = key_down(VK_SHIFT.0);
+                let action = with_state_mut(hwnd, |state| {
+                    state.handle_key(wparam, lparam, pressed, ctrl_down, alt_down, shift_down)
                 })
                 .unwrap_or(KeyAction::PassToDefWindowProc);
 
@@ -1085,6 +1558,20 @@ mod win_impl {
                     KeyAction::Handled => LRESULT(0),
                     KeyAction::ToggleFullscreen => {
                         toggle_fullscreen(hwnd);
+                        LRESULT(0)
+                    }
+                    KeyAction::SendCtrlAltDel => {
+                        let _ = unsafe {
+                            PostMessageW(hwnd, WM_APP_SEND_CTRL_ALT_DEL, WPARAM(0), LPARAM(0))
+                        };
+                        LRESULT(0)
+                    }
+                    KeyAction::CloseViewer => {
+                        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        LRESULT(0)
+                    }
+                    KeyAction::ToggleSystemKeyGrab => {
+                        toggle_system_key_grab(hwnd);
                         LRESULT(0)
                     }
                     KeyAction::PassToDefWindowProc => unsafe {
@@ -1096,8 +1583,30 @@ mod win_impl {
                 let _ = with_state_mut(hwnd, |state| state.handle_char(wparam));
                 LRESULT(0)
             }
+            WM_ACTIVATE => {
+                let active_state = (wparam.0 & 0xFFFF) as u32;
+                let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+                let is_active = active_state != WA_INACTIVE && !minimized;
+                let _ = with_state_mut(hwnd, |state| {
+                    state.has_focus = is_active;
+                    if !is_active {
+                        let _ = release_held_modifiers(state);
+                    }
+                });
+                sync_keyboard_hook(hwnd);
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_SETFOCUS => {
+                let _ = with_state_mut(hwnd, |state| {
+                    state.has_focus = true;
+                });
+                sync_keyboard_hook(hwnd);
+                LRESULT(0)
+            }
             WM_KILLFOCUS => {
                 let cancel_ctx = with_state_mut(hwnd, |state| {
+                    state.has_focus = false;
+                    let _ = release_held_modifiers(state);
                     if state.left_button_down {
                         state.left_button_down = false;
                         Some((state.host_platform, Arc::clone(&state.session)))
@@ -1106,6 +1615,7 @@ mod win_impl {
                     }
                 })
                 .flatten();
+                sync_keyboard_hook(hwnd);
                 if let Some((host_platform, session)) = cancel_ctx {
                     let _ = unsafe { ReleaseCapture() };
                     match host_platform {
@@ -1150,10 +1660,22 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_CLOSE => {
+                let released_count = with_state_mut(hwnd, |state| {
+                    state.has_focus = false;
+                    release_held_modifiers(state)
+                })
+                .unwrap_or(0);
+                sync_keyboard_hook(hwnd);
+                if released_count > 0 {
+                    // Allow the async QUIC Input writer to flush modifier KEYUP frames before
+                    // teardown (e.g. closing via `Ctrl+Alt+Shift+Q`).
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
             }
             WM_DESTROY => {
+                clear_grab_globals_if_owner(hwnd.0 as isize);
                 // Detach `GWLP_USERDATA` before calling any Win32 API or dropping the boxed
                 // `RefCell<WindowState>` so re-entrant messages cannot observe a dangling pointer.
                 let owned_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
@@ -1166,13 +1688,20 @@ mod win_impl {
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
                 if !owned_ptr.is_null() {
-                    // SAFETY: Extract and destroy D3D11 swapchain + GDI backbuffer resources cleanly
-                    // via `try_borrow_mut()` before `Box::from_raw` and window teardown.
+                    // SAFETY: Extract and destroy keyboard hook, D3D11 swapchain, and GDI
+                    // backbuffer cleanly via `try_borrow_mut()` before `Box::from_raw`.
                     let resources = unsafe { &*owned_ptr }
                         .try_borrow_mut()
                         .ok()
-                        .map(|mut state| (state.d3d11.take(), state.backbuffer.take()));
-                    if let Some((d3d11, bb)) = resources {
+                        .map(|mut state| {
+                            (
+                                state.keyboard_hook.take(),
+                                state.d3d11.take(),
+                                state.backbuffer.take(),
+                            )
+                        });
+                    if let Some((hook, d3d11, bb)) = resources {
+                        drop(hook);
                         drop(d3d11);
                         if let Some(mut bb) = bb {
                             bb.destroy_all();
@@ -1297,6 +1826,8 @@ mod win_impl {
             }
         };
 
+        let _hwnd_cleanup_guard = ActiveHwndCleanupGuard(hwnd.0 as isize);
+
         let mut actual_rc = RECT::default();
         let (init_cw, init_ch) = if unsafe { GetClientRect(hwnd, &mut actual_rc) }.is_ok() {
             (
@@ -1342,6 +1873,7 @@ mod win_impl {
             session: config.session,
             clipboard: config.clipboard,
             shared: Arc::clone(&handle.shared),
+            hinstance,
             current_frame: None,
             video_w: config.initial_video_width,
             video_h: config.initial_video_height,
@@ -1353,6 +1885,10 @@ mod win_impl {
             is_fullscreen: false,
             saved_style: style,
             saved_placement: WINDOWPLACEMENT::default(),
+            system_key_grab_enabled: true,
+            has_focus: false,
+            keyboard_hook: None,
+            held_modifiers: RemoteModifierTracker::default(),
             d3d11,
             d3d11_in_use: false,
             d3d11_retry_after: None,
@@ -1373,6 +1909,12 @@ mod win_impl {
 
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { UpdateWindow(hwnd) };
+        if unsafe { GetForegroundWindow() } == hwnd {
+            let _ = with_state_mut(hwnd, |state| {
+                state.has_focus = true;
+            });
+            sync_keyboard_hook(hwnd);
+        }
 
         // Catch up on any frames, stats, or shutdown events that arrived before HWND attachment.
         let live_hwnd = handle.shared.hwnd_raw.load(Ordering::SeqCst);
@@ -1413,6 +1955,7 @@ mod win_impl {
         }
 
         if handle.shared.hwnd_raw.swap(0, Ordering::SeqCst) != 0 {
+            clear_grab_globals_if_owner(hwnd.0 as isize);
             // `GetMessageW` exited before `WM_DESTROY` ran: stop timer, detach `GWLP_USERDATA`,
             // reclaim the boxed `RefCell<WindowState>`, and destroy the window cleanly.
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
@@ -1420,12 +1963,19 @@ mod win_impl {
                 as *mut RefCell<WindowState>;
             if !leftover_ptr.is_null() {
                 // SAFETY: `leftover_ptr` was detached from `GWLP_USERDATA` on the UI thread;
-                // drop D3D11 swapchain and GDI backbuffer before `DestroyWindow(hwnd)`.
+                // drop keyboard hook, D3D11 swapchain, and GDI backbuffer before `DestroyWindow`.
                 let resources = unsafe { &*leftover_ptr }
                     .try_borrow_mut()
                     .ok()
-                    .map(|mut state| (state.d3d11.take(), state.backbuffer.take()));
-                if let Some((d3d11, bb)) = resources {
+                    .map(|mut state| {
+                        (
+                            state.keyboard_hook.take(),
+                            state.d3d11.take(),
+                            state.backbuffer.take(),
+                        )
+                    });
+                if let Some((hook, d3d11, bb)) = resources {
+                    drop(hook);
                     drop(d3d11);
                     if let Some(mut bb) = bb {
                         bb.destroy_all();

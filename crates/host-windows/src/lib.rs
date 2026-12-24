@@ -5,29 +5,39 @@ mod discovery;
 mod encode;
 mod input;
 mod probe;
+pub mod service;
 mod tray;
 mod updater;
 
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
+use velox_core::friends::{derive_velox_id, FriendAccess, FriendsStore};
+use velox_core::nat::{
+    discover_public_endpoint_stun, try_upnp_map_udp_port, try_upnp_unmap_udp_port, UpnpMapping,
+};
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    CodecId, DeviceCapabilities, MediaKind, PlatformKind,
+    CodecId, DeviceCapabilities, MediaKind, PairingPayload, PlatformKind,
 };
-use velox_core::security::HostIdentity;
+use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::transport::{
-    normalize_persistent_access_key, HostEvent, HostSessionConfig, QuicHostServer,
+    normalize_persistent_access_key, HostAuthDecision, HostAuthHook, HostEvent, HostSessionConfig,
+    IncomingAuthRequest, QuicHostServer,
 };
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
+use velox_signaling::protocol::{
+    decode_signal, encode_signal, generate_auth_token, SignalMessage, DEFAULT_SIGNALING_PORT,
+    PUNCH_DATAGRAM_MAGIC,
+};
 
 use crate::audio::wasapi::{start_wasapi_loopback, AudioPacket};
 use crate::capture::dxgi::{compute_target_stream_dims, DxgiCapturer, Nv12CaptureOutcome};
@@ -36,9 +46,13 @@ use crate::discovery::{start_discovery_responder, DiscoveryConfig};
 use crate::encode::mf_hw::{
     align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
 };
-use crate::input::win32::{inject_input, is_current_process_elevated};
+use crate::input::win32::{inject_input, is_current_process_elevated, release_all_modifiers};
 use crate::probe::{init_dpi_awareness, probe_capabilities};
+use crate::service::ServiceLiveStatus;
 use crate::tray::{activate_existing_dashboard, start_tray, TrayConfig};
+
+pub(crate) const FRIENDS_FILENAME: &str = "friends.json";
+pub(crate) const SIGNALING_CONF_FILENAME: &str = "signaling.conf";
 
 const SELF_TEST_FRAME_LEN: usize = 4096;
 const SELF_TEST_FRAME_ID: u32 = 1;
@@ -51,6 +65,23 @@ const MAX_BITRATE_KBPS: u32 = 150_000;
 const ENCODE_TEST_FRAMES: usize = 3;
 const DXGI_CAPTURE_TIMEOUT_MS: u32 = 8;
 const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(300);
+const UPNP_LEASE_SECS: u32 = 3_600;
+const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(1_800);
+const SIGNALING_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
+const LIVE_STATUS_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const APPROVAL_TIMEOUT_SECS: u32 = 25;
+
+/// Shared live network & NAT traversal state exposed to the Dashboard UI and `live_status.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HostNetworkSnapshot {
+    pub lan_ip: String,
+    pub tailscale_ip: Option<String>,
+    pub public_endpoint: Option<String>,
+    pub upnp_active: bool,
+    pub signaling_status: String,
+    pub signaling_server: Option<String>,
+}
 
 const USAGE: &str = "\
 velox-host - Velox native Windows remote desktop host
@@ -69,6 +100,8 @@ OPTIONS:
       --no-pairing          Disable pairing PIN validation on Hello
       --no-tray             Disable Windows system tray icon
       --no-audio            Disable WASAPI loopback Opus audio streaming
+    --service               Run as Windows SCM NT AUTHORITY\\SYSTEM service supervisor
+    --system-host           Run headless interactive Session-1 SYSTEM host (spawned by --service)
     -h, --help              Print this help message and exit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +114,7 @@ struct ServeOptions {
     enable_tray: bool,
     enable_audio: bool,
     show_dashboard_on_start: bool,
+    system_host_mode: bool,
 }
 
 impl Default for ServeOptions {
@@ -94,6 +128,7 @@ impl Default for ServeOptions {
             enable_tray: true,
             enable_audio: true,
             show_dashboard_on_start: false,
+            system_host_mode: false,
         }
     }
 }
@@ -576,7 +611,10 @@ fn select_writable_identity_dir(candidates: &[PathBuf]) -> Result<PathBuf, HostE
 }
 
 fn host_identity_dir() -> Result<PathBuf, HostError> {
-    let mut candidates = Vec::with_capacity(3);
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(shared_dir) = service::shared_service_config_dir() {
+        candidates.push(shared_dir);
+    }
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(appdata).join("Velox"));
     }
@@ -713,6 +751,30 @@ fn load_persistent_access_key(identity_dir: &std::path::Path) -> Option<String> 
     normalize_persistent_access_key(Some(&raw))
 }
 
+pub(crate) fn apply_shared_read_acl_if_needed(path: &Path) {
+    if service::shared_service_config_dir().is_some()
+        && (service::is_running_as_system() || is_current_process_elevated())
+    {
+        service::allow_authenticated_users_read(path);
+    }
+}
+
+pub(crate) fn apply_shared_secret_acl_if_needed(path: &Path) {
+    if service::shared_service_config_dir().is_some()
+        && (service::is_running_as_system() || is_current_process_elevated())
+    {
+        let _ = service::restrict_file_to_system_and_admins(path);
+    }
+}
+
+pub(crate) fn format_config_write_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        "Servizio protetto: riapri Velox come Amministratore per salvare.".to_owned()
+    } else {
+        err.to_string()
+    }
+}
+
 fn save_persistent_access_key(
     identity_dir: &std::path::Path,
     key: Option<&str>,
@@ -721,12 +783,15 @@ fn save_persistent_access_key(
     match normalize_persistent_access_key(key) {
         Some(normalized) => {
             std::fs::create_dir_all(identity_dir)?;
-            let tmp = identity_dir.join("access.key.tmp");
+            let tmp = identity_dir.join(format!("access.key.{}.tmp", std::process::id()));
             std::fs::write(&tmp, normalized.as_bytes())?;
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
             std::fs::rename(&tmp, &path)?;
+            if service::shared_service_config_dir().is_some() {
+                let _ = service::restrict_file_to_system_and_admins(&path);
+            }
             Ok(Some(normalized))
         }
         None => {
@@ -736,6 +801,724 @@ fn save_persistent_access_key(
             Ok(None)
         }
     }
+}
+
+/// Validates and normalizes a `velox-signaling` endpoint (`host`, `host:port`, or `[ipv6]:port`).
+pub(crate) fn normalize_signaling_server(raw: Option<&str>) -> Option<String> {
+    let first_line = raw?.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if first_line.len() > 256
+        || first_line
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+
+    if let Ok(sock) = first_line.parse::<SocketAddr>() {
+        return (sock.port() != 0 && !sock.ip().is_unspecified()).then(|| sock.to_string());
+    }
+    if let Ok(v4) = first_line.parse::<Ipv4Addr>() {
+        return (!v4.is_unspecified()).then(|| format!("{v4}:{DEFAULT_SIGNALING_PORT}"));
+    }
+    if let Ok(v6) = first_line.parse::<Ipv6Addr>() {
+        return (!v6.is_unspecified()).then(|| format!("[{v6}]:{DEFAULT_SIGNALING_PORT}"));
+    }
+    if let Some(rest) = first_line.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let v6: Ipv6Addr = host.parse().ok()?;
+        if v6.is_unspecified() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some(format!("[{v6}]:{DEFAULT_SIGNALING_PORT}"));
+        }
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p != 0)?;
+        return Some(format!("[{v6}]:{port}"));
+    }
+
+    if let Some((host, port_str)) = first_line.rsplit_once(':') {
+        if host.is_empty()
+            || host.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p != 0)?;
+        return Some(format!("{host}:{port}"));
+    }
+
+    Some(format!("{first_line}:{DEFAULT_SIGNALING_PORT}"))
+}
+
+pub(crate) fn load_signaling_server(identity_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(identity_dir.join(SIGNALING_CONF_FILENAME)).ok()?;
+    normalize_signaling_server(Some(&raw))
+}
+
+pub(crate) fn save_signaling_server(
+    identity_dir: &Path,
+    raw: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let path = identity_dir.join(SIGNALING_CONF_FILENAME);
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(None);
+    }
+    let normalized = normalize_signaling_server(Some(trimmed)).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "indirizzo signaling non valido (es. mia-vps.example:47985)",
+        )
+    })?;
+    std::fs::create_dir_all(identity_dir)?;
+    let tmp = identity_dir.join(format!("{SIGNALING_CONF_FILENAME}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, format!("{normalized}\n").as_bytes())?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path)?;
+    apply_shared_read_acl_if_needed(&path);
+    Ok(Some(normalized))
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+#[cfg(any(windows, test))]
+fn sanitize_prompt_label(raw: &str, fallback: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_approval_prompt_body(friend_name: &str, client_name: &str) -> String {
+    let clean_friend = sanitize_prompt_label(friend_name, "Amico", 64);
+    let clean_client = sanitize_prompt_label(client_name, "dispositivo remoto", 64);
+    format!(
+        "{clean_friend} ({clean_client}) vuole collegarsi a questo PC.\n\n\
+         Sì = Accetta (Controllo completo)\n\
+         No = Accetta (Solo vista)\n\
+         Annulla = Rifiuta"
+    )
+}
+
+#[cfg(windows)]
+fn prompt_friend_approval(
+    friend_name: &str,
+    client_name: &str,
+    use_wts: bool,
+) -> HostAuthDecision {
+    use std::sync::OnceLock;
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, HWND};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSSendMessageW, WTS_CURRENT_SERVER_HANDLE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNOCANCEL,
+        MESSAGEBOX_RESULT,
+    };
+
+    struct LibraryGuard(HMODULE);
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `LibraryGuard` owns the `HMODULE` returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    static APPROVAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let lock = APPROVAL_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
+        return HostAuthDecision::Deny("another approval prompt is already active".to_owned());
+    };
+
+    let title = "Richiesta di connessione Velox";
+    let body = build_approval_prompt_body(friend_name, client_name);
+    let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    let style = MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND;
+
+    if use_wts {
+        // SAFETY: Side-effect-free query of the active interactive Windows console session ID.
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == 0xFFFF_FFFF {
+            tracing::warn!("no active console user session for friend approval prompt");
+            return HostAuthDecision::Deny("no active user session on host".to_owned());
+        }
+        let title_bytes = ((title_wide.len().saturating_sub(1)) * 2) as u32;
+        let body_bytes = ((body_wide.len().saturating_sub(1)) * 2) as u32;
+        let mut response = MESSAGEBOX_RESULT(0);
+        // SAFETY: `title_wide` and `body_wide` are valid UTF-16 buffers with exact byte lengths.
+        let res = unsafe {
+            WTSSendMessageW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                PCWSTR::from_raw(title_wide.as_ptr()),
+                title_bytes,
+                PCWSTR::from_raw(body_wide.as_ptr()),
+                body_bytes,
+                style,
+                APPROVAL_TIMEOUT_SECS,
+                &mut response,
+                true,
+            )
+        };
+        return match res {
+            Ok(()) if response == IDYES => HostAuthDecision::AllowFullControl,
+            Ok(()) if response == IDNO => HostAuthDecision::AllowViewOnly,
+            Ok(()) => HostAuthDecision::Deny("connection rejected by host".to_owned()),
+            Err(err) => {
+                tracing::warn!(error = %err, session_id, "WTSSendMessageW approval prompt failed");
+                HostAuthDecision::Deny("connection rejected by host".to_owned())
+            }
+        };
+    }
+
+    let user32_wide: Vec<u16> = "user32.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Loads `user32.dll` exclusively from System32 to avoid DLL hijacking.
+    let Ok(module) = (unsafe {
+        LoadLibraryExW(
+            PCWSTR::from_raw(user32_wide.as_ptr()),
+            HANDLE::default(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }) else {
+        return HostAuthDecision::Deny("connection rejected by host".to_owned());
+    };
+    let lib_guard = LibraryGuard(module);
+    // SAFETY: `lib_guard.0` is a valid `HMODULE`; `c"MessageBoxTimeoutW"` is NUL-terminated ASCII.
+    let Some(proc_addr) =
+        (unsafe { GetProcAddress(lib_guard.0, PCSTR::from_raw(c"MessageBoxTimeoutW".as_ptr().cast())) })
+    else {
+        tracing::warn!("user32.dll!MessageBoxTimeoutW not found; denying approval request");
+        return HostAuthDecision::Deny("connection rejected by host".to_owned());
+    };
+
+    type MessageBoxTimeoutWFn =
+        unsafe extern "system" fn(HWND, PCWSTR, PCWSTR, u32, u16, u32) -> i32;
+    // SAFETY: Exact Win32 ABI signature of `user32.dll!MessageBoxTimeoutW`.
+    let msg_box_timeout: MessageBoxTimeoutWFn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, MessageBoxTimeoutWFn>(proc_addr)
+    };
+    // SAFETY: Valid null-terminated UTF-16 strings and 25-second timeout in milliseconds.
+    let result = unsafe {
+        msg_box_timeout(
+            HWND::default(),
+            PCWSTR::from_raw(body_wide.as_ptr()),
+            PCWSTR::from_raw(title_wide.as_ptr()),
+            style.0,
+            0,
+            APPROVAL_TIMEOUT_SECS * 1_000,
+        )
+    };
+    if result == IDYES.0 {
+        HostAuthDecision::AllowFullControl
+    } else if result == IDNO.0 {
+        HostAuthDecision::AllowViewOnly
+    } else {
+        HostAuthDecision::Deny("connection rejected by host".to_owned())
+    }
+}
+
+#[cfg(not(windows))]
+fn prompt_friend_approval(
+    _friend_name: &str,
+    _client_name: &str,
+    _use_wts: bool,
+) -> HostAuthDecision {
+    HostAuthDecision::Deny("connection rejected by host".to_owned())
+}
+
+struct NatUpnpTaskConfig {
+    host_port: u16,
+    initial_lan_ip: String,
+    network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
+    upnp_active: Arc<AtomicBool>,
+    live_status_dirty: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn spawn_nat_upnp_thread(cfg: NatUpnpTaskConfig) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("velox-nat-upnp".to_owned())
+        .spawn(move || {
+            let NatUpnpTaskConfig {
+                host_port,
+                initial_lan_ip,
+                network_snapshot,
+                upnp_active,
+                live_status_dirty,
+                shutdown,
+                notify_ui,
+            } = cfg;
+            let mut active_mapping: Option<UpnpMapping> = None;
+
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let lan_ip = discover_local_lan_ips()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| initial_lan_ip.clone());
+
+                let mut mapped_port = host_port;
+                let mut ext_ip_from_upnp: Option<String> = None;
+                let mut mapped_ok = false;
+
+                match try_upnp_map_udp_port(
+                    &lan_ip,
+                    host_port,
+                    host_port,
+                    UPNP_LEASE_SECS,
+                    Duration::from_secs(2),
+                ) {
+                    Ok(mapping) => {
+                        tracing::info!(
+                            external_port = mapping.external_port,
+                            internal = %format!("{}:{}", mapping.internal_ip, mapping.internal_port),
+                            external_ip = %mapping.external_ip.as_deref().unwrap_or("unknown"),
+                            "UPnP IGD UDP port mapping active"
+                        );
+                        mapped_port = mapping.external_port;
+                        ext_ip_from_upnp = mapping.external_ip.clone();
+                        active_mapping = Some(mapping);
+                        mapped_ok = true;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "UPnP IGD UDP port mapping unavailable");
+                        active_mapping = None;
+                    }
+                }
+
+                upnp_active.store(mapped_ok, Ordering::Release);
+
+                let discovered_public = if let Some(ref ext_ip) = ext_ip_from_upnp {
+                    if let Ok(ip) = ext_ip.parse::<IpAddr>() {
+                        Some(SocketAddr::new(ip, mapped_port).to_string())
+                    } else {
+                        Some(format!("{ext_ip}:{mapped_port}"))
+                    }
+                } else if !shutdown.load(Ordering::Relaxed) {
+                    match discover_public_endpoint_stun(None, Duration::from_secs(2)) {
+                        Ok(stun_addr) => {
+                            let ep = SocketAddr::new(stun_addr.ip(), mapped_port).to_string();
+                            tracing::info!(
+                                public_endpoint = %ep,
+                                upnp_active = mapped_ok,
+                                "discovered public endpoint via STUN"
+                            );
+                            Some(ep)
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "STUN public endpoint discovery unavailable");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let changed = if let Ok(mut snap) = network_snapshot.lock() {
+                    let prev_ep = snap.public_endpoint.clone();
+                    let prev_upnp = snap.upnp_active;
+                    snap.lan_ip = lan_ip;
+                    snap.upnp_active = mapped_ok;
+                    if discovered_public.is_some() {
+                        snap.public_endpoint = discovered_public;
+                    }
+                    snap.public_endpoint != prev_ep || snap.upnp_active != prev_upnp
+                } else {
+                    false
+                };
+
+                if changed {
+                    live_status_dirty.store(true, Ordering::Release);
+                    notify_ui();
+                }
+
+                let renew_deadline = Instant::now() + UPNP_RENEW_INTERVAL;
+                while Instant::now() < renew_deadline && !shutdown.load(Ordering::Relaxed) {
+                    let remaining = renew_deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+                }
+            }
+
+            if let Some(ref mapping) = active_mapping {
+                match try_upnp_unmap_udp_port(mapping, Duration::from_millis(800)) {
+                    Ok(()) => tracing::info!(
+                        external_port = mapping.external_port,
+                        "UPnP IGD UDP port mapping removed on shutdown"
+                    ),
+                    Err(err) => tracing::debug!(
+                        error = %err,
+                        "best-effort UPnP unmap on shutdown did not complete"
+                    ),
+                }
+            }
+        })
+        .ok()
+}
+
+fn update_signaling_status_state(
+    network_snapshot: &Arc<Mutex<HostNetworkSnapshot>>,
+    live_status_dirty: &Arc<AtomicBool>,
+    notify_ui: &Arc<dyn Fn() + Send + Sync>,
+    status: &str,
+    observed_public_ep: Option<String>,
+) {
+    let changed = if let Ok(mut snap) = network_snapshot.lock() {
+        let mut diff = false;
+        if snap.signaling_status != status {
+            snap.signaling_status = status.to_owned();
+            diff = true;
+        }
+        if snap.public_endpoint.is_none() {
+            if let Some(ep) = observed_public_ep {
+                snap.public_endpoint = Some(ep);
+                diff = true;
+            }
+        }
+        diff
+    } else {
+        false
+    };
+    if changed {
+        live_status_dirty.store(true, Ordering::Release);
+        notify_ui();
+    }
+}
+
+struct SignalingTaskConfig {
+    server: Arc<QuicHostServer>,
+    signaling_rx: Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    velox_id: String,
+    host_port: u16,
+    signaling_server_cfg: Arc<Mutex<Option<String>>>,
+    network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
+    live_status_dirty: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let SignalingTaskConfig {
+            server,
+            signaling_rx,
+            velox_id,
+            host_port,
+            signaling_server_cfg,
+            network_snapshot,
+            live_status_dirty,
+            shutdown,
+            notify_ui,
+        } = cfg;
+        let Some(mut signaling_rx) = signaling_rx else {
+            tracing::warn!("QuicHostServer signaling mux channel unavailable");
+            return;
+        };
+        let Ok(auth_token) = generate_auth_token() else {
+            tracing::warn!("failed to generate random auth token for velox-signaling");
+            return;
+        };
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let current_cfg = signaling_server_cfg.lock().ok().and_then(|g| g.clone());
+            let Some(sig_addr_str) = current_cfg else {
+                server.set_signaling_peer(None);
+                update_signaling_status_state(
+                    &network_snapshot,
+                    &live_status_dirty,
+                    &notify_ui,
+                    "",
+                    None,
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            };
+
+            let server_is_v6 = server.local_addr().is_ipv6();
+            let resolved = match tokio::net::lookup_host(sig_addr_str.as_str()).await {
+                Ok(addrs) => {
+                    let mut chosen: Option<SocketAddr> = None;
+                    for addr in addrs {
+                        if addr.is_ipv6() == server_is_v6 {
+                            chosen = Some(addr);
+                            break;
+                        }
+                    }
+                    chosen
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        server = %sig_addr_str,
+                        error = %err,
+                        "failed to resolve velox-signaling server"
+                    );
+                    None
+                }
+            };
+
+            let Some(server_addr) = resolved else {
+                server.set_signaling_peer(None);
+                update_signaling_status_state(
+                    &network_snapshot,
+                    &live_status_dirty,
+                    &notify_ui,
+                    "Offline",
+                    None,
+                );
+                for _ in 0..20 {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if signaling_server_cfg
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .as_deref()
+                        != Some(sig_addr_str.as_str())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                continue;
+            };
+
+            // Route signaling datagrams from `server_addr` through the SAME UDP 47984 socket
+            // owned by `QuicHostServer` so NAT mappings and UDP hole-punching share port 47984!
+            server.set_signaling_peer(Some(server_addr));
+
+            while !shutdown.load(Ordering::Relaxed) {
+                if signaling_server_cfg
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .as_deref()
+                    != Some(sig_addr_str.as_str())
+                {
+                    break;
+                }
+
+                let lan_ip = network_snapshot
+                    .lock()
+                    .ok()
+                    .map(|s| s.lan_ip.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
+                let local_ip: IpAddr = lan_ip
+                    .parse()
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let local_quic_addr = SocketAddr::new(local_ip, host_port);
+
+                let register_msg = SignalMessage::Register {
+                    peer_id: velox_id.clone(),
+                    local_addr: local_quic_addr,
+                    auth_token,
+                };
+                let Ok(reg_bytes) = encode_signal(&register_msg) else {
+                    tracing::warn!("failed to encode velox-signaling Register message");
+                    break;
+                };
+                if let Err(err) = server.send_raw_udp(server_addr, &reg_bytes) {
+                    tracing::debug!(
+                        server = %sig_addr_str,
+                        error = %err,
+                        "velox-signaling raw UDP register send failed"
+                    );
+                    update_signaling_status_state(
+                        &network_snapshot,
+                        &live_status_dirty,
+                        &notify_ui,
+                        "Offline",
+                        None,
+                    );
+                    for _ in 0..40 {
+                        if shutdown.load(Ordering::Relaxed) {
+                            server.set_signaling_peer(None);
+                            return;
+                        }
+                        if signaling_server_cfg
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .as_deref()
+                            != Some(sig_addr_str.as_str())
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    continue;
+                }
+
+                let mut registered_ok = false;
+                let reg_deadline = Instant::now() + Duration::from_secs(4);
+                let next_reg = Instant::now() + SIGNALING_REGISTER_INTERVAL;
+
+                while Instant::now() < next_reg && !shutdown.load(Ordering::Relaxed) {
+                    if signaling_server_cfg
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .as_deref()
+                        != Some(sig_addr_str.as_str())
+                    {
+                        break;
+                    }
+
+                    let tick_wait = next_reg
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(250));
+                    if tick_wait.is_zero() {
+                        break;
+                    }
+
+                    tokio::select! {
+                        maybe_pkt = signaling_rx.recv() => {
+                            let Some((src, data)) = maybe_pkt else {
+                                server.set_signaling_peer(None);
+                                return;
+                            };
+                            if src != server_addr {
+                                continue;
+                            }
+                            match decode_signal(&data) {
+                                Ok(SignalMessage::Registered { peer_id, observed_addr, .. })
+                                    if peer_id == velox_id =>
+                                {
+                                    registered_ok = true;
+                                    let fallback_pub = (!observed_addr.ip().is_unspecified()
+                                        && !observed_addr.ip().is_loopback())
+                                    .then(|| observed_addr.to_string());
+                                    update_signaling_status_state(
+                                        &network_snapshot,
+                                        &live_status_dirty,
+                                        &notify_ui,
+                                        "Online P2P",
+                                        fallback_pub,
+                                    );
+                                }
+                                Ok(SignalMessage::PunchNotify {
+                                    from_peer_id,
+                                    from_public_addr,
+                                    from_local_addr,
+                                }) => {
+                                    tracing::info!(
+                                        from_peer = %from_peer_id,
+                                        from_public = %from_public_addr,
+                                        from_local = %from_local_addr,
+                                        host_port,
+                                        "received PunchNotify on QUIC mux socket; punching UDP port"
+                                    );
+                                    for idx in 0..4u8 {
+                                        if from_public_addr.is_ipv6() == server_is_v6 {
+                                            let _ = server.send_raw_udp(
+                                                from_public_addr,
+                                                PUNCH_DATAGRAM_MAGIC,
+                                            );
+                                        }
+                                        if idx < 2
+                                            && from_local_addr != from_public_addr
+                                            && from_local_addr.port() != 0
+                                            && from_local_addr.is_ipv6() == server_is_v6
+                                        {
+                                            let _ = server.send_raw_udp(
+                                                from_local_addr,
+                                                PUNCH_DATAGRAM_MAGIC,
+                                            );
+                                        }
+                                        if idx < 3 && !shutdown.load(Ordering::Relaxed) {
+                                            tokio::time::sleep(Duration::from_millis(30)).await;
+                                        }
+                                    }
+                                }
+                                Ok(SignalMessage::Error { message }) => {
+                                    tracing::debug!(
+                                        server = %sig_addr_str,
+                                        error = %message,
+                                        "velox-signaling server error"
+                                    );
+                                    update_signaling_status_state(
+                                        &network_snapshot,
+                                        &live_status_dirty,
+                                        &notify_ui,
+                                        "Offline",
+                                        None,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ = tokio::time::sleep(tick_wait) => {
+                            if !registered_ok && Instant::now() >= reg_deadline {
+                                update_signaling_status_state(
+                                    &network_snapshot,
+                                    &live_status_dirty,
+                                    &notify_ui,
+                                    "Offline",
+                                    None,
+                                );
+                                // Back off briefly before next registration attempt.
+                                for _ in 0..24 {
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        server.set_signaling_peer(None);
+                                        return;
+                                    }
+                                    if signaling_server_cfg
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.clone())
+                                        .as_deref()
+                                        != Some(sig_addr_str.as_str())
+                                    {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        server.set_signaling_peer(None);
+    })
 }
 
 #[cfg(windows)]
@@ -1050,6 +1833,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
     let id_dir = host_identity_dir()?;
     let identity = HostIdentity::load_or_generate(&id_dir)
         .map_err(|e| HostError::Runtime(format!("identity load/generate failed: {e}")))?;
+    if service::is_running_as_system() {
+        let _ = service::restrict_file_to_system_and_admins(&id_dir.join("host_key.der"));
+        service::allow_authenticated_users_read(&id_dir.join("host_cert.der"));
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1085,10 +1872,69 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
 
+        let running_as_system = service::is_running_as_system();
+        if running_as_system {
+            server.set_reject_loopback_clients(true);
+        }
+        let _system_alive_guard = if opts.system_host_mode {
+            service::create_system_host_alive_guard()
+        } else {
+            None
+        };
+
+        let velox_id = derive_velox_id(server.cert_sha256());
+
         let initial_access_key = load_persistent_access_key(&id_dir);
         if let Some(ref key) = initial_access_key {
             server.set_persistent_access_key(Some(key));
         }
+
+        let friends_path = id_dir.join(FRIENDS_FILENAME);
+        let friends_store = Arc::new(RwLock::new(FriendsStore::load(&friends_path)));
+        let friends_for_auth = Arc::clone(&friends_store);
+        let use_wts_for_auth = opts.system_host_mode || running_as_system;
+        let auth_hook: HostAuthHook = Arc::new(move |req: IncomingAuthRequest| {
+            let matched = friends_for_auth
+                .read()
+                .ok()
+                .and_then(|store| store.find_by_secret(&req.provided_code).cloned());
+            let Some(friend) = matched else {
+                return HostAuthDecision::Deny("invalid pairing code".to_owned());
+            };
+            match friend.access {
+                FriendAccess::Unattended => {
+                    tracing::info!(
+                        friend_name = %friend.name,
+                        velox_id = %friend.velox_id,
+                        client_name = %req.client_name,
+                        remote = %req.remote_addr,
+                        "authorized friend connection (Unattended)"
+                    );
+                    HostAuthDecision::AllowFullControl
+                }
+                FriendAccess::ViewOnly => {
+                    tracing::info!(
+                        friend_name = %friend.name,
+                        velox_id = %friend.velox_id,
+                        client_name = %req.client_name,
+                        remote = %req.remote_addr,
+                        "authorized friend connection (ViewOnly)"
+                    );
+                    HostAuthDecision::AllowViewOnly
+                }
+                FriendAccess::AskApproval => {
+                    tracing::info!(
+                        friend_name = %friend.name,
+                        velox_id = %friend.velox_id,
+                        client_name = %req.client_name,
+                        remote = %req.remote_addr,
+                        "prompting host user for friend connection approval"
+                    );
+                    prompt_friend_approval(&friend.name, &req.client_name, use_wts_for_auth)
+                }
+            }
+        });
+        server.set_auth_hook(Some(auth_hook));
 
         let lan_ips = discover_local_lan_ips();
         let primary_lan_ip = lan_ips
@@ -1102,15 +1948,18 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let tailscale_uri = tailscale_ip
             .as_deref()
             .and_then(|ip| server.pairing_uri(ip).ok());
+        let initial_signaling_server = load_signaling_server(&id_dir);
 
-        let elevated = is_current_process_elevated();
+        let elevated = is_current_process_elevated() || running_as_system;
         tracing::info!(
             app_version = updater::APP_VERSION,
             version = CORE_VERSION,
             protocol = PROTOCOL_VERSION,
+            velox_id = %velox_id,
             bind_addr = %server.local_addr(),
             lan_ips = %lan_ips.join(", "),
             tailscale_ip = %tailscale_ip.as_deref().unwrap_or("none"),
+            signaling_server = %initial_signaling_server.as_deref().unwrap_or("none"),
             cert_sha256 = %server.cert_sha256(),
             pairing_code = %server.pairing_code(),
             pairing_uri = %pairing_uri,
@@ -1121,6 +1970,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             require_pairing = opts.require_pairing,
             has_persistent_access_key = server.has_persistent_access_key(),
             elevated,
+            running_as_system,
+            system_host_mode = opts.system_host_mode,
             "Velox Windows Host listening"
         );
         if !elevated {
@@ -1137,7 +1988,19 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let target_max_height = Arc::new(AtomicU32::new(0));
         let target_fps = Arc::new(AtomicU8::new(opts.fps.max(1)));
         let active_codec = Arc::new(AtomicU8::new(codec_to_u8(opts.codec)));
+        let upnp_active = Arc::new(AtomicBool::new(false));
+        let live_status_dirty = Arc::new(AtomicBool::new(true));
         let start_instant = Instant::now();
+
+        let network_snapshot = Arc::new(Mutex::new(HostNetworkSnapshot {
+            lan_ip: primary_lan_ip.clone(),
+            tailscale_ip: tailscale_ip.clone(),
+            public_endpoint: None,
+            upnp_active: false,
+            signaling_status: String::new(),
+            signaling_server: initial_signaling_server.clone(),
+        }));
+        let signaling_server_cfg = Arc::new(Mutex::new(initial_signaling_server.clone()));
 
         let server_for_key = Arc::clone(&server);
         let id_dir_for_key = id_dir.clone();
@@ -1147,7 +2010,29 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     let active = server_for_key.set_persistent_access_key(saved.as_deref());
                     Ok(active)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_config_write_error(&err)),
+            });
+
+        let id_dir_for_sig = id_dir.clone();
+        let sig_cfg_for_save = Arc::clone(&signaling_server_cfg);
+        let snap_for_sig_save = Arc::clone(&network_snapshot);
+        let dirty_for_sig_save = Arc::clone(&live_status_dirty);
+        let on_signaling_saved: crate::tray::SignalingSaveCallback =
+            Arc::new(move |raw| match save_signaling_server(&id_dir_for_sig, raw.as_deref()) {
+                Ok(saved) => {
+                    if let Ok(mut guard) = sig_cfg_for_save.lock() {
+                        *guard = saved.clone();
+                    }
+                    if let Ok(mut snap) = snap_for_sig_save.lock() {
+                        snap.signaling_server = saved.clone();
+                        if saved.is_none() {
+                            snap.signaling_status.clear();
+                        }
+                    }
+                    dirty_for_sig_save.store(true, Ordering::Release);
+                    Ok(saved)
+                }
+                Err(err) => Err(format_config_write_error(&err)),
             });
 
         let host_name = std::env::var("COMPUTERNAME")
@@ -1157,7 +2042,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .unwrap_or_else(|| "Velox-PC".to_owned());
 
         let discovery_handle = start_discovery_responder(DiscoveryConfig {
-            host_name,
+            host_name: host_name.clone(),
+            velox_id: Some(velox_id.clone()),
             lan_ip: primary_lan_ip.clone(),
             tailscale_ip: tailscale_ip.clone(),
             port: server.local_addr().port(),
@@ -1167,26 +2053,94 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let update_server_handle =
             updater::start_update_server(id_dir.join("updates"), Arc::clone(&shutdown));
 
-        let tray_handle = if opts.enable_tray {
+        let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
+                host_name: host_name.clone(),
+                velox_id: velox_id.clone(),
+                cert_sha256: server.cert_sha256().to_owned(),
                 pairing_uri: pairing_uri.clone(),
                 tailscale_uri,
-                lan_ip: primary_lan_ip,
-                tailscale_ip,
+                lan_ip: primary_lan_ip.clone(),
+                tailscale_ip: tailscale_ip.clone(),
                 port: server.local_addr().port(),
                 pairing_code: server.pairing_code().to_owned(),
                 resolution: format!("{width}x{height}"),
                 fps: opts.fps,
                 elevated,
+                running_as_system,
+                companion_service_mode: false,
+                live_status_dir: None,
                 show_on_start: opts.show_dashboard_on_start,
                 config_dir: id_dir.clone(),
                 initial_access_key,
+                initial_signaling_server,
+                friends_store: Arc::clone(&friends_store),
+                network_snapshot: Arc::clone(&network_snapshot),
                 on_access_key_saved: Some(on_access_key_saved),
+                on_signaling_saved: Some(on_signaling_saved),
                 shutdown: Arc::clone(&shutdown),
             })
         } else {
             None
         };
+
+        let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
+            Arc::new(Mutex::new(tray_handle.as_ref().map(|t| t.status_notifier())));
+        let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Ok(guard) = tray_notifier_slot.lock() {
+                if let Some(ref notifier) = *guard {
+                    notifier.notify_status_changed();
+                }
+            }
+        });
+
+        let nat_upnp_thread = spawn_nat_upnp_thread(NatUpnpTaskConfig {
+            host_port: server.local_addr().port(),
+            initial_lan_ip: primary_lan_ip.clone(),
+            network_snapshot: Arc::clone(&network_snapshot),
+            upnp_active: Arc::clone(&upnp_active),
+            live_status_dirty: Arc::clone(&live_status_dirty),
+            shutdown: Arc::clone(&shutdown),
+            notify_ui: Arc::clone(&notify_ui),
+        });
+
+        let signaling_rx = server.take_signaling_rx();
+        let signaling_task = spawn_signaling_task(SignalingTaskConfig {
+            server: Arc::clone(&server),
+            signaling_rx,
+            velox_id: velox_id.clone(),
+            host_port: server.local_addr().port(),
+            signaling_server_cfg: Arc::clone(&signaling_server_cfg),
+            network_snapshot: Arc::clone(&network_snapshot),
+            live_status_dirty: Arc::clone(&live_status_dirty),
+            shutdown: Arc::clone(&shutdown),
+            notify_ui: Arc::clone(&notify_ui),
+        });
+
+        let publish_live_status = || {
+            let snap = network_snapshot
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let status = ServiceLiveStatus {
+                pid: std::process::id(),
+                port: server.local_addr().port(),
+                pairing_code: server.pairing_code().to_owned(),
+                cert_sha256: server.cert_sha256().to_owned(),
+                velox_id: velox_id.clone(),
+                lan_ip: snap.lan_ip,
+                tailscale_ip: snap.tailscale_ip,
+                public_endpoint: snap.public_endpoint,
+                upnp_active: snap.upnp_active,
+                signaling_status: snap.signaling_status,
+                running_as_system,
+            };
+            service::write_live_status(&id_dir, &status);
+        };
+        if opts.system_host_mode {
+            publish_live_status();
+            live_status_dirty.store(false, Ordering::Release);
+        }
 
         // Audio loopback capture -> QUIC audio datagrams.
         let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(16);
@@ -1326,6 +2280,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         // Main event & shutdown coordination loop.
         let mut shutdown_poll = tokio::time::interval(Duration::from_millis(100));
         shutdown_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_live_sync = Instant::now();
+        let mut live_sync_count: u64 = 0;
+        let access_key_path = id_dir.join("access.key");
+        let signaling_conf_path = id_dir.join(SIGNALING_CONF_FILENAME);
+        let mut last_access_key_stamp = file_stamp(&access_key_path);
+        let mut last_friends_stamp = file_stamp(&friends_path);
+        let mut last_signaling_stamp = file_stamp(&signaling_conf_path);
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
@@ -1337,9 +2298,81 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     break;
                 }
                 _ = shutdown_poll.tick() => {
+                    if opts.system_host_mode && service::poll_system_host_stop_event() {
+                        tracing::info!("VeloxService stop event signaled; shutting down --system-host");
+                        shutdown.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     if shutdown.load(Ordering::Relaxed) {
                         tracing::info!("shutdown signal received; stopping Velox Host");
                         break;
+                    }
+                    if opts.system_host_mode {
+                        let dirty = live_status_dirty.swap(false, Ordering::AcqRel);
+                        let periodic = last_live_sync.elapsed() >= LIVE_STATUS_SYNC_INTERVAL;
+                        if periodic {
+                            last_live_sync = Instant::now();
+                            live_sync_count = live_sync_count.wrapping_add(1);
+
+                            let key_stamp = file_stamp(&access_key_path);
+                            if key_stamp != last_access_key_stamp {
+                                last_access_key_stamp = key_stamp;
+                                let reloaded = load_persistent_access_key(&id_dir);
+                                server.set_persistent_access_key(reloaded.as_deref());
+                                tracing::info!(
+                                    has_key = reloaded.is_some(),
+                                    "hot-reloaded access.key in --system-host mode"
+                                );
+                            }
+
+                            let friends_stamp = file_stamp(&friends_path);
+                            if friends_stamp != last_friends_stamp {
+                                last_friends_stamp = friends_stamp;
+                                let reloaded = FriendsStore::load(&friends_path);
+                                let count = reloaded.entries.len();
+                                if let Ok(mut guard) = friends_store.write() {
+                                    *guard = reloaded;
+                                }
+                                tracing::info!(
+                                    friends = count,
+                                    "hot-reloaded friends.json in --system-host mode"
+                                );
+                            }
+
+                            let sig_stamp = file_stamp(&signaling_conf_path);
+                            if sig_stamp != last_signaling_stamp {
+                                last_signaling_stamp = sig_stamp;
+                                let reloaded = load_signaling_server(&id_dir);
+                                if let Ok(mut guard) = signaling_server_cfg.lock() {
+                                    *guard = reloaded.clone();
+                                }
+                                if let Ok(mut snap) = network_snapshot.lock() {
+                                    snap.signaling_server = reloaded.clone();
+                                    if reloaded.is_none() {
+                                        snap.signaling_status.clear();
+                                    }
+                                }
+                                tracing::info!(
+                                    signaling = %reloaded.as_deref().unwrap_or("none"),
+                                    "hot-reloaded signaling.conf in --system-host mode"
+                                );
+                            }
+
+                            if live_sync_count.is_multiple_of(5) {
+                                let fresh_lan = discover_local_lan_ips()
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
+                                let fresh_ts = discover_tailscale_ipv4();
+                                if let Ok(mut snap) = network_snapshot.lock() {
+                                    snap.lan_ip = fresh_lan;
+                                    snap.tailscale_ip = fresh_ts;
+                                }
+                            }
+                        }
+                        if dirty || periodic {
+                            publish_live_status();
+                        }
                     }
                 }
                 maybe_event = event_rx.recv() => {
@@ -1421,6 +2454,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         }
                         HostEvent::ClientDisconnected { reason } => {
                             tracing::info!(reason = %reason, "client disconnected");
+                            release_all_modifiers();
                             if !server.has_client().await {
                                 client_active.store(false, Ordering::SeqCst);
                                 target_max_width.store(0, Ordering::Release);
@@ -1442,6 +2476,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         client_active.store(false, Ordering::SeqCst);
         server.shutdown().await;
 
+        signaling_task.abort();
         clipboard_task.abort();
         audio_task.abort();
         video_task.abort();
@@ -1458,11 +2493,233 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         if let Some(wasapi) = wasapi_handle {
             wasapi.stop();
         }
+        if let Some(nat_thread) = nat_upnp_thread {
+            let _ = nat_thread.join();
+        }
         let _ = video_thread.join();
 
         tracing::info!("Velox Host exited cleanly");
         Ok(())
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceDispatch {
+    WindowsService(Vec<OsString>),
+    SystemHost(Vec<OsString>),
+}
+
+fn detect_service_dispatch(raw_args: &[OsString]) -> Option<ServiceDispatch> {
+    let first = raw_args.first()?.to_str()?;
+    match first {
+        "--service" => Some(ServiceDispatch::WindowsService(raw_args[1..].to_vec())),
+        "--system-host" => Some(ServiceDispatch::SystemHost(raw_args[1..].to_vec())),
+        _ => None,
+    }
+}
+
+fn try_dispatch_service_modes(raw_args: &[OsString]) -> Option<ExitCode> {
+    match detect_service_dispatch(raw_args)? {
+        ServiceDispatch::WindowsService(forwarded_args) => {
+            init_tracing();
+            Some(service::run_windows_service_dispatcher(forwarded_args))
+        }
+        ServiceDispatch::SystemHost(rest_args) => {
+            init_tracing();
+            init_dpi_awareness();
+            updater::cleanup_staged_updater_if_requested(&rest_args);
+            let sanitized = updater::strip_cleanup_staged_args(&rest_args);
+            let mut opts = match parse_serve_args(
+                sanitized
+                    .into_iter()
+                    .filter(|a| a.to_str() != Some("--serve")),
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    tracing::error!(error = %err, "invalid arguments for --system-host");
+                    return Some(ExitCode::FAILURE);
+                }
+            };
+            opts.enable_tray = false;
+            opts.show_dashboard_on_start = false;
+            opts.system_host_mode = true;
+            Some(match run_serve(opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    tracing::error!(error = %err, "Velox --system-host error");
+                    ExitCode::FAILURE
+                }
+            })
+        }
+    }
+}
+
+fn run_companion_dashboard(starts_minimized: bool) -> ExitCode {
+    let config_dir = match service::shared_service_config_dir() {
+        Some(dir) => dir,
+        None => match host_identity_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                tracing::error!(error = %err, "companion dashboard failed to locate config directory");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let live_status_dir = config_dir.clone();
+    let live = service::read_live_status(&live_status_dir);
+
+    let fallback_lan_ip = discover_local_lan_ips()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
+    let fallback_ts_ip = discover_tailscale_ipv4();
+    let port = live.as_ref().map_or(DEFAULT_PORT, |s| s.port);
+    let lan_ip = live
+        .as_ref()
+        .map(|s| s.lan_ip.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_lan_ip);
+    let tailscale_ip = live
+        .as_ref()
+        .and_then(|s| s.tailscale_ip.clone())
+        .or(fallback_ts_ip);
+    let cert_sha256 = live
+        .as_ref()
+        .map(|s| s.cert_sha256.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read(live_status_dir.join("host_cert.der"))
+                .or_else(|_| std::fs::read(config_dir.join("host_cert.der")))
+                .ok()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| sha256_hex(&bytes))
+        })
+        .unwrap_or_default();
+    let velox_id = live
+        .as_ref()
+        .map(|s| s.velox_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cert_sha256.is_empty() {
+                "VLX-SYNC-WAIT".to_owned()
+            } else {
+                derive_velox_id(&cert_sha256)
+            }
+        });
+    let pairing_code = live
+        .as_ref()
+        .map(|s| s.pairing_code.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "----".to_owned());
+
+    let make_uri = |host: &str| -> String {
+        if cert_sha256.is_empty() || pairing_code == "----" {
+            format!("{host}:{port}")
+        } else {
+            encode_pairing_uri(&PairingPayload {
+                host: host.to_owned(),
+                port,
+                cert_sha256: cert_sha256.clone(),
+                pairing_code: pairing_code.clone(),
+            })
+            .unwrap_or_else(|_| format!("{host}:{port}"))
+        }
+    };
+    let pairing_uri = make_uri(&lan_ip);
+    let tailscale_uri = tailscale_ip.as_deref().map(make_uri);
+
+    let initial_access_key = load_persistent_access_key(&config_dir);
+    let initial_signaling_server = load_signaling_server(&config_dir);
+    let friends_store = Arc::new(RwLock::new(FriendsStore::load(
+        &config_dir.join(FRIENDS_FILENAME),
+    )));
+    let network_snapshot = Arc::new(Mutex::new(HostNetworkSnapshot {
+        lan_ip: lan_ip.clone(),
+        tailscale_ip: tailscale_ip.clone(),
+        public_endpoint: live.as_ref().and_then(|s| s.public_endpoint.clone()),
+        upnp_active: live.as_ref().is_some_and(|s| s.upnp_active),
+        signaling_status: live
+            .as_ref()
+            .map(|s| s.signaling_status.clone())
+            .unwrap_or_default(),
+        signaling_server: initial_signaling_server.clone(),
+    }));
+
+    let id_dir_for_key = config_dir.clone();
+    let on_access_key_saved: crate::tray::AccessKeySaveCallback = Arc::new(move |raw| {
+        save_persistent_access_key(&id_dir_for_key, raw.as_deref())
+            .map(|saved| saved.is_some())
+            .map_err(|e| format_config_write_error(&e))
+    });
+
+    let id_dir_for_sig = config_dir.clone();
+    let snap_for_sig = Arc::clone(&network_snapshot);
+    let on_signaling_saved: crate::tray::SignalingSaveCallback =
+        Arc::new(move |raw| match save_signaling_server(&id_dir_for_sig, raw.as_deref()) {
+            Ok(saved) => {
+                if let Ok(mut snap) = snap_for_sig.lock() {
+                    snap.signaling_server = saved.clone();
+                    if saved.is_none() {
+                        snap.signaling_status.clear();
+                    }
+                }
+                Ok(saved)
+            }
+            Err(err) => Err(format_config_write_error(&err)),
+        });
+
+    let caps = probe_capabilities();
+    let resolution = if caps.has_valid_display() {
+        format!("{}x{}", caps.primary_width, caps.primary_height)
+    } else {
+        "Servizio SYSTEM".to_owned()
+    };
+    let host_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Velox-PC".to_owned());
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    tracing::info!(
+        config_dir = %config_dir.display(),
+        live_status_dir = %live_status_dir.display(),
+        velox_id = %velox_id,
+        "VeloxService active; launching Dashboard in Companion Mode (zero port bindings)"
+    );
+
+    let Some(tray_handle) = start_tray(TrayConfig {
+        host_name,
+        velox_id,
+        cert_sha256,
+        pairing_uri,
+        tailscale_uri,
+        lan_ip,
+        tailscale_ip,
+        port,
+        pairing_code,
+        resolution,
+        fps: DEFAULT_FPS,
+        elevated: true,
+        running_as_system: live.as_ref().is_none_or(|s| s.running_as_system),
+        companion_service_mode: true,
+        live_status_dir: Some(live_status_dir),
+        show_on_start: !starts_minimized,
+        config_dir,
+        initial_access_key,
+        initial_signaling_server,
+        friends_store,
+        network_snapshot,
+        on_access_key_saved: Some(on_access_key_saved),
+        on_signaling_saved: Some(on_signaling_saved),
+        shutdown,
+    }) else {
+        tracing::error!("failed to start Companion Dashboard window thread");
+        return ExitCode::FAILURE;
+    };
+
+    tray_handle.wait();
+    ExitCode::SUCCESS
 }
 
 fn try_dispatch_embedded_viewer() -> Option<ExitCode> {
@@ -1483,6 +2740,9 @@ pub fn run_cli() -> ExitCode {
         return code;
     }
     if let Some(code) = try_dispatch_embedded_viewer() {
+        return code;
+    }
+    if let Some(code) = try_dispatch_service_modes(&cli_args) {
         return code;
     }
     init_tracing();
@@ -1572,6 +2832,9 @@ pub fn run_gui_app() -> ExitCode {
     if let Some(code) = try_dispatch_embedded_viewer() {
         return code;
     }
+    if let Some(code) = try_dispatch_service_modes(&raw_args) {
+        return code;
+    }
     init_tracing();
     init_dpi_awareness();
     updater::cleanup_staged_updater_if_requested(&raw_args);
@@ -1582,6 +2845,21 @@ pub fn run_gui_app() -> ExitCode {
 
     if !starts_minimized && activate_existing_dashboard() {
         return ExitCode::SUCCESS;
+    }
+
+    let in_service_mode = service::is_system_host_running()
+        || (service::shared_service_config_dir().is_some()
+            && service::is_velox_service_installed());
+    if in_service_mode {
+        if !service::is_system_host_running() {
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(100));
+                if service::is_system_host_running() {
+                    break;
+                }
+            }
+        }
+        return run_companion_dashboard(starts_minimized);
     }
 
     let sanitized_gui_args = updater::strip_cleanup_staged_args(&raw_args);
@@ -1690,6 +2968,7 @@ mod tests {
                 enable_tray: false,
                 enable_audio: false,
                 show_dashboard_on_start: false,
+                system_host_mode: false,
             })
         );
 
@@ -1783,5 +3062,98 @@ mod tests {
             select_writable_identity_dir(&[impossible]),
             Err(HostError::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn normalize_and_persist_signaling_server_conf() {
+        assert_eq!(
+            normalize_signaling_server(Some("mia-vps.example")),
+            Some("mia-vps.example:47985".to_owned())
+        );
+        assert_eq!(
+            normalize_signaling_server(Some("  203.0.113.10:48000 \n# comment")),
+            Some("203.0.113.10:48000".to_owned())
+        );
+        assert_eq!(
+            normalize_signaling_server(Some("2001:db8::1")),
+            Some("[2001:db8::1]:47985".to_owned())
+        );
+        assert_eq!(
+            normalize_signaling_server(Some("[2001:db8::1]:47999")),
+            Some("[2001:db8::1]:47999".to_owned())
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "host:0",
+            "host:99999",
+            "host/path:47985",
+            "user@host:47985",
+            "bad host:47985",
+            "0.0.0.0",
+            "0.0.0.0:47985",
+            "[::]:47985",
+        ] {
+            assert_eq!(
+                normalize_signaling_server(Some(invalid)),
+                None,
+                "expected invalid signaling server '{invalid}' to be rejected"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-sig-conf-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let saved = save_signaling_server(&tmp_dir, Some("sig.velox.test")).expect("save");
+        assert_eq!(saved.as_deref(), Some("sig.velox.test:47985"));
+        assert_eq!(
+            load_signaling_server(&tmp_dir).as_deref(),
+            Some("sig.velox.test:47985")
+        );
+
+        let cleared = save_signaling_server(&tmp_dir, Some("   ")).expect("clear");
+        assert_eq!(cleared, None);
+        assert_eq!(load_signaling_server(&tmp_dir), None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn service_mode_dispatch_and_approval_prompt_sanitization() {
+        assert_eq!(
+            detect_service_dispatch(&[
+                OsString::from("--service"),
+                OsString::from("--port"),
+                OsString::from("47984"),
+            ]),
+            Some(ServiceDispatch::WindowsService(vec![
+                OsString::from("--port"),
+                OsString::from("47984"),
+            ]))
+        );
+        assert_eq!(
+            detect_service_dispatch(&[
+                OsString::from("--system-host"),
+                OsString::from("--no-audio"),
+            ]),
+            Some(ServiceDispatch::SystemHost(vec![OsString::from(
+                "--no-audio"
+            )]))
+        );
+        assert_eq!(
+            detect_service_dispatch(&[OsString::from("--serve")]),
+            None
+        );
+
+        let body = build_approval_prompt_body("Marco\r\nEvil", "\x07Laptop-Win");
+        assert!(body.contains("MarcoEvil (Laptop-Win)"));
+        assert!(body.contains("Sì = Accetta (Controllo completo)"));
+        assert!(body.contains("No = Accetta (Solo vista)"));
+        assert!(body.contains("Annulla = Rifiuta"));
     }
 }

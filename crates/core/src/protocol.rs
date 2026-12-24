@@ -278,6 +278,11 @@ pub enum AndroidAction {
     LockScreen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemCommand {
+    SendCtrlAltDel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
     MouseMoveAbs { x_norm: u16, y_norm: u16 },
@@ -293,6 +298,7 @@ pub enum InputEvent {
     },
     AndroidAction { action: AndroidAction },
     TextInput { text: String },
+    SystemCommand { command: SystemCommand },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,13 +414,25 @@ impl ControlMessage {
 
 impl InputEvent {
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if let Self::TextInput { text } = self {
-            if text.is_empty()
-                || text.len() > MAX_TEXT_INPUT_BYTES
-                || has_disallowed_control_chars(text, true)
-            {
-                return Err(ProtocolError::InvalidField("text_input"));
+        match self {
+            Self::TextInput { text } => {
+                if text.is_empty()
+                    || text.len() > MAX_TEXT_INPUT_BYTES
+                    || has_disallowed_control_chars(text, true)
+                {
+                    return Err(ProtocolError::InvalidField("text_input"));
+                }
             }
+            Self::MouseMoveAbs { .. }
+            | Self::MouseMoveRel { .. }
+            | Self::MouseButton { .. }
+            | Self::MouseScroll { .. }
+            | Self::Key { .. }
+            | Self::Touch { .. }
+            | Self::AndroidAction { .. }
+            | Self::SystemCommand {
+                command: SystemCommand::SendCtrlAltDel,
+            } => {}
         }
         Ok(())
     }
@@ -691,12 +709,31 @@ mod tests {
             InputEvent::TextInput {
                 text: "ciao 🌍".to_owned(),
             },
+            InputEvent::SystemCommand {
+                command: SystemCommand::SendCtrlAltDel,
+            },
         ] {
             let wire_in = encode_message(&input).expect("encode input");
             let parsed_in: InputEvent = decode_message(&wire_in).expect("decode input");
             parsed_in.validate().expect("valid input");
             assert_eq!(input, parsed_in);
         }
+
+        // Verify postcard discriminant stability for v0.4.x backward wire compatibility:
+        // MouseMoveAbs = 0, TextInput = 7, SystemCommand = 8 (appended at tail).
+        let mouse_wire =
+            encode_message(&InputEvent::MouseMoveAbs { x_norm: 0, y_norm: 0 }).expect("mouse wire");
+        assert_eq!(mouse_wire[0], 0);
+        let text_wire = encode_message(&InputEvent::TextInput {
+            text: "a".to_owned(),
+        })
+        .expect("text wire");
+        assert_eq!(text_wire[0], 7);
+        let sys_wire = encode_message(&InputEvent::SystemCommand {
+            command: SystemCommand::SendCtrlAltDel,
+        })
+        .expect("sys wire");
+        assert_eq!(sys_wire[0], 8);
     }
 
     #[test]

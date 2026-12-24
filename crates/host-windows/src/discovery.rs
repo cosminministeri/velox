@@ -37,6 +37,7 @@ type NetworkProvider = Box<dyn Fn() -> (String, Option<String>) + Send + 'static
 #[derive(Clone)]
 pub struct DiscoveryConfig {
     pub host_name: String,
+    pub velox_id: Option<String>,
     pub lan_ip: String,
     pub tailscale_ip: Option<String>,
     pub port: u16,
@@ -151,8 +152,21 @@ fn escape_json_str(s: &str) -> String {
 
 /// Builds a compact, deterministic, syntactically valid JSON discovery response guaranteed to fit
 /// within `MAX_RESPONSE_BYTES` (never contains PIN, access key, or certificate data).
+#[allow(dead_code)]
 pub fn build_discovery_response_json(
     host_name: &str,
+    lan_ip: &str,
+    tailscale_ip: Option<&str>,
+    port: u16,
+    peers: &[TailscalePeer],
+) -> Vec<u8> {
+    build_discovery_response_json_with_velox_id(host_name, None, lan_ip, tailscale_ip, port, peers)
+}
+
+/// Builds a compact discovery JSON response optionally advertising this host's `velox_id`.
+pub fn build_discovery_response_json_with_velox_id(
+    host_name: &str,
+    velox_id: Option<&str>,
     lan_ip: &str,
     tailscale_ip: Option<&str>,
     port: u16,
@@ -170,11 +184,15 @@ pub fn build_discovery_response_json(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_utf8(s, 64))
         .unwrap_or(clean_lan_ip);
+    let clean_velox_id = velox_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(s, 64));
 
     let mut json = String::with_capacity(MAX_RESPONSE_BYTES);
     let _ = write!(
         json,
-        "{{\"v\":1,\"host\":{{\"name\":\"{}\",\"os\":\"windows\",\"ip\":\"{}\",\"lan_ip\":\"{}\",\"port\":{},\"online\":true,\"velox\":true,\"app_version\":\"{}\",\"update_port\":{}}},\"peers\":[",
+        "{{\"v\":1,\"host\":{{\"name\":\"{}\",\"os\":\"windows\",\"ip\":\"{}\",\"lan_ip\":\"{}\",\"port\":{},\"online\":true,\"velox\":true,\"app_version\":\"{}\",\"update_port\":{}",
         escape_json_str(display_name),
         escape_json_str(primary_ip),
         escape_json_str(clean_lan_ip),
@@ -182,6 +200,10 @@ pub fn build_discovery_response_json(
         escape_json_str(crate::updater::APP_VERSION),
         crate::updater::UPDATE_HTTP_PORT,
     );
+    if let Some(vid) = clean_velox_id {
+        let _ = write!(json, ",\"velox_id\":\"{}\"", escape_json_str(vid));
+    }
+    json.push_str("},\"peers\":[");
 
     const CLOSING: &str = "]}";
     for (appended, peer) in peers.iter().enumerate() {
@@ -320,16 +342,18 @@ fn start_discovery_responder_inner(
                 if refresh {
                     let (live_lan_ip, live_ts_ip) = network_provider();
                     let peers = peer_provider(live_ts_ip.as_deref());
-                    let tailscale_payload = build_discovery_response_json(
+                    let tailscale_payload = build_discovery_response_json_with_velox_id(
                         &config.host_name,
+                        config.velox_id.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
                         config.port,
                         &peers,
                     );
                     // LAN queries receive only this host's endpoint (never full Tailnet inventory).
-                    let lan_payload = build_discovery_response_json(
+                    let lan_payload = build_discovery_response_json_with_velox_id(
                         &config.host_name,
+                        config.velox_id.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
                         config.port,
@@ -401,9 +425,9 @@ mod tests {
     use crate::tray::TailscalePeer;
 
     use super::{
-        build_discovery_response_json, is_allowed_discovery_source,
-        is_tailscale_or_loopback_source, start_discovery_responder_inner, DiscoveryConfig,
-        DISCOVERY_MAGIC, MAX_RESPONSE_BYTES,
+        build_discovery_response_json, build_discovery_response_json_with_velox_id,
+        is_allowed_discovery_source, is_tailscale_or_loopback_source,
+        start_discovery_responder_inner, DiscoveryConfig, DISCOVERY_MAGIC, MAX_RESPONSE_BYTES,
     };
 
     #[test]
@@ -525,6 +549,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             DiscoveryConfig {
                 host_name: "COSMIN-FISSO".to_owned(),
+                velox_id: None,
                 lan_ip: "192.168.1.3".to_owned(),
                 tailscale_ip: Some("100.70.188.79".to_owned()),
                 port: 47984,
@@ -594,5 +619,32 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[test]
+    fn discovery_json_advertises_v0_5_0_and_optional_velox_id() {
+        let with_id = String::from_utf8(build_discovery_response_json_with_velox_id(
+            "COSMIN-FISSO",
+            Some("VLX-7F3A-9C1B"),
+            "192.168.1.3",
+            None,
+            47984,
+            &[],
+        ))
+        .expect("valid utf-8");
+        assert!(with_id.len() <= MAX_RESPONSE_BYTES);
+        assert!(with_id.contains(r#""app_version":"0.5.0""#));
+        assert!(with_id.contains(r#""velox_id":"VLX-7F3A-9C1B""#));
+
+        let blank_id = String::from_utf8(build_discovery_response_json_with_velox_id(
+            "COSMIN-FISSO",
+            Some("   "),
+            "192.168.1.3",
+            None,
+            47984,
+            &[],
+        ))
+        .expect("valid utf-8");
+        assert!(!blank_id.contains("velox_id"));
     }
 }

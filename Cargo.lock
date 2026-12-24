@@ -1443,6 +1443,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velox-core",
+ "velox-signaling",
  "windows",
 ]
 
@@ -1473,6 +1474,7 @@ dependencies = [
  "tokio",
  "uniffi",
  "velox-core",
+ "velox-signaling",
 ]
 
 [[package]]
@@ -1486,6 +1488,7 @@ dependencies = [
  "tracing-subscriber",
  "velox-client-windows",
  "velox-core",
+ "velox-signaling",
  "windows",
 ]
 

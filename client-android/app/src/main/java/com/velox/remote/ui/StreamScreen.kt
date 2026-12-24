@@ -478,6 +478,7 @@ fun StreamScreen(
             onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
             onToggleStatsHud = { showStatsHud = !showStatsHud },
             onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
+            onSendCtrlAltDel = { session.sendCtrlAltDel() },
             onDisconnectClick = {
                 showImeBar = false
                 showDisconnectConfirm = true

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq as _;
@@ -9,8 +9,8 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
-    is_transient_udp_recv_error, SignalMessage, SignalingError, MAX_SIGNAL_PACKET_BYTES,
-    SIGNAL_AUTH_TOKEN_LEN,
+    is_transient_udp_recv_error, SignalMessage, SignalingError, MAX_PRESENCE_QUERY_PEERS,
+    MAX_SIGNAL_PACKET_BYTES, SIGNAL_AUTH_TOKEN_LEN,
 };
 
 pub const DEFAULT_MAX_PEERS: usize = 4096;
@@ -287,10 +287,19 @@ impl SignalingServer {
                 self.handle_lookup(requester_peer_id, requester_token, target_peer_id, src, now)
                     .await;
             }
+            SignalMessage::CheckPresence {
+                requester_id,
+                requester_token,
+                peer_ids,
+            } => {
+                self.handle_check_presence(requester_id, requester_token, peer_ids, src, now)
+                    .await;
+            }
             SignalMessage::Registered { .. }
             | SignalMessage::PeerFound { .. }
             | SignalMessage::PunchNotify { .. }
             | SignalMessage::PeerNotFound { .. }
+            | SignalMessage::PresenceStatus { .. }
             | SignalMessage::Error { .. } => {
                 trace!(%src, "ignoring non-request signaling message");
             }
@@ -473,6 +482,86 @@ impl SignalingServer {
             };
             self.send_message(target_public_addr, &notify).await;
         }
+    }
+
+    async fn handle_check_presence(
+        &mut self,
+        requester_id: String,
+        requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+        peer_ids: Vec<String>,
+        src: SocketAddr,
+        now: Instant,
+    ) {
+        if peer_ids.len() > MAX_PRESENCE_QUERY_PEERS {
+            return;
+        }
+
+        enum RequesterAuth {
+            Authorized,
+            Expired,
+            Unauthorized,
+        }
+
+        let ttl = self.config.peer_ttl;
+        let auth = match self.peers.get_mut(&requester_id) {
+            Some(requester) if now.saturating_duration_since(requester.last_seen) >= ttl => {
+                RequesterAuth::Expired
+            }
+            Some(requester)
+                if requester.public_addr.ip() == src.ip()
+                    && bool::from(requester.auth_token.ct_eq(&requester_token)) =>
+            {
+                requester.last_seen = now;
+                RequesterAuth::Authorized
+            }
+            _ => RequesterAuth::Unauthorized,
+        };
+
+        match auth {
+            RequesterAuth::Authorized => {}
+            RequesterAuth::Expired => {
+                self.peers.remove(&requester_id);
+                debug!(
+                    %src,
+                    requester_id = %requester_id,
+                    "dropping CheckPresence from expired requester"
+                );
+                return;
+            }
+            RequesterAuth::Unauthorized => {
+                debug!(
+                    %src,
+                    requester_id = %requester_id,
+                    "dropping unauthenticated CheckPresence"
+                );
+                return;
+            }
+        }
+
+        let masked_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let mut seen: HashSet<&str> = HashSet::with_capacity(peer_ids.len());
+        let mut online_peers: Vec<(String, SocketAddr)> = Vec::new();
+        for peer_id in &peer_ids {
+            if !seen.insert(peer_id.as_str()) {
+                continue;
+            }
+            let Some(entry) = self.peers.get(peer_id) else {
+                continue;
+            };
+            if now.saturating_duration_since(entry.last_seen) < ttl {
+                online_peers.push((peer_id.clone(), masked_addr));
+                let probe = SignalMessage::PresenceStatus {
+                    online_peers: online_peers.clone(),
+                };
+                if probe.encode().is_err() {
+                    online_peers.pop();
+                    break;
+                }
+            }
+        }
+
+        let reply = SignalMessage::PresenceStatus { online_peers };
+        self.send_message(src, &reply).await;
     }
 
     async fn send_message(&self, target: SocketAddr, msg: &SignalMessage) {

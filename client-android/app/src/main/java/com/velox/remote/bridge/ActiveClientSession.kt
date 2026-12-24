@@ -243,6 +243,17 @@ class ActiveClientSession private constructor(
         }
     }
 
+    fun sendCtrlAltDel() {
+        if (closed.get() || !::handle.isInitialized) return
+        try {
+            handle.sendCtrlAltDel()
+        } catch (_: FfiException) {
+            // Best-effort: session closed or input channel full.
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
     /**
      * Releases media sinks and closes the native QUIC session cleanly. Idempotent.
      */
@@ -363,6 +374,56 @@ class ActiveClientSession private constructor(
                 profile = profile,
                 callback = session.callback,
             )
+            return finalizeConnectedSession(session, clientHandle, profileTarget(profile))
+        }
+
+        /**
+         * Connects synchronously to a Velox host via P2P UDP signaling + hole-punching,
+         * reusing the exact same punched UDP socket for QUIC. Must be invoked off the main
+         * thread (`Dispatchers.IO`).
+         */
+        @Throws(FfiException::class)
+        fun connectViaSignaling(
+            signalingAddr: String,
+            selfId: String,
+            targetPeerId: String,
+            expectedCertSha256: String?,
+            pairingCode: String?,
+            clientName: String,
+            preferredCodec: FfiCodec,
+            profile: FfiQualityProfile,
+            maxWidth: Int = profileTarget(profile).maxWidth,
+            maxHeight: Int = profileTarget(profile).maxHeight,
+            maxFps: Int = profileTarget(profile).maxFps,
+        ): ActiveClientSession {
+            val cleanTargetId = targetPeerId.trim()
+            val cleanSignalingAddr = signalingAddr.trim()
+            val session = ActiveClientSession(
+                hostLabel = cleanTargetId.ifEmpty { cleanSignalingAddr },
+                initialProfile = profile,
+            )
+            val clientHandle = VeloxClientHandle.connectViaSignaling(
+                signalingAddr = cleanSignalingAddr,
+                selfId = selfId.trim(),
+                targetPeerId = cleanTargetId,
+                expectedCertSha256 = expectedCertSha256?.trim()?.takeIf { it.isNotEmpty() },
+                pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                clientName = clientName.trim().ifEmpty { "Velox Android" },
+                preferredCodec = preferredCodec,
+                profile = profile,
+                maxWidth = maxWidth.coerceIn(1, 65_535).toUShort(),
+                maxHeight = maxHeight.coerceIn(1, 65_535).toUShort(),
+                maxFps = maxFps.coerceIn(1, 255).toUByte(),
+                callback = session.callback,
+            )
+            return finalizeConnectedSession(session, clientHandle, profileTarget(profile))
+        }
+
+        private fun finalizeConnectedSession(
+            session: ActiveClientSession,
+            clientHandle: VeloxClientHandle,
+            target: VideoProfileTarget,
+        ): ActiveClientSession {
             val welcomeInfo = try {
                 clientHandle.welcome()
             } catch (e: RuntimeException) {
@@ -381,7 +442,6 @@ class ActiveClientSession private constructor(
             }
             session.handle = clientHandle
             session.welcome = welcomeInfo
-            val target = profileTarget(profile)
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)

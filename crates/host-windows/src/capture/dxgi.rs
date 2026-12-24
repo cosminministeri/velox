@@ -96,7 +96,7 @@ mod platform {
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
         QDC_ONLY_ACTIVE_PATHS,
     };
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, RECT};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HMODULE, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -180,6 +180,24 @@ mod platform {
             }
         }
         1.0
+    }
+
+    fn sync_capture_desktop_if_system() {
+        if !crate::service::is_running_as_system() {
+            return;
+        }
+        match crate::service::sync_thread_to_active_input_desktop() {
+            crate::service::DesktopSyncResult::Switched(desktop) => {
+                tracing::info!(
+                    desktop = %desktop,
+                    "DXGI capture thread switched to active input desktop (UAC / Lock Screen)"
+                );
+            }
+            crate::service::DesktopSyncResult::Failed(err) => {
+                tracing::debug!(error = %err, "DXGI capture desktop sync failed transiently");
+            }
+            crate::service::DesktopSyncResult::Unchanged => {}
+        }
     }
 
     fn create_duplication(
@@ -563,6 +581,8 @@ mod platform {
 
     impl DxgiCapturer {
         pub fn new() -> Result<Self, CaptureError> {
+            sync_capture_desktop_if_system();
+
             let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
@@ -656,6 +676,10 @@ mod platform {
             self.gpu_vp = None;
             self.vp_failed_key = None;
             self.has_presented_frame = false;
+
+            // Attach capture thread to the currently active Windows input desktop (e.g. Winlogon
+            // during UAC / Lock Screen, or back to Default) before recreating OutputDuplication.
+            sync_capture_desktop_if_system();
 
             let dup = create_duplication(&self.output1, &self.device)?;
             let sdr_white = query_primary_sdr_white_scrgb();
@@ -847,6 +871,7 @@ mod platform {
                                 error = %err,
                                 "DXGI duplication recreation deferred (secure desktop or mode switch)"
                             );
+                            std::thread::sleep(std::time::Duration::from_millis(60));
                             return Ok(Nv12CaptureOutcome::Timeout);
                         }
                     },
@@ -1095,12 +1120,13 @@ mod platform {
                     }
                     Err(err)
                         if err.code() == DXGI_ERROR_ACCESS_LOST
-                            || err.code() == DXGI_ERROR_INVALID_CALL =>
+                            || err.code() == DXGI_ERROR_INVALID_CALL
+                            || err.code() == ERROR_ACCESS_DENIED.to_hresult() =>
                     {
                         tracing::warn!(
                             code = ?err.code(),
                             attempt,
-                            "DXGI duplication lost access; recreating output duplication"
+                            "DXGI duplication lost access (desktop switch / UAC); recreating output duplication"
                         );
                         drop(dup);
                         if let Err(recreate_err) = self.recreate_duplication() {
@@ -1139,6 +1165,7 @@ mod platform {
                                 error = %err,
                                 "DXGI duplication recreation deferred (secure desktop or mode switch)"
                             );
+                            std::thread::sleep(std::time::Duration::from_millis(60));
                             return Ok(CaptureOutcome::Timeout);
                         }
                     },
@@ -1315,12 +1342,13 @@ mod platform {
                     }
                     Err(err)
                         if err.code() == DXGI_ERROR_ACCESS_LOST
-                            || err.code() == DXGI_ERROR_INVALID_CALL =>
+                            || err.code() == DXGI_ERROR_INVALID_CALL
+                            || err.code() == ERROR_ACCESS_DENIED.to_hresult() =>
                     {
                         tracing::warn!(
                             code = ?err.code(),
                             attempt,
-                            "DXGI duplication lost access; recreating output duplication"
+                            "DXGI duplication lost access (desktop switch / UAC); recreating output duplication"
                         );
                         drop(dup);
                         if let Err(recreate_err) = self.recreate_duplication() {

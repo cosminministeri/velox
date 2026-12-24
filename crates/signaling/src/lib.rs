@@ -3,13 +3,14 @@ pub mod protocol;
 pub mod server;
 
 pub use client::{
-    lookup_peer, recv_punch_notify, register_peer, send_udp_punch_burst, PunchNotification,
+    check_presence, check_presence_on_socket, lookup_peer, punch_and_lookup_on_socket,
+    recv_punch_notify, register_peer, send_udp_punch_burst, PunchNotification,
     PUNCH_BURST_INTERVAL,
 };
 pub use protocol::{
     decode_signal, encode_signal, generate_auth_token, validate_peer_id, SignalMessage,
     SignalingError, DEFAULT_SIGNALING_PORT, MAX_ERROR_MESSAGE_LEN, MAX_PEER_ID_LEN,
-    MAX_SIGNAL_PACKET_BYTES, PUNCH_DATAGRAM_MAGIC, SIGNAL_AUTH_TOKEN_LEN,
+    MAX_PRESENCE_QUERY_PEERS, MAX_SIGNAL_PACKET_BYTES, PUNCH_DATAGRAM_MAGIC, SIGNAL_AUTH_TOKEN_LEN,
 };
 pub use server::{
     SignalingServer, SignalingServerConfig, DEFAULT_MAX_PACKETS_PER_SEC_PER_IP, DEFAULT_MAX_PEERS,
@@ -500,6 +501,96 @@ mod tests {
         .await
         .expect("server continues serving valid peers after bad packets");
         assert_eq!(observed, sock.local_addr().expect("socket local_addr"));
+
+        shutdown_tx.send(true).expect("shutdown signal sends");
+        server_task
+            .await
+            .expect("server task joins")
+            .expect("server exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn check_presence_authenticates_rejects_bad_token_and_enforces_32_limit() {
+        let server = SignalingServer::bind(loopback_ephemeral(), SignalingServerConfig::default())
+            .await
+            .expect("signaling server binds");
+        let server_addr = server.local_addr();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(server.run(shutdown_rx));
+
+        let peer_a = UdpSocket::bind(loopback_ephemeral())
+            .await
+            .expect("peer A binds");
+        let peer_b = UdpSocket::bind(loopback_ephemeral())
+            .await
+            .expect("peer B binds");
+        let peer_b_public = peer_b.local_addr().expect("peer B addr");
+        let lan = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 88), 47984));
+        let token_a = generate_auth_token().expect("token A");
+        let token_b = generate_auth_token().expect("token B");
+        let wrong_token = generate_auth_token().expect("wrong token");
+        let timeout = Duration::from_secs(2);
+
+        register_peer(&peer_a, server_addr, "VLX-1111-2222", lan, token_a, timeout)
+            .await
+            .expect("peer A registers");
+        register_peer(&peer_b, server_addr, "VLX-AAAA-BBBB", lan, token_b, timeout)
+            .await
+            .expect("peer B registers");
+
+        // 1. Authenticated CheckPresence returns only online peer IDs with masked 0.0.0.0:0 addr.
+        let query = vec!["VLX-AAAA-BBBB".to_owned(), "VLX-OFFLINE-01".to_owned()];
+        let online = check_presence(server_addr, "VLX-1111-2222", token_a, &query, timeout)
+            .await
+            .expect("authenticated check_presence succeeds");
+        assert_eq!(
+            online,
+            vec![(
+                "VLX-AAAA-BBBB".to_owned(),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            )]
+        );
+
+        // 2. Wrong token is silently dropped (Timeout -> anti-enumeration / anti-reflection).
+        let unauth = check_presence(
+            server_addr,
+            "VLX-1111-2222",
+            wrong_token,
+            &query,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("wrong token must be rejected");
+        assert!(matches!(unauth, SignalingError::Timeout(_)));
+
+        // 3. More than 32 peers is rejected immediately.
+        let too_many: Vec<String> = (0..=MAX_PRESENCE_QUERY_PEERS)
+            .map(|i| format!("VLX-{i:04}-0000"))
+            .collect();
+        let over_err = check_presence(server_addr, "VLX-1111-2222", token_a, &too_many, timeout)
+            .await
+            .expect_err(">32 peers must be rejected");
+        assert!(matches!(over_err, SignalingError::InvalidField(_)));
+
+        // 4. punch_and_lookup_on_socket returns public + local and punches on the same socket.
+        let candidates = punch_and_lookup_on_socket(
+            &peer_a,
+            server_addr,
+            "VLX-1111-2222",
+            token_a,
+            "VLX-AAAA-BBBB",
+            timeout,
+        )
+        .await
+        .expect("punch_and_lookup_on_socket succeeds");
+        assert_eq!(candidates.first().copied(), Some(peer_b_public));
+        assert!(candidates.contains(&lan));
+
+        let notify = recv_punch_notify(&peer_b, server_addr, timeout)
+            .await
+            .expect("peer B gets PunchNotify");
+        assert_eq!(notify.from_peer_id, "VLX-1111-2222");
 
         shutdown_tx.send(true).expect("shutdown signal sends");
         server_task

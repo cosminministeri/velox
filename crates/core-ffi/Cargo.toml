@@ -19,6 +19,7 @@ required-features = ["cli"]
 
 [dependencies]
 velox-core = { path = "../core" }
+velox-signaling = { path = "../signaling" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 uniffi = { workspace = true }

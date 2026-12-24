@@ -100,6 +100,7 @@ fun QuickKeyBar(
     onSelectQualityProfile: (FfiQualityProfile) -> Unit,
     onDisconnectClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onSendCtrlAltDel: () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -339,6 +340,17 @@ fun QuickKeyBar(
                             QuickKeyChip(
                                 label = "Win",
                                 onClick = { KeyMapper.sendTap(session, KeyMapper.LWIN) },
+                            )
+                            QuickKeyChip(
+                                label = "Win+X",
+                                onClick = {
+                                    KeyMapper.sendCombo(session, KeyMapper.LWIN, KeyMapper.X)
+                                },
+                            )
+                            QuickKeyChip(
+                                label = "Ctrl+Alt+Del",
+                                isDanger = true,
+                                onClick = onSendCtrlAltDel,
                             )
                             QuickKeyChip(
                                 label = "Alt+Tab",
@@ -1423,11 +1435,31 @@ private fun QuickGlassPill(
 private fun QuickKeyChip(
     label: String,
     active: Boolean = false,
+    isDanger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val containerColor = if (active) VeloxColors.CyanContainer else VeloxColors.SlateContainer
-    val borderColor = if (active) VeloxColors.Cyan else VeloxColors.SlateBorder
-    val textColor = if (active) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary
+    val containerColor: Color
+    val borderColor: Color
+    val textColor: Color
+    when {
+        isDanger -> {
+            containerColor = VeloxColors.RoseContainer
+            borderColor = VeloxColors.RoseBorder
+            textColor = VeloxColors.RoseOnContainer
+        }
+
+        active -> {
+            containerColor = VeloxColors.CyanContainer
+            borderColor = VeloxColors.Cyan
+            textColor = VeloxColors.CyanOnContainer
+        }
+
+        else -> {
+            containerColor = VeloxColors.SlateContainer
+            borderColor = VeloxColors.SlateBorder
+            textColor = VeloxColors.TextPrimary
+        }
+    }
 
     Surface(
         onClick = onClick,

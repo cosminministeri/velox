@@ -1,7 +1,10 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::io::IoSliceMut;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -14,10 +17,11 @@ use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembl
 use crate::protocol::{
     decode_message, encode_message, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities,
     InputEvent, MediaKind, PairingPayload, PlatformKind, ProtocolError, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_DISCONNECT_REASON_BYTES,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
-    generate_pairing_code, HostIdentity, SecurityError,
+    generate_pairing_code, HostIdentity, ObservedFingerprint, SecurityError,
 };
 use crate::stats::SessionStats;
 use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAME_BYTES, PROTOCOL_VERSION, VIDEO_HEADER_LEN};
@@ -34,6 +38,8 @@ const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(120);
 const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(150);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(400);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
@@ -41,6 +47,124 @@ const MAX_PENDING_PINGS: usize = 32;
 const PAIRING_MAX_FAILURES: u32 = 5;
 const PAIRING_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
 const MAX_PAIRING_LIMITER_IPS: usize = 4096;
+const MUX_PUNCH_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
+const MUX_SIGNALING_RX_CAP: usize = 128;
+const MUX_MAX_DRAIN_ITERS: usize = 32;
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xFFFF {
+                let [a, b] = s6.to_be_bytes();
+                let [c, d] = s7.to_be_bytes();
+                IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn matches_signaling_peer(src: SocketAddr, peer: SocketAddr) -> bool {
+    if peer.ip().is_unspecified() {
+        src.port() == peer.port()
+    } else {
+        canonical_ip(src.ip()) == canonical_ip(peer.ip()) && src.port() == peer.port()
+    }
+}
+
+/// Multiplexes Quinn QUIC traffic with Signaling & UDP hole-punching datagrams on the exact
+/// same local UDP port (e.g. `47984`) while delegating all ECN/GSO/GRO/Mio I/O to Quinn's
+/// wrapped `TokioRuntime` socket.
+#[derive(Debug)]
+struct VeloxMuxUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    raw_send_socket: std::net::UdpSocket,
+    signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
+    raw_rx_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+}
+
+impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        for _ in 0..MUX_MAX_DRAIN_ITERS {
+            let count = match self.inner.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+
+            let sig_peer = self.signaling_peer.lock().ok().and_then(|g| *g);
+            let mut keep = 0usize;
+            let limit = count.min(bufs.len()).min(meta.len());
+
+            for i in 0..limit {
+                let pkt_meta = meta[i];
+                let pkt_len = pkt_meta.len.min(bufs[i].len());
+                let data = &bufs[i][..pkt_len];
+
+                let from_signaling =
+                    sig_peer.is_some_and(|peer| matches_signaling_peer(pkt_meta.addr, peer));
+                let is_punch = data.starts_with(MUX_PUNCH_MAGIC);
+
+                if from_signaling || is_punch {
+                    let stride = pkt_meta.stride;
+                    if stride > 0 && pkt_len > stride {
+                        for chunk in data.chunks(stride) {
+                            let _ = self.raw_rx_tx.try_send((pkt_meta.addr, chunk.to_vec()));
+                        }
+                    } else {
+                        let _ = self.raw_rx_tx.try_send((pkt_meta.addr, data.to_vec()));
+                    }
+                } else {
+                    if keep != i {
+                        bufs.swap(keep, i);
+                        meta.swap(keep, i);
+                    }
+                    keep += 1;
+                }
+            }
+
+            if keep > 0 {
+                return Poll::Ready(Ok(keep));
+            }
+        }
+
+        // All drained batches contained only signaling/punch packets; yield cooperatively.
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -262,11 +386,48 @@ struct ActiveClient {
     next_gop_id: Arc<AtomicU32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAuthDecision {
+    AllowFullControl,
+    AllowViewOnly,
+    Deny(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingAuthRequest {
+    pub remote_addr: SocketAddr,
+    pub client_name: String,
+    pub client_platform: PlatformKind,
+    pub provided_code: String,
+}
+
+pub type HostAuthHook = Arc<dyn Fn(IncomingAuthRequest) -> HostAuthDecision + Send + Sync>;
+
+fn sanitize_disconnect_reason(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_DISCONNECT_REASON_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "access denied".to_owned()
+    } else {
+        out
+    }
+}
+
 #[derive(Clone)]
 struct HostSharedState {
     host_cfg: HostSessionConfig,
     expected_pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
+    auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    reject_loopback_clients: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
@@ -305,13 +466,21 @@ pub enum HostEvent {
     ClientDisconnected { reason: String },
 }
 
+/// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
+pub type SignalingDatagramRx = mpsc::Receiver<(SocketAddr, Vec<u8>)>;
+
 /// Native QUIC server hosted by Windows PC (`velox-host`) or Android phone (`Share Phone`).
 pub struct QuicHostServer {
     endpoint: quinn::Endpoint,
+    mux_socket: Arc<VeloxMuxUdpSocket>,
+    signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
+    signaling_rx: Mutex<Option<SignalingDatagramRx>>,
     local_addr: SocketAddr,
     cert_sha256: String,
     pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
+    auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    reject_loopback_clients: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     shutdown_tx: watch::Sender<bool>,
     runtime_handle: tokio::runtime::Handle,
@@ -332,15 +501,72 @@ impl QuicHostServer {
         identity: HostIdentity,
         host_cfg: HostSessionConfig,
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
+        let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+        Self::bind_std_socket(std_sock, identity, host_cfg)
+    }
+
+    /// Binds the QUIC server onto a pre-bound `std::net::UdpSocket` (e.g. after STUN /
+    /// UDP hole-punching on the same local port), with automatic QUIC + Signaling muxing.
+    pub async fn bind_with_socket(
+        socket: std::net::UdpSocket,
+        identity: HostIdentity,
+        host_cfg: HostSessionConfig,
+    ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
+        Self::bind_std_socket(socket, identity, host_cfg)
+    }
+
+    fn bind_std_socket(
+        socket: std::net::UdpSocket,
+        identity: HostIdentity,
+        host_cfg: HostSessionConfig,
+    ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let server_cfg = build_server_config(&identity)?;
-        let endpoint = quinn::Endpoint::server(server_cfg, bind_addr)?;
+        let _ = socket.set_read_timeout(None);
+        socket.set_nonblocking(true)?;
+        let raw_send_socket = socket.try_clone()?;
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let inner = runtime.wrap_udp_socket(socket)?;
+        let signaling_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let (raw_rx_tx, raw_rx_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(MUX_SIGNALING_RX_CAP);
+        let mux_socket = Arc::new(VeloxMuxUdpSocket {
+            inner,
+            raw_send_socket,
+            signaling_peer: Arc::clone(&signaling_peer),
+            raw_rx_tx,
+        });
+        let abstract_socket: Arc<dyn quinn::AsyncUdpSocket> = mux_socket.clone();
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            abstract_socket,
+            runtime,
+        )?;
+        Self::from_endpoint(
+            endpoint,
+            identity.cert_sha256,
+            host_cfg,
+            mux_socket,
+            signaling_peer,
+            raw_rx_rx,
+        )
+    }
+
+    fn from_endpoint(
+        endpoint: quinn::Endpoint,
+        cert_sha256: String,
+        host_cfg: HostSessionConfig,
+        mux_socket: Arc<VeloxMuxUdpSocket>,
+        signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
+        raw_rx_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let local_addr = endpoint.local_addr()?;
         let pairing_code = generate_pairing_code()?;
-        let cert_sha256 = identity.cert_sha256;
         let runtime_handle = tokio::runtime::Handle::current();
 
         let active_client: Arc<RwLock<Option<ActiveClient>>> = Arc::new(RwLock::new(None));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
+        let reject_loopback_clients = Arc::new(AtomicBool::new(false));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
@@ -351,6 +577,8 @@ impl QuicHostServer {
             host_cfg,
             expected_pairing_code: pairing_code.clone(),
             persistent_access_key: Arc::clone(&persistent_access_key),
+            auth_hook: Arc::clone(&auth_hook),
+            reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             active_client: Arc::clone(&active_client),
             pairing_limiter,
             event_tx,
@@ -366,6 +594,16 @@ impl QuicHostServer {
                         let Some(connecting) = incoming else {
                             break;
                         };
+                        if shared.reject_loopback_clients.load(Ordering::Relaxed)
+                            && canonical_ip(connecting.remote_address().ip()).is_loopback()
+                        {
+                            tracing::warn!(
+                                remote = %connecting.remote_address(),
+                                "dropping loopback QUIC connection while running as privileged SYSTEM service"
+                            );
+                            drop(connecting);
+                            continue;
+                        }
                         if shared.host_cfg.require_pairing_code {
                             let remote_ip = connecting.remote_address().ip();
                             let locked = shared
@@ -408,16 +646,76 @@ impl QuicHostServer {
         Ok((
             Self {
                 endpoint,
+                mux_socket,
+                signaling_peer,
+                signaling_rx: Mutex::new(Some(raw_rx_rx)),
                 local_addr,
                 cert_sha256,
                 pairing_code,
                 persistent_access_key,
+                auth_hook,
+                reject_loopback_clients,
                 active_client,
                 shutdown_tx,
                 runtime_handle,
             },
             event_rx,
         ))
+    }
+
+    /// Configures the signaling server endpoint whose inbound UDP datagrams are demultiplexed
+    /// out of Quinn onto [`Self::take_signaling_rx`] on the exact same QUIC UDP port.
+    pub fn set_signaling_peer(&self, peer: Option<SocketAddr>) {
+        if let Ok(mut guard) = self.signaling_peer.lock() {
+            *guard = peer;
+        }
+    }
+
+    /// Sends a raw UDP datagram (e.g. Signaling `Register` or `VELOX_PUNCH_V1` hole-punch)
+    /// directly from this host's bound QUIC UDP socket so the NAT mapping matches port 47984.
+    pub fn send_raw_udp(&self, target: SocketAddr, data: &[u8]) -> Result<(), TransportError> {
+        if target.port() == 0 {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target UDP port must be non-zero",
+            )));
+        }
+        for attempt in 0..4 {
+            match self.mux_socket.raw_send_socket.send_to(data, target) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return Err(TransportError::Io(err)),
+            }
+        }
+        Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "raw UDP send timed out on WouldBlock",
+        )))
+    }
+
+    /// Takes the receiver for demultiplexed signaling / hole-punch UDP datagrams received on
+    /// this host's QUIC UDP socket. Returns `None` if already taken.
+    pub fn take_signaling_rx(&self) -> Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>> {
+        self.signaling_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Sets or clears a dynamic authorization hook (e.g. Friends Store lookup + Parsec-style
+    /// approval popup) invoked whenever an incoming client does not match the pairing PIN
+    /// or persistent access key.
+    pub fn set_auth_hook(&self, hook: Option<HostAuthHook>) {
+        if let Ok(mut guard) = self.auth_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Rejects incoming QUIC connections originating from loopback (`127.0.0.1` / `::1`) when
+    /// running as a privileged `NT AUTHORITY\SYSTEM` service (defense-in-depth against local LPE).
+    pub fn set_reject_loopback_clients(&self, reject: bool) {
+        self.reject_loopback_clients
+            .store(reject, Ordering::Relaxed);
     }
 
     /// Sets or clears a permanent personal access key accepted alongside the one-time pairing PIN
@@ -683,14 +981,14 @@ async fn handle_host_connection(
     shared: HostSharedState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), TransportError> {
-    let handshake_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let hello_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let conn = connecting
             .await
             .map_err(|e| TransportError::Connection(e.to_string()))?;
         let remote_addr = conn.remote_address();
 
         // Accept the mandatory Control bi-stream first.
-        let (mut ctrl_send, mut ctrl_recv) = conn
+        let (ctrl_send, mut ctrl_recv) = conn
             .accept_bi()
             .await
             .map_err(|e| TransportError::Stream(e.to_string()))?;
@@ -708,7 +1006,7 @@ async fn handle_host_connection(
         let hello: ControlMessage = decode_message(&hello_bytes)?;
         hello.validate()?;
 
-        let peer_info = match hello {
+        let (peer_info, pairing_code) = match hello {
             ControlMessage::Hello {
                 protocol_version,
                 client_platform,
@@ -725,72 +1023,18 @@ async fn handle_host_connection(
                         "unsupported protocol version {protocol_version}"
                     )));
                 }
-                if shared.host_cfg.require_pairing_code {
-                    let remote_ip = remote_addr.ip();
-                    let now = Instant::now();
-                    let locked = shared
-                        .pairing_limiter
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut lim| lim.is_locked_out(remote_ip, now));
-                    if locked {
-                        let reject = encode_message(&ControlMessage::Disconnect {
-                            reason: "too many failed pairing attempts".to_owned(),
-                        })?;
-                        let _ = write_framed(&mut ctrl_send, &reject).await;
-                        let _ = ctrl_send.finish();
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        conn.close(3u32.into(), b"pairing rate limited");
-                        return Err(TransportError::PairingRejected);
-                    }
-
-                    let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
-                    let normalized_provided = provided_trimmed.to_ascii_uppercase();
-                    let normalized_expected =
-                        shared.expected_pairing_code.trim().to_ascii_uppercase();
-                    let matches_pin = constant_time_eq(
-                        normalized_provided.as_bytes(),
-                        normalized_expected.as_bytes(),
-                    );
-                    let matches_access_key = shared
-                        .persistent_access_key
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .is_some_and(|expected_key| {
-                            !provided_trimmed.is_empty()
-                                && constant_time_eq(
-                                    provided_trimmed.as_bytes(),
-                                    expected_key.as_bytes(),
-                                )
-                        });
-
-                    if !matches_pin && !matches_access_key {
-                        if let Ok(mut lim) = shared.pairing_limiter.lock() {
-                            lim.record_failure(remote_ip, now);
-                        }
-                        let reject = encode_message(&ControlMessage::Disconnect {
-                            reason: "invalid pairing code".to_owned(),
-                        })?;
-                        let _ = write_framed(&mut ctrl_send, &reject).await;
-                        let _ = ctrl_send.finish();
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        conn.close(3u32.into(), b"invalid pairing code");
-                        return Err(TransportError::PairingRejected);
-                    }
-                    if let Ok(mut lim) = shared.pairing_limiter.lock() {
-                        lim.record_success(remote_ip);
-                    }
-                }
-                ConnectedPeerInfo {
-                    remote_addr,
-                    client_name,
-                    client_platform,
-                    preferred_codec,
-                    max_width,
-                    max_height,
-                    max_fps,
-                }
+                (
+                    ConnectedPeerInfo {
+                        remote_addr,
+                        client_name,
+                        client_platform,
+                        preferred_codec,
+                        max_width,
+                        max_height,
+                        max_fps,
+                    },
+                    pairing_code,
+                )
             }
             _ => {
                 conn.close(4u32.into(), b"expected Hello");
@@ -800,33 +1044,144 @@ async fn handle_host_connection(
             }
         };
 
-        let selected_codec = match peer_info.preferred_codec {
-            CodecId::H264 | CodecId::Hevc => peer_info.preferred_codec,
-            CodecId::Opus => shared.host_cfg.default_codec,
-        };
-
-        let welcome = ControlMessage::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            host_platform: shared.host_cfg.host_platform,
-            capabilities: shared.host_cfg.capabilities,
-            selected_codec,
-            width: shared.host_cfg.width,
-            height: shared.host_cfg.height,
-            fps: shared.host_cfg.fps,
-        };
-        welcome.validate()?;
-        let welcome_bytes = encode_message(&welcome)?;
-        write_framed(&mut ctrl_send, &welcome_bytes).await?;
-
-        Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv, peer_info))
+        Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv, peer_info, pairing_code))
     })
     .await;
 
-    // Release handshake concurrency slot immediately once handshake completes or fails.
-    drop(handshake_permit);
-
-    let (conn, mut ctrl_send, mut ctrl_recv, peer_info) = handshake_result
+    let (conn, mut ctrl_send, mut ctrl_recv, peer_info, pairing_code) = hello_result
         .map_err(|_| TransportError::Handshake("host handshake timed out".to_owned()))??;
+
+    // Authorize outside the 5s network handshake timeout so interactive Parsec-style approval
+    // prompts via `auth_hook` have up to 30s without blocking Tokio or timing out prematurely.
+    let mut input_allowed = true;
+    if shared.host_cfg.require_pairing_code {
+        let remote_ip = peer_info.remote_addr.ip();
+        let now = Instant::now();
+        let locked = shared
+            .pairing_limiter
+            .lock()
+            .ok()
+            .is_some_and(|mut lim| lim.is_locked_out(remote_ip, now));
+        if locked {
+            let reject = encode_message(&ControlMessage::Disconnect {
+                reason: "too many failed pairing attempts".to_owned(),
+            })?;
+            let _ = write_framed(&mut ctrl_send, &reject).await;
+            let _ = ctrl_send.finish();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            conn.close(3u32.into(), b"pairing rate limited");
+            return Err(TransportError::PairingRejected);
+        }
+
+        let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
+        let normalized_provided = provided_trimmed.to_ascii_uppercase();
+        let normalized_expected = shared.expected_pairing_code.trim().to_ascii_uppercase();
+        let matches_pin = constant_time_eq(
+            normalized_provided.as_bytes(),
+            normalized_expected.as_bytes(),
+        );
+        let matches_access_key = shared
+            .persistent_access_key
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|expected_key| {
+                !provided_trimmed.is_empty()
+                    && constant_time_eq(provided_trimmed.as_bytes(), expected_key.as_bytes())
+            });
+
+        let decision = if matches_pin || matches_access_key {
+            HostAuthDecision::AllowFullControl
+        } else {
+            let maybe_hook = shared.auth_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(hook) = maybe_hook {
+                let req = IncomingAuthRequest {
+                    remote_addr: peer_info.remote_addr,
+                    client_name: peer_info.client_name.clone(),
+                    client_platform: peer_info.client_platform,
+                    provided_code: provided_trimmed.to_owned(),
+                };
+                let hook_res = tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        conn.close(0u32.into(), b"host shutdown");
+                        return Err(TransportError::Handshake(
+                            "host shutdown during authorization".to_owned(),
+                        ));
+                    }
+                    res = tokio::time::timeout(
+                        AUTH_HOOK_TIMEOUT,
+                        tokio::task::spawn_blocking(move || hook(req)),
+                    ) => res,
+                };
+                match hook_res {
+                    Ok(Ok(dec)) => dec,
+                    Ok(Err(_)) => HostAuthDecision::Deny("host authorization error".to_owned()),
+                    Err(_) => HostAuthDecision::Deny("host approval timed out".to_owned()),
+                }
+            } else {
+                HostAuthDecision::Deny("invalid pairing code".to_owned())
+            }
+        };
+
+        match decision {
+            HostAuthDecision::AllowFullControl => {
+                if let Ok(mut lim) = shared.pairing_limiter.lock() {
+                    lim.record_success(remote_ip);
+                }
+                input_allowed = true;
+            }
+            HostAuthDecision::AllowViewOnly => {
+                if let Ok(mut lim) = shared.pairing_limiter.lock() {
+                    lim.record_success(remote_ip);
+                }
+                input_allowed = false;
+            }
+            HostAuthDecision::Deny(raw_reason) => {
+                let clean_reason = sanitize_disconnect_reason(&raw_reason);
+                let is_invalid_code = clean_reason.eq_ignore_ascii_case("invalid pairing code");
+                if is_invalid_code {
+                    if let Ok(mut lim) = shared.pairing_limiter.lock() {
+                        lim.record_failure(remote_ip, Instant::now());
+                    }
+                }
+                let reject = encode_message(&ControlMessage::Disconnect {
+                    reason: clean_reason.clone(),
+                })?;
+                let _ = write_framed(&mut ctrl_send, &reject).await;
+                let _ = ctrl_send.finish();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if is_invalid_code {
+                    conn.close(3u32.into(), b"invalid pairing code");
+                    return Err(TransportError::PairingRejected);
+                }
+                conn.close(5u32.into(), clean_reason.as_bytes());
+                return Err(TransportError::Handshake(clean_reason));
+            }
+        }
+    }
+
+    let selected_codec = match peer_info.preferred_codec {
+        CodecId::H264 | CodecId::Hevc => peer_info.preferred_codec,
+        CodecId::Opus => shared.host_cfg.default_codec,
+    };
+
+    let welcome = ControlMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        host_platform: shared.host_cfg.host_platform,
+        capabilities: shared.host_cfg.capabilities,
+        selected_codec,
+        width: shared.host_cfg.width,
+        height: shared.host_cfg.height,
+        fps: shared.host_cfg.fps,
+    };
+    welcome.validate()?;
+    let welcome_bytes = encode_message(&welcome)?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, write_framed(&mut ctrl_send, &welcome_bytes))
+        .await
+        .map_err(|_| TransportError::Handshake("writing Welcome timed out".to_owned()))??;
+
+    // Release handshake concurrency slot immediately once handshake + auth completes.
+    drop(handshake_permit);
 
     // Replace any previous active client atomically (connection + outbound clipboard sender together).
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardPayload>(32);
@@ -893,8 +1248,10 @@ async fn handle_host_connection(
     });
 
     // Outbound clipboard writer opens Stream 2 on demand if clipboard updates are sent from host.
+    // View-only clients never receive host clipboard updates (prevents password/OTP leaks).
     let conn_clip_out = conn.clone();
     let mut sd_clip = shutdown_rx.clone();
+    let allow_clipboard_out = input_allowed;
     let clip_out_task = tokio::spawn(async move {
         let mut send_stream: Option<quinn::SendStream> = None;
         loop {
@@ -905,6 +1262,9 @@ async fn handle_host_connection(
                     payload
                 }
             };
+            if !allow_clipboard_out {
+                continue;
+            }
             let Ok(wire) = encode_message(&payload) else {
                 continue;
             };
@@ -946,6 +1306,7 @@ async fn handle_host_connection(
         };
         let evt = shared.event_tx.clone();
         let mut sd_stream = shutdown_rx.clone();
+        let allow_input = input_allowed;
         tokio::spawn(async move {
             let mut stream_tag = [0u8; 1];
             let tag_ok = tokio::select! {
@@ -964,6 +1325,9 @@ async fn handle_host_connection(
                             buf
                         }
                     };
+                    if !allow_input {
+                        continue;
+                    }
                     if let Ok(input) = decode_message::<InputEvent>(&buf) {
                         if input.validate().is_ok() {
                             let _ = evt.try_send(HostEvent::Input(input));
@@ -978,6 +1342,9 @@ async fn handle_host_connection(
                             buf
                         }
                     };
+                    if !allow_input {
+                        continue;
+                    }
                     if let Ok(clip) = decode_message::<ClipboardPayload>(&buf) {
                         if clip.validate().is_ok() {
                             tokio::select! {
@@ -1062,22 +1429,102 @@ impl QuicClientSession {
         hello: ControlMessage,
         profile: QualityProfile,
     ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        Self::connect_with_options(
+            None,
+            server_addr,
+            expected_cert_sha256,
+            hello,
+            profile,
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connects a QUIC client session over a pre-bound `std::net::UdpSocket` (reusing the
+    /// exact local NAT port used for STUN / signaling UDP hole-punching).
+    pub async fn connect_with_socket(
+        socket: std::net::UdpSocket,
+        server_addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        hello: ControlMessage,
+        profile: QualityProfile,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        Self::connect_with_options(
+            Some(socket),
+            server_addr,
+            expected_cert_sha256,
+            hello,
+            profile,
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connects a QUIC client session with an optional pre-bound `std::net::UdpSocket` and
+    /// configurable `open_timeout` for the QUIC connect + `Hello` phase only (the subsequent
+    /// `Welcome` / `Disconnect` wait always uses `APPROVAL_WAIT_TIMEOUT` = 35s so Parsec-style
+    /// host approval popups never expire on fast LAN probe timeouts).
+    pub async fn connect_with_options(
+        socket: Option<std::net::UdpSocket>,
+        server_addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        hello: ControlMessage,
+        profile: QualityProfile,
+        open_timeout: Duration,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
         hello.validate()?;
         let (client_cfg, observed_fp) = build_client_config(expected_cert_sha256)?;
-        let bind_addr: SocketAddr = if server_addr.is_ipv6() {
-            "[::]:0".parse().map_err(|e: std::net::AddrParseError| {
-                TransportError::Connection(e.to_string())
-            })?
+        let effective_open_timeout = if open_timeout.is_zero() {
+            HANDSHAKE_TIMEOUT
         } else {
-            "0.0.0.0:0".parse().map_err(|e: std::net::AddrParseError| {
-                TransportError::Connection(e.to_string())
-            })?
+            open_timeout
         };
 
-        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+        let mut endpoint = match socket {
+            Some(std_sock) => {
+                let _ = std_sock.set_read_timeout(None);
+                std_sock.set_nonblocking(true)?;
+                quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    std_sock,
+                    Arc::new(quinn::TokioRuntime),
+                )?
+            }
+            None => {
+                let bind_addr: SocketAddr = if server_addr.is_ipv6() {
+                    "[::]:0".parse().map_err(|e: std::net::AddrParseError| {
+                        TransportError::Connection(e.to_string())
+                    })?
+                } else {
+                    "0.0.0.0:0".parse().map_err(|e: std::net::AddrParseError| {
+                        TransportError::Connection(e.to_string())
+                    })?
+                };
+                quinn::Endpoint::client(bind_addr)?
+            }
+        };
         endpoint.set_default_client_config(client_cfg);
+        Self::connect_with_endpoint(
+            endpoint,
+            observed_fp,
+            server_addr,
+            hello,
+            profile,
+            effective_open_timeout,
+        )
+        .await
+    }
 
-        let handshake_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    async fn connect_with_endpoint(
+        endpoint: quinn::Endpoint,
+        observed_fp: ObservedFingerprint,
+        server_addr: SocketAddr,
+        hello: ControlMessage,
+        profile: QualityProfile,
+        open_timeout: Duration,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        let open_result = tokio::time::timeout(open_timeout, async {
             let connecting = endpoint
                 .connect(server_addr, "velox.local")
                 .map_err(|e| TransportError::Connection(e.to_string()))?;
@@ -1085,15 +1532,34 @@ impl QuicClientSession {
                 .await
                 .map_err(|e| TransportError::Connection(e.to_string()))?;
 
-            // Open Control bi-stream and perform Hello / Welcome handshake.
-            let (mut ctrl_send, mut ctrl_recv) = conn
+            // Open Control bi-stream and send Hello immediately.
+            let (mut ctrl_send, ctrl_recv) = conn
                 .open_bi()
                 .await
                 .map_err(|e| TransportError::Stream(e.to_string()))?;
             ctrl_send.write_all(&[STREAM_TAG_CONTROL]).await?;
             let hello_wire = encode_message(&hello)?;
             write_framed(&mut ctrl_send, &hello_wire).await?;
+            Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv))
+        })
+        .await;
 
+        let (conn, ctrl_send, mut ctrl_recv) = match open_result {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(err)) => {
+                endpoint.close(0u32.into(), b"handshake failed");
+                return Err(err);
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"handshake timeout");
+                return Err(TransportError::Handshake(
+                    "QUIC client handshake timed out".to_owned(),
+                ));
+            }
+        };
+
+        // Allow up to 35s for host-side interactive approval prompts after QUIC+Hello succeed.
+        let welcome_result = tokio::time::timeout(APPROVAL_WAIT_TIMEOUT, async {
             let welcome_wire = match read_framed(&mut ctrl_recv).await {
                 Ok(w) => w,
                 Err(err) => {
@@ -1162,20 +1628,20 @@ impl QuicClientSession {
                 .map_err(|e| TransportError::Stream(e.to_string()))?;
             input_send.write_all(&[STREAM_TAG_INPUT]).await?;
 
-            Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv, input_send, welcome))
+            Ok::<_, TransportError>((ctrl_send, ctrl_recv, input_send, welcome))
         })
         .await;
 
-        let (conn, mut ctrl_send, mut ctrl_recv, mut input_send, welcome) = match handshake_result {
+        let (mut ctrl_send, mut ctrl_recv, mut input_send, welcome) = match welcome_result {
             Ok(Ok(parts)) => parts,
             Ok(Err(err)) => {
                 endpoint.close(0u32.into(), b"handshake failed");
                 return Err(err);
             }
             Err(_) => {
-                endpoint.close(0u32.into(), b"handshake timeout");
+                endpoint.close(0u32.into(), b"approval timeout");
                 return Err(TransportError::Handshake(
-                    "QUIC client handshake timed out".to_owned(),
+                    "host approval timed out".to_owned(),
                 ));
             }
         };
@@ -2404,6 +2870,336 @@ mod tests {
             .is_err());
 
         client.disconnect("test complete");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn auth_hook_supports_view_only_full_control_and_non_lockout_deny() {
+        use crate::protocol::SystemCommand;
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        server.set_auth_hook(Some(Arc::new(|req: IncomingAuthRequest| {
+            match req.provided_code.as_str() {
+                "FRIEND-VIEW" => HostAuthDecision::AllowViewOnly,
+                "FRIEND-FULL" => HostAuthDecision::AllowFullControl,
+                "FRIEND-DENY" => HostAuthDecision::Deny("Rifiutato dall'host".to_owned()),
+                _ => HostAuthDecision::Deny("invalid pairing code".to_owned()),
+            }
+        })));
+
+        let addr = server.local_addr();
+        let make_hello = |code: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "Friend-PC".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(code.to_owned()),
+        };
+
+        // 1. Host-denied friend (> PAIRING_MAX_FAILURES times) must NOT lock out the IP.
+        for _ in 0..=PAIRING_MAX_FAILURES {
+            let err = QuicClientSession::connect(
+                addr,
+                Some(&valid_fp),
+                make_hello("FRIEND-DENY"),
+                QualityProfile::Balanced,
+            )
+            .await;
+            assert!(matches!(err, Err(TransportError::Handshake(_))));
+        }
+
+        // 2. View-Only friend connects cleanly, but remote input AND bidirectional clipboard are blocked.
+        let (view_client, mut view_evts) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("FRIEND-VIEW"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("view-only friend connects");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("connect event")
+            .expect("some");
+        assert!(matches!(ev, HostEvent::ClientConnected(_)));
+
+        view_client
+            .send_input(InputEvent::SystemCommand {
+                command: SystemCommand::SendCtrlAltDel,
+            })
+            .expect("send input on view-only");
+        view_client
+            .send_clipboard(ClipboardPayload::Text {
+                hash: 1,
+                content: "client-clip-blocked".to_owned(),
+            })
+            .expect("send clipboard on view-only");
+        server
+            .send_clipboard(ClipboardPayload::Text {
+                hash: 2,
+                content: "host-otp-secret".to_owned(),
+            })
+            .await
+            .expect("host send_clipboard succeeds silently");
+        view_client.request_keyframe().expect("request keyframe");
+
+        let mut got_idr = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, host_events.recv()).await {
+            match ev {
+                HostEvent::Input(_) => panic!("view-only session must discard remote input"),
+                HostEvent::ClipboardReceived(_) => {
+                    panic!("view-only session must discard remote clipboard")
+                }
+                HostEvent::KeyframeRequested => got_idr = true,
+                _ => {}
+            }
+        }
+        assert!(got_idr);
+        let client_clip_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        while let Ok(Some(ev)) =
+            tokio::time::timeout_at(client_clip_deadline, view_evts.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::ClipboardReceived(_)),
+                "view-only client must never receive host clipboard"
+            );
+        }
+        view_client.disconnect("done view-only");
+
+        // 3. Full-control friend receives SystemCommand::SendCtrlAltDel.
+        let (full_client, _full_evts) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("FRIEND-FULL"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("full-control friend connects");
+
+        full_client
+            .send_input(InputEvent::SystemCommand {
+                command: SystemCommand::SendCtrlAltDel,
+            })
+            .expect("send ctrl-alt-del");
+
+        let mut got_cad = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(
+                    ev,
+                    HostEvent::Input(InputEvent::SystemCommand {
+                        command: SystemCommand::SendCtrlAltDel
+                    })
+                ) {
+                    got_cad = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("received ctrl-alt-del");
+        assert!(got_cad);
+
+        full_client.disconnect("done");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bind_with_socket_and_connect_with_socket_work_on_prebound_udp() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let host_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind host udp");
+        let expected_addr = host_sock.local_addr().expect("host addr");
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+
+        let (server, mut host_events) = QuicHostServer::bind_with_socket(
+            host_sock,
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .await
+        .expect("bind_with_socket");
+        assert_eq!(server.local_addr(), expected_addr);
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "P2P-Phone".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+
+        let (client, _client_events) = QuicClientSession::connect_with_socket(
+            client_sock,
+            expected_addr,
+            Some(&valid_fp),
+            hello,
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("connect_with_socket");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connect event")
+            .expect("some");
+        assert!(matches!(ev, HostEvent::ClientConnected(ref p) if p.client_name == "P2P-Phone"));
+
+        client.disconnect("done");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mux_udp_socket_demuxes_signaling_and_punch_while_serving_quic_on_same_port() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind mux server");
+
+        let host_addr = server.local_addr();
+        let mut sig_rx = server.take_signaling_rx().expect("take signaling_rx once");
+        assert!(server.take_signaling_rx().is_none());
+
+        let mock_sig = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock sig");
+        let mock_sig_addr = mock_sig.local_addr().expect("mock sig addr");
+        server.set_signaling_peer(Some(mock_sig_addr));
+
+        // 1. Outbound raw UDP leaves from the exact same QUIC host port.
+        server
+            .send_raw_udp(mock_sig_addr, b"SIG_REG_TEST")
+            .expect("send_raw_udp");
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), mock_sig.recv_from(&mut buf))
+            .await
+            .expect("mock sig recv timeout")
+            .expect("mock sig recv");
+        assert_eq!(from, host_addr);
+        assert_eq!(&buf[..n], b"SIG_REG_TEST");
+
+        // 2. Inbound signaling reply & punch datagram are demuxed onto signaling_rx.
+        mock_sig
+            .send_to(b"SIG_REPLY_OK", host_addr)
+            .await
+            .expect("mock sig send");
+        let punch_sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind punch sender");
+        let punch_addr = punch_sender.local_addr().expect("punch addr");
+        punch_sender
+            .send_to(MUX_PUNCH_MAGIC, host_addr)
+            .await
+            .expect("send punch");
+
+        let mut got_sig = false;
+        let mut got_punch = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(got_sig && got_punch) {
+                match sig_rx.recv().await {
+                    Some((src, data)) if src == mock_sig_addr && data == b"SIG_REPLY_OK" => {
+                        got_sig = true;
+                    }
+                    Some((src, data)) if src == punch_addr && data == MUX_PUNCH_MAGIC => {
+                        got_punch = true;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("demux signaling + punch");
+        assert!(got_sig && got_punch);
+
+        // 3. Real QUIC client connects on the exact same muxed socket with short open_timeout.
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "Mux-Client".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+        let (client, _client_evts) = QuicClientSession::connect_with_options(
+            None,
+            host_addr,
+            Some(&valid_fp),
+            hello,
+            QualityProfile::Auto,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("connect_with_options succeeds on muxed socket");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connect event")
+            .expect("some");
+        assert!(matches!(ev, HostEvent::ClientConnected(ref p) if p.client_name == "Mux-Client"));
+
+        client.disconnect("done");
         server.shutdown().await;
     }
 }

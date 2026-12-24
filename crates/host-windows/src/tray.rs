@@ -2,9 +2,13 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use velox_core::friends::FriendsStore;
+
+use crate::HostNetworkSnapshot;
 
 /// Parsed entry from `tailscale status` shared between the desktop tray UI and UDP discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,11 +136,46 @@ pub fn discover_tailscale_status_peers(self_ip: Option<&str>) -> Vec<TailscalePe
     parse_tailscale_status_peers(&String::from_utf8_lossy(&bytes), self_ip)
 }
 
-pub type AccessKeySaveCallback = Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync>;
+pub(crate) type AccessKeySaveCallback =
+    Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync>;
+pub(crate) type SignalingSaveCallback =
+    Arc<dyn Fn(Option<String>) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Lightweight thread-safe notifier that asks the live Dashboard window to repaint on status changes.
+#[derive(Clone)]
+pub(crate) struct TrayStatusNotifier {
+    hwnd_raw: Arc<AtomicIsize>,
+}
+
+impl TrayStatusNotifier {
+    pub(crate) fn notify_status_changed(&self) {
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                // SAFETY: Signals the dashboard message loop to refresh live NAT/signaling state.
+                let _ = unsafe {
+                    PostMessageW(hwnd, platform::WM_VELOX_REFRESH_STATUS, WPARAM(0), LPARAM(0))
+                };
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.hwnd_raw;
+        }
+    }
+}
 
 /// Configuration for the native Win32 Velox Desktop Dashboard and System Tray.
 #[derive(Clone)]
-pub struct TrayConfig {
+pub(crate) struct TrayConfig {
+    pub host_name: String,
+    pub velox_id: String,
+    pub cert_sha256: String,
     pub pairing_uri: String,
     pub tailscale_uri: Option<String>,
     pub lan_ip: String,
@@ -146,15 +185,22 @@ pub struct TrayConfig {
     pub resolution: String,
     pub fps: u8,
     pub elevated: bool,
+    pub running_as_system: bool,
+    pub companion_service_mode: bool,
+    pub live_status_dir: Option<PathBuf>,
     pub show_on_start: bool,
     pub config_dir: PathBuf,
     pub initial_access_key: Option<String>,
+    pub initial_signaling_server: Option<String>,
+    pub friends_store: Arc<RwLock<FriendsStore>>,
+    pub network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
     pub on_access_key_saved: Option<AccessKeySaveCallback>,
+    pub on_signaling_saved: Option<SignalingSaveCallback>,
     pub shutdown: Arc<AtomicBool>,
 }
 
 /// Handle for the background native Win32 Dashboard + System Tray thread.
-pub struct TrayHandle {
+pub(crate) struct TrayHandle {
     hwnd_raw: Arc<AtomicIsize>,
     connected_client: Arc<Mutex<Option<String>>>,
     shutdown: Arc<AtomicBool>,
@@ -162,28 +208,28 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
-    /// Updates the live connected-client banner in the Dashboard and triggers a UI repaint.
-    pub fn set_connected_client(&self, peer_label: Option<String>) {
-        if let Ok(mut guard) = self.connected_client.lock() {
-            *guard = peer_label;
-        }
-        #[cfg(windows)]
-        {
-            let raw = self.hwnd_raw.load(Ordering::SeqCst);
-            if raw != 0 {
-                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-
-                let hwnd = HWND(raw as *mut core::ffi::c_void);
-                // SAFETY: Notifies the dashboard window loop to repaint live status.
-                let _ = unsafe {
-                    PostMessageW(hwnd, platform::WM_VELOX_REFRESH_STATUS, WPARAM(0), LPARAM(0))
-                };
-            }
+    pub(crate) fn status_notifier(&self) -> TrayStatusNotifier {
+        TrayStatusNotifier {
+            hwnd_raw: Arc::clone(&self.hwnd_raw),
         }
     }
 
-    pub fn stop(mut self) {
+    /// Updates the live connected-client banner in the Dashboard and triggers a UI repaint.
+    pub(crate) fn set_connected_client(&self, peer_label: Option<String>) {
+        if let Ok(mut guard) = self.connected_client.lock() {
+            *guard = peer_label;
+        }
+        self.status_notifier().notify_status_changed();
+    }
+
+    /// Blocks until the Dashboard UI thread exits naturally (used in Companion Dashboard mode).
+    pub(crate) fn wait(mut self) {
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub(crate) fn stop(mut self) {
         self.stop_inner();
     }
 
@@ -215,7 +261,7 @@ impl Drop for TrayHandle {
 
 /// Checks if another Velox Host Dashboard window is already running; if so, brings it to the front
 /// (works even when the running instance is elevated via `ChangeWindowMessageFilterEx`) and returns `true`.
-pub fn activate_existing_dashboard() -> bool {
+pub(crate) fn activate_existing_dashboard() -> bool {
     #[cfg(windows)]
     {
         platform::activate_existing_dashboard()
@@ -228,7 +274,7 @@ pub fn activate_existing_dashboard() -> bool {
 
 /// Spawns the native Win32 Desktop Dashboard + System Tray thread (zero WebView).
 /// Gracefully no-ops in headless/Session 0 environments.
-pub fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
+pub(crate) fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
     let connected_client: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let hwnd_for_thread = Arc::clone(&hwnd_raw);
@@ -258,13 +304,23 @@ pub fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
 #[cfg(windows)]
 mod platform {
     use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::net::SocketAddr;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use velox_core::friends::{
+        decode_friend_code, encode_friend_code, generate_friend_secret, ordered_connect_candidates,
+        FriendAccess, FriendEntry, FriendsStore,
+    };
+    use velox_core::protocol::PairingPayload;
+    use velox_core::security::encode_pairing_uri;
+    use velox_signaling::client::{check_presence_on_socket, register_peer};
+    use velox_signaling::protocol::{generate_auth_token, MAX_PRESENCE_QUERY_PEERS};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -276,17 +332,19 @@ mod platform {
         DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, RoundRect, SelectObject,
         SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
-        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD,
-        FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, OUT_DEFAULT_PRECIS,
-        PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+        FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     use windows::Win32::UI::Controls::{
-        DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_DISABLED, ODS_SELECTED,
+        DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_SELECTED,
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+    };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
@@ -294,32 +352,34 @@ mod platform {
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
         FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, LoadCursorW,
-        LoadIconW, MoveWindow,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-        UnregisterClassW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
         BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL,
-        CB_RESETCONTENT, CB_SETCURSEL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICONINFO,
-        ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+        CB_RESETCONTENT, CB_SETCURSEL, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU,
+        ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
         MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
         WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-        WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-        WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
-        WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
-    use super::TrayConfig;
-    use crate::clipboard::write_clipboard_text;
+    use super::{TailscalePeer, TrayConfig};
+    use crate::clipboard::{read_clipboard_text, write_clipboard_text};
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
         APP_VERSION,
     };
+    use crate::{apply_shared_secret_acl_if_needed, format_config_write_error, FRIENDS_FILENAME};
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
-    const APP_VERSION_TAG: &str = "v0.4.1";
-    const WINDOW_TITLE: &str = "Velox v0.4.1";
+    const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
+    const APP_VERSION_TAG: &str = "v0.5.0";
+    const WINDOW_TITLE: &str = "Velox v0.5.0";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -327,8 +387,11 @@ mod platform {
     pub(super) const WM_VELOX_REFRESH_STATUS: u32 = WM_APP + 3;
     pub(super) const WM_VELOX_QUIT: u32 = WM_APP + 4;
     const WM_VELOX_UPDATE_EVENT: u32 = WM_APP + 5;
+    const WM_VELOX_PEERS_UPDATED: u32 = WM_APP + 6;
 
     const TRAY_ICON_ID: u32 = 1;
+    const TIMER_LIVE_STATUS_ID: usize = 1;
+    const LIVE_STATUS_POLL_MS: u32 = 2_000;
 
     // Tray & button command IDs
     const CMD_OPEN_DASHBOARD: usize = 1000;
@@ -341,6 +404,9 @@ mod platform {
     const CMD_HIDE_TRAY: usize = 1007;
     const CMD_EXIT: usize = 1008;
     const CMD_CHECK_OR_APPLY_UPDATE: usize = 1009;
+    const CMD_INVITE_FRIEND: usize = 1010;
+    const CMD_ADD_FRIEND_DIALOG: usize = 1011;
+    const CMD_REMOVE_FRIEND: usize = 1012;
 
     // Input control IDs
     const ID_EDIT_ACCESS_KEY: usize = 2000;
@@ -348,6 +414,14 @@ mod platform {
     const ID_EDIT_TARGET: usize = 2002;
     const ID_EDIT_PIN: usize = 2003;
     const ID_COMBO_PROFILE: usize = 2004;
+
+    // Modal control IDs
+    const ID_MODAL_EDIT_PRIMARY: usize = 3001;
+    const ID_MODAL_COMBO_ACCESS: usize = 3002;
+    const ID_MODAL_EDIT_SIGNALING: usize = 3003;
+    const CMD_MODAL_SUBMIT: usize = 3101;
+    const CMD_MODAL_SAVE_SIGNALING: usize = 3102;
+    const CMD_MODAL_CANCEL: usize = 3103;
 
     // Velox Obsidian Minimal Palette (COLORREF = 0x00BBGGRR)
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -381,6 +455,29 @@ mod platform {
         ip: String,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ComboEntry {
+        RemoteFriend {
+            entry: FriendEntry,
+            online: bool,
+            label: String,
+        },
+        LocalInvite {
+            entry: FriendEntry,
+            label: String,
+        },
+        TailscalePeer(PeerEntry),
+    }
+
+    impl ComboEntry {
+        fn label(&self) -> &str {
+            match self {
+                Self::RemoteFriend { label, .. } | Self::LocalInvite { label, .. } => label,
+                Self::TailscalePeer(p) => &p.label,
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum TextAlign {
         Left,
@@ -405,15 +502,287 @@ mod platform {
         }
     }
 
+    fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+        haystack
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    }
+
+    fn is_local_invite_entry(entry: &FriendEntry) -> bool {
+        entry.velox_id.starts_with("INV-") || entry.os.eq_ignore_ascii_case("invite")
+    }
+
+    fn format_friend_combo_label(entry: &FriendEntry, online: bool) -> String {
+        if is_local_invite_entry(entry) {
+            let perm = match entry.access {
+                FriendAccess::Unattended => "Libero",
+                FriendAccess::AskApproval => "Conferma",
+                FriendAccess::ViewOnly => "Solo vista",
+            };
+            return format!("🔑 Ospite: {} · {perm}", entry.name);
+        }
+        let online_tag = if online { " · Online" } else { "" };
+        match entry.access {
+            FriendAccess::Unattended => format!("★ {} · Libero{online_tag}", entry.name),
+            FriendAccess::AskApproval => {
+                let dot = if online { "●" } else { "○" };
+                format!("{dot} {} · Conferma{online_tag}", entry.name)
+            }
+            FriendAccess::ViewOnly => format!("👁 {} · Solo vista{online_tag}", entry.name),
+        }
+    }
+
+    fn format_tailscale_peer_entry(peer: TailscalePeer) -> PeerEntry {
+        let dot = if peer.online { "●" } else { "○" };
+        let label = format!("{dot} {} ({}) · TS", peer.name, peer.ip);
+        PeerEntry { label, ip: peer.ip }
+    }
+
+    fn build_unified_combo_entries(
+        friends: &[FriendEntry],
+        online_friend_ids: &HashSet<String>,
+        ts_peers: &[TailscalePeer],
+    ) -> Vec<ComboEntry> {
+        let online_ts_ips: HashSet<&str> = ts_peers
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| p.ip.as_str())
+            .collect();
+
+        let mut remote_friends: Vec<(bool, String, FriendEntry)> = Vec::new();
+        let mut local_invites: Vec<FriendEntry> = Vec::new();
+
+        for entry in friends {
+            if is_local_invite_entry(entry) {
+                local_invites.push(entry.clone());
+            } else {
+                let is_online = online_friend_ids.contains(&entry.velox_id)
+                    || entry
+                        .tailscale_ip
+                        .as_deref()
+                        .is_some_and(|ts| online_ts_ips.contains(ts));
+                remote_friends.push((
+                    is_online,
+                    entry.name.to_ascii_lowercase(),
+                    entry.clone(),
+                ));
+            }
+        }
+
+        remote_friends.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        local_invites.sort_by_key(|a| a.name.to_ascii_lowercase());
+
+        let mut items = Vec::with_capacity(
+            remote_friends.len() + local_invites.len() + ts_peers.len(),
+        );
+        for (online, _, entry) in remote_friends {
+            let label = format_friend_combo_label(&entry, online);
+            items.push(ComboEntry::RemoteFriend {
+                entry,
+                online,
+                label,
+            });
+        }
+        for entry in local_invites {
+            let label = format_friend_combo_label(&entry, false);
+            items.push(ComboEntry::LocalInvite { entry, label });
+        }
+        for peer in ts_peers.iter().cloned() {
+            items.push(ComboEntry::TailscalePeer(format_tailscale_peer_entry(peer)));
+        }
+        items
+    }
+
+    fn summarize_friend_routes(
+        entry: &FriendEntry,
+        fallback_signaling: Option<&str>,
+    ) -> String {
+        let mut labels: Vec<String> = ordered_connect_candidates(entry)
+            .into_iter()
+            .map(|(lbl, _)| lbl)
+            .collect();
+        if entry
+            .signaling_server
+            .as_deref()
+            .or(fallback_signaling)
+            .is_some()
+        {
+            if let Some(pos) = labels.iter().position(|l| l == "LAN") {
+                labels.insert(pos + 1, "Signaling P2P".to_owned());
+            } else {
+                labels.insert(0, "Signaling P2P".to_owned());
+            }
+        }
+        if labels.is_empty() {
+            String::new()
+        } else {
+            format!("Percorsi auto: {}", labels.join(" → "))
+        }
+    }
+
+    fn build_friend_launch_args(
+        entry: &FriendEntry,
+        fallback_signaling: Option<&str>,
+        profile: &str,
+    ) -> Result<Vec<String>, String> {
+        let candidates = ordered_connect_candidates(entry);
+        let signaling = entry
+            .signaling_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_signaling.map(str::trim).filter(|s| !s.is_empty()));
+
+        if candidates.is_empty() && signaling.is_none() {
+            return Err("Nessun endpoint o server signaling disponibile per questo amico.".to_owned());
+        }
+
+        let mut args = Vec::with_capacity(14);
+        if !candidates.is_empty() {
+            let joined = candidates
+                .iter()
+                .map(|(_, ep)| ep.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            args.push("--endpoints".to_owned());
+            args.push(joined);
+        }
+        args.push("--fp".to_owned());
+        args.push(entry.cert_sha256.clone());
+        args.push("--pin".to_owned());
+        args.push(entry.friend_secret.clone());
+        if let Some(sig) = signaling {
+            args.push("--signaling".to_owned());
+            args.push(sig.to_owned());
+        }
+        args.push("--peer-id".to_owned());
+        args.push(entry.velox_id.clone());
+        args.push("--codec".to_owned());
+        args.push("h264".to_owned());
+        args.push("--profile".to_owned());
+        args.push(profile.to_owned());
+        Ok(args)
+    }
+
+    struct InviteBuildParams<'a> {
+        host_name: &'a str,
+        velox_id: &'a str,
+        cert_sha256: &'a str,
+        port: u16,
+        lan_ip: &'a str,
+        public_endpoint: Option<&'a str>,
+        tailscale_ip: Option<&'a str>,
+        signaling_server: Option<&'a str>,
+        friend_name: &'a str,
+        access: FriendAccess,
+    }
+
+    fn create_and_store_friend_invite(
+        params: &InviteBuildParams<'_>,
+        store: &mut FriendsStore,
+        friends_path: &Path,
+    ) -> Result<(String, FriendEntry), String> {
+        if params.cert_sha256.trim().is_empty() || params.velox_id.trim().is_empty() {
+            return Err("Identità host non pronta: attendi 2 secondi e riprova.".to_owned());
+        }
+        let secret = generate_friend_secret().map_err(|e| format!("generazione chiave: {e}"))?;
+        let clean_friend_name = {
+            let trimmed: String = params
+                .friend_name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            if trimmed.is_empty() {
+                format!("Invito #{}", store.entries.len() + 1)
+            } else {
+                trimmed
+            }
+        };
+        let clean_host_name = {
+            let trimmed: String = params
+                .host_name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            if trimmed.is_empty() {
+                "Velox-PC".to_owned()
+            } else {
+                trimmed
+            }
+        };
+
+        let share_entry = FriendEntry {
+            velox_id: params.velox_id.to_owned(),
+            name: clean_host_name,
+            cert_sha256: params.cert_sha256.to_owned(),
+            friend_secret: secret.clone(),
+            access: params.access,
+            os: "windows".to_owned(),
+            port: params.port,
+            lan_ip: (!params.lan_ip.trim().is_empty()).then(|| params.lan_ip.trim().to_owned()),
+            public_endpoint: params
+                .public_endpoint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            tailscale_ip: params
+                .tailscale_ip
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            signaling_server: params
+                .signaling_server
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        };
+        let uri = encode_friend_code(&share_entry).map_err(|e| format!("codice invito: {e}"))?;
+
+        let invite_id_suffix: String = secret.chars().take(9).collect();
+        let local_guest = FriendEntry {
+            velox_id: format!("INV-{invite_id_suffix}"),
+            name: clean_friend_name,
+            cert_sha256: params.cert_sha256.to_owned(),
+            friend_secret: secret,
+            access: params.access,
+            os: "invite".to_owned(),
+            port: params.port,
+            lan_ip: None,
+            public_endpoint: None,
+            tailscale_ip: None,
+            signaling_server: None,
+        };
+        store.upsert(local_guest.clone())?;
+        store
+            .save(friends_path)
+            .map_err(|e| format_config_write_error(&e))?;
+        apply_shared_secret_acl_if_needed(friends_path);
+        Ok((uri, local_guest))
+    }
+
     struct ProcessHandleGuard(HANDLE);
 
     impl Drop for ProcessHandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `ProcessHandleGuard` owns the `HANDLE` opened by `OpenProcess`.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
             }
+        }
+    }
+
+    struct ResetAtomicFlagGuard(Arc<AtomicBool>);
+
+    impl Drop for ResetAtomicFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
         }
     }
 
@@ -498,27 +867,11 @@ mod platform {
         true
     }
 
-    fn format_peer_entry(peer: super::TailscalePeer) -> PeerEntry {
-        let dot = if peer.online { "●" } else { "○" };
-        let label = format!("{dot} {} ({}) · {}", peer.name, peer.ip, peer.os);
-        PeerEntry {
-            label,
-            ip: peer.ip,
-        }
-    }
-
     #[cfg(test)]
     fn parse_tailscale_status_output(output: &str, self_ip: Option<&str>) -> Vec<PeerEntry> {
         super::parse_tailscale_status_peers(output, self_ip)
             .into_iter()
-            .map(format_peer_entry)
-            .collect()
-    }
-
-    fn discover_tailscale_peers(self_ip: Option<&str>) -> Vec<PeerEntry> {
-        super::discover_tailscale_status_peers(self_ip)
-            .into_iter()
-            .map(format_peer_entry)
+            .map(format_tailscale_peer_entry)
             .collect()
     }
 
@@ -649,6 +1002,7 @@ mod platform {
         brush_bg: HBRUSH,
         brush_card: HBRUSH,
         brush_input: HBRUSH,
+        brush_border: HBRUSH,
         brush_emerald_bg: HBRUSH,
         brush_amber_bg: HBRUSH,
         pen_border: HPEN,
@@ -694,6 +1048,7 @@ mod platform {
                     brush_bg: CreateSolidBrush(COL_BG),
                     brush_card: CreateSolidBrush(COL_CARD),
                     brush_input: CreateSolidBrush(COL_INPUT_BG),
+                    brush_border: CreateSolidBrush(COL_BORDER),
                     brush_emerald_bg: CreateSolidBrush(COL_EMERALD_BG),
                     brush_amber_bg: CreateSolidBrush(COL_AMBER_BG),
                     pen_border: CreatePen(PS_SOLID, 1, COL_BORDER),
@@ -717,6 +1072,7 @@ mod platform {
                     HGDIOBJ(self.brush_bg.0),
                     HGDIOBJ(self.brush_card.0),
                     HGDIOBJ(self.brush_input.0),
+                    HGDIOBJ(self.brush_border.0),
                     HGDIOBJ(self.brush_emerald_bg.0),
                     HGDIOBJ(self.brush_amber_bg.0),
                     HGDIOBJ(self.pen_border.0),
@@ -752,15 +1108,79 @@ mod platform {
         pending_shutdown_for_apply: bool,
     }
 
+    #[derive(Default)]
+    struct PeerRefreshState {
+        tailscale_peers: Vec<TailscalePeer>,
+        online_friend_ids: HashSet<String>,
+        manual_trigger: bool,
+    }
+
+    #[derive(Clone)]
+    struct LiveDisplayInfo {
+        velox_id: String,
+        cert_sha256: String,
+        lan_ip: String,
+        tailscale_ip: Option<String>,
+        public_endpoint: Option<String>,
+        upnp_active: bool,
+        signaling_status: String,
+        signaling_server: Option<String>,
+        port: u16,
+        pairing_code: String,
+        pairing_uri: String,
+        tailscale_uri: Option<String>,
+        running_as_system: bool,
+        service_online: bool,
+    }
+
+    impl LiveDisplayInfo {
+        fn from_config(config: &TrayConfig) -> Self {
+            let snap = config
+                .network_snapshot
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            Self {
+                velox_id: config.velox_id.clone(),
+                cert_sha256: config.cert_sha256.clone(),
+                lan_ip: if snap.lan_ip.is_empty() {
+                    config.lan_ip.clone()
+                } else {
+                    snap.lan_ip
+                },
+                tailscale_ip: snap.tailscale_ip.or_else(|| config.tailscale_ip.clone()),
+                public_endpoint: snap.public_endpoint,
+                upnp_active: snap.upnp_active,
+                signaling_status: snap.signaling_status,
+                signaling_server: snap
+                    .signaling_server
+                    .or_else(|| config.initial_signaling_server.clone()),
+                port: config.port,
+                pairing_code: config.pairing_code.clone(),
+                pairing_uri: config.pairing_uri.clone(),
+                tailscale_uri: config.tailscale_uri.clone(),
+                running_as_system: config.running_as_system,
+                service_online: config.companion_service_mode,
+            }
+        }
+    }
+
     struct DashboardState {
         dpi: u32,
+        hinstance: HINSTANCE,
         btn_update: HWND,
         edit_access_key: HWND,
         combo_peers: HWND,
         edit_target: HWND,
         edit_pin: HWND,
         combo_profile: HWND,
-        peers: Vec<PeerEntry>,
+        combo_items: Vec<ComboEntry>,
+        tailscale_peers: Vec<TailscalePeer>,
+        online_friend_ids: HashSet<String>,
+        selected_friend_id: Option<String>,
+        selected_route_hint: String,
+        suppress_target_change: bool,
+        live: LiveDisplayInfo,
         host_feedback: String,
         host_feedback_is_err: bool,
     }
@@ -771,6 +1191,8 @@ mod platform {
         connected_client: Arc<Mutex<Option<String>>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
         update_ui: Arc<Mutex<UpdateUiState>>,
+        peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
+        peer_refresh_in_flight: Arc<AtomicBool>,
         gdi: DashboardGdi,
         state: RefCell<DashboardState>,
     }
@@ -816,24 +1238,124 @@ mod platform {
         unsafe { SendMessageW(hwnd, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as i32 }
     }
 
-    fn populate_peers_combo(combo: HWND, peers: &[PeerEntry]) {
+    fn populate_unified_combo(
+        combo: HWND,
+        items: &[ComboEntry],
+        select_friend_id: Option<&str>,
+    ) {
         if combo.0.is_null() {
             return;
         }
+        let mut target_sel: usize = 0;
         unsafe {
             SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            let header = if peers.is_empty() {
-                encode_wide_null("Nessun dispositivo Tailscale rilevato")
+            let header = if items.is_empty() {
+                encode_wide_null("Nessun amico salvato · clicca + Amico")
             } else {
-                encode_wide_null("Scegli un dispositivo Tailscale...")
+                encode_wide_null("Scegli un amico o dispositivo...")
             };
             SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(header.as_ptr() as isize));
-            for peer in peers {
-                let wide = encode_wide_null(&peer.label);
+            for (idx, item) in items.iter().enumerate() {
+                let wide = encode_wide_null(item.label());
                 SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+                if let Some(wanted) = select_friend_id {
+                    match item {
+                        ComboEntry::RemoteFriend { entry, .. }
+                        | ComboEntry::LocalInvite { entry, .. }
+                            if entry.velox_id.eq_ignore_ascii_case(wanted) =>
+                        {
+                            target_sel = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+            SendMessageW(combo, CB_SETCURSEL, WPARAM(target_sel), LPARAM(0));
         }
+    }
+
+    fn rebuild_combo_from_store(ctx: &DashboardContext, select_friend_id: Option<&str>) {
+        let friends_entries = ctx
+            .config
+            .friends_store
+            .read()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
+        let mut st = ctx.state.borrow_mut();
+        let items = build_unified_combo_entries(
+            &friends_entries,
+            &st.online_friend_ids,
+            &st.tailscale_peers,
+        );
+        let desired_sel = select_friend_id
+            .map(ToOwned::to_owned)
+            .or_else(|| st.selected_friend_id.clone());
+        populate_unified_combo(st.combo_peers, &items, desired_sel.as_deref());
+        st.combo_items = items;
+    }
+
+    fn sync_live_status_from_sources(ctx: &DashboardContext) {
+        let mut live = ctx.state.borrow().live.clone();
+
+        if ctx.config.companion_service_mode {
+            live.service_online = crate::service::is_system_host_running();
+            if let Some(ref dir) = ctx.config.live_status_dir {
+                if let Some(status) = crate::service::read_live_status(dir) {
+                    live.port = status.port;
+                    if !status.pairing_code.is_empty() {
+                        live.pairing_code = status.pairing_code;
+                    }
+                    if !status.cert_sha256.is_empty() {
+                        live.cert_sha256 = status.cert_sha256;
+                    }
+                    if !status.velox_id.is_empty() {
+                        live.velox_id = status.velox_id;
+                    }
+                    if !status.lan_ip.is_empty() {
+                        live.lan_ip = status.lan_ip;
+                    }
+                    live.tailscale_ip = status.tailscale_ip;
+                    live.public_endpoint = status.public_endpoint;
+                    live.upnp_active = status.upnp_active;
+                    live.signaling_status = status.signaling_status;
+                    live.running_as_system = status.running_as_system;
+
+                    if !live.cert_sha256.is_empty() && live.pairing_code != "----" {
+                        if let Ok(uri) = encode_pairing_uri(&PairingPayload {
+                            host: live.lan_ip.clone(),
+                            port: live.port,
+                            cert_sha256: live.cert_sha256.clone(),
+                            pairing_code: live.pairing_code.clone(),
+                        }) {
+                            live.pairing_uri = uri;
+                        }
+                        live.tailscale_uri = live.tailscale_ip.as_deref().and_then(|ts| {
+                            encode_pairing_uri(&PairingPayload {
+                                host: ts.to_owned(),
+                                port: live.port,
+                                cert_sha256: live.cert_sha256.clone(),
+                                pairing_code: live.pairing_code.clone(),
+                            })
+                            .ok()
+                        });
+                    }
+                }
+            }
+            if let Ok(snap) = ctx.config.network_snapshot.lock() {
+                live.signaling_server = snap.signaling_server.clone();
+            }
+        } else if let Ok(snap) = ctx.config.network_snapshot.lock() {
+            if !snap.lan_ip.is_empty() {
+                live.lan_ip = snap.lan_ip.clone();
+            }
+            live.tailscale_ip = snap.tailscale_ip.clone();
+            live.public_endpoint = snap.public_endpoint.clone();
+            live.upnp_active = snap.upnp_active;
+            live.signaling_status = snap.signaling_status.clone();
+            live.signaling_server = snap.signaling_server.clone();
+        }
+
+        ctx.state.borrow_mut().live = live;
     }
 
     fn resolve_viewer_command(args: Vec<String>) -> Option<(PathBuf, Vec<String>)> {
@@ -857,7 +1379,7 @@ mod platform {
 
     fn extract_host_ip_from_target(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"velox://") {
+        if trimmed.is_empty() || starts_with_ignore_ascii_case(trimmed, "velox://") {
             return None;
         }
         let host = if let Some(rest) = trimmed.strip_prefix('[') {
@@ -877,11 +1399,11 @@ mod platform {
     ) -> Result<Vec<String>, String> {
         let target = target_raw.trim();
         if target.is_empty() {
-            return Err("Inserisci l'IP o seleziona un dispositivo.".to_owned());
+            return Err("Inserisci l'IP o seleziona un amico/dispositivo.".to_owned());
         }
 
         let mut args = Vec::new();
-        if target.len() >= 8 && target[..8].eq_ignore_ascii_case("velox://") {
+        if starts_with_ignore_ascii_case(target, "velox://") {
             args.push("--pair".to_owned());
             args.push(target.to_owned());
         } else {
@@ -918,16 +1440,18 @@ mod platform {
 
     fn summarize_client_failure(raw_output: &str) -> String {
         let lower = raw_output.to_ascii_lowercase();
-        if lower.contains("invalid pairing code") {
-            "PIN o Chiave errati: controlla la Chiave Personale.".to_owned()
+        if lower.contains("rejected") || lower.contains("denied") {
+            "Connessione rifiutata o scaduta sull'host remoto.".to_owned()
+        } else if lower.contains("invalid pairing code") {
+            "PIN o Chiave errati: controlla la Chiave Personale/Amico.".to_owned()
         } else if lower.contains("rate limited") || lower.contains("too many failed") {
             "Troppi tentativi: attendi 30 secondi e riprova.".to_owned()
         } else if lower.contains("timed out") || lower.contains("timeout") {
-            "Non raggiungibile: apri 'Condividi' sul dispositivo.".to_owned()
+            "Host non raggiungibile: verifica che Velox sia avviato.".to_owned()
         } else if lower.contains("connection lost") {
-            "Connessione chiusa: verifica Chiave/PIN e Condividi.".to_owned()
+            "Connessione chiusa: verifica Chiave/PIN e rete.".to_owned()
         } else {
-            "Connessione fallita: verifica IP e Chiave/PIN.".to_owned()
+            "Connessione fallita: verifica indirizzo e Chiave/PIN.".to_owned()
         }
     }
 
@@ -938,13 +1462,10 @@ mod platform {
         }
     }
 
-    fn post_update_event_if_alive(hwnd_slot: &AtomicIsize, hwnd_raw: isize) -> bool {
+    fn post_message_if_alive(hwnd_slot: &AtomicIsize, hwnd_raw: isize, msg: u32) -> bool {
         if hwnd_slot.load(Ordering::SeqCst) == hwnd_raw && hwnd_raw != 0 {
             let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            return unsafe {
-                PostMessageW(target_hwnd, WM_VELOX_UPDATE_EVENT, WPARAM(0), LPARAM(0))
-            }
-            .is_ok();
+            return unsafe { PostMessageW(target_hwnd, msg, WPARAM(0), LPARAM(0)) }.is_ok();
         }
         false
     }
@@ -999,6 +1520,169 @@ mod platform {
         }
     }
 
+    fn query_signaling_online_friends(
+        remote_friends: &[FriendEntry],
+        fallback_signaling: Option<&str>,
+    ) -> HashSet<String> {
+        let mut by_server: HashMap<String, Vec<String>> = HashMap::new();
+        for friend in remote_friends {
+            let Some(sig) = friend
+                .signaling_server
+                .as_deref()
+                .or(fallback_signaling)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let list = by_server.entry(sig.to_owned()).or_default();
+            if list.len() < MAX_PRESENCE_QUERY_PEERS
+                && !list.iter().any(|id| id.eq_ignore_ascii_case(&friend.velox_id))
+            {
+                list.push(friend.velox_id.clone());
+            }
+        }
+        if by_server.is_empty() {
+            return HashSet::new();
+        }
+        let Ok(token) = generate_auth_token() else {
+            return HashSet::new();
+        };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return HashSet::new();
+        };
+        let suffix = u32::from_be_bytes([token[0], token[1], token[2], token[3]]);
+        let requester_id = format!("velox-pres-{suffix:08x}");
+
+        let mut online = HashSet::new();
+        rt.block_on(async move {
+            for (server_str, peer_ids) in by_server {
+                let Ok(mut addrs) = tokio::net::lookup_host(server_str.as_str()).await else {
+                    continue;
+                };
+                let mut chosen: Option<SocketAddr> = None;
+                for addr in &mut addrs {
+                    if addr.is_ipv4() {
+                        chosen = Some(addr);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen = Some(addr);
+                    }
+                }
+                let Some(server_addr) = chosen else {
+                    continue;
+                };
+                let bind_addr = if server_addr.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
+                    continue;
+                };
+                let Ok(local_addr) = sock.local_addr() else {
+                    continue;
+                };
+                if register_peer(
+                    &sock,
+                    server_addr,
+                    &requester_id,
+                    local_addr,
+                    token,
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err()
+                {
+                    continue;
+                }
+                if let Ok(found) = check_presence_on_socket(
+                    &sock,
+                    server_addr,
+                    &requester_id,
+                    token,
+                    &peer_ids,
+                    Duration::from_millis(1500),
+                )
+                .await
+                {
+                    for (peer_id, _) in found {
+                        online.insert(peer_id);
+                    }
+                }
+            }
+            online
+        })
+    }
+
+    fn spawn_background_peer_refresh(hwnd: HWND, ctx: &DashboardContext, manual: bool) {
+        if ctx
+            .peer_refresh_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        if manual {
+            set_client_feedback(ctx, "Aggiornamento amici e dispositivi...".to_owned(), false);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+
+        let (self_ts_ip, fallback_sig) = {
+            let st = ctx.state.borrow();
+            (
+                st.live.tailscale_ip.clone(),
+                st.live.signaling_server.clone(),
+            )
+        };
+        let remote_friends: Vec<FriendEntry> = ctx
+            .config
+            .friends_store
+            .read()
+            .map(|s| {
+                s.entries
+                    .iter()
+                    .filter(|e| !is_local_invite_entry(e))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let refresh_state = Arc::clone(&ctx.peer_refresh_state);
+        let in_flight = Arc::clone(&ctx.peer_refresh_in_flight);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-peer-refresh".to_owned())
+            .spawn(move || {
+                let _reset = ResetAtomicFlagGuard(in_flight);
+                let ts_peers = super::discover_tailscale_status_peers(self_ts_ip.as_deref());
+                let online_ids =
+                    query_signaling_online_friends(&remote_friends, fallback_sig.as_deref());
+                if let Ok(mut guard) = refresh_state.lock() {
+                    guard.tailscale_peers = ts_peers;
+                    guard.online_friend_ids = online_ids;
+                    guard.manual_trigger = manual;
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_PEERS_UPDATED);
+            });
+
+        if spawn_res.is_err() {
+            ctx.peer_refresh_in_flight.store(false, Ordering::SeqCst);
+            if manual {
+                set_client_feedback(ctx, "Errore avvio aggiornamento lista.".to_owned(), true);
+            }
+        }
+    }
+
     fn spawn_background_update_check(
         hwnd: HWND,
         ctx: &DashboardContext,
@@ -1032,22 +1716,21 @@ mod platform {
             }
         }
 
-        let candidate_ips: Vec<String> = {
+        let (candidate_ips, self_ts_ip) = {
             let st = ctx.state.borrow();
             let mut ips = Vec::with_capacity(9);
             let typed_target = read_window_text(st.edit_target);
             if let Some(ip) = extract_host_ip_from_target(&typed_target) {
                 ips.push(ip);
             }
-            for peer in st.peers.iter().take(8) {
+            for peer in st.tailscale_peers.iter().take(8) {
                 if !ips.iter().any(|existing| existing == &peer.ip) {
                     ips.push(peer.ip.clone());
                 }
             }
-            ips
+            (ips, st.live.tailscale_ip.clone())
         };
         let config_dir = ctx.config.config_dir.clone();
-        let self_ts_ip = ctx.config.tailscale_ip.clone();
         let shutdown = Arc::clone(&ctx.config.shutdown);
         let update_ui = Arc::clone(&ctx.update_ui);
         let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
@@ -1131,7 +1814,7 @@ mod platform {
                         }
                     }
                 }
-                let _ = post_update_event_if_alive(&hwnd_slot, hwnd_raw);
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_UPDATE_EVENT);
             });
 
         if spawn_res.is_err() && manual {
@@ -1193,7 +1876,7 @@ mod platform {
                         guard.pending_feedback =
                             Some(("Riavvio per installare aggiornamento...".to_owned(), false));
                     }
-                    if !post_update_event_if_alive(&hwnd_slot, hwnd_raw) {
+                    if !post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_UPDATE_EVENT) {
                         shutdown.store(true, Ordering::SeqCst);
                     }
                 }
@@ -1203,7 +1886,7 @@ mod platform {
                         guard.pending_feedback =
                             Some((format!("Aggiornamento fallito: {err}"), true));
                     }
-                    let _ = post_update_event_if_alive(&hwnd_slot, hwnd_raw);
+                    let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_UPDATE_EVENT);
                 }
             });
 
@@ -1250,17 +1933,7 @@ mod platform {
                         }
                     }
                 }
-                if hwnd_slot.load(Ordering::SeqCst) == hwnd_raw && hwnd_raw != 0 {
-                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                    unsafe {
-                        let _ = PostMessageW(
-                            target_hwnd,
-                            WM_VELOX_REFRESH_STATUS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_REFRESH_STATUS);
             });
 
         if let Err(err) = spawn_res {
@@ -1268,43 +1941,15 @@ mod platform {
         }
     }
 
-    fn launch_client_from_ui(hwnd: HWND, ctx: &DashboardContext) {
-        let (target_raw, pin_raw, access_key_raw, profile_idx) = {
-            let st = ctx.state.borrow();
-            (
-                read_window_text(st.edit_target),
-                read_window_text(st.edit_pin),
-                read_window_text(st.edit_access_key),
-                read_combo_index(st.combo_profile),
-            )
-        };
-
-        let effective_pin = if pin_raw.trim().is_empty() && access_key_raw.trim().len() >= 4 {
-            access_key_raw.trim().to_owned()
-        } else {
-            pin_raw
-        };
-
-        let profile = match profile_idx {
-            1 => "cellular",
-            2 => "ultra",
-            _ => "auto",
-        };
-
-        let args = match build_client_launch_args(&target_raw, &effective_pin, profile) {
-            Ok(a) => a,
-            Err(msg) => {
-                set_client_feedback(ctx, msg, true);
-                return;
-            }
-        };
-
-        save_last_target(&ctx.config.config_dir, &target_raw);
-
-        let target_label = target_raw.trim().to_owned();
+    fn spawn_viewer_process(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_label: &str,
+        args: Vec<String>,
+    ) {
         let Some((viewer_exe, viewer_args)) = resolve_viewer_command(args.clone()) else {
             tracing::warn!("current_exe unavailable on disk; launching embedded viewer in-process");
-            launch_viewer_in_process(hwnd, ctx, &target_label, args);
+            launch_viewer_in_process(hwnd, ctx, target_label, args);
             return;
         };
 
@@ -1341,17 +1986,11 @@ mod platform {
                                 fb.message = "Sessione chiusa.".to_owned();
                                 fb.is_err = false;
                             }
-                            if hwnd_slot.load(Ordering::SeqCst) == hwnd_raw && hwnd_raw != 0 {
-                                let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        target_hwnd,
-                                        WM_VELOX_REFRESH_STATUS,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
+                            let _ = post_message_if_alive(
+                                &hwnd_slot,
+                                hwnd_raw,
+                                WM_VELOX_REFRESH_STATUS,
+                            );
                         }
                     });
             }
@@ -1361,9 +2000,101 @@ mod platform {
                     exe = %viewer_exe.display(),
                     "viewer subprocess spawn failed; falling back to in-process viewer"
                 );
-                launch_viewer_in_process(hwnd, ctx, &target_label, args);
+                launch_viewer_in_process(hwnd, ctx, target_label, args);
             }
         }
+    }
+
+    fn launch_client_from_ui(hwnd: HWND, ctx: &DashboardContext) {
+        let (target_raw, pin_raw, access_key_raw, profile_idx, selected_friend_id, fallback_sig) = {
+            let st = ctx.state.borrow();
+            (
+                read_window_text(st.edit_target),
+                read_window_text(st.edit_pin),
+                read_window_text(st.edit_access_key),
+                read_combo_index(st.combo_profile),
+                st.selected_friend_id.clone(),
+                st.live.signaling_server.clone(),
+            )
+        };
+
+        let profile = match profile_idx {
+            1 => "cellular",
+            2 => "ultra",
+            _ => "auto",
+        };
+
+        // 1. Selected Friend from unified Friends combo -> multi-endpoint automatic P2P launch!
+        if let Some(ref friend_id) = selected_friend_id {
+            let friend_opt = ctx
+                .config
+                .friends_store
+                .read()
+                .ok()
+                .and_then(|store| store.find_by_id(friend_id).cloned());
+            if let Some(friend) = friend_opt {
+                if is_local_invite_entry(&friend) {
+                    set_client_feedback(
+                        ctx,
+                        "Chiave ospite per accedere a QUESTO PC (usa − per revocarla).".to_owned(),
+                        true,
+                    );
+                    return;
+                }
+                match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile) {
+                    Ok(args) => {
+                        spawn_viewer_process(hwnd, ctx, &friend.name, args);
+                        return;
+                    }
+                    Err(msg) => {
+                        set_client_feedback(ctx, msg, true);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Direct `velox://friend?...` pasted into Target box -> decode & multi-endpoint launch!
+        let trimmed_target = target_raw.trim();
+        if starts_with_ignore_ascii_case(trimmed_target, "velox://friend?") {
+            match decode_friend_code(trimmed_target) {
+                Ok(friend) => {
+                    match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile) {
+                        Ok(args) => {
+                            spawn_viewer_process(hwnd, ctx, &friend.name, args);
+                            return;
+                        }
+                        Err(msg) => {
+                            set_client_feedback(ctx, msg, true);
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    set_client_feedback(ctx, format!("Codice amico non valido: {err}"), true);
+                    return;
+                }
+            }
+        }
+
+        // 3. Fallback: `velox://pair?...`, Tailscale IP, or manual IP/hostname + PIN/Key.
+        let effective_pin = if pin_raw.trim().is_empty() && access_key_raw.trim().len() >= 4 {
+            access_key_raw.trim().to_owned()
+        } else {
+            pin_raw
+        };
+
+        let args = match build_client_launch_args(&target_raw, &effective_pin, profile) {
+            Ok(a) => a,
+            Err(msg) => {
+                set_client_feedback(ctx, msg, true);
+                return;
+            }
+        };
+
+        save_last_target(&ctx.config.config_dir, &target_raw);
+        let target_label = trimmed_target.to_owned();
+        spawn_viewer_process(hwnd, ctx, &target_label, args);
     }
 
     struct ControlSpec<'a> {
@@ -1403,6 +2134,631 @@ mod platform {
         hwnd
     }
 
+    fn apply_edit_padding_and_limit(edit: HWND, limit: usize, dpi: u32) {
+        if edit.0.is_null() {
+            return;
+        }
+        const EM_SETMARGINS_MSG: u32 = 0x00D3;
+        const EC_MARGINS_BOTH: usize = 0x0001 | 0x0002;
+        let pad_x = (scale_px(8, dpi) as u32) & 0xFFFF;
+        let margin_lparam = LPARAM(((pad_x << 16) | pad_x) as isize);
+        unsafe {
+            SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
+            SendMessageW(edit, EM_SETMARGINS_MSG, WPARAM(EC_MARGINS_BOTH), margin_lparam);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Dark Win32 Modals (`Invita Amico` & `+ Amico / Signaling`)
+    // -------------------------------------------------------------------------
+
+    struct ParentEnableGuard(HWND);
+
+    impl Drop for ParentEnableGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = EnableWindow(self.0, true);
+                    let _ = SetForegroundWindow(self.0);
+                }
+            }
+        }
+    }
+
+    struct ModalClassGuard {
+        class_wide: Vec<u16>,
+        hinstance: HINSTANCE,
+    }
+
+    impl Drop for ModalClassGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = UnregisterClassW(
+                    PCWSTR::from_raw(self.class_wide.as_ptr()),
+                    self.hinstance,
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ModalKind {
+        InviteFriend,
+        AddFriend,
+    }
+
+    enum ModalOutcome {
+        InviteCreated {
+            friend_name: String,
+            access: FriendAccess,
+        },
+        FriendAdded(FriendEntry),
+        SignalingUpdated(Option<String>),
+    }
+
+    struct ModalContext<'a> {
+        kind: ModalKind,
+        dpi: u32,
+        gdi: &'a DashboardGdi,
+        edit_primary: HWND,
+        combo_access: HWND,
+        edit_signaling: HWND,
+        on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
+        feedback: RefCell<(String, bool)>,
+        done: RefCell<bool>,
+        outcome: RefCell<Option<ModalOutcome>>,
+    }
+
+    unsafe fn paint_modal(hwnd: HWND, mctx: &ModalContext<'_>) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.0.is_null() {
+            return;
+        }
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let _ = FillRect(hdc, &rc, mctx.gdi.brush_bg);
+
+        let s = |dip: i32| scale_px(dip, mctx.dpi);
+        let (fb_msg, fb_err) = mctx.feedback.borrow().clone();
+
+        match mctx.kind {
+            ModalKind::InviteFriend => {
+                draw_text_line(
+                    hdc,
+                    mctx.gdi.font_section,
+                    COL_CYAN,
+                    "NOME DELL'AMICO (ES. MARCO)",
+                    rect_wh(s(20), s(16), s(324), s(18)),
+                    TextAlign::Left,
+                );
+                draw_text_line(
+                    hdc,
+                    mctx.gdi.font_section,
+                    COL_CYAN,
+                    "PERMESSO DI ACCESSO",
+                    rect_wh(s(20), s(78), s(324), s(18)),
+                    TextAlign::Left,
+                );
+                if !fb_msg.is_empty() {
+                    draw_text_line(
+                        hdc,
+                        mctx.gdi.font_small,
+                        if fb_err { COL_ROSE } else { COL_EMERALD },
+                        &fb_msg,
+                        rect_wh(s(20), s(136), s(324), s(18)),
+                        TextAlign::Left,
+                    );
+                }
+            }
+            ModalKind::AddFriend => {
+                draw_text_line(
+                    hdc,
+                    mctx.gdi.font_section,
+                    COL_CYAN,
+                    "INCOLLA CODICE INVITO (velox://friend?...)",
+                    rect_wh(s(20), s(16), s(374), s(18)),
+                    TextAlign::Left,
+                );
+                let div_rect = rect_wh(s(20), s(118), s(374), s(1).max(1));
+                let _ = FillRect(hdc, &div_rect, mctx.gdi.brush_border);
+                draw_text_line(
+                    hdc,
+                    mctx.gdi.font_section,
+                    COL_TEXT_MUTED,
+                    "SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)",
+                    rect_wh(s(20), s(130), s(374), s(18)),
+                    TextAlign::Left,
+                );
+                if !fb_msg.is_empty() {
+                    draw_text_line(
+                        hdc,
+                        mctx.gdi.font_small,
+                        if fb_err { COL_ROSE } else { COL_EMERALD },
+                        &fb_msg,
+                        rect_wh(s(20), s(190), s(374), s(18)),
+                        TextAlign::Left,
+                    );
+                }
+            }
+        }
+
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn draw_modal_button(dis: &DRAWITEMSTRUCT, mctx: &ModalContext<'_>) {
+        let cmd_id = dis.CtlID as usize;
+        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let (bg_col, border_col, text_col) = if cmd_id == CMD_MODAL_SUBMIT {
+            (
+                if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
+                COL_CYAN,
+                COL_CYAN_TEXT,
+            )
+        } else {
+            (
+                if pressed { COL_BTN_SEC_PRESSED } else { COL_BTN_SEC },
+                COL_BORDER,
+                COL_TEXT_PRIMARY,
+            )
+        };
+
+        let _ = FillRect(dis.hDC, &dis.rcItem, mctx.gdi.brush_bg);
+        let brush = CreateSolidBrush(bg_col);
+        let pen = CreatePen(PS_SOLID, 1, border_col);
+        let prev_brush = SelectObject(dis.hDC, HGDIOBJ(brush.0));
+        let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+        let radius = scale_px(9, mctx.dpi);
+        let _ = RoundRect(
+            dis.hDC,
+            dis.rcItem.left,
+            dis.rcItem.top,
+            dis.rcItem.right,
+            dis.rcItem.bottom,
+            radius,
+            radius,
+        );
+        SelectObject(dis.hDC, prev_pen);
+        SelectObject(dis.hDC, prev_brush);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+
+        let label = read_window_text(dis.hwndItem);
+        draw_text_line(
+            dis.hDC,
+            mctx.gdi.font_body_bold,
+            text_col,
+            &label,
+            dis.rcItem,
+            TextAlign::Center,
+        );
+    }
+
+    unsafe extern "system" fn modal_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ModalContext<'_>;
+        match msg {
+            WM_PAINT => {
+                if !ptr.is_null() {
+                    paint_modal(hwnd, &*ptr);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DRAWITEM => {
+                if !ptr.is_null() && lparam.0 != 0 {
+                    let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                    draw_modal_button(dis, &*ptr);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    SetTextColor(hdc, COL_TEXT_PRIMARY);
+                    SetBkColor(hdc, COL_INPUT_BG);
+                    return LRESULT(mctx.gdi.brush_input.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    SetTextColor(hdc, COL_TEXT_PRIMARY);
+                    SetBkColor(hdc, COL_BG);
+                    return LRESULT(mctx.gdi.brush_bg.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    match cmd {
+                        CMD_MODAL_SUBMIT => match mctx.kind {
+                            ModalKind::InviteFriend => {
+                                let name = read_window_text(mctx.edit_primary);
+                                let access = match read_combo_index(mctx.combo_access) {
+                                    1 => FriendAccess::Unattended,
+                                    2 => FriendAccess::ViewOnly,
+                                    _ => FriendAccess::AskApproval,
+                                };
+                                *mctx.outcome.borrow_mut() = Some(ModalOutcome::InviteCreated {
+                                    friend_name: name,
+                                    access,
+                                });
+                                *mctx.done.borrow_mut() = true;
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            ModalKind::AddFriend => {
+                                let raw_code = read_window_text(mctx.edit_primary);
+                                match decode_friend_code(raw_code.trim()) {
+                                    Ok(entry) => {
+                                        *mctx.outcome.borrow_mut() =
+                                            Some(ModalOutcome::FriendAdded(entry));
+                                        *mctx.done.borrow_mut() = true;
+                                        let _ = DestroyWindow(hwnd);
+                                    }
+                                    Err(err) => {
+                                        *mctx.feedback.borrow_mut() =
+                                            (format!("Codice non valido: {err}"), true);
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                }
+                            }
+                        },
+                        CMD_MODAL_SAVE_SIGNALING => {
+                            let raw_sig = read_window_text(mctx.edit_signaling);
+                            let trimmed = raw_sig.trim().to_owned();
+                            let opt = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            };
+                            if let Some(cb) = mctx.on_signaling_saved {
+                                match cb(opt) {
+                                    Ok(saved) => {
+                                        let msg = match saved {
+                                            Some(ref s) => format!("Signaling salvato: {s}"),
+                                            None => "Server Signaling rimosso.".to_owned(),
+                                        };
+                                        *mctx.feedback.borrow_mut() = (msg, false);
+                                        *mctx.outcome.borrow_mut() =
+                                            Some(ModalOutcome::SignalingUpdated(saved));
+                                    }
+                                    Err(err) => {
+                                        let msg = if err.starts_with("Servizio protetto:") {
+                                            err
+                                        } else {
+                                            format!("Errore: {err}")
+                                        };
+                                        *mctx.feedback.borrow_mut() = (msg, true);
+                                    }
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        CMD_MODAL_CANCEL => {
+                            *mctx.done.borrow_mut() = true;
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    *mctx.done.borrow_mut() = true;
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    *mctx.done.borrow_mut() = true;
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    struct ModalDialogParams<'a> {
+        parent: HWND,
+        hinstance: HINSTANCE,
+        dpi: u32,
+        gdi: &'a DashboardGdi,
+        kind: ModalKind,
+        default_primary: &'a str,
+        default_signaling: &'a str,
+        on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
+    }
+
+    unsafe fn run_modal_dialog(params: ModalDialogParams<'_>) -> Option<ModalOutcome> {
+        let ModalDialogParams {
+            parent,
+            hinstance,
+            dpi,
+            gdi,
+            kind,
+            default_primary,
+            default_signaling,
+            on_signaling_saved,
+        } = params;
+        let class_wide = encode_wide_null(MODAL_CLASS_NAME);
+        let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(modal_wnd_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: PCWSTR::from_raw(class_wide.as_ptr()),
+            ..WNDCLASSEXW::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return None;
+        }
+        let _class_guard = ModalClassGuard {
+            class_wide: class_wide.clone(),
+            hinstance,
+        };
+
+        let s = |dip: i32| scale_px(dip, dpi);
+        let (win_w, win_h, title) = match kind {
+            ModalKind::InviteFriend => (s(380), s(246), "Invita Amico"),
+            ModalKind::AddFriend => (s(430), s(294), "Aggiungi Amico & Signaling"),
+        };
+
+        let mut parent_rc = RECT::default();
+        let (pos_x, pos_y) = if GetWindowRect(parent, &mut parent_rc).is_ok() {
+            let pw = parent_rc.right - parent_rc.left;
+            let ph = parent_rc.bottom - parent_rc.top;
+            (
+                (parent_rc.left + (pw - win_w) / 2).max(16),
+                (parent_rc.top + (ph - win_h) / 2).max(16),
+            )
+        } else {
+            (100, 100)
+        };
+
+        let title_wide = encode_wide_null(title);
+        let Ok(dlg) = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PCWSTR::from_raw(class_wide.as_ptr()),
+            PCWSTR::from_raw(title_wide.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            parent,
+            HMENU::default(),
+            hinstance,
+            None,
+        ) else {
+            return None;
+        };
+
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+        let edit_style =
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let combo_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
+
+        let (edit_primary, combo_access, edit_signaling) = match kind {
+            ModalKind::InviteFriend => {
+                let edit_name = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "EDIT",
+                        text: default_primary,
+                        style: edit_style,
+                        rect: rect_wh(s(20), s(38), s(324), s(28)),
+                        id: ID_MODAL_EDIT_PRIMARY,
+                        font: gdi.font_body,
+                    },
+                );
+                apply_edit_padding_and_limit(edit_name, 64, dpi);
+
+                let combo = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "COMBOBOX",
+                        text: "",
+                        style: combo_style,
+                        rect: rect_wh(s(20), s(100), s(324), s(120)),
+                        id: ID_MODAL_COMBO_ACCESS,
+                        font: gdi.font_body,
+                    },
+                );
+                for opt in [
+                    "Chiedi conferma (Consigliato)",
+                    "Accesso libero (Senza conferma)",
+                    "Solo vista (Senza controllo)",
+                ] {
+                    let wide = encode_wide_null(opt);
+                    SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+                }
+                SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+
+                let _btn_ok = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "BUTTON",
+                        text: "Crea & Copia Invito",
+                        style: btn_style,
+                        rect: rect_wh(s(20), s(162), s(210), s(34)),
+                        id: CMD_MODAL_SUBMIT,
+                        font: gdi.font_body_bold,
+                    },
+                );
+                let _btn_cancel = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "BUTTON",
+                        text: "Annulla",
+                        style: btn_style,
+                        rect: rect_wh(s(240), s(162), s(104), s(34)),
+                        id: CMD_MODAL_CANCEL,
+                        font: gdi.font_body_bold,
+                    },
+                );
+                (edit_name, combo, HWND::default())
+            }
+            ModalKind::AddFriend => {
+                let edit_code = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "EDIT",
+                        text: default_primary,
+                        style: edit_style,
+                        rect: rect_wh(s(20), s(38), s(374), s(28)),
+                        id: ID_MODAL_EDIT_PRIMARY,
+                        font: gdi.font_mono,
+                    },
+                );
+                apply_edit_padding_and_limit(edit_code, 2048, dpi);
+
+                let _btn_add = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "BUTTON",
+                        text: "Aggiungi Amico",
+                        style: btn_style,
+                        rect: rect_wh(s(20), s(74), s(374), s(32)),
+                        id: CMD_MODAL_SUBMIT,
+                        font: gdi.font_body_bold,
+                    },
+                );
+
+                let edit_sig = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "EDIT",
+                        text: default_signaling,
+                        style: edit_style,
+                        rect: rect_wh(s(20), s(152), s(254), s(28)),
+                        id: ID_MODAL_EDIT_SIGNALING,
+                        font: gdi.font_mono,
+                    },
+                );
+                apply_edit_padding_and_limit(edit_sig, 256, dpi);
+
+                let _btn_save_sig = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "BUTTON",
+                        text: "Salva Server",
+                        style: btn_style,
+                        rect: rect_wh(s(282), s(152), s(112), s(28)),
+                        id: CMD_MODAL_SAVE_SIGNALING,
+                        font: gdi.font_body_bold,
+                    },
+                );
+
+                let _btn_close = create_child_control(
+                    dlg,
+                    hinstance,
+                    ControlSpec {
+                        class_name: "BUTTON",
+                        text: "Chiudi",
+                        style: btn_style,
+                        rect: rect_wh(s(282), s(214), s(112), s(32)),
+                        id: CMD_MODAL_CANCEL,
+                        font: gdi.font_body_bold,
+                    },
+                );
+                (edit_code, HWND::default(), edit_sig)
+            }
+        };
+
+        let mctx = ModalContext {
+            kind,
+            dpi,
+            gdi,
+            edit_primary,
+            combo_access,
+            edit_signaling,
+            on_signaling_saved,
+            feedback: RefCell::new((String::new(), false)),
+            done: RefCell::new(false),
+            outcome: RefCell::new(None),
+        };
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, std::ptr::from_ref(&mctx) as isize);
+
+        let _enable_guard = ParentEnableGuard(parent);
+        let _ = EnableWindow(parent, false);
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetForegroundWindow(dlg);
+        let _ = SetFocus(edit_primary);
+        SendMessageW(edit_primary, EM_SETSEL, WPARAM(0), LPARAM(-1));
+
+        let mut msg = MSG::default();
+        while !*mctx.done.borrow() && IsWindow(dlg).as_bool() {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if ret <= 0 {
+                if ret == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if msg.message == WM_KEYDOWN {
+                let vk = msg.wParam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    let _ = PostMessageW(dlg, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    continue;
+                }
+                if vk == VK_RETURN.0 {
+                    let target_cmd = if !edit_signaling.0.is_null() && msg.hwnd == edit_signaling {
+                        CMD_MODAL_SAVE_SIGNALING
+                    } else {
+                        CMD_MODAL_SUBMIT
+                    };
+                    let _ = PostMessageW(dlg, WM_COMMAND, WPARAM(target_cmd), LPARAM(0));
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if IsWindow(dlg).as_bool() {
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(dlg);
+        }
+
+        mctx.outcome.into_inner()
+    }
+
     pub(super) fn run_dashboard_loop(
         config: TrayConfig,
         hwnd_slot: Arc<AtomicIsize>,
@@ -1440,9 +2796,9 @@ mod platform {
                 PCWSTR::from_raw(window_title.as_ptr()),
                 style,
                 ((screen_w - 480) / 2).max(20),
-                ((screen_h - 606) / 2).max(20),
+                ((screen_h - 680) / 2).max(20),
                 480,
-                606,
+                680,
                 HWND::default(),
                 HMENU::default(),
                 hinstance,
@@ -1496,7 +2852,7 @@ mod platform {
 
         let s = |dip: i32| scale_px(dip, dpi);
         let win_w = s(480);
-        let win_h = s(606);
+        let win_h = s(680);
         unsafe {
             let _ = MoveWindow(
                 hwnd,
@@ -1516,7 +2872,7 @@ mod platform {
             | WS_TABSTOP
             | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
 
-        // Header: 1-click Auto-Updater pill button between v0.4 and status badge
+        // Header: 1-click Auto-Updater pill button between v0.5.0 and status badge
         let btn_update = create_child_control(
             hwnd,
             hinstance,
@@ -1524,13 +2880,25 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Aggiorna",
                 style: btn_style,
-                rect: rect_wh(s(226), s(18), s(108), s(26)),
+                rect: rect_wh(s(214), s(17), s(104), s(26)),
                 id: CMD_CHECK_OR_APPLY_UPDATE,
                 font: gdi.font_section,
             },
         );
 
-        // Card 1: Questo PC (Copy Link + Personal Access Key)
+        // Card 1: Questo PC (Invita Amico + Copia Link + Personal Access Key)
+        let _btn_invite = create_child_control(
+            hwnd,
+            hinstance,
+            ControlSpec {
+                class_name: "BUTTON",
+                text: "Invita Amico",
+                style: btn_style,
+                rect: rect_wh(s(300), s(92), s(130), s(29)),
+                id: CMD_INVITE_FRIEND,
+                font: gdi.font_body_bold,
+            },
+        );
         let _btn_copy = create_child_control(
             hwnd,
             hinstance,
@@ -1538,7 +2906,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Copia Link",
                 style: btn_style,
-                rect: rect_wh(s(306), s(106), s(124), s(34)),
+                rect: rect_wh(s(300), s(127), s(130), s(29)),
                 id: CMD_COPY_PRIMARY_URI,
                 font: gdi.font_body_bold,
             },
@@ -1552,7 +2920,7 @@ mod platform {
                 class_name: "EDIT",
                 text: initial_key_text,
                 style: edit_style,
-                rect: rect_wh(s(34), s(180), s(262), s(30)),
+                rect: rect_wh(s(34), s(188), s(258), s(30)),
                 id: ID_EDIT_ACCESS_KEY,
                 font: gdi.font_mono,
             },
@@ -1564,13 +2932,13 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Salva",
                 style: btn_style,
-                rect: rect_wh(s(306), s(180), s(124), s(30)),
+                rect: rect_wh(s(300), s(188), s(130), s(30)),
                 id: CMD_SAVE_ACCESS_KEY,
                 font: gdi.font_body_bold,
             },
         );
 
-        // Card 2: Connetti (Peer dropdown + Target + Key/PIN + Quality + Connect button)
+        // Card 2: Amici & Dispositivi (Unified combo + "+ Amico" + "−" + "↻" + Target + Key/PIN + Quality + Connetti)
         let combo_peers = create_child_control(
             hwnd,
             hinstance,
@@ -1578,9 +2946,33 @@ mod platform {
                 class_name: "COMBOBOX",
                 text: "",
                 style: combo_style,
-                rect: rect_wh(s(34), s(296), s(344), s(180)),
+                rect: rect_wh(s(34), s(318), s(232), s(220)),
                 id: ID_COMBO_PEERS,
                 font: gdi.font_body,
+            },
+        );
+        let _btn_add_friend = create_child_control(
+            hwnd,
+            hinstance,
+            ControlSpec {
+                class_name: "BUTTON",
+                text: "+ Amico",
+                style: btn_style,
+                rect: rect_wh(s(272), s(317), s(78), s(28)),
+                id: CMD_ADD_FRIEND_DIALOG,
+                font: gdi.font_section,
+            },
+        );
+        let _btn_remove_friend = create_child_control(
+            hwnd,
+            hinstance,
+            ControlSpec {
+                class_name: "BUTTON",
+                text: "−",
+                style: btn_style,
+                rect: rect_wh(s(356), s(317), s(34), s(28)),
+                id: CMD_REMOVE_FRIEND,
+                font: gdi.font_body_bold,
             },
         );
         let _btn_refresh = create_child_control(
@@ -1590,14 +2982,20 @@ mod platform {
                 class_name: "BUTTON",
                 text: "↻",
                 style: btn_style,
-                rect: rect_wh(s(386), s(295), s(44), s(28)),
+                rect: rect_wh(s(396), s(317), s(34), s(28)),
                 id: CMD_REFRESH_PEERS,
                 font: gdi.font_body_bold,
             },
         );
 
-        let peers = discover_tailscale_peers(config.tailscale_ip.as_deref());
-        populate_peers_combo(combo_peers, &peers);
+        let initial_friends = config
+            .friends_store
+            .read()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
+        let initial_combo_items =
+            build_unified_combo_entries(&initial_friends, &HashSet::new(), &[]);
+        populate_unified_combo(combo_peers, &initial_combo_items, None);
 
         let saved_target = load_last_target(&config.config_dir).unwrap_or_default();
         let edit_target = create_child_control(
@@ -1607,7 +3005,7 @@ mod platform {
                 class_name: "EDIT",
                 text: &saved_target,
                 style: edit_style,
-                rect: rect_wh(s(34), s(350), s(396), s(28)),
+                rect: rect_wh(s(34), s(380), s(396), s(28)),
                 id: ID_EDIT_TARGET,
                 font: gdi.font_mono,
             },
@@ -1619,23 +3017,14 @@ mod platform {
                 class_name: "EDIT",
                 text: initial_key_text,
                 style: edit_style,
-                rect: rect_wh(s(34), s(404), s(254), s(28)),
+                rect: rect_wh(s(34), s(440), s(254), s(28)),
                 id: ID_EDIT_PIN,
                 font: gdi.font_mono,
             },
         );
-        const EM_SETMARGINS_MSG: u32 = 0x00D3;
-        const EC_MARGINS_BOTH: usize = 0x0001 | 0x0002;
-        let pad_x = (s(8) as u32) & 0xFFFF;
-        let margin_lparam = LPARAM(((pad_x << 16) | pad_x) as isize);
-        unsafe {
-            SendMessageW(edit_access_key, EM_SETLIMITTEXT, WPARAM(64), LPARAM(0));
-            SendMessageW(edit_target, EM_SETLIMITTEXT, WPARAM(1024), LPARAM(0));
-            SendMessageW(edit_pin, EM_SETLIMITTEXT, WPARAM(64), LPARAM(0));
-            SendMessageW(edit_access_key, EM_SETMARGINS_MSG, WPARAM(EC_MARGINS_BOTH), margin_lparam);
-            SendMessageW(edit_target, EM_SETMARGINS_MSG, WPARAM(EC_MARGINS_BOTH), margin_lparam);
-            SendMessageW(edit_pin, EM_SETMARGINS_MSG, WPARAM(EC_MARGINS_BOTH), margin_lparam);
-        }
+        apply_edit_padding_and_limit(edit_access_key, 64, dpi);
+        apply_edit_padding_and_limit(edit_target, 2048, dpi);
+        apply_edit_padding_and_limit(edit_pin, 128, dpi);
 
         let combo_profile = create_child_control(
             hwnd,
@@ -1644,7 +3033,7 @@ mod platform {
                 class_name: "COMBOBOX",
                 text: "",
                 style: combo_style,
-                rect: rect_wh(s(298), s(404), s(132), s(120)),
+                rect: rect_wh(s(298), s(440), s(132), s(140)),
                 id: ID_COMBO_PROFILE,
                 font: gdi.font_body,
             },
@@ -1671,7 +3060,7 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Connetti",
                 style: btn_style,
-                rect: rect_wh(s(34), s(444), s(396), s(38)),
+                rect: rect_wh(s(34), s(482), s(396), s(40)),
                 id: CMD_CONNECT_CLIENT,
                 font: gdi.font_body_bold,
             },
@@ -1685,34 +3074,42 @@ mod platform {
                 class_name: "BUTTON",
                 text: "Riduci nel Tray",
                 style: btn_style,
-                rect: rect_wh(s(20), s(522), s(206), s(34)),
+                rect: rect_wh(s(20), s(594), s(206), s(34)),
                 id: CMD_HIDE_TRAY,
                 font: gdi.font_body_bold,
             },
         );
+        let exit_label = if config.companion_service_mode {
+            "Chiudi UI"
+        } else {
+            "Esci"
+        };
         let _btn_exit = create_child_control(
             hwnd,
             hinstance,
             ControlSpec {
                 class_name: "BUTTON",
-                text: "Esci",
+                text: exit_label,
                 style: btn_style,
-                rect: rect_wh(s(238), s(522), s(206), s(34)),
+                rect: rect_wh(s(238), s(594), s(206), s(34)),
                 id: CMD_EXIT,
                 font: gdi.font_body_bold,
             },
         );
 
         let show_on_start = config.show_on_start;
-        let initial_feedback = if !config.elevated {
-            "Non Admin: esegui install-host-elevated.ps1".to_owned()
+        let initial_feedback = if config.companion_service_mode {
+            "Servizio SYSTEM+UAC attivo · UAC e Ctrl+Alt+Canc abilitati".to_owned()
+        } else if !config.elevated {
+            "Non Admin: esegui scripts\\install-host-elevated.ps1 per UAC & Lock Screen".to_owned()
         } else if config.initial_access_key.is_some() {
-            "Chiave fissa attiva · usa la stessa sul telefono".to_owned()
+            "Chiave fissa attiva · invita amici o usa la chiave sui tuoi device".to_owned()
         } else {
-            "Imposta una chiave fissa per non leggere più il PIN".to_owned()
+            "Usa 'Invita Amico' o imposta una Chiave Personale fissa".to_owned()
         };
-        let initial_feedback_err = !config.elevated;
+        let initial_feedback_err = !config.elevated && !config.companion_service_mode;
 
+        let live = LiveDisplayInfo::from_config(&config);
         let client_feedback = Arc::new(Mutex::new(ClientFeedbackState {
             message: String::new(),
             is_err: false,
@@ -1724,6 +3121,8 @@ mod platform {
             pending_feedback: None,
             pending_shutdown_for_apply: false,
         }));
+        let peer_refresh_state = Arc::new(Mutex::new(PeerRefreshState::default()));
+        let peer_refresh_in_flight = Arc::new(AtomicBool::new(false));
 
         let ctx_box = Box::new(DashboardContext {
             config,
@@ -1731,16 +3130,25 @@ mod platform {
             connected_client,
             client_feedback,
             update_ui,
+            peer_refresh_state,
+            peer_refresh_in_flight,
             gdi,
             state: RefCell::new(DashboardState {
                 dpi,
+                hinstance,
                 btn_update,
                 edit_access_key,
                 combo_peers,
                 edit_target,
                 edit_pin,
                 combo_profile,
-                peers,
+                combo_items: initial_combo_items,
+                tailscale_peers: Vec::new(),
+                online_friend_ids: HashSet::new(),
+                selected_friend_id: None,
+                selected_route_hint: String::new(),
+                suppress_target_change: false,
+                live,
                 host_feedback: initial_feedback,
                 host_feedback_is_err: initial_feedback_err,
             }),
@@ -1788,6 +3196,10 @@ mod platform {
             None
         };
 
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_LIVE_STATUS_ID, LIVE_STATUS_POLL_MS, None);
+        }
+
         if show_on_start {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1795,6 +3207,7 @@ mod platform {
             }
         }
 
+        spawn_background_peer_refresh(hwnd, &ctx_box, false);
         spawn_background_update_check(hwnd, &ctx_box, false, Duration::from_secs(2));
 
         if !ctx_box.config.shutdown.load(Ordering::SeqCst) {
@@ -1858,9 +3271,15 @@ mod platform {
         let _ = GetClientRect(hwnd, &mut client_rect);
         let _ = FillRect(hdc, &client_rect, ctx.gdi.brush_bg);
 
-        let (dpi, host_fb, host_fb_err) = {
+        let (dpi, host_fb, host_fb_err, route_hint, live) = {
             let st = ctx.state.borrow();
-            (st.dpi, st.host_feedback.clone(), st.host_feedback_is_err)
+            (
+                st.dpi,
+                st.host_feedback.clone(),
+                st.host_feedback_is_err,
+                st.selected_route_hint.clone(),
+                st.live.clone(),
+            )
         };
         let (client_fb, client_fb_err) = ctx
             .client_feedback
@@ -1874,13 +3293,13 @@ mod platform {
             .and_then(|g| g.clone());
         let s = |dip: i32| scale_px(dip, dpi);
 
-        // Minimal Header
+        // Header (`y = 14..48`)
         draw_text_line(
             hdc,
             ctx.gdi.font_title,
             COL_TEXT_PRIMARY,
             "Velox",
-            rect_wh(s(22), s(16), s(74), s(30)),
+            rect_wh(s(20), s(14), s(72), s(30)),
             TextAlign::Left,
         );
         draw_text_line(
@@ -1888,51 +3307,60 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             APP_VERSION_TAG,
-            rect_wh(s(96), s(23), s(76), s(20)),
+            rect_wh(s(94), s(21), s(56), s(20)),
             TextAlign::Left,
         );
 
-        let badge_brush = if ctx.config.elevated {
-            ctx.gdi.brush_emerald_bg
+        let is_system_active =
+            (ctx.config.companion_service_mode && live.service_online) || live.running_as_system;
+        let (badge_brush, badge_col, badge_text) = if is_system_active {
+            (ctx.gdi.brush_emerald_bg, COL_EMERALD, "● SYSTEM+UAC")
+        } else if ctx.config.companion_service_mode && !live.service_online {
+            (ctx.gdi.brush_amber_bg, COL_AMBER, "Servizio Off")
+        } else if ctx.config.elevated {
+            (ctx.gdi.brush_emerald_bg, COL_EMERALD, "● Admin")
         } else {
-            ctx.gdi.brush_amber_bg
+            (ctx.gdi.brush_amber_bg, COL_AMBER, "Non Admin")
         };
-        let badge_col = if ctx.config.elevated {
-            COL_EMERALD
-        } else {
-            COL_AMBER
-        };
-        let badge_text = if ctx.config.elevated {
-            "● Online"
-        } else {
-            "Non Admin"
-        };
+
         let prev_brush = SelectObject(hdc, HGDIOBJ(badge_brush.0));
         let prev_pen = SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
-        let _ = RoundRect(hdc, s(344), s(18), s(444), s(44), s(12), s(12));
+        let _ = RoundRect(hdc, s(326), s(17), s(444), s(43), s(12), s(12));
         draw_text_line(
             hdc,
             ctx.gdi.font_section,
             badge_col,
             badge_text,
-            rect_wh(s(344), s(18), s(100), s(26)),
+            rect_wh(s(326), s(17), s(118), s(26)),
             TextAlign::Center,
         );
 
-        // Card 1: Questo PC
+        // Card 1: QUESTO PC (`x = 20..444`, `y = 56..268`)
         SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        let _ = RoundRect(hdc, s(20), s(62), s(444), s(248), s(14), s(14));
+        let _ = RoundRect(hdc, s(20), s(56), s(444), s(268), s(14), s(14));
 
         draw_text_line(
             hdc,
             ctx.gdi.font_section,
             COL_CYAN,
             "QUESTO PC",
-            rect_wh(s(34), s(74), s(120), s(18)),
+            rect_wh(s(34), s(66), s(110), s(18)),
             TextAlign::Left,
         );
         let (peer_label, peer_col) = match connected_peer {
             Some(peer) => (format!("● {peer}"), COL_EMERALD),
+            None if ctx.config.companion_service_mode => (
+                if live.service_online {
+                    "Companion · Servizio attivo".to_owned()
+                } else {
+                    "Companion · Servizio fermo".to_owned()
+                },
+                if live.service_online {
+                    COL_EMERALD
+                } else {
+                    COL_AMBER
+                },
+            ),
             None => (
                 format!("{} · {} FPS", ctx.config.resolution, ctx.config.fps),
                 COL_TEXT_MUTED,
@@ -1943,42 +3371,67 @@ mod platform {
             ctx.gdi.font_small,
             peer_col,
             &peer_label,
-            rect_wh(s(160), s(74), s(270), s(18)),
+            rect_wh(s(148), s(66), s(282), s(18)),
             TextAlign::Right,
         );
 
-        // Primary IP + secondary LAN/PIN subtitle
-        let primary_ip = ctx
-            .config
-            .tailscale_ip
-            .as_deref()
-            .unwrap_or(&ctx.config.lan_ip);
+        // Permanent Velox ID + live endpoints + PIN
+        let id_color = if live.upnp_active
+            || live.tailscale_ip.is_some()
+            || live.signaling_status.starts_with("Online")
+        {
+            COL_EMERALD
+        } else {
+            COL_TEXT_PRIMARY
+        };
         draw_text_line(
             hdc,
             ctx.gdi.font_ip,
-            if ctx.config.tailscale_ip.is_some() {
-                COL_EMERALD
-            } else {
-                COL_TEXT_PRIMARY
-            },
-            primary_ip,
-            rect_wh(s(34), s(102), s(262), s(26)),
+            id_color,
+            &live.velox_id,
+            rect_wh(s(34), s(92), s(258), s(26)),
             TextAlign::Left,
         );
-        let sub_info = if ctx.config.tailscale_ip.is_some() {
-            format!("LAN {}  ·  PIN {}", ctx.config.lan_ip, ctx.config.pairing_code)
+
+        let endpoint_line1 = if let Some(ref pub_ep) = live.public_endpoint {
+            if live.upnp_active {
+                format!("Pubblico: {pub_ep} (UPnP)")
+            } else {
+                format!("Pubblico: {pub_ep}")
+            }
+        } else if let Some(ref ts) = live.tailscale_ip {
+            format!("Tailscale: {ts}")
         } else {
-            format!(
-                "Porta {}  ·  PIN {}",
-                ctx.config.port, ctx.config.pairing_code
-            )
+            format!("LAN: {}:{}", live.lan_ip, live.port)
+        };
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            if live.upnp_active {
+                COL_EMERALD
+            } else {
+                COL_TEXT_MUTED
+            },
+            &endpoint_line1,
+            rect_wh(s(34), s(120), s(258), s(18)),
+            TextAlign::Left,
+        );
+
+        let endpoint_line2 = if let Some(ref ts) = live.tailscale_ip {
+            if live.public_endpoint.is_some() {
+                format!("TS {ts}  ·  PIN {}", live.pairing_code)
+            } else {
+                format!("LAN {}  ·  PIN {}", live.lan_ip, live.pairing_code)
+            }
+        } else {
+            format!("LAN {}  ·  PIN {}", live.lan_ip, live.pairing_code)
         };
         draw_text_line(
             hdc,
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
-            &sub_info,
-            rect_wh(s(34), s(130), s(264), s(18)),
+            &endpoint_line2,
+            rect_wh(s(34), s(138), s(258), s(18)),
             TextAlign::Left,
         );
 
@@ -1988,7 +3441,7 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Chiave Personale (accesso fisso senza PIN)",
-            rect_wh(s(34), s(158), s(396), s(18)),
+            rect_wh(s(34), s(166), s(396), s(18)),
             TextAlign::Left,
         );
 
@@ -1998,36 +3451,64 @@ mod platform {
             ctx.gdi.font_small,
             if host_fb_err { COL_AMBER } else { COL_EMERALD },
             &host_fb,
-            rect_wh(s(34), s(218), s(396), s(20)),
+            rect_wh(s(34), s(228), s(396), s(20)),
             TextAlign::Left,
         );
 
-        // Card 2: Connetti
+        // Card 2: AMICI & DISPOSITIVI (`x = 20..444`, `y = 280..582`)
         SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        let _ = RoundRect(hdc, s(20), s(260), s(444), s(510), s(14), s(14));
+        let _ = RoundRect(hdc, s(20), s(280), s(444), s(582), s(14), s(14));
 
         draw_text_line(
             hdc,
             ctx.gdi.font_section,
             COL_CYAN,
-            "CONNETTI A UN DISPOSITIVO",
-            rect_wh(s(34), s(272), s(300), s(18)),
+            "AMICI & DISPOSITIVI",
+            rect_wh(s(34), s(292), s(210), s(18)),
+            TextAlign::Left,
+        );
+        let (sig_badge, sig_col) = if live.signaling_status.starts_with("Online") {
+            (format!("Signaling: ● {}", live.signaling_status), COL_EMERALD)
+        } else if live.signaling_server.is_some() {
+            (
+                format!(
+                    "Signaling: {}",
+                    if live.signaling_status.is_empty() {
+                        "Connessione..."
+                    } else {
+                        &live.signaling_status
+                    }
+                ),
+                COL_AMBER,
+            )
+        } else if live.upnp_active {
+            ("NAT: ● UPnP diretto".to_owned(), COL_EMERALD)
+        } else {
+            ("LAN / UPnP / Tailscale".to_owned(), COL_TEXT_MUTED)
+        };
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            sig_col,
+            &sig_badge,
+            rect_wh(s(248), s(292), s(182), s(18)),
+            TextAlign::Right,
+        );
+
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            COL_TEXT_MUTED,
+            "Indirizzo IP, velox://pair o velox://friend",
+            rect_wh(s(34), s(358), s(396), s(18)),
             TextAlign::Left,
         );
         draw_text_line(
             hdc,
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
-            "Indirizzo IP o link velox://",
-            rect_wh(s(34), s(330), s(396), s(18)),
-            TextAlign::Left,
-        );
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Chiave o PIN",
-            rect_wh(s(34), s(384), s(254), s(18)),
+            "Chiave Amico o PIN",
+            rect_wh(s(34), s(418), s(254), s(18)),
             TextAlign::Left,
         );
         draw_text_line(
@@ -2035,7 +3516,7 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Qualità",
-            rect_wh(s(298), s(384), s(132), s(18)),
+            rect_wh(s(298), s(418), s(132), s(18)),
             TextAlign::Left,
         );
 
@@ -2045,7 +3526,17 @@ mod platform {
                 ctx.gdi.font_small,
                 if client_fb_err { COL_ROSE } else { COL_EMERALD },
                 &client_fb,
-                rect_wh(s(34), s(486), s(396), s(18)),
+                rect_wh(s(34), s(532), s(396), s(18)),
+                TextAlign::Left,
+            );
+        }
+        if !route_hint.is_empty() {
+            draw_text_line(
+                hdc,
+                ctx.gdi.font_small,
+                COL_TEXT_MUTED,
+                &route_hint,
+                rect_wh(s(34), s(552), s(396), s(18)),
                 TextAlign::Left,
             );
         }
@@ -2064,7 +3555,7 @@ mod platform {
             (COL_BTN_DISABLED, COL_BORDER, COL_TEXT_MUTED)
         } else {
             match cmd_id {
-                CMD_CONNECT_CLIENT => (
+                CMD_CONNECT_CLIENT | CMD_INVITE_FRIEND => (
                     if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
                     COL_CYAN,
                     COL_CYAN_TEXT,
@@ -2089,8 +3580,12 @@ mod platform {
                         )
                     }
                 }
-                CMD_EXIT => (
-                    if pressed { COL_BTN_DANGER_PRESSED } else { COL_BTN_DANGER },
+                CMD_EXIT | CMD_REMOVE_FRIEND => (
+                    if pressed {
+                        COL_BTN_DANGER_PRESSED
+                    } else {
+                        COL_BTN_DANGER
+                    },
                     COL_BTN_DANGER_BORDER,
                     COL_ROSE,
                 ),
@@ -2133,10 +3628,9 @@ mod platform {
         let _ = DeleteObject(HGDIOBJ(brush.0));
 
         let label = read_window_text(dis.hwndItem);
-        let label_font = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
-            ctx.gdi.font_section
-        } else {
-            ctx.gdi.font_body_bold
+        let label_font = match cmd_id {
+            CMD_CHECK_OR_APPLY_UPDATE | CMD_ADD_FRIEND_DIALOG => ctx.gdi.font_section,
+            _ => ctx.gdi.font_body_bold,
         };
         draw_text_line(
             dis.hDC,
@@ -2160,15 +3654,21 @@ mod platform {
             return;
         };
 
+        let has_tailscale = ctx.state.borrow().live.tailscale_uri.is_some();
         let label_open = encode_wide_null("Apri Velox");
-        let label_primary = encode_wide_null(if ctx.config.tailscale_uri.is_some() {
+        let label_invite = encode_wide_null("Invita Amico...");
+        let label_primary = encode_wide_null(if has_tailscale {
             "Copia Link Tailscale"
         } else {
             "Copia Link"
         });
         let label_lan = encode_wide_null("Copia Link LAN");
         let label_pin = encode_wide_null("Copia PIN");
-        let label_exit = encode_wide_null("Esci");
+        let label_exit = encode_wide_null(if ctx.config.companion_service_mode {
+            "Chiudi UI"
+        } else {
+            "Esci"
+        });
 
         let _ = AppendMenuW(
             menu,
@@ -2180,10 +3680,16 @@ mod platform {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
+            CMD_INVITE_FRIEND,
+            PCWSTR::from_raw(label_invite.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
             CMD_COPY_PRIMARY_URI,
             PCWSTR::from_raw(label_primary.as_ptr()),
         );
-        if ctx.config.tailscale_uri.is_some() {
+        if has_tailscale {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -2244,12 +3750,72 @@ mod platform {
                 LRESULT(0)
             }
             WM_VELOX_REFRESH_STATUS => {
+                if !ptr.is_null() {
+                    sync_live_status_from_sources(&*ptr);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_LIVE_STATUS_ID && !ptr.is_null() {
+                    sync_live_status_from_sources(&*ptr);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
             WM_VELOX_UPDATE_EVENT => {
                 if !ptr.is_null() {
                     sync_update_button_ui(hwnd, &*ptr);
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_PEERS_UPDATED => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let (ts_peers, online_ids, manual) = ctx
+                        .peer_refresh_state
+                        .lock()
+                        .map(|g| {
+                            (
+                                g.tailscale_peers.clone(),
+                                g.online_friend_ids.clone(),
+                                g.manual_trigger,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let ts_count = ts_peers.len();
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        st.tailscale_peers = ts_peers;
+                        st.online_friend_ids = online_ids;
+                    }
+                    rebuild_combo_from_store(ctx, None);
+                    if manual {
+                        let (friend_count, online_count) = {
+                            let st = ctx.state.borrow();
+                            let f = st
+                                .combo_items
+                                .iter()
+                                .filter(|i| matches!(i, ComboEntry::RemoteFriend { .. }))
+                                .count();
+                            let on = st
+                                .combo_items
+                                .iter()
+                                .filter(|i| {
+                                    matches!(i, ComboEntry::RemoteFriend { online: true, .. })
+                                })
+                                .count();
+                            (f, on)
+                        };
+                        set_client_feedback(
+                            ctx,
+                            format!(
+                                "Aggiornato: {friend_count} amici ({online_count} online), {ts_count} Tailscale."
+                            ),
+                            false,
+                        );
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
@@ -2302,21 +3868,89 @@ mod platform {
                 let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    if cmd == ID_EDIT_TARGET && notif == EN_CHANGE {
+                        let mut st = ctx.state.borrow_mut();
+                        if !st.suppress_target_change && st.selected_friend_id.is_some() {
+                            st.selected_friend_id = None;
+                            st.selected_route_hint.clear();
+                            drop(st);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
                     if cmd == ID_COMBO_PEERS && notif == CBN_SELCHANGE {
-                        let (sel, edit_target, peer_ip) = {
+                        let (selected_item, edit_target, edit_pin, fallback_sig) = {
                             let st = ctx.state.borrow();
                             let sel = read_combo_index(st.combo_peers);
-                            let ip = if sel > 0 {
-                                st.peers.get((sel - 1) as usize).map(|p| p.ip.clone())
+                            let item = if sel > 0 {
+                                st.combo_items.get((sel - 1) as usize).cloned()
                             } else {
                                 None
                             };
-                            (sel, st.edit_target, ip)
+                            (
+                                item,
+                                st.edit_target,
+                                st.edit_pin,
+                                st.live.signaling_server.clone(),
+                            )
                         };
-                        if sel > 0 {
-                            if let Some(ip) = peer_ip {
-                                set_window_text(edit_target, &ip);
-                                set_client_feedback(ctx, format!("Pronto: {ip}"), false);
+                        match selected_item {
+                            Some(ComboEntry::RemoteFriend { entry, .. }) => {
+                                let primary_disp = ordered_connect_candidates(&entry)
+                                    .into_iter()
+                                    .next()
+                                    .map(|(_, ep)| ep)
+                                    .unwrap_or_else(|| entry.velox_id.clone());
+                                let route_hint =
+                                    summarize_friend_routes(&entry, fallback_sig.as_deref());
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.suppress_target_change = true;
+                                    st.selected_friend_id = Some(entry.velox_id.clone());
+                                    st.selected_route_hint = route_hint;
+                                }
+                                set_window_text(edit_target, &primary_disp);
+                                set_window_text(edit_pin, &entry.friend_secret);
+                                ctx.state.borrow_mut().suppress_target_change = false;
+                                set_client_feedback(
+                                    ctx,
+                                    format!("Pronto: {} ({})", entry.name, entry.velox_id),
+                                    false,
+                                );
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            Some(ComboEntry::LocalInvite { entry, .. }) => {
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.selected_friend_id = Some(entry.velox_id.clone());
+                                    st.selected_route_hint =
+                                        "Chiave ospite attiva per questo PC · premi − per revocare"
+                                            .to_owned();
+                                }
+                                set_client_feedback(
+                                    ctx,
+                                    format!("Ospite '{}': usa − per revocare l'accesso.", entry.name),
+                                    false,
+                                );
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            Some(ComboEntry::TailscalePeer(peer)) => {
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.suppress_target_change = true;
+                                    st.selected_friend_id = None;
+                                    st.selected_route_hint = "Percorso: Tailscale".to_owned();
+                                }
+                                set_window_text(edit_target, &peer.ip);
+                                ctx.state.borrow_mut().suppress_target_change = false;
+                                set_client_feedback(ctx, format!("Pronto: {}", peer.ip), false);
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            None => {
+                                let mut st = ctx.state.borrow_mut();
+                                st.selected_friend_id = None;
+                                st.selected_route_hint.clear();
+                                drop(st);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
@@ -2324,13 +3958,277 @@ mod platform {
                     }
                     match cmd {
                         CMD_OPEN_DASHBOARD => show_dashboard_window(hwnd),
+                        CMD_INVITE_FRIEND => {
+                            // Never hold `ctx.state` borrow across a modal dialog!
+                            sync_live_status_from_sources(ctx);
+                            let (dpi, hinstance, live, default_name) = {
+                                let st = ctx.state.borrow();
+                                let next_idx = ctx
+                                    .config
+                                    .friends_store
+                                    .read()
+                                    .map(|s| s.entries.len() + 1)
+                                    .unwrap_or(1);
+                                (st.dpi, st.hinstance, st.live.clone(), format!("Amico #{next_idx}"))
+                            };
+
+                            if let Some(ModalOutcome::InviteCreated {
+                                friend_name,
+                                access,
+                            }) = run_modal_dialog(ModalDialogParams {
+                                parent: hwnd,
+                                hinstance,
+                                dpi,
+                                gdi: &ctx.gdi,
+                                kind: ModalKind::InviteFriend,
+                                default_primary: &default_name,
+                                default_signaling: "",
+                                on_signaling_saved: None,
+                            }) {
+                                let params = InviteBuildParams {
+                                    host_name: &ctx.config.host_name,
+                                    velox_id: &live.velox_id,
+                                    cert_sha256: &live.cert_sha256,
+                                    port: live.port,
+                                    lan_ip: &live.lan_ip,
+                                    public_endpoint: live.public_endpoint.as_deref(),
+                                    tailscale_ip: live.tailscale_ip.as_deref(),
+                                    signaling_server: live.signaling_server.as_deref(),
+                                    friend_name: &friend_name,
+                                    access,
+                                };
+                                let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                                let result = ctx
+                                    .config
+                                    .friends_store
+                                    .write()
+                                    .map_err(|_| "lock friends_store fallito".to_owned())
+                                    .and_then(|mut store| {
+                                        create_and_store_friend_invite(
+                                            &params,
+                                            &mut store,
+                                            &friends_path,
+                                        )
+                                    });
+                                match result {
+                                    Ok((uri, guest)) => {
+                                        let copied = write_clipboard_text(&uri);
+                                        rebuild_combo_from_store(ctx, None);
+                                        let mut st = ctx.state.borrow_mut();
+                                        st.host_feedback = if copied {
+                                            format!(
+                                                "Invito per '{}' copiato! Inviaglielo per collegarsi.",
+                                                guest.name
+                                            )
+                                        } else {
+                                            format!(
+                                                "Invito per '{}' salvato (errore copia appunti).",
+                                                guest.name
+                                            )
+                                        };
+                                        st.host_feedback_is_err = !copied;
+                                    }
+                                    Err(err) => {
+                                        let mut st = ctx.state.borrow_mut();
+                                        st.host_feedback = if err.starts_with("Servizio protetto:")
+                                        {
+                                            err
+                                        } else {
+                                            format!("Errore invito: {err}")
+                                        };
+                                        st.host_feedback_is_err = true;
+                                    }
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        CMD_ADD_FRIEND_DIALOG => {
+                            // Never hold `ctx.state` borrow across a modal dialog!
+                            sync_live_status_from_sources(ctx);
+                            let (dpi, hinstance, current_sig) = {
+                                let st = ctx.state.borrow();
+                                (
+                                    st.dpi,
+                                    st.hinstance,
+                                    st.live.signaling_server.clone().unwrap_or_default(),
+                                )
+                            };
+                            let clipboard_prefill = read_clipboard_text()
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| starts_with_ignore_ascii_case(s, "velox://friend?"))
+                                .unwrap_or_default();
+
+                            let outcome = run_modal_dialog(ModalDialogParams {
+                                parent: hwnd,
+                                hinstance,
+                                dpi,
+                                gdi: &ctx.gdi,
+                                kind: ModalKind::AddFriend,
+                                default_primary: &clipboard_prefill,
+                                default_signaling: &current_sig,
+                                on_signaling_saved: ctx.config.on_signaling_saved.as_ref(),
+                            });
+                            match outcome {
+                                Some(ModalOutcome::FriendAdded(entry)) => {
+                                    sync_live_status_from_sources(ctx);
+                                    let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                                    let save_res = ctx
+                                        .config
+                                        .friends_store
+                                        .write()
+                                        .map_err(|_| "lock friends_store fallito".to_owned())
+                                        .and_then(|mut store| {
+                                            store.upsert(entry.clone())?;
+                                            store
+                                                .save(&friends_path)
+                                                .map_err(|e| format_config_write_error(&e))?;
+                                            apply_shared_secret_acl_if_needed(&friends_path);
+                                            Ok(())
+                                        });
+                                    match save_res {
+                                        Ok(()) => {
+                                            rebuild_combo_from_store(ctx, Some(&entry.velox_id));
+                                            let (edit_target, edit_pin, fallback_sig) = {
+                                                let st = ctx.state.borrow();
+                                                (
+                                                    st.edit_target,
+                                                    st.edit_pin,
+                                                    st.live.signaling_server.clone(),
+                                                )
+                                            };
+                                            let primary_disp = ordered_connect_candidates(&entry)
+                                                .into_iter()
+                                                .next()
+                                                .map(|(_, ep)| ep)
+                                                .unwrap_or_else(|| entry.velox_id.clone());
+                                            let hint = summarize_friend_routes(
+                                                &entry,
+                                                fallback_sig.as_deref(),
+                                            );
+                                            {
+                                                let mut st = ctx.state.borrow_mut();
+                                                st.suppress_target_change = true;
+                                                st.selected_friend_id =
+                                                    Some(entry.velox_id.clone());
+                                                st.selected_route_hint = hint;
+                                            }
+                                            set_window_text(edit_target, &primary_disp);
+                                            set_window_text(edit_pin, &entry.friend_secret);
+                                            ctx.state.borrow_mut().suppress_target_change = false;
+                                            set_client_feedback(
+                                                ctx,
+                                                format!("Amico '{}' aggiunto e selezionato!", entry.name),
+                                                false,
+                                            );
+                                            spawn_background_peer_refresh(hwnd, ctx, false);
+                                        }
+                                        Err(err) => {
+                                            let msg = if err.starts_with("Servizio protetto:") {
+                                                err
+                                            } else {
+                                                format!("Errore salvataggio amico: {err}")
+                                            };
+                                            set_client_feedback(ctx, msg, true);
+                                        }
+                                    }
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                                Some(ModalOutcome::SignalingUpdated(saved)) => {
+                                    sync_live_status_from_sources(ctx);
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.host_feedback = match saved {
+                                        Some(s) => format!("Server Signaling attivo: {s}"),
+                                        None => "Server Signaling disattivato.".to_owned(),
+                                    };
+                                    st.host_feedback_is_err = false;
+                                    drop(st);
+                                    spawn_background_peer_refresh(hwnd, ctx, false);
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                                _ => {}
+                            }
+                        }
+                        CMD_REMOVE_FRIEND => {
+                            let selected_entry = {
+                                let st = ctx.state.borrow();
+                                let sel = read_combo_index(st.combo_peers);
+                                if sel > 0 {
+                                    st.combo_items.get((sel - 1) as usize).cloned()
+                                } else {
+                                    None
+                                }
+                            };
+                            let target_friend = match selected_entry {
+                                Some(ComboEntry::RemoteFriend { entry, .. })
+                                | Some(ComboEntry::LocalInvite { entry, .. }) => Some(entry),
+                                _ => None,
+                            };
+                            if let Some(entry) = target_friend {
+                                let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                                let removed = ctx
+                                    .config
+                                    .friends_store
+                                    .write()
+                                    .map_err(|_| "lock friends_store fallito".to_owned())
+                                    .and_then(|mut store| {
+                                        let did_remove = store.remove(&entry.velox_id);
+                                        if did_remove {
+                                            store
+                                                .save(&friends_path)
+                                                .map_err(|e| format_config_write_error(&e))?;
+                                            apply_shared_secret_acl_if_needed(&friends_path);
+                                        }
+                                        Ok(did_remove)
+                                    });
+                                match removed {
+                                    Ok(true) => {
+                                        {
+                                            let mut st = ctx.state.borrow_mut();
+                                            st.selected_friend_id = None;
+                                            st.selected_route_hint.clear();
+                                        }
+                                        rebuild_combo_from_store(ctx, None);
+                                        set_client_feedback(
+                                            ctx,
+                                            format!("'{}' rimosso dalla lista amici.", entry.name),
+                                            false,
+                                        );
+                                    }
+                                    Ok(false) => {
+                                        set_client_feedback(
+                                            ctx,
+                                            "Voce già rimossa.".to_owned(),
+                                            false,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let msg = if err.starts_with("Servizio protetto:") {
+                                            err
+                                        } else {
+                                            format!("Errore rimozione: {err}")
+                                        };
+                                        set_client_feedback(ctx, msg, true);
+                                    }
+                                }
+                            } else {
+                                set_client_feedback(
+                                    ctx,
+                                    "Seleziona un amico o ospite salvato per rimuoverlo.".to_owned(),
+                                    true,
+                                );
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                         CMD_COPY_PRIMARY_URI => {
-                            let uri = ctx
-                                .config
-                                .tailscale_uri
-                                .as_deref()
-                                .unwrap_or(&ctx.config.pairing_uri);
-                            let ok = write_clipboard_text(uri);
+                            sync_live_status_from_sources(ctx);
+                            let uri = {
+                                let st = ctx.state.borrow();
+                                st.live
+                                    .tailscale_uri
+                                    .clone()
+                                    .unwrap_or_else(|| st.live.pairing_uri.clone())
+                            };
+                            let ok = write_clipboard_text(&uri);
                             let mut st = ctx.state.borrow_mut();
                             st.host_feedback = if ok {
                                 "Link copiato negli appunti!".to_owned()
@@ -2341,7 +4239,9 @@ mod platform {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_COPY_LAN_URI => {
-                            let ok = write_clipboard_text(&ctx.config.pairing_uri);
+                            sync_live_status_from_sources(ctx);
+                            let uri = ctx.state.borrow().live.pairing_uri.clone();
+                            let ok = write_clipboard_text(&uri);
                             let mut st = ctx.state.borrow_mut();
                             st.host_feedback = if ok {
                                 "Link LAN copiato!".to_owned()
@@ -2352,10 +4252,12 @@ mod platform {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_COPY_PIN => {
-                            let ok = write_clipboard_text(&ctx.config.pairing_code);
+                            sync_live_status_from_sources(ctx);
+                            let pin = ctx.state.borrow().live.pairing_code.clone();
+                            let ok = write_clipboard_text(&pin);
                             let mut st = ctx.state.borrow_mut();
                             st.host_feedback = if ok {
-                                format!("PIN {} copiato!", ctx.config.pairing_code)
+                                format!("PIN {pin} copiato!")
                             } else {
                                 "Errore copia negli appunti.".to_owned()
                             };
@@ -2370,7 +4272,8 @@ mod platform {
                             let trimmed = raw_key.trim().to_owned();
                             if !trimmed.is_empty() && trimmed.len() < 4 {
                                 let mut st = ctx.state.borrow_mut();
-                                st.host_feedback = "Minimo 4 caratteri (o vuoto per rimuovere).".to_owned();
+                                st.host_feedback =
+                                    "Minimo 4 caratteri (o vuoto per rimuovere).".to_owned();
                                 st.host_feedback_is_err = true;
                             } else if let Some(ref cb) = ctx.config.on_access_key_saved {
                                 let opt = if trimmed.is_empty() {
@@ -2385,7 +4288,8 @@ mod platform {
                                         }
                                         let mut st = ctx.state.borrow_mut();
                                         st.host_feedback =
-                                            "Chiave salvata! Impostala uguale sul telefono.".to_owned();
+                                            "Chiave salvata! Impostala uguale sui tuoi device."
+                                                .to_owned();
                                         st.host_feedback_is_err = false;
                                     }
                                     Ok(false) => {
@@ -2395,7 +4299,12 @@ mod platform {
                                     }
                                     Err(err) => {
                                         let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = format!("Errore: {err}");
+                                        st.host_feedback = if err.starts_with("Servizio protetto:")
+                                        {
+                                            err
+                                        } else {
+                                            format!("Errore: {err}")
+                                        };
                                         st.host_feedback_is_err = true;
                                     }
                                 }
@@ -2403,19 +4312,8 @@ mod platform {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_REFRESH_PEERS => {
-                            let fresh = discover_tailscale_peers(ctx.config.tailscale_ip.as_deref());
-                            let count = fresh.len();
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                populate_peers_combo(st.combo_peers, &fresh);
-                                st.peers = fresh;
-                            }
-                            set_client_feedback(
-                                ctx,
-                                format!("Aggiornato: {count} dispositivi Tailscale."),
-                                false,
-                            );
-                            let _ = InvalidateRect(hwnd, None, false);
+                            sync_live_status_from_sources(ctx);
+                            spawn_background_peer_refresh(hwnd, ctx, true);
                         }
                         CMD_CONNECT_CLIENT => {
                             launch_client_from_ui(hwnd, ctx);
@@ -2493,6 +4391,7 @@ mod platform {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     ctx.hwnd_slot.store(0, Ordering::SeqCst);
@@ -2507,9 +4406,21 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
+        use std::collections::HashSet;
+        use std::time::SystemTime;
+
+        use velox_core::friends::{decode_friend_code, FriendAccess, FriendEntry, FriendsStore};
+
         use super::{
-            build_client_launch_args, parse_tailscale_status_output, summarize_client_failure,
+            build_client_launch_args, build_friend_launch_args, build_unified_combo_entries,
+            create_and_store_friend_invite, extract_host_ip_from_target, format_update_pill_label,
+            parse_tailscale_status_output, parse_velox_window_version, summarize_client_failure,
+            ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
         };
+        use crate::tray::TailscalePeer;
+
+        const TEST_SHA: &str =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         #[test]
         fn builds_pair_uri_and_manual_connect_args_cleanly() {
@@ -2552,6 +4463,217 @@ mod platform {
         }
 
         #[test]
+        fn builds_friend_launch_args_with_ordered_endpoints_and_signaling() {
+            let friend = FriendEntry {
+                velox_id: "VLX-7F3A-9C1B".to_owned(),
+                name: "Marco-PC".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "ABCD-EFGH-JKLM-NPQR".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.25".to_owned()),
+                public_endpoint: Some("203.0.113.55:47984".to_owned()),
+                tailscale_ip: Some("100.70.188.79".to_owned()),
+                signaling_server: Some("sig.example:47985".to_owned()),
+            };
+
+            let args = build_friend_launch_args(&friend, None, "ultra").expect("friend args");
+            assert_eq!(
+                args,
+                vec![
+                    "--endpoints",
+                    "192.168.1.25:47984,203.0.113.55:47984,100.70.188.79:47984",
+                    "--fp",
+                    TEST_SHA,
+                    "--pin",
+                    "ABCD-EFGH-JKLM-NPQR",
+                    "--signaling",
+                    "sig.example:47985",
+                    "--peer-id",
+                    "VLX-7F3A-9C1B",
+                    "--codec",
+                    "h264",
+                    "--profile",
+                    "ultra",
+                ]
+            );
+
+            // Signaling-only friend works using fallback signaling server.
+            let sig_only = FriendEntry {
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                ..friend.clone()
+            };
+            let sig_args = build_friend_launch_args(&sig_only, Some("vps.test:47985"), "auto")
+                .expect("sig-only args");
+            assert!(sig_args.contains(&"--signaling".to_owned()));
+            assert!(sig_args.contains(&"vps.test:47985".to_owned()));
+            assert!(!sig_args.contains(&"--endpoints".to_owned()));
+
+            // No endpoints and no signaling returns error.
+            assert!(build_friend_launch_args(&sig_only, None, "auto").is_err());
+        }
+
+        #[test]
+        fn creates_multiple_distinct_friend_invites_without_overwriting() {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "velox-invite-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let friends_path = tmp_dir.join("friends.json");
+            let mut store = FriendsStore::default();
+
+            let (uri_marco, guest_marco) = create_and_store_friend_invite(
+                &InviteBuildParams {
+                    host_name: "COSMIN-FISSO",
+                    velox_id: "VLX-7F3A-9C1B",
+                    cert_sha256: TEST_SHA,
+                    port: 47984,
+                    lan_ip: "192.168.1.3",
+                    public_endpoint: Some("203.0.113.10:47984"),
+                    tailscale_ip: Some("100.70.188.79"),
+                    signaling_server: Some("sig.example:47985"),
+                    friend_name: "Marco",
+                    access: FriendAccess::AskApproval,
+                },
+                &mut store,
+                &friends_path,
+            )
+            .expect("invite Marco");
+
+            let (uri_luca, guest_luca) = create_and_store_friend_invite(
+                &InviteBuildParams {
+                    host_name: "COSMIN-FISSO",
+                    velox_id: "VLX-7F3A-9C1B",
+                    cert_sha256: TEST_SHA,
+                    port: 47984,
+                    lan_ip: "192.168.1.3",
+                    public_endpoint: Some("203.0.113.10:47984"),
+                    tailscale_ip: None,
+                    signaling_server: None,
+                    friend_name: "Luca",
+                    access: FriendAccess::ViewOnly,
+                },
+                &mut store,
+                &friends_path,
+            )
+            .expect("invite Luca");
+
+            assert_eq!(store.entries.len(), 2);
+            assert_ne!(guest_marco.velox_id, guest_luca.velox_id);
+            assert!(guest_marco.velox_id.starts_with("INV-"));
+            assert!(guest_luca.velox_id.starts_with("INV-"));
+
+            let decoded_marco = decode_friend_code(&uri_marco).expect("decode Marco URI");
+            assert_eq!(decoded_marco.velox_id, "VLX-7F3A-9C1B");
+            assert_eq!(decoded_marco.name, "COSMIN-FISSO");
+            assert_eq!(decoded_marco.access, FriendAccess::AskApproval);
+            assert_eq!(
+                decoded_marco.public_endpoint.as_deref(),
+                Some("203.0.113.10:47984")
+            );
+            assert_eq!(
+                store
+                    .find_by_secret(&decoded_marco.friend_secret)
+                    .map(|f| f.name.as_str()),
+                Some("Marco")
+            );
+
+            let decoded_luca = decode_friend_code(&uri_luca).expect("decode Luca URI");
+            assert_eq!(decoded_luca.access, FriendAccess::ViewOnly);
+            assert_eq!(
+                store
+                    .find_by_secret(&decoded_luca.friend_secret)
+                    .map(|f| (f.name.as_str(), f.access)),
+                Some(("Luca", FriendAccess::ViewOnly))
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+
+        #[test]
+        fn unified_combo_orders_online_friends_guests_and_tailscale_peers() {
+            let friends = vec![
+                FriendEntry {
+                    velox_id: "VLX-AAAA-1111".to_owned(),
+                    name: "Zeta".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "1111-2222-3333-4444".to_owned(),
+                    access: FriendAccess::Unattended,
+                    os: "windows".to_owned(),
+                    port: 47984,
+                    lan_ip: Some("192.168.1.10".to_owned()),
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+                FriendEntry {
+                    velox_id: "VLX-BBBB-2222".to_owned(),
+                    name: "Alfa".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "5555-6666-7777-8888".to_owned(),
+                    access: FriendAccess::ViewOnly,
+                    os: "windows".to_owned(),
+                    port: 47984,
+                    lan_ip: Some("192.168.1.20".to_owned()),
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+                FriendEntry {
+                    velox_id: "INV-ABCD-1234".to_owned(),
+                    name: "Marco".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "ABCD-1234-EFGH-5678".to_owned(),
+                    access: FriendAccess::AskApproval,
+                    os: "invite".to_owned(),
+                    port: 47984,
+                    lan_ip: None,
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+            ];
+            let mut online_ids = HashSet::new();
+            online_ids.insert("VLX-AAAA-1111".to_owned());
+            let ts_peers = vec![TailscalePeer {
+                name: "cosmin-pixel".to_owned(),
+                ip: "100.123.217.67".to_owned(),
+                os: "android".to_owned(),
+                online: true,
+            }];
+
+            let combo = build_unified_combo_entries(&friends, &online_ids, &ts_peers);
+            assert_eq!(combo.len(), 4);
+            assert!(matches!(
+                &combo[0],
+                ComboEntry::RemoteFriend { entry, online: true, label }
+                    if entry.name == "Zeta" && label.contains("★ Zeta · Libero · Online")
+            ));
+            assert!(matches!(
+                &combo[1],
+                ComboEntry::RemoteFriend { entry, online: false, label }
+                    if entry.name == "Alfa" && label.contains("👁 Alfa · Solo vista")
+            ));
+            assert!(matches!(
+                &combo[2],
+                ComboEntry::LocalInvite { entry, label }
+                    if entry.name == "Marco" && label.contains("Ospite: Marco")
+            ));
+            assert!(matches!(
+                &combo[3],
+                ComboEntry::TailscalePeer(p) if p.ip == "100.123.217.67" && p.label.ends_with("· TS")
+            ));
+        }
+
+        #[test]
         fn parses_tailscale_status_peers_excluding_self_and_sorting_online_first() {
             let sample = "\
 100.70.188.79   cosmin-fisso   user@  windows  -
@@ -2562,6 +4684,7 @@ mod platform {
             assert_eq!(peers.len(), 2);
             assert_eq!(peers[0].ip, "100.123.217.67");
             assert!(peers[0].label.starts_with('●'));
+            assert!(peers[0].label.ends_with("· TS"));
             assert_eq!(peers[1].ip, "100.69.245.104");
             assert!(peers[1].label.starts_with('○'));
         }
@@ -2569,52 +4692,49 @@ mod platform {
         #[test]
         fn summarizes_pairing_and_timeout_failures_clearly() {
             assert!(summarize_client_failure("ERROR: invalid pairing code").contains("PIN"));
-            assert!(summarize_client_failure("handshake timed out").contains("Condividi"));
+            assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
+            assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
         }
 
         #[test]
         fn parses_velox_window_versions_cleanly() {
-            use super::{
-                format_update_pill_label, parse_velox_window_version, UpdateBusy, WINDOW_TITLE,
-            };
             assert_eq!(parse_velox_window_version("Velox"), (0, 0, 0));
             assert_eq!(parse_velox_window_version("Velox v0.3"), (0, 3, 0));
             assert_eq!(parse_velox_window_version("Velox v0.4"), (0, 4, 0));
-            assert_eq!(parse_velox_window_version("Velox v0.4.0"), (0, 4, 0));
             assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 4, 1));
+            assert_eq!(parse_velox_window_version("Velox v0.5.0"), (0, 5, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 5, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.4.1")
-                    > parse_velox_window_version("Velox v0.4.0")
+                parse_velox_window_version("Velox v0.5.0")
+                    > parse_velox_window_version("Velox v0.4.1")
             );
             assert!(
-                parse_velox_window_version("Velox v0.4.2")
+                parse_velox_window_version("Velox v0.5.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.5")
+                parse_velox_window_version("Velox v0.6")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 
             assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Idle, Some("v0.4.2")),
-                "⬆ v0.4.2"
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.5.1")),
+                "⬆ v0.5.1"
             );
             assert_eq!(
                 format_update_pill_label(UpdateBusy::Checking, None),
                 "Controllo..."
             );
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Downloading, Some("0.4.2")),
+                format_update_pill_label(UpdateBusy::Downloading, Some("0.5.1")),
                 "Download..."
             );
         }
 
         #[test]
         fn extracts_host_ip_from_target_inputs_safely() {
-            use super::extract_host_ip_from_target;
             assert_eq!(
                 extract_host_ip_from_target("100.70.188.79").as_deref(),
                 Some("100.70.188.79")
@@ -2627,7 +4747,14 @@ mod platform {
                 extract_host_ip_from_target("[::1]:47984").as_deref(),
                 Some("::1")
             );
-            assert_eq!(extract_host_ip_from_target("velox://pair?host=100.70.188.79"), None);
+            assert_eq!(
+                extract_host_ip_from_target("velox://pair?host=100.70.188.79"),
+                None
+            );
+            assert_eq!(
+                extract_host_ip_from_target("velox://friend?id=VLX-1234-5678"),
+                None
+            );
             assert_eq!(extract_host_ip_from_target("aaaaaaa€"), None);
             assert_eq!(extract_host_ip_from_target(""), None);
         }

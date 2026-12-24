@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 velox-core = { path = "../core" }
+velox-signaling = { path = "../signaling" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }
