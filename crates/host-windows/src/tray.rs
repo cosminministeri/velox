@@ -380,8 +380,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.6.0";
-    const WINDOW_TITLE: &str = "Velox v0.6.0";
+    const APP_VERSION_TAG: &str = "v0.6.1";
+    const WINDOW_TITLE: &str = "Velox v0.6.1";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     // Dashboard client canvas & shared DIP input boxes (single source of truth for paint + layout).
@@ -1252,8 +1252,6 @@ mod platform {
     }
 
     struct DashboardState {
-        dpi: u32,
-        hinstance: HINSTANCE,
         btn_update: HWND,
         edit_access_key: HWND,
         combo_peers: HWND,
@@ -1274,6 +1272,8 @@ mod platform {
 
     struct DashboardContext {
         config: TrayConfig,
+        dpi: u32,
+        hinstance: HINSTANCE,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
@@ -1368,17 +1368,22 @@ mod platform {
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let mut st = ctx.state.borrow_mut();
-        let items = build_unified_combo_entries(
-            &friends_entries,
-            &st.online_friend_ids,
-            &st.tailscale_peers,
-        );
-        let desired_sel = select_friend_id
-            .map(ToOwned::to_owned)
-            .or_else(|| st.selected_friend_id.clone());
-        populate_unified_combo(st.combo_peers, &items, desired_sel.as_deref());
-        st.combo_items = items;
+        let (combo_peers, items, desired_sel) = {
+            let mut st = ctx.state.borrow_mut();
+            let items = build_unified_combo_entries(
+                &friends_entries,
+                &st.online_friend_ids,
+                &st.tailscale_peers,
+            );
+            let desired_sel = select_friend_id
+                .map(ToOwned::to_owned)
+                .or_else(|| st.selected_friend_id.clone());
+            st.combo_items = items.clone();
+            (st.combo_peers, items, desired_sel)
+        };
+        // Invoke Win32 CB_* messages ONLY after releasing the RefCell borrow: owner-drawn
+        // comboboxes synchronously re-enter `dashboard_wnd_proc` with WM_DRAWITEM/WM_MEASUREITEM.
+        populate_unified_combo(combo_peers, &items, desired_sel.as_deref());
     }
 
     fn sync_live_status_from_sources(ctx: &DashboardContext) {
@@ -3520,6 +3525,8 @@ mod platform {
 
         let ctx_box = Box::new(DashboardContext {
             config,
+            dpi,
+            hinstance,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
             client_feedback,
@@ -3528,8 +3535,6 @@ mod platform {
             peer_refresh_in_flight,
             gdi,
             state: RefCell::new(DashboardState {
-                dpi,
-                hinstance,
                 btn_update,
                 edit_access_key,
                 combo_peers,
@@ -3666,10 +3671,10 @@ mod platform {
         let _ = GetClientRect(hwnd, &mut client_rect);
         let _ = FillRect(hdc, &client_rect, ctx.gdi.brush_bg);
 
-        let (dpi, host_fb, host_fb_err, route_hint, live) = {
+        let dpi = ctx.dpi;
+        let (host_fb, host_fb_err, route_hint, live) = {
             let st = ctx.state.borrow();
             (
-                st.dpi,
                 st.host_feedback.clone(),
                 st.host_feedback_is_err,
                 st.selected_route_hint.clone(),
@@ -4078,7 +4083,7 @@ mod platform {
         let pen = CreatePen(PS_SOLID, 1, border_col);
         let prev_brush = SelectObject(dis.hDC, HGDIOBJ(brush.0));
         let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
-        let dpi = ctx.state.borrow().dpi;
+        let dpi = ctx.dpi;
         let radius = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
             scale_px(13, dpi)
         } else {
@@ -4312,7 +4317,7 @@ mod platform {
                     let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
                     if mis.CtlType == ODT_COMBOBOX {
                         let dpi = if !ptr.is_null() {
-                            (*ptr).state.borrow().dpi
+                            (*ptr).dpi
                         } else {
                             GetDpiForWindow(hwnd).max(96)
                         };
@@ -4327,8 +4332,7 @@ mod platform {
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     let ctx = &*ptr;
                     if dis.CtlType == ODT_COMBOBOX {
-                        let dpi = ctx.state.borrow().dpi;
-                        draw_owner_combobox(dis, &ctx.gdi, dpi);
+                        draw_owner_combobox(dis, &ctx.gdi, ctx.dpi);
                     } else {
                         draw_owner_button(dis, ctx);
                     }
@@ -4454,7 +4458,9 @@ mod platform {
                         CMD_INVITE_FRIEND => {
                             // Never hold `ctx.state` borrow across a modal dialog!
                             sync_live_status_from_sources(ctx);
-                            let (dpi, hinstance, live, default_name) = {
+                            let dpi = ctx.dpi;
+                            let hinstance = ctx.hinstance;
+                            let (live, default_name) = {
                                 let st = ctx.state.borrow();
                                 let next_idx = ctx
                                     .config
@@ -4462,7 +4468,7 @@ mod platform {
                                     .read()
                                     .map(|s| s.entries.len() + 1)
                                     .unwrap_or(1);
-                                (st.dpi, st.hinstance, st.live.clone(), format!("Amico #{next_idx}"))
+                                (st.live.clone(), format!("Amico #{next_idx}"))
                             };
 
                             if let Some(ModalOutcome::InviteCreated {
@@ -4538,14 +4544,15 @@ mod platform {
                         CMD_ADD_FRIEND_DIALOG => {
                             // Never hold `ctx.state` borrow across a modal dialog!
                             sync_live_status_from_sources(ctx);
-                            let (dpi, hinstance, current_sig) = {
-                                let st = ctx.state.borrow();
-                                (
-                                    st.dpi,
-                                    st.hinstance,
-                                    st.live.signaling_server.clone().unwrap_or_default(),
-                                )
-                            };
+                            let dpi = ctx.dpi;
+                            let hinstance = ctx.hinstance;
+                            let current_sig = ctx
+                                .state
+                                .borrow()
+                                .live
+                                .signaling_server
+                                .clone()
+                                .unwrap_or_default();
                             let clipboard_prefill = read_clipboard_text()
                                 .map(|s| s.trim().to_owned())
                                 .filter(|s| starts_with_ignore_ascii_case(s, "velox://friend?"))
@@ -4718,39 +4725,45 @@ mod platform {
                                     .unwrap_or_else(|| st.live.pairing_uri.clone())
                             };
                             let ok = write_clipboard_text(&uri);
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = if ok {
-                                "Link copiato negli appunti!".to_owned()
-                            } else {
-                                "Errore copia negli appunti.".to_owned()
-                            };
-                            st.host_feedback_is_err = !ok;
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.host_feedback = if ok {
+                                    "Link copiato negli appunti!".to_owned()
+                                } else {
+                                    "Errore copia negli appunti.".to_owned()
+                                };
+                                st.host_feedback_is_err = !ok;
+                            }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_COPY_LAN_URI => {
                             sync_live_status_from_sources(ctx);
                             let uri = ctx.state.borrow().live.pairing_uri.clone();
                             let ok = write_clipboard_text(&uri);
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = if ok {
-                                "Link LAN copiato!".to_owned()
-                            } else {
-                                "Errore copia negli appunti.".to_owned()
-                            };
-                            st.host_feedback_is_err = !ok;
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.host_feedback = if ok {
+                                    "Link LAN copiato!".to_owned()
+                                } else {
+                                    "Errore copia negli appunti.".to_owned()
+                                };
+                                st.host_feedback_is_err = !ok;
+                            }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_COPY_PIN => {
                             sync_live_status_from_sources(ctx);
                             let pin = ctx.state.borrow().live.pairing_code.clone();
                             let ok = write_clipboard_text(&pin);
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = if ok {
-                                format!("PIN {pin} copiato!")
-                            } else {
-                                "Errore copia negli appunti.".to_owned()
-                            };
-                            st.host_feedback_is_err = !ok;
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.host_feedback = if ok {
+                                    format!("PIN {pin} copiato!")
+                                } else {
+                                    "Errore copia negli appunti.".to_owned()
+                                };
+                                st.host_feedback_is_err = !ok;
+                            }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_SAVE_ACCESS_KEY => {
@@ -5280,14 +5293,14 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
             assert_eq!(parse_velox_window_version("Velox v0.5.0"), (0, 5, 0));
             assert_eq!(parse_velox_window_version("Velox v0.6.0"), (0, 6, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 6, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 6, 1));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.6.0")
-                    > parse_velox_window_version("Velox v0.5.0")
+                parse_velox_window_version("Velox v0.6.1")
+                    > parse_velox_window_version("Velox v0.6.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.6.1")
+                parse_velox_window_version("Velox v0.6.2")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
@@ -5297,8 +5310,8 @@ mod platform {
 
             assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Idle, Some("v0.6.1")),
-                "⬆ v0.6.1"
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.6.2")),
+                "⬆ v0.6.2"
             );
             assert_eq!(
                 format_update_pill_label(UpdateBusy::Checking, None),
