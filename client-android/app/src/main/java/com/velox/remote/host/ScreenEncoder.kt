@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -281,17 +282,40 @@ class ScreenEncoder(
         }
     }
 
+    private data class EncoderTuning(
+        val useCbr: Boolean,
+        val includeLatencyKey: Boolean,
+        val includeOperatingRate: Boolean,
+    )
+
     private fun createAndConfigureEncoder(): MediaCodec {
-        val withLatency = tryConfigureEncoder(includeLatencyKey = true)
-        if (withLatency != null) return withLatency
-        return tryConfigureEncoder(includeLatencyKey = false)
-            ?: throw IllegalStateException("Unable to configure hardware video/avc encoder")
+        val canUseLatencyKey = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val attempts = buildList {
+            if (canUseLatencyKey) {
+                add(EncoderTuning(useCbr = true, includeLatencyKey = true, includeOperatingRate = true))
+                add(EncoderTuning(useCbr = true, includeLatencyKey = true, includeOperatingRate = false))
+            }
+            add(EncoderTuning(useCbr = true, includeLatencyKey = false, includeOperatingRate = true))
+            add(EncoderTuning(useCbr = true, includeLatencyKey = false, includeOperatingRate = false))
+            if (canUseLatencyKey) {
+                add(EncoderTuning(useCbr = false, includeLatencyKey = true, includeOperatingRate = false))
+            }
+            add(EncoderTuning(useCbr = false, includeLatencyKey = false, includeOperatingRate = false))
+        }
+        for (tuning in attempts) {
+            val configured = tryConfigureEncoder(tuning)
+            if (configured != null) return configured
+        }
+        throw IllegalStateException("Unable to configure hardware video/avc encoder")
     }
 
-    private fun tryConfigureEncoder(includeLatencyKey: Boolean): MediaCodec? {
+    private fun tryConfigureEncoder(tuning: EncoderTuning): MediaCodec? {
         var created: MediaCodec? = null
         return try {
-            created = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            created = codec
+            val targetFps = fps.coerceIn(15, 60)
+            val useCbrMode = tuning.useCbr && supportsBitrateModeCbr(codec)
             val format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC,
                 encodedWidth,
@@ -302,16 +326,25 @@ class ScreenEncoder(
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, INITIAL_BITRATE_BPS)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(15, 60))
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
-                if (includeLatencyKey) {
-                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                if (useCbrMode) {
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                    )
+                }
+                if (tuning.includeLatencyKey && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LATENCY, LOW_LATENCY_FRAME_DEPTH)
+                }
+                if (tuning.includeOperatingRate) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
                 }
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
             }
-            created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            created
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec
         } catch (_: IOException) {
             releaseQuietly(created)
             null
@@ -324,6 +357,19 @@ class ScreenEncoder(
         } catch (_: IllegalStateException) {
             releaseQuietly(created)
             null
+        }
+    }
+
+    private fun supportsBitrateModeCbr(codec: MediaCodec): Boolean {
+        return try {
+            codec.codecInfo
+                .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .encoderCapabilities
+                ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
+        } catch (_: IllegalArgumentException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
         }
     }
 
@@ -464,10 +510,11 @@ class ScreenEncoder(
 
     companion object {
         const val DEFAULT_FPS = 60
-        private const val INITIAL_BITRATE_BPS = 6_000_000
+        private const val INITIAL_BITRATE_BPS = 4_000_000
         private const val MIN_BITRATE_KBPS = 500
         private const val MAX_BITRATE_KBPS = 25_000
-        private const val I_FRAME_INTERVAL_SEC = 2
+        private const val I_FRAME_INTERVAL_SEC = 5
+        private const val LOW_LATENCY_FRAME_DEPTH = 1
         private const val REPEAT_FRAME_AFTER_US = 100_000L
         private const val DRAIN_TIMEOUT_US = 10_000L
         private const val DRAIN_JOIN_TIMEOUT_MS = 350L

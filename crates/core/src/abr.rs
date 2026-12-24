@@ -29,33 +29,33 @@ impl QualityProfile {
                 target_width: 1920,
                 target_height: 1080,
                 target_fps: 60,
-                initial_kbps: 10_000,
+                initial_kbps: 8_000,
                 min_kbps: 1_500,
-                max_kbps: 30_000,
+                max_kbps: 25_000,
             },
             Self::CellularLow => ProfileParams {
                 target_width: 1280,
                 target_height: 720,
                 target_fps: 30,
-                initial_kbps: 3_000,
+                initial_kbps: 2_500,
                 min_kbps: 800,
-                max_kbps: 6_000,
+                max_kbps: 5_000,
             },
             Self::Balanced => ProfileParams {
                 target_width: 1920,
                 target_height: 1080,
                 target_fps: 60,
-                initial_kbps: 12_000,
+                initial_kbps: 10_000,
                 min_kbps: 2_500,
-                max_kbps: 20_000,
+                max_kbps: 18_000,
             },
             Self::LanUltra => ProfileParams {
                 target_width: 2560,
                 target_height: 1440,
-                target_fps: 120,
-                initial_kbps: 28_000,
-                min_kbps: 8_000,
-                max_kbps: 50_000,
+                target_fps: 60,
+                initial_kbps: 20_000,
+                min_kbps: 6_000,
+                max_kbps: 45_000,
             },
         }
     }
@@ -101,9 +101,9 @@ impl AbrController {
     /// Evaluates latest telemetry and returns `Some(new_kbps)` when bitrate should be adjusted.
     pub fn update(&mut self, stats: SessionStats) -> Option<u32> {
         let p = self.profile.params();
-        let severe_loss = stats.packet_loss_pct >= 2.0;
-        let high_latency = stats.rtt_ms >= 120.0;
-        let mild_congestion = stats.packet_loss_pct >= 0.8 || stats.rtt_ms >= 80.0;
+        let severe_loss = stats.packet_loss_pct >= 1.5;
+        let high_latency = stats.rtt_ms >= 110.0;
+        let mild_congestion = stats.packet_loss_pct >= 0.6 || stats.rtt_ms >= 80.0;
 
         if severe_loss || high_latency {
             self.stable_ticks = 0;
@@ -113,7 +113,7 @@ impl AbrController {
             self.stable_ticks = 0;
             // Gentle 10% backoff.
             self.current_kbps = ((self.current_kbps as u64 * 9) / 10) as u32;
-        } else if stats.packet_loss_pct < 0.3 && stats.rtt_ms < 50.0 {
+        } else if stats.packet_loss_pct < 0.3 && stats.rtt_ms < 65.0 {
             self.stable_ticks = self.stable_ticks.saturating_add(1);
             if self.stable_ticks >= 2 {
                 // Additive increase (+750 kbps per stable interval).
@@ -127,7 +127,10 @@ impl AbrController {
 
         let delta = self.current_kbps.abs_diff(self.last_reported_kbps);
         let threshold = (self.last_reported_kbps / 12).max(250);
-        if delta >= threshold || (self.current_kbps == p.min_kbps && self.last_reported_kbps != p.min_kbps) {
+        if delta >= threshold
+            || (self.current_kbps == p.min_kbps && self.last_reported_kbps != p.min_kbps)
+            || (self.current_kbps == p.max_kbps && self.last_reported_kbps != p.max_kbps)
+        {
             self.last_reported_kbps = self.current_kbps;
             Some(self.current_kbps)
         } else {

@@ -1,12 +1,38 @@
 use thiserror::Error;
 use velox_core::protocol::CodecId;
 
-/// Decoded video frame in tightly-packed top-down BGRA32 layout (`width * height * 4` bytes).
+/// Decoded video frame in raw NV12 layout (Y plane followed by interleaved UV plane)
+/// with visible display aperture (`crop_x`, `crop_y`, `width`, `height`).
+///
+/// The D3D11 GPU renderer uploads `nv12` directly for hardware BT.709 color conversion via
+/// `ID3D11VideoProcessor`. The GDI software fallback converts lazily via [`DecodedFrame::to_bgra`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub stride: usize,
+    pub plane_height: usize,
+    pub crop_x: usize,
+    pub crop_y: usize,
+    /// Raw NV12 buffer (`stride * plane_height` Y bytes + `stride * plane_height.div_ceil(2)` UV bytes).
+    pub nv12: Vec<u8>,
+}
+
+impl DecodedFrame {
+    /// Converts the visible cropped region into tightly-packed top-down BGRA32 bytes
+    /// using BT.709 limited-range math (used only by the GDI software fallback path).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn to_bgra(&self) -> Result<Vec<u8>, DecodeError> {
+        nv12_region_to_bgra(
+            &self.nv12,
+            self.stride,
+            self.plane_height,
+            self.crop_x,
+            self.crop_y,
+            self.width,
+            self.height,
+        )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -32,31 +58,16 @@ pub enum DecodeError {
     UnsupportedPlatform,
 }
 
-/// Converts a tightly stacked or strided NV12 buffer into top-down BGRA32 using BT.709 limited-range math.
-///
-/// The Y plane occupies the first `stride * height` bytes and the interleaved UV plane
-/// immediately follows with `height.div_ceil(2)` rows.
-#[cfg(test)]
-pub fn nv12_to_bgra(
-    nv12: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-) -> Result<DecodedFrame, DecodeError> {
-    nv12_region_to_bgra(nv12, stride, height as usize, 0, 0, width, height)
-}
-
-/// Converts a cropped visible region `(crop_x, crop_y, visible_width, visible_height)` from an NV12
-/// surface with `stride` bytes per row and `plane_height` luma rows into top-down BGRA32.
-pub fn nv12_region_to_bgra(
-    nv12: &[u8],
+/// Validates NV12 buffer bounds for a cropped visible region and returns the Y-plane byte size.
+fn validate_nv12_layout(
+    nv12_len: usize,
     stride: usize,
     plane_height: usize,
     crop_x: usize,
     crop_y: usize,
     visible_width: u32,
     visible_height: u32,
-) -> Result<DecodedFrame, DecodeError> {
+) -> Result<usize, DecodeError> {
     let vis_w = visible_width as usize;
     let vis_h = visible_height as usize;
     if vis_w == 0 || vis_h == 0 {
@@ -112,13 +123,54 @@ pub fn nv12_region_to_bgra(
             height: visible_height,
         })?;
 
-    if nv12.len() < required_total {
+    if nv12_len < required_total {
         return Err(DecodeError::BufferTooSmall {
             required: required_total,
-            actual: nv12.len(),
+            actual: nv12_len,
         });
     }
 
+    Ok(y_plane_bytes)
+}
+
+/// Converts a tightly stacked or strided NV12 buffer into top-down BGRA32 using BT.709 limited-range math.
+///
+/// The Y plane occupies the first `stride * height` bytes and the interleaved UV plane
+/// immediately follows with `height.div_ceil(2)` rows.
+#[cfg(test)]
+pub fn nv12_to_bgra(
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    nv12_region_to_bgra(nv12, stride, height as usize, 0, 0, width, height)
+}
+
+/// Converts a cropped visible region `(crop_x, crop_y, visible_width, visible_height)` from an NV12
+/// surface with `stride` bytes per row and `plane_height` luma rows into top-down BGRA32.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn nv12_region_to_bgra(
+    nv12: &[u8],
+    stride: usize,
+    plane_height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    visible_width: u32,
+    visible_height: u32,
+) -> Result<Vec<u8>, DecodeError> {
+    let y_plane_bytes = validate_nv12_layout(
+        nv12.len(),
+        stride,
+        plane_height,
+        crop_x,
+        crop_y,
+        visible_width,
+        visible_height,
+    )?;
+
+    let vis_w = visible_width as usize;
+    let vis_h = visible_height as usize;
     let out_len = vis_w
         .checked_mul(vis_h)
         .and_then(|px| px.checked_mul(4))
@@ -163,11 +215,7 @@ pub fn nv12_region_to_bgra(
         }
     }
 
-    Ok(DecodedFrame {
-        width: visible_width,
-        height: visible_height,
-        bgra,
-    })
+    Ok(bgra)
 }
 
 #[cfg(windows)]
@@ -195,7 +243,7 @@ mod win_impl {
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
     };
 
-    use super::{nv12_region_to_bgra, DecodeError, DecodedFrame};
+    use super::{validate_nv12_layout, DecodeError, DecodedFrame};
 
     const MAX_OUTPUT_DRAIN_ITERS: usize = 16;
 
@@ -428,7 +476,6 @@ mod win_impl {
         default_stride: usize,
         mft_provides_samples: bool,
         output_buf_size: u32,
-        nv12_scratch: Vec<u8>,
         // Drop order: COM objects above drop before MFShutdown and CoUninitialize below.
         _mf: MfGuard,
         _com: ComGuard,
@@ -483,7 +530,6 @@ mod win_impl {
                 default_stride: usize::from(initial_width),
                 mft_provides_samples: false,
                 output_buf_size: 0,
-                nv12_scratch: Vec::new(),
                 _mf: mf,
                 _com: com,
             };
@@ -745,7 +791,7 @@ mod win_impl {
             Ok(sample)
         }
 
-        fn sample_to_bgra(&mut self, sample: &IMFSample) -> Result<DecodedFrame, DecodeError> {
+        fn extract_decoded_frame(&mut self, sample: &IMFSample) -> Result<DecodedFrame, DecodeError> {
             let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|err| {
                 DecodeError::MediaFoundation {
                     stage: "ConvertToContiguousBuffer",
@@ -768,19 +814,28 @@ mod win_impl {
                 if !is_contig {
                     if let Ok(contig_len) = unsafe { buf2d.GetContiguousLength() } {
                         if contig_len > 0 {
-                            self.nv12_scratch.resize(contig_len as usize, 0);
-                            if unsafe { buf2d.ContiguousCopyTo(&mut self.nv12_scratch) }.is_ok() {
+                            let mut nv12 = vec![0u8; contig_len as usize];
+                            if unsafe { buf2d.ContiguousCopyTo(&mut nv12) }.is_ok() {
                                 let stride = self.coded_width as usize;
                                 let plane_h = self.coded_height as usize;
-                                return nv12_region_to_bgra(
-                                    &self.nv12_scratch,
+                                validate_nv12_layout(
+                                    nv12.len(),
                                     stride,
                                     plane_h,
                                     self.crop_x,
                                     self.crop_y,
                                     self.visible_width,
                                     self.visible_height,
-                                );
+                                )?;
+                                return Ok(DecodedFrame {
+                                    width: self.visible_width,
+                                    height: self.visible_height,
+                                    stride,
+                                    plane_height: plane_h,
+                                    crop_x: self.crop_x,
+                                    crop_y: self.crop_y,
+                                    nv12,
+                                });
                             }
                         }
                     }
@@ -826,15 +881,30 @@ mod win_impl {
                 }
             };
 
-            nv12_region_to_bgra(
-                slice,
+            validate_nv12_layout(
+                slice.len(),
                 stride,
                 plane_h,
                 self.crop_x,
                 self.crop_y,
                 self.visible_width,
                 self.visible_height,
-            )
+            )?;
+
+            // Copy raw NV12 bytes directly (zero CPU YUV->RGB conversion on the hot decode thread).
+            let copy_len = stride
+                .saturating_mul(plane_h.saturating_add(plane_h.div_ceil(2)))
+                .min(slice.len());
+
+            Ok(DecodedFrame {
+                width: self.visible_width,
+                height: self.visible_height,
+                stride,
+                plane_height: plane_h,
+                crop_x: self.crop_x,
+                crop_y: self.crop_y,
+                nv12: slice[..copy_len].to_vec(),
+            })
         }
 
         fn drain_outputs(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
@@ -864,12 +934,12 @@ mod win_impl {
                             self.select_nv12_output_type()?;
                         }
                         if let Some(out_sample) = output_buf.take_sample() {
-                            match self.sample_to_bgra(&out_sample) {
+                            match self.extract_decoded_frame(&out_sample) {
                                 Ok(frame) => out.push(frame),
                                 Err(err) => {
                                     tracing::warn!(
                                         error = %err,
-                                        "failed converting decoded NV12 sample to BGRA"
+                                        "failed extracting decoded NV12 sample"
                                     );
                                 }
                             }
@@ -893,7 +963,7 @@ mod win_impl {
             Ok(())
         }
 
-        /// Feeds one Annex-B H.264/HEVC access unit and returns all newly decoded BGRA32 frames.
+        /// Feeds one Annex-B H.264/HEVC access unit and returns all newly decoded NV12 frames.
         pub fn decode_frame(
             &mut self,
             annex_b: &[u8],
@@ -1017,16 +1087,13 @@ mod tests {
         // Black: Y=16, U=128, V=128 -> BGRA (0, 0, 0, 255)
         let black_nv12 = make_solid_nv12(4, 4, 4, 16, 128, 128);
         let black = nv12_to_bgra(&black_nv12, 4, 4, 4).expect("black frame");
-        assert_eq!(black.width, 4);
-        assert_eq!(black.height, 4);
-        assert_eq!(black.bgra.len(), 4 * 4 * 4);
-        assert!(black.bgra.as_chunks::<4>().0.iter().all(|&px| px == [0, 0, 0, 255]));
+        assert_eq!(black.len(), 4 * 4 * 4);
+        assert!(black.as_chunks::<4>().0.iter().all(|&px| px == [0, 0, 0, 255]));
 
         // White: Y=235, U=128, V=128 -> BGRA (255, 255, 255, 255)
         let white_nv12 = make_solid_nv12(4, 4, 8, 235, 128, 128);
         let white = nv12_to_bgra(&white_nv12, 4, 4, 8).expect("white strided frame");
         assert!(white
-            .bgra
             .as_chunks::<4>()
             .0
             .iter()
@@ -1035,7 +1102,7 @@ mod tests {
         // BT.709 Pure Red: Y=63, U=102, V=240 -> B~0, G~0..2, R~255, A=255
         let red_nv12 = make_solid_nv12(2, 2, 2, 63, 102, 240);
         let red = nv12_to_bgra(&red_nv12, 2, 2, 2).expect("red frame");
-        for px in red.bgra.as_chunks::<4>().0 {
+        for px in red.as_chunks::<4>().0 {
             assert!(px[0] <= 2, "expected B near 0, got {}", px[0]);
             assert!(px[1] <= 3, "expected G near 0, got {}", px[1]);
             assert!(px[2] >= 253, "expected R near 255, got {}", px[2]);
@@ -1045,7 +1112,7 @@ mod tests {
         // BT.709 Pure Green: Y=173, U=42, V=26 -> B~0..2, G~255, R~0..2, A=255
         let green_nv12 = make_solid_nv12(2, 2, 2, 173, 42, 26);
         let green = nv12_to_bgra(&green_nv12, 2, 2, 2).expect("green frame");
-        for px in green.bgra.as_chunks::<4>().0 {
+        for px in green.as_chunks::<4>().0 {
             assert!(px[0] <= 3, "expected B near 0, got {}", px[0]);
             assert!(px[1] >= 253, "expected G near 255, got {}", px[1]);
             assert!(px[2] <= 3, "expected R near 0, got {}", px[2]);
@@ -1055,7 +1122,7 @@ mod tests {
         // BT.709 Pure Blue: Y=32, U=240, V=118 -> B~255, G~0..2, R~0..2, A=255
         let blue_nv12 = make_solid_nv12(2, 2, 2, 32, 240, 118);
         let blue = nv12_to_bgra(&blue_nv12, 2, 2, 2).expect("blue frame");
-        for px in blue.bgra.as_chunks::<4>().0 {
+        for px in blue.as_chunks::<4>().0 {
             assert!(px[0] >= 253, "expected B near 255, got {}", px[0]);
             assert!(px[1] <= 3, "expected G near 0, got {}", px[1]);
             assert!(px[2] <= 3, "expected R near 0, got {}", px[2]);
@@ -1068,28 +1135,35 @@ mod tests {
         // Odd 1x1 frame with stride 2.
         let one = make_solid_nv12(1, 1, 2, 235, 128, 128);
         let frame_1x1 = nv12_to_bgra(&one, 1, 1, 2).expect("1x1 frame");
-        assert_eq!(frame_1x1.bgra, vec![255, 255, 255, 255]);
+        assert_eq!(frame_1x1, vec![255, 255, 255, 255]);
 
         // Odd 3x3 frame with tight stride == width == 3 (must not panic on trailing odd chroma column).
         let odd_3x3 = make_solid_nv12(3, 3, 3, 126, 128, 128);
         let frame_3x3 = nv12_to_bgra(&odd_3x3, 3, 3, 3).expect("3x3 odd frame");
-        assert_eq!(frame_3x3.width, 3);
-        assert_eq!(frame_3x3.height, 3);
-        assert_eq!(frame_3x3.bgra.len(), 3 * 3 * 4);
-        assert!(frame_3x3.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_eq!(frame_3x3.len(), 3 * 3 * 4);
+        assert!(frame_3x3.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         // Macroblock-padded coded height (16 rows) cropped to visible 6x10 region (like 1088 -> 1080).
         let padded = make_solid_nv12(16, 16, 16, 235, 128, 128);
         let cropped = nv12_region_to_bgra(&padded, 16, 16, 2, 2, 6, 10).expect("cropped region");
-        assert_eq!(cropped.width, 6);
-        assert_eq!(cropped.height, 10);
-        assert_eq!(cropped.bgra.len(), 6 * 10 * 4);
+        assert_eq!(cropped.len(), 6 * 10 * 4);
         assert!(cropped
-            .bgra
             .as_chunks::<4>()
             .0
             .iter()
             .all(|&px| px == [255, 255, 255, 255]));
+
+        // Lazy `DecodedFrame::to_bgra()` matches `nv12_region_to_bgra`.
+        let decoded = DecodedFrame {
+            width: 6,
+            height: 10,
+            stride: 16,
+            plane_height: 16,
+            crop_x: 2,
+            crop_y: 2,
+            nv12: padded,
+        };
+        assert_eq!(decoded.to_bgra().expect("lazy to_bgra"), cropped);
 
         // Error paths.
         assert!(matches!(

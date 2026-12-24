@@ -4,12 +4,12 @@
 
 ## 0. Stato Progetto & Matrice Dispositivi
 - **Stato attuale:** **TUTTE LE FASI 1–5 IMPLEMENTATE, VERIFICATE & AUDITATE (PASS)**
-  - **Windows Desktop App & Host (`Velox.exe`, `~7.74 MB` single-exe GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista all-in-one (`480×606` DIPs, zero WebView/Electron, zero dipendenze esterne, viewer `--viewer` integrato direttamente dentro lo stesso `.exe`, icona `V` custom, click su Tray o shortcut Desktop apre la Dashboard essenziale a 2 card: `QUESTO PC` con IP Tailscale/LAN, `Copia Link` e `Chiave Personale`; `CONNETTI A UN DISPOSITIVO` con selettore peer Tailscale, input IP/URI, Chiave/PIN, qualità e avvio viewer integrato con errori live), DXGI Desktop Duplication (SDR BGRA8 `DuplicateOutput1` + fallback HDR LUT) -> Media Foundation Hardware NVENC H.264/HEVC MFT (CBR, 5s GOP, VUI BT.709, low-latency, 0 B-frames, dynamic bitrate ABR, software fallback) -> QUIC/TLS 1.3 datagrams; WASAPI Loopback -> Pure-Rust Opus; Win32 `SendInput` (primario + Unicode surrogate-safe + rilevamento UIPI); Win32 Clipboard sync.
-  - **Windows Client (`velox-client.exe`, `~5.92 MB`):** Viewer nativo Win32 zero-WebView (`RefCell<WindowState>` re-entrancy-safe, aspect-ratio letterboxing PC landscape + Android portrait, double-buffered GDI, HUD title, F11 fullscreen) + Media Foundation H.264/HEVC Decoder (BT.709) + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
+  - **Windows Desktop App & Host (`Velox.exe`, `~7.96 MB` single-exe GUI zero-console / `velox-host.exe` CLI):** App desktop nativa Win32 dark-mode minimalista all-in-one (`Velox v0.3`, `480×606` DIPs, zero WebView/Electron, zero dipendenze esterne, viewer D3D11 `--viewer` integrato direttamente dentro lo stesso `.exe`, handover deterministico versioni via `WaitForSingleObject`, icona `V` custom), DXGI Desktop Duplication (`DuplicateOutput1` SDR BGRA8) + **GPU `ID3D11VideoProcessor` resize + BT.709 BGRA→NV12 (`~4.5 ms`)** con negoziazione risoluzione/FPS client (`1080p60` Auto / `720p30` 4G / `1440p60` Ultra) + `HighResTimerGuard` (`timeBeginPeriod(1)`) -> Media Foundation Hardware NVENC H.264/HEVC MFT (`encode_nv12` `~2.4 ms`, CBR + VBV 250ms + `QualityVsSpeed=0` + 5s GOP) -> **Media-over-QUIC Per-GOP Uni-Streams + BBR** (`128 KB` datagram buffer); WASAPI Loopback -> Pure-Rust Opus datagrams; Win32 `SendInput` (UIPI-aware); Win32 Clipboard sync.
+  - **Windows Client (`velox-client.exe` & embedded `Velox.exe --viewer`):** Viewer nativo Win32 zero-WebView con **renderer hardware Direct3D 11 (`IDXGISwapChain1` `FLIP_DISCARD`, `Present(0,0)` + `ID3D11VideoProcessor` diretto da NV12 `< 1 ms`, recovery TDR automatico e fallback GDI `COLORONCOLOR`)** + Media Foundation H.264/HEVC Decoder raw NV12 + WASAPI Render Opus + Clipboard sync + Input translator automatico **PC -> PC** e **PC -> Android** (`Touch`, `AndroidAction`, `TextInput`).
   - **P2P Signaling Server (`velox-signaling.exe`, `~2.21 MB`):** Server STUN/Signaling UDP self-hosted con autenticazione `auth_token` (`subtle::ConstantTimeEq`), rate-limit + quota per IP, lookup autenticato anti-reflection e UDP hole-punching (`PunchNotify`).
-  - **Android Dual-Mode App (`app-debug.apk` `17.96 MB` / `app-release-unsigned.apk` `5.15 MB` R8 Full Mode, `0` errori `lintDebug`):**
-    - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto`/`4G`/`Balanced`/`Ultra`).
-    - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
+  - **Android Dual-Mode App (`app-debug.apk` `18.05 MB` / `app-release-unsigned.apk` `5.25 MB` R8 Full Mode, `0` errori `lintDebug`):**
+    - **Viewer (`Connect` -> `StreamScreen`):** `TextureView` frame-locked con `Modifier.graphicsLayer` Pinch-to-Zoom 1x–5x & Pan, `HardwareDecoder` (`MediaCodec` low-latency + latest-frame output drain + `crop-*` fix + auto-recovery), `AudioPlayer` (`AudioTrack` low-latency + `ERROR_DEAD_OBJECT` recovery), `TouchController` (Trackpad 1/2/3 dita vs Direct Touch), `QuickKeyBar` developer + IME (`CompactImeInputBar`), `ClipboardSync`, Pairing PIN/URI (`velox://pair?...`), Quality Profiles (`Auto` 1080p60 / `4G` 720p30 / `Balanced` 1080p60 / `Ultra` 1440p60) su **MoQ QUIC + BBR**.
+    - **Phone Host (`Share Phone`):** `MediaProjection` + `ScreenEncoder` (`MediaCodec` H.264 HW surface encoder, 4 Mbps CBR + `KEY_LATENCY=1` API 30+ + `KEY_I_FRAME_INTERVAL=5`, SPS/PPS prepending, ABR/IDR) -> `VeloxPhoneHostHandle` QUIC + `VeloxAccessibilityService` (`maximumWindowMetrics` / `Display.getRealMetrics`, `dispatchGesture`, global actions) senza root.
 - **Ambiente configurato (zero-UAC user-space):**
   - GPU: NVIDIA RTX 3090 (24 GB, driver `621.47`, monitor `2560x1440` HDR), `nvEncodeAPI64.dll` + `mfplat.dll` verificati.
   - Rust: `rustc 1.100.1` (`stable-x86_64-pc-windows-gnullvm` + `aarch64-linux-android`), `cargo-ndk 4.1.2`.
@@ -36,16 +36,16 @@ Parsec ma Meglio/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 │   └── install-host-elevated.ps1               # Setup 1-click Task Scheduler elevato su Velox.exe (repo o cartella standalone) + Firewall UDP 47984 + shortcut Desktop + -Uninstall
 ├── crates/
-│   ├── core/                                   # Crate `velox-core` (23 unit/integration test)
+│   ├── core/                                   # Crate `velox-core` (25 unit/integration test)
 │   │   └── src/
 │   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984)
 │   │       ├── protocol.rs                     # VideoPacketHeader(16B BE), ControlMessage(Hello+pairing_code/Welcome/RequestKeyframe/BitrateHint/Ping/Pong/Disconnect), InputEvent(Mouse/Key/Touch/AndroidAction/TextInput), ClipboardPayload, PairingPayload, .validate(), encode_message/decode_message (cap 128 KiB)
 │   │       ├── packetizer.rs                   # packetize_frame, packetize_frame_with_mtu, AssembledFrame, FrameReassembler (sparse HashMap anti-DoS, cap globale 16MiB, namespace (MediaKind, frame_id), replay guard)
-│   │       ├── security.rs                     # HostIdentity (ECDSA P-256, load_or_generate atomico + 0o600), PinnedCertVerifier (TLS 1.3, subtle::ConstantTimeEq), QUIC_MAX_MTU(1250 Tailscale/4G-safe), generate_pairing_code, encode_pairing_uri/decode_pairing_uri
-│   │       ├── abr.rs                          # QualityProfile(Auto|CellularLow|Balanced|LanUltra), AbrController (AIMD)
+│   │       ├── security.rs                     # HostIdentity (ECDSA P-256, load_or_generate atomico + 0o600), PinnedCertVerifier (TLS 1.3, subtle::ConstantTimeEq), BBR congestion control, `initial_rtt(20ms)`, `QUIC_DATAGRAM_BUFFER_BYTES(128 KiB)`, `send_window(512 KiB)`, `QUIC_MAX_MTU(1250 Tailscale/4G-safe)`, generate_pairing_code, encode_pairing_uri/decode_pairing_uri
+│   │       ├── abr.rs                          # QualityProfile(Auto 1080p60 8Mbps | CellularLow 720p30 2.5Mbps | Balanced 1080p60 10Mbps | LanUltra 1440p60 20Mbps), AbrController (AIMD)
 │   │       ├── audio.rs                        # OpusAudioEncoder, OpusAudioDecoder (pure-Rust `mousiki` 48kHz stereo LowDelay), clipboard_hash (FNV-1a)
 │   │       ├── stats.rs                        # SessionStats
-│   │       └── transport.rs                    # QuicHostServer (Drop, shutdown_nonblocking, Semaphore(8), per-IP PairingRateLimiter, persistent_access_key constant-time + live set_persistent_access_key, ActiveClient single lock, dynamic max_datagram_size), QuicClientSession (Drop, 7-task watch shutdown, close_reason PairingRejected decoding, monotonic Instant RTT + nonce check, auto-PLI/ABR)
+│   │       └── transport.rs                    # QuicHostServer (Media-over-QUIC per-GOP uni-streams `STREAM_TAG_VIDEO=0x04` con `set_priority` + drop P-frame orfani + coalescing header + timeout 150ms reset, Audio su QUIC datagram, Drop, shutdown_nonblocking, Semaphore(8), PairingRateLimiter, persistent_access_key), QuicClientSession (Task 8 MoQ uni-stream reader con `delivery_gate` anti-reorder + `active_gop_id` CAS cutover, initial profile `BitrateHint`, live `conn.rtt()`, 8-task watch shutdown)
 │   ├── core-ffi/                               # Crate `velox-core-ffi` (UniFFI 0.28, android_cleaner = true)
 │   │   ├── uniffi.toml                         # package com.velox.remote.ffi, android = true, android_cleaner = true
 │   │   └── src/
@@ -57,29 +57,30 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register+auth_token, Lookup+requester_token, PeerFound, PunchNotify), cap 1024B
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq auth, rate-limit 30/s/IP, quota 8/IP, anti-reflection Lookup)
 │   │       └── client.rs                       # register_peer, lookup_peer, recv_punch_notify, send_udp_punch_burst
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 22 test)
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI & `velox-host` CLI, 25 test)
 │   │   └── src/
-│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, dispatch `--viewer` -> `velox_client_windows`, `--serve`/`--gui`/`--minimized`/`--check`/`--encode-test`), discovery LAN + Tailscale (`100.64.0.0/10`), steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, dispatch `--viewer` -> `velox_client_windows`, `HighResTimerGuard` `timeBeginPeriod(1)`, negoziazione dinamica risoluzione/FPS/bitrate, zero-sleep su DXGI Timeout, steady synthetic NVENC PTS, `SetThreadExecutionState` keep-awake, persistent `access.key`)
 │   │       ├── main.rs                         # Entrypoint CLI `velox-host.exe`
-│   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-exe host + embedded viewer, single-instance wakeup)
+│   │       ├── bin/velox_app.rs                # Entrypoint Windows GUI `Velox.exe` (`windows_subsystem = "windows"`, single-exe host + embedded D3D11 viewer, version-aware single-instance handover)
 │   │       ├── probe.rs                        # DPI v2, LoadLibraryExW SYSTEM32|DATAFILE su nvEncodeAPI64.dll
-│   │       ├── capture/dxgi.rs                 # DxgiCapturer (`IDXGIOutput5::DuplicateOutput1` locked `B8G8R8A8_UNORM` + skip pointer-only `LastPresentTime==0` + fallback `DISPLAYCONFIG_SDR_WHITE_LEVEL` HDR LUT)
-│   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (NVENC async MFT CBR + 5s GOP + VUI BT.709 limited-range + sync fallback, BT.709 BGRA->NV12, ICodecAPI ULL/ABR/IDR)
+│   │       ├── capture/dxgi.rs                 # DxgiCapturer (`IDXGIOutput5::DuplicateOutput1` locked `B8G8R8A8_UNORM` + `GpuNv12Pipeline` `ID3D11VideoProcessor` resize+BT.709 BGRA→NV12 su GPU `~4.5ms` + `compute_target_stream_dims` + fallback CPU bilineare/HDR LUT)
+│   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder (`encode_nv12` direct fast-path + `encode_bgra`, NVENC async MFT CBR + VBV 250ms + `QualityVsSpeed=0` + 5s GOP + VUI BT.709 limited-range + sync fallback, dynamic bitrate+VBV ABR/IDR)
 │   │       ├── input/win32.rs                  # SendInput (primario senza VIRTUALDESK, surrogate-safe Unicode, scancode, touch->mouse), is_current_process_elevated & rilevamento WARN UIPI finestre Admin
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback -> 48kHz stereo resampler -> OpusAudioEncoder
 │   │       ├── clipboard.rs                    # Win32 CF_UNICODETEXT RAII + ClipboardSyncTracker (hash su contenuto, commit solo su successo)
-│   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`VeloxHostDashboardClass`, 480×606 DIPs, DWM dark titlebar, UIPI-safe wakeup, custom V icon, padding input `EM_SETMARGINS`, `DT_END_ELLIPSIS`, Chiave Personale fissa, selettore peer Tailscale, viewer integrato via `current_exe() --viewer` con errore live) + System Tray
-│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 27 test)
+│   │       └── tray.rs                         # Native Dark Win32 Dashboard minimalista (`Velox v0.3`, `VeloxHostDashboardClass`, 480×606 DIPs, handover versioni via `parse_velox_window_version` + `WaitForSingleObject`, dropdown `Auto (1080p)`/`4G (720p)`/`Ultra (1440p)`, viewer integrato via `current_exe() --viewer`) + System Tray
+│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 31 test)
 │       └── src/
-│           ├── lib.rs                          # Core viewer runtime (`run_cli`, `run_cli_from_args`: `--connect`, `--pair`, `--pin`, `--fp`, `--codec`, `--profile`, `--check`, `--dry-run`) incorporato in `Velox.exe`
+│           ├── lib.rs                          # Core viewer runtime (`run_cli`, `run_cli_from_args`, `negotiate_client_resolution`, coda decode cap 8) incorporato in `Velox.exe`
 │           ├── main.rs                         # Thin wrapper CLI `velox-client.exe` -> `velox_client_windows::run_cli()`
 │           ├── target.rs                       # TargetEndpoint, parse_target (IPv4/hostname/IPv6+%zone, filtro non-routable/IPv4-mapped)
 │           ├── probe.rs                        # DXGI hardware GPU preferita + mfplat.dll probe + DPI v2
-│           ├── decode/mf_hw.rs                 # MfVideoDecoder (H.264/HEVC -> NV12 -> BT.709 BGRA32 con crop aperture)
+│           ├── decode/mf_hw.rs                 # MfVideoDecoder (H.264/HEVC -> raw NV12 `DecodedFrame` con crop aperture, `to_bgra()` lazy solo per fallback GDI)
+│           ├── render_d3d11.rs                 # Hardware Direct3D 11 `D3d11VideoRenderer` (`IDXGISwapChain1` `FLIP_DISCARD`, `Present(0,0)`, upload NV12 staging->default, `ID3D11VideoProcessor` BT.709->sRGB + letterbox `#0B111E`, `< 1ms/frame`)
 │           ├── input_map.rs                    # compute_letterbox_rect (PC + Android portrait), traduzione input PC->PC & PC->Android
 │           ├── audio.rs                        # WASAPI Render + OpusAudioDecoder + RenderBufferGuard + device-invalidation reconnect
 │           ├── clipboard.rs                    # Win32 clipboard sync (`spawn_blocking`)
-│           └── window.rs                       # Win32 Viewer Window (`RefCell<WindowState>` re-entrancy-safe, `SeqCst`, F11, HUD title, double-buffered GDI)
+│           └── window.rs                       # Win32 Viewer Window (`RefCell<WindowState>` re-entrancy-safe, `d3d11_in_use` guard, presentazione D3D11 diretta su `WM_APP_NEW_FRAME`, recovery TDR con backoff 1s, fallback GDI `COLORONCOLOR`, F11, HUD title)
 └── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, NDK 27.2.12479018)
     └── app/
         ├── build.gradle.kts / proguard-rules.pro

@@ -28,7 +28,7 @@ use velox_core::transport::{
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 
 use crate::audio::wasapi::{start_wasapi_loopback, AudioPacket};
-use crate::capture::dxgi::{CaptureOutcome, DxgiCapturer};
+use crate::capture::dxgi::{compute_target_stream_dims, DxgiCapturer, Nv12CaptureOutcome};
 use crate::clipboard::ClipboardSyncTracker;
 use crate::encode::mf_hw::{
     align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
@@ -46,6 +46,8 @@ const DEFAULT_BITRATE_KBPS: u32 = 15_000;
 const MIN_BITRATE_KBPS: u32 = 300;
 const MAX_BITRATE_KBPS: u32 = 150_000;
 const ENCODE_TEST_FRAMES: usize = 3;
+const DXGI_CAPTURE_TIMEOUT_MS: u32 = 8;
+const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(300);
 
 const USAGE: &str = "\
 velox-host - Velox native Windows remote desktop host
@@ -357,6 +359,7 @@ fn build_synthetic_bgra(width: u32, height: u32, frame_idx: usize) -> Vec<u8> {
 
 fn run_encode_test() -> Result<(), HostError> {
     init_dpi_awareness();
+    let _timer_guard = HighResTimerGuard::activate();
 
     let mut capturer = match DxgiCapturer::new() {
         Ok(c) => Some(c),
@@ -369,90 +372,142 @@ fn run_encode_test() -> Result<(), HostError> {
         }
     };
 
-    let mut frames: Vec<(u32, u32, usize, Vec<u8>)> = Vec::with_capacity(ENCODE_TEST_FRAMES);
+    let mut nv12_frames: Vec<(u32, u32, Vec<u8>, f64)> = Vec::with_capacity(ENCODE_TEST_FRAMES);
+    let mut used_gpu_vp = false;
     let mut capture_source = "synthetic";
 
     if let Some(ref mut cap) = capturer {
+        let mut scratch = Vec::new();
         for attempt in 0..6 {
-            if frames.len() >= ENCODE_TEST_FRAMES {
+            if nv12_frames.len() >= ENCODE_TEST_FRAMES {
                 break;
             }
-            match cap.capture_frame_bgra(250) {
-                Ok(CaptureOutcome::Frame {
+            let t0 = Instant::now();
+            match cap.capture_frame_nv12(250, 1920, 1080, &mut scratch) {
+                Ok(Nv12CaptureOutcome::Frame {
                     width,
                     height,
-                    stride,
-                    bgra,
+                    used_gpu_vp: gpu_vp,
                 }) => {
-                    capture_source = "dxgi";
-                    if frames.is_empty() || (width, height) == (frames[0].0, frames[0].1) {
-                        frames.push((width, height, stride, bgra));
+                    let cap_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    capture_source = if gpu_vp { "dxgi-gpu-nv12" } else { "dxgi-cpu-nv12" };
+                    used_gpu_vp = gpu_vp;
+                    if nv12_frames.is_empty()
+                        || (width, height) == (nv12_frames[0].0, nv12_frames[0].1)
+                    {
+                        nv12_frames.push((width, height, scratch.clone(), cap_ms));
                     }
                 }
-                Ok(CaptureOutcome::Timeout) => {
+                Ok(Nv12CaptureOutcome::Timeout) => {
                     // On an idle desktop after the first real DXGI frame, reuse it cleanly.
-                    if let Some(last) = frames.last().cloned() {
-                        frames.push(last);
+                    if let Some((w, h, data, _)) = nv12_frames.last().cloned() {
+                        nv12_frames.push((w, h, data, 0.0));
                     } else if attempt == 5 {
                         tracing::warn!("DXGI timed out before first frame; using synthetic fallback");
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "DXGI frame capture failed; using synthetic fallback");
+                    tracing::warn!(error = %err, "DXGI NV12 frame capture failed; using synthetic fallback");
                     break;
                 }
             }
         }
     }
 
-    if frames.is_empty() {
-        capture_source = "synthetic";
-        for idx in 0..ENCODE_TEST_FRAMES {
-            let w = 1280u32;
-            let h = 720u32;
-            frames.push((w, h, (w as usize) * 4, build_synthetic_bgra(w, h, idx)));
-        }
-    }
-
-    let (first_w, first_h, _, _) = frames[0];
-    let (enc_w, enc_h) = align_even_dimensions(first_w, first_h)
-        .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-
-    let mut encoder = MfHardwareEncoder::new(CodecId::H264, enc_w, enc_h, 60, 8_000)
-        .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-
-    let backend = if encoder.is_hardware() {
-        "hardware"
-    } else {
-        "software"
-    };
-
     let mut packets = Vec::new();
-    for (idx, (w, h, stride, bgra)) in frames.iter().enumerate() {
-        let ts_100ns = (idx as i64) * 166_667;
-        let produced = encoder
-            .encode_bgra(bgra, *w, *h, *stride, ts_100ns, idx == 0)
+    let (encoder_codec, backend, dim_w, dim_h, input_frames);
+
+    if !nv12_frames.is_empty() {
+        let (first_w, first_h, _, _) = nv12_frames[0];
+        let (enc_w, enc_h) = align_even_dimensions(first_w, first_h)
             .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-        packets.extend(produced);
+
+        let mut encoder = MfHardwareEncoder::new(CodecId::H264, enc_w, enc_h, 60, 8_000)
+            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+        backend = if encoder.is_hardware() {
+            "hardware"
+        } else {
+            "software"
+        };
+
+        for (idx, (w, h, nv12, cap_ms)) in nv12_frames.iter().enumerate() {
+            let ts_100ns = (idx as i64) * 166_667;
+            let enc_t0 = Instant::now();
+            let produced = encoder
+                .encode_nv12(nv12, *w, *h, ts_100ns, idx == 0)
+                .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+            let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
+            tracing::info!(
+                frame = idx,
+                capture_ms = format_args!("{cap_ms:.2}"),
+                encode_ms = format_args!("{enc_ms:.2}"),
+                total_ms = format_args!("{:.2}", cap_ms + enc_ms),
+                used_gpu_vp,
+                packets = produced.len(),
+                "encode-test frame timing"
+            );
+            packets.extend(produced);
+        }
+        let flushed = encoder
+            .flush()
+            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+        packets.extend(flushed);
+
+        encoder_codec = encoder.codec();
+        (dim_w, dim_h) = encoder.dimensions();
+        input_frames = nv12_frames.len();
+    } else {
+        capture_source = "synthetic";
+        let w = 1280u32;
+        let h = 720u32;
+        let stride = (w as usize) * 4;
+        let mut encoder = MfHardwareEncoder::new(CodecId::H264, w, h, 60, 8_000)
+            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+        backend = if encoder.is_hardware() {
+            "hardware"
+        } else {
+            "software"
+        };
+
+        for idx in 0..ENCODE_TEST_FRAMES {
+            let bgra = build_synthetic_bgra(w, h, idx);
+            let ts_100ns = (idx as i64) * 166_667;
+            let enc_t0 = Instant::now();
+            let produced = encoder
+                .encode_bgra(&bgra, w, h, stride, ts_100ns, idx == 0)
+                .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+            let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
+            tracing::info!(
+                frame = idx,
+                encode_ms = format_args!("{enc_ms:.2}"),
+                packets = produced.len(),
+                "encode-test synthetic frame timing"
+            );
+            packets.extend(produced);
+        }
+        let flushed = encoder
+            .flush()
+            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+        packets.extend(flushed);
+
+        encoder_codec = encoder.codec();
+        (dim_w, dim_h) = encoder.dimensions();
+        input_frames = ENCODE_TEST_FRAMES;
     }
-    let flushed = encoder
-        .flush()
-        .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-    packets.extend(flushed);
 
     let total_bytes: usize = packets.iter().map(|p| p.data.len()).sum();
     let annexb_keyframe = packets
         .iter()
-        .any(|p| detect_annexb_keyframe(encoder.codec(), &p.data));
+        .any(|p| detect_annexb_keyframe(encoder_codec, &p.data));
     let any_keyframe = annexb_keyframe || packets.iter().any(|p| p.is_keyframe);
-    let (dim_w, dim_h) = encoder.dimensions();
 
     tracing::info!(
         backend,
         capture_source,
-        codec = ?encoder.codec(),
+        used_gpu_vp,
+        codec = ?encoder_codec,
         resolution = %format!("{dim_w}x{dim_h}"),
-        input_frames = frames.len(),
+        input_frames,
         output_packets = packets.len(),
         total_bytes,
         annexb_keyframe,
@@ -591,9 +646,54 @@ struct VideoPipelineState {
     client_active: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
+    target_max_width: Arc<AtomicU32>,
+    target_max_height: Arc<AtomicU32>,
+    target_fps: Arc<AtomicU8>,
     active_codec: Arc<AtomicU8>,
-    fps: u8,
     start_instant: Instant,
+}
+
+/// RAII guard activating 1ms Windows multimedia timer resolution only while a stream is active,
+/// eliminating default 15.6ms `thread::sleep` jitter without burning idle laptop battery.
+#[cfg(windows)]
+struct HighResTimerGuard {
+    period_ms: u32,
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn activate() -> Self {
+        use windows::Win32::Media::timeBeginPeriod;
+        // SAFETY: Balanced symmetrically by `timeEndPeriod(1)` in `Drop` when return == 0.
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        if !ok {
+            tracing::debug!("timeBeginPeriod(1) returned non-zero");
+        }
+        Self {
+            period_ms: if ok { 1 } else { 0 },
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.period_ms != 0 {
+            use windows::Win32::Media::timeEndPeriod;
+            // SAFETY: Matches the successful `timeBeginPeriod(self.period_ms)` call.
+            let _ = unsafe { timeEndPeriod(self.period_ms) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResTimerGuard;
+
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    fn activate() -> Self {
+        Self
+    }
 }
 
 fn load_persistent_access_key(identity_dir: &std::path::Path) -> Option<String> {
@@ -650,20 +750,21 @@ fn run_video_pipeline_thread(
     state: VideoPipelineState,
     video_tx: mpsc::Sender<EncodedVideoOut>,
 ) {
-    let frame_interval = Duration::from_micros(1_000_000u64 / u64::from(state.fps.max(1)));
-    let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
-    let synth_frame_dur_100ns = (10_000_000i64 / i64::from(state.fps.max(1))).max(1);
-
     let mut capturer: Option<DxgiCapturer> = None;
     let mut encoder: Option<MfHardwareEncoder> = None;
     let mut applied_bitrate_kbps = state.target_bitrate_kbps.load(Ordering::Relaxed);
-    let mut cached_frame: Option<(u32, u32, usize, Vec<u8>)> = None;
+    let mut nv12_buf: Vec<u8> = Vec::new();
+    let mut cached_nv12_dims: Option<(u32, u32)> = None;
+    let mut cached_req_caps: (u32, u32) = (0, 0);
     let mut encoded_frame_seq: u64 = 0;
+    let mut last_drop_keyframe_req: Option<Instant> = None;
     let mut keep_awake_active = false;
+    let mut high_res_timer: Option<HighResTimerGuard> = None;
 
     while !state.shutdown.load(Ordering::Relaxed) {
         if !state.client_active.load(Ordering::Relaxed) {
-            // Release GPU capture & encoder resources while idle for ~0% GPU usage.
+            // Release GPU capture, encoder, and 1ms timer while idle for ~0% GPU & power usage.
+            high_res_timer = None;
             if keep_awake_active {
                 set_display_keep_awake(false);
                 keep_awake_active = false;
@@ -671,20 +772,35 @@ fn run_video_pipeline_thread(
             if encoder.is_some() || capturer.is_some() {
                 encoder = None;
                 capturer = None;
-                cached_frame = None;
+                cached_nv12_dims = None;
+                nv12_buf.clear();
+                nv12_buf.shrink_to(0);
                 encoded_frame_seq = 0;
+                last_drop_keyframe_req = None;
                 tracing::info!("no active client; paused DXGI capture and hardware encoder");
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
 
+        if high_res_timer.is_none() {
+            high_res_timer = Some(HighResTimerGuard::activate());
+        }
         if !keep_awake_active {
             set_display_keep_awake(true);
             keep_awake_active = true;
         }
 
         let tick_start = Instant::now();
+        let active_fps = state.target_fps.load(Ordering::Acquire).max(1);
+        let frame_interval = Duration::from_nanos(1_000_000_000u64 / u64::from(active_fps));
+        let synth_frame_dur_100ns = (10_000_000i64 / i64::from(active_fps)).max(1);
+        let req_max_w = state.target_max_width.load(Ordering::Acquire);
+        let req_max_h = state.target_max_height.load(Ordering::Acquire);
+        if cached_req_caps != (req_max_w, req_max_h) {
+            cached_nv12_dims = None;
+            cached_req_caps = (req_max_w, req_max_h);
+        }
 
         if capturer.is_none() {
             match DxgiCapturer::new() {
@@ -704,43 +820,56 @@ fn run_video_pipeline_thread(
             continue;
         };
 
-        let capture_res = cap.capture_frame_bgra(timeout_ms);
+        let capture_res =
+            cap.capture_frame_nv12(DXGI_CAPTURE_TIMEOUT_MS, req_max_w, req_max_h, &mut nv12_buf);
         match capture_res {
-            Ok(CaptureOutcome::Frame {
-                width,
-                height,
-                stride,
-                bgra,
-            }) => {
-                cached_frame = Some((width, height, stride, bgra));
-                encode_and_dispatch(
+            Ok(Nv12CaptureOutcome::Frame { width, height, .. }) => {
+                cached_nv12_dims = Some((width, height));
+                encode_and_dispatch_nv12(
                     &state,
                     &mut encoder,
                     &mut applied_bitrate_kbps,
                     &mut encoded_frame_seq,
+                    &mut last_drop_keyframe_req,
+                    active_fps,
                     synth_frame_dur_100ns,
-                    cached_frame.as_ref(),
+                    width,
+                    height,
+                    &nv12_buf,
                     &video_tx,
                 );
             }
-            Ok(CaptureOutcome::Timeout) => {
+            Ok(Nv12CaptureOutcome::Timeout) => {
                 // If a client just joined or requested a keyframe while the desktop is static,
-                // re-encode the cached frame so the viewer immediately renders the live desktop.
-                if state.force_keyframe.load(Ordering::Acquire) && cached_frame.is_some() {
-                    encode_and_dispatch(
-                        &state,
-                        &mut encoder,
-                        &mut applied_bitrate_kbps,
-                        &mut encoded_frame_seq,
-                        synth_frame_dur_100ns,
-                        cached_frame.as_ref(),
-                        &video_tx,
-                    );
+                // re-encode the cached NV12 frame (only when matching current client caps).
+                if state.force_keyframe.load(Ordering::Acquire) {
+                    if let Some((w, h)) = cached_nv12_dims {
+                        encode_and_dispatch_nv12(
+                            &state,
+                            &mut encoder,
+                            &mut applied_bitrate_kbps,
+                            &mut encoded_frame_seq,
+                            &mut last_drop_keyframe_req,
+                            active_fps,
+                            synth_frame_dur_100ns,
+                            w,
+                            h,
+                            &nv12_buf,
+                            &video_tx,
+                        );
+                    } else {
+                        continue;
+                    }
+                } else {
+                    // Do not sleep blindly after an idle DXGI timeout; re-entering AcquireNextFrame
+                    // immediately wakes on the next DWM frame with zero extra idle-to-active latency.
+                    continue;
                 }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "DXGI capture error; resetting capturer");
                 capturer = None;
+                cached_nv12_dims = None;
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -752,6 +881,7 @@ fn run_video_pipeline_thread(
         }
     }
 
+    drop(high_res_timer);
     if keep_awake_active {
         set_display_keep_awake(false);
     }
@@ -760,20 +890,21 @@ fn run_video_pipeline_thread(
     drop(capturer);
 }
 
-fn encode_and_dispatch(
+#[allow(clippy::too_many_arguments)]
+fn encode_and_dispatch_nv12(
     state: &VideoPipelineState,
     encoder: &mut Option<MfHardwareEncoder>,
     applied_bitrate_kbps: &mut u32,
     encoded_frame_seq: &mut u64,
+    last_drop_keyframe_req: &mut Option<Instant>,
+    active_fps: u8,
     synth_frame_dur_100ns: i64,
-    frame_opt: Option<&(u32, u32, usize, Vec<u8>)>,
+    width: u32,
+    height: u32,
+    nv12: &[u8],
     video_tx: &mpsc::Sender<EncodedVideoOut>,
 ) {
-    let Some((width, height, stride, bgra)) = frame_opt else {
-        return;
-    };
-
-    let Ok((even_w, even_h)) = align_even_dimensions(*width, *height) else {
+    let Ok((even_w, even_h)) = align_even_dimensions(width, height) else {
         return;
     };
 
@@ -781,7 +912,11 @@ fn encode_and_dispatch(
     let desired_bitrate = state.target_bitrate_kbps.load(Ordering::Relaxed);
 
     let needs_reinit = match encoder.as_ref() {
-        Some(enc) => enc.codec() != desired_codec || enc.dimensions() != (even_w, even_h),
+        Some(enc) => {
+            enc.codec() != desired_codec
+                || enc.dimensions() != (even_w, even_h)
+                || enc.fps() != u32::from(active_fps)
+        }
         None => true,
     };
 
@@ -789,7 +924,7 @@ fn encode_and_dispatch(
     if needs_reinit {
         *encoder = None;
         let init_res =
-            MfHardwareEncoder::new(desired_codec, even_w, even_h, state.fps, desired_bitrate)
+            MfHardwareEncoder::new(desired_codec, even_w, even_h, active_fps, desired_bitrate)
                 .or_else(|hevc_err| {
                     if desired_codec == CodecId::Hevc {
                         tracing::warn!(
@@ -804,7 +939,7 @@ fn encode_and_dispatch(
                             CodecId::H264,
                             even_w,
                             even_h,
-                            state.fps,
+                            active_fps,
                             desired_bitrate,
                         )
                     } else {
@@ -823,7 +958,7 @@ fn encode_and_dispatch(
                     backend,
                     codec = ?enc.codec(),
                     resolution = %format!("{even_w}x{even_h}"),
-                    fps = state.fps,
+                    fps = active_fps,
                     bitrate_kbps = desired_bitrate,
                     "Media Foundation video encoder started"
                 );
@@ -857,7 +992,7 @@ fn encode_and_dispatch(
     *encoded_frame_seq = encoded_frame_seq.wrapping_add(1);
     let wire_ts_us = (state.start_instant.elapsed().as_micros() & 0xFFFF_FFFF) as u32;
 
-    match enc.encode_bgra(bgra, *width, *height, *stride, synth_ts_100ns, force_kf) {
+    match enc.encode_nv12(nv12, even_w, even_h, synth_ts_100ns, force_kf) {
         Ok(packets) => {
             for pkt in packets {
                 if pkt.data.is_empty() {
@@ -877,8 +1012,14 @@ fn encode_and_dispatch(
                     data: pkt.data,
                 };
                 if video_tx.try_send(item).is_err() {
-                    // Drop congested frame instead of queuing latency; request recovery keyframe.
-                    state.force_keyframe.store(true, Ordering::Release);
+                    // Drop congested frame instead of queuing latency; throttle recovery keyframes
+                    // to avoid keyframe storms during sustained backpressure.
+                    let can_request = last_drop_keyframe_req
+                        .is_none_or(|prev| prev.elapsed() >= DROP_KEYFRAME_COOLDOWN);
+                    if can_request {
+                        *last_drop_keyframe_req = Some(Instant::now());
+                        state.force_keyframe.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -980,6 +1121,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let client_active = Arc::new(AtomicBool::new(false));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(opts.bitrate_kbps));
+        let target_max_width = Arc::new(AtomicU32::new(0));
+        let target_max_height = Arc::new(AtomicU32::new(0));
+        let target_fps = Arc::new(AtomicU8::new(opts.fps.max(1)));
         let active_codec = Arc::new(AtomicU8::new(codec_to_u8(opts.codec)));
         let start_instant = Instant::now();
 
@@ -1064,15 +1208,17 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             }
         });
 
-        // Video capture + hardware encode -> QUIC video datagrams.
-        let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(4);
+        // Video capture + hardware encode -> QUIC video transport (capacity 2 = ultra-low latency).
+        let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(2);
         let video_state = VideoPipelineState {
             shutdown: Arc::clone(&shutdown),
             client_active: Arc::clone(&client_active),
             force_keyframe: Arc::clone(&force_keyframe),
             target_bitrate_kbps: Arc::clone(&target_bitrate_kbps),
+            target_max_width: Arc::clone(&target_max_width),
+            target_max_height: Arc::clone(&target_max_height),
+            target_fps: Arc::clone(&target_fps),
             active_codec: Arc::clone(&active_codec),
-            fps: opts.fps,
             start_instant,
         };
         let video_thread = std::thread::Builder::new()
@@ -1081,6 +1227,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .map_err(|e| HostError::Runtime(format!("failed to spawn video thread: {e}")))?;
 
         let video_server = Arc::clone(&server);
+        let video_force_kf = Arc::clone(&force_keyframe);
         let video_task = tokio::spawn(async move {
             let mut video_frame_id = 1u32;
             while let Some(frame) = video_rx.recv().await {
@@ -1104,8 +1251,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         is_keyframe = frame.is_keyframe,
                         bytes = frame.data.len(),
                         error = %err,
-                        "failed to send video media frame"
+                        "failed to send video media frame; requesting recovery keyframe"
                     );
+                    video_force_kf.store(true, Ordering::Release);
                 }
                 video_frame_id = video_frame_id.wrapping_add(1).max(1);
             }
@@ -1175,13 +1323,42 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 CodecId::H264 | CodecId::Hevc => peer.preferred_codec,
                                 CodecId::Opus => opts.codec,
                             };
+                            let req_max_w = u32::from(peer.max_width);
+                            let req_max_h = u32::from(peer.max_height);
+                            let host_max_fps = opts.fps.max(1);
+                            let min_fps = 15u8.min(host_max_fps);
+                            let negotiated_fps = if peer.max_fps == 0 {
+                                host_max_fps
+                            } else {
+                                peer.max_fps.clamp(min_fps, host_max_fps)
+                            };
+                            let (stream_w, stream_h) = compute_target_stream_dims(
+                                u32::from(width),
+                                u32::from(height),
+                                req_max_w,
+                                req_max_h,
+                            );
                             tracing::info!(
                                 client_name = %peer.client_name,
                                 client_platform = ?peer.client_platform,
                                 remote_addr = %peer.remote_addr,
                                 codec = ?chosen,
+                                requested_max = %format!("{req_max_w}x{req_max_h}@{negotiated_fps}fps"),
+                                stream_target = %format!("{stream_w}x{stream_h}@{negotiated_fps}fps"),
                                 "client connected; activating stream"
                             );
+                            let initial_kbps = if stream_w <= 1280 {
+                                2_500
+                            } else if stream_w <= 1920 {
+                                8_000
+                            } else {
+                                opts.bitrate_kbps
+                            }
+                            .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                            target_max_width.store(req_max_w, Ordering::Release);
+                            target_max_height.store(req_max_h, Ordering::Release);
+                            target_fps.store(negotiated_fps, Ordering::Release);
+                            target_bitrate_kbps.store(initial_kbps, Ordering::Release);
                             active_codec.store(codec_to_u8(chosen), Ordering::Release);
                             force_keyframe.store(true, Ordering::Release);
                             client_active.store(true, Ordering::SeqCst);
@@ -1217,6 +1394,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             tracing::info!(reason = %reason, "client disconnected");
                             if !server.has_client().await {
                                 client_active.store(false, Ordering::SeqCst);
+                                target_max_width.store(0, Ordering::Release);
+                                target_max_height.store(0, Ordering::Release);
+                                target_fps.store(opts.fps.max(1), Ordering::Release);
+                                target_bitrate_kbps.store(opts.bitrate_kbps, Ordering::Relaxed);
                                 if let Some(ref tray) = tray_handle {
                                     tray.set_connected_client(None);
                                 }

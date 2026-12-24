@@ -20,11 +20,18 @@ use crate::security::{
     generate_pairing_code, HostIdentity, SecurityError,
 };
 use crate::stats::SessionStats;
-use crate::{MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION, VIDEO_HEADER_LEN};
+use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAME_BYTES, PROTOCOL_VERSION, VIDEO_HEADER_LEN};
 
 const STREAM_TAG_CONTROL: u8 = 0x01;
 const STREAM_TAG_INPUT: u8 = 0x02;
 const STREAM_TAG_CLIPBOARD: u8 = 0x03;
+const STREAM_TAG_VIDEO: u8 = 0x04;
+
+const VIDEO_STREAM_HEADER_LEN: usize = 5;
+const VIDEO_FRAME_RECORD_HEADER_LEN: usize = 14;
+const VIDEO_FRAME_FLAG_KEYFRAME: u8 = 0x01;
+const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(120);
+const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(150);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(400);
@@ -119,6 +126,56 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+async fn wait_for_newer_gop(
+    gop_rx: &mut watch::Receiver<u32>,
+    gop_atomic: &AtomicU32,
+    my_gop_id: u32,
+) {
+    if gop_atomic.load(Ordering::Acquire) > my_gop_id || *gop_rx.borrow() > my_gop_id {
+        return;
+    }
+    loop {
+        match gop_rx.changed().await {
+            Ok(()) => {
+                if gop_atomic.load(Ordering::Acquire) > my_gop_id || *gop_rx.borrow() > my_gop_id {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn next_non_zero_gop_id(counter: &AtomicU32) -> u32 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn request_keyframe_throttled(
+    gop_atomic: &AtomicU32,
+    gop_id: u32,
+    last_idr: &Mutex<Option<Instant>>,
+    ctrl: &mpsc::Sender<ControlMessage>,
+) {
+    if gop_atomic.load(Ordering::Acquire) != gop_id {
+        return;
+    }
+    let should_req = last_idr.lock().ok().is_some_and(|mut guard| {
+        let allow = guard.is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQ_COOLDOWN);
+        if allow {
+            *guard = Some(Instant::now());
+        }
+        allow
+    });
+    if should_req {
+        let _ = ctrl.try_send(ControlMessage::RequestKeyframe);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PairingFailureState {
     consecutive_failures: u32,
@@ -192,10 +249,17 @@ impl PairingRateLimiter {
     }
 }
 
+struct ActiveVideoStream {
+    gop_id: u32,
+    send: quinn::SendStream,
+}
+
 #[derive(Clone)]
 struct ActiveClient {
     conn: quinn::Connection,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
+    video_stream: Arc<tokio::sync::Mutex<Option<ActiveVideoStream>>>,
+    next_gop_id: Arc<AtomicU32>,
 }
 
 #[derive(Clone)]
@@ -396,7 +460,9 @@ impl QuicHostServer {
         encode_pairing_uri(&payload)
     }
 
-    /// Sends an encoded media frame (H.264/HEVC video or Opus audio) over unreliable QUIC datagrams.
+    /// Sends an encoded media frame: H.264/HEVC video over Media-over-QUIC per-GOP unidirectional
+    /// streams (RACK packet recovery with zero cross-GOP head-of-line blocking), and Opus audio
+    /// over low-latency QUIC datagrams.
     pub async fn send_media_frame(
         &self,
         frame_id: u32,
@@ -406,46 +472,158 @@ impl QuicHostServer {
         is_keyframe: bool,
         payload: &[u8],
     ) -> Result<usize, TransportError> {
-        let conn = {
+        let active = {
             let guard = self.active_client.read().await;
-            guard.as_ref().map(|active| active.conn.clone())
+            guard.clone()
         };
-        let Some(conn) = conn else {
+        let Some(active) = active else {
             return Err(TransportError::NotConnected);
         };
 
-        let max_datagram_bytes = match conn.max_datagram_size() {
-            Some(size) if size > VIDEO_HEADER_LEN => {
-                size.min(VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD)
-            }
-            Some(size) => {
-                return Err(TransportError::Stream(format!(
-                    "peer max datagram size ({size} B) too small for {VIDEO_HEADER_LEN}-byte header"
-                )));
-            }
-            None => {
-                return Err(TransportError::Stream(
-                    "peer does not support QUIC datagrams".to_owned(),
-                ));
-            }
-        };
+        match media {
+            MediaKind::Audio => {
+                let conn = active.conn;
+                let max_datagram_bytes = match conn.max_datagram_size() {
+                    Some(size) if size > VIDEO_HEADER_LEN => {
+                        size.min(VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD)
+                    }
+                    Some(size) => {
+                        return Err(TransportError::Stream(format!(
+                            "peer max datagram size ({size} B) too small for {VIDEO_HEADER_LEN}-byte header"
+                        )));
+                    }
+                    None => {
+                        return Err(TransportError::Stream(
+                            "peer does not support QUIC datagrams".to_owned(),
+                        ));
+                    }
+                };
 
-        let datagrams = packetize_frame_with_mtu(
-            frame_id,
-            timestamp_us,
-            media,
-            codec,
-            is_keyframe,
-            payload,
-            max_datagram_bytes,
-        )
-        .map_err(|e| TransportError::Stream(e.to_string()))?;
-        let count = datagrams.len();
-        for dgram in datagrams {
-            conn.send_datagram(Bytes::from(dgram))
+                let datagrams = packetize_frame_with_mtu(
+                    frame_id,
+                    timestamp_us,
+                    media,
+                    codec,
+                    is_keyframe,
+                    payload,
+                    max_datagram_bytes,
+                )
                 .map_err(|e| TransportError::Stream(e.to_string()))?;
+                let count = datagrams.len();
+                for dgram in datagrams {
+                    conn.send_datagram(Bytes::from(dgram))
+                        .map_err(|e| TransportError::Stream(e.to_string()))?;
+                }
+                Ok(count)
+            }
+            MediaKind::Video => {
+                if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
+                    return Err(TransportError::Protocol(
+                        ProtocolError::IncompatibleMediaCodec {
+                            media,
+                            codec,
+                            is_keyframe,
+                        },
+                    ));
+                }
+                if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
+                    return Err(TransportError::Stream(format!(
+                        "invalid video frame payload size: {} bytes (allowed 1..={MAX_FRAME_BYTES})",
+                        payload.len()
+                    )));
+                }
+                let payload_len = u32::try_from(payload.len()).map_err(|_| {
+                    TransportError::Stream("video frame exceeds u32 length".to_owned())
+                })?;
+
+                let mut stream_guard = active.video_stream.lock().await;
+                let mut combined_hdr = [0u8; VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN];
+                let hdr_len: usize;
+
+                if is_keyframe {
+                    if let Some(mut old) = stream_guard.take() {
+                        let _ = old.send.finish();
+                    }
+                    let gop_id = next_non_zero_gop_id(&active.next_gop_id);
+                    let send = match tokio::time::timeout(
+                        VIDEO_STREAM_OPEN_TIMEOUT,
+                        active.conn.open_uni(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => return Err(TransportError::Stream(e.to_string())),
+                        Err(_) => {
+                            return Err(TransportError::Stream(
+                                "video GOP stream open timed out (congested)".to_owned(),
+                            ));
+                        }
+                    };
+                    // Prioritize newer GOP streams ahead of any lingering bytes from older GOPs.
+                    let _ = send.set_priority(gop_id.min(i32::MAX as u32) as i32);
+
+                    combined_hdr[0] = STREAM_TAG_VIDEO;
+                    combined_hdr[1..5].copy_from_slice(&gop_id.to_be_bytes());
+                    let f = VIDEO_STREAM_HEADER_LEN;
+                    combined_hdr[f..f + 4].copy_from_slice(&payload_len.to_be_bytes());
+                    combined_hdr[f + 4..f + 8].copy_from_slice(&frame_id.to_be_bytes());
+                    combined_hdr[f + 8..f + 12].copy_from_slice(&timestamp_us.to_be_bytes());
+                    combined_hdr[f + 12] = codec as u8;
+                    combined_hdr[f + 13] = VIDEO_FRAME_FLAG_KEYFRAME;
+                    hdr_len = VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN;
+                    *stream_guard = Some(ActiveVideoStream { gop_id, send });
+                } else {
+                    if stream_guard.is_none() {
+                        // Drop orphaned P-frames until the next recovery IDR starts a valid GOP.
+                        return Ok(0);
+                    }
+                    combined_hdr[0..4].copy_from_slice(&payload_len.to_be_bytes());
+                    combined_hdr[4..8].copy_from_slice(&frame_id.to_be_bytes());
+                    combined_hdr[8..12].copy_from_slice(&timestamp_us.to_be_bytes());
+                    combined_hdr[12] = codec as u8;
+                    combined_hdr[13] = 0;
+                    hdr_len = VIDEO_FRAME_RECORD_HEADER_LEN;
+                }
+
+                let write_res = {
+                    let Some(stream) = stream_guard.as_mut() else {
+                        return Err(TransportError::Stream(
+                            "missing active video stream".to_owned(),
+                        ));
+                    };
+                    tokio::time::timeout(VIDEO_FRAME_WRITE_TIMEOUT, async {
+                        stream.send.write_all(&combined_hdr[..hdr_len]).await?;
+                        stream.send.write_all(payload).await
+                    })
+                    .await
+                };
+
+                match write_res {
+                    Ok(Ok(())) => Ok(payload.len().div_ceil(MAX_DATAGRAM_PAYLOAD).max(1)),
+                    Ok(Err(e)) => {
+                        if let Some(mut stale) = stream_guard.take() {
+                            let _ = stale.send.reset(0u32.into());
+                        }
+                        Err(TransportError::StreamWrite(e))
+                    }
+                    Err(_) => {
+                        if let Some(mut stale) = stream_guard.take() {
+                            tracing::warn!(
+                                gop_id = stale.gop_id,
+                                frame_id,
+                                is_keyframe,
+                                bytes = payload.len(),
+                                "video frame send timed out (congested); resetting GOP stream"
+                            );
+                            let _ = stale.send.reset(0u32.into());
+                        }
+                        Err(TransportError::Stream(
+                            "video frame send timed out (congested)".to_owned(),
+                        ))
+                    }
+                }
+            }
         }
-        Ok(count)
     }
 
     pub async fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), TransportError> {
@@ -657,6 +835,8 @@ async fn handle_host_connection(
         if let Some(prev) = guard.replace(ActiveClient {
             conn: conn.clone(),
             clipboard_tx: clip_tx,
+            video_stream: Arc::new(tokio::sync::Mutex::new(None)),
+            next_gop_id: Arc::new(AtomicU32::new(1)),
         }) {
             prev.conn.close(0u32.into(), b"replaced by new session");
         }
@@ -1006,6 +1186,12 @@ impl QuicClientSession {
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<ClipboardPayload>(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        // Immediately inform the host of the client's chosen profile bitrate so streaming
+        // begins at the right target (e.g. 2.5 Mbps on 4G, 8 Mbps on Auto) from frame 1.
+        let _ = control_tx.try_send(ControlMessage::BitrateHint {
+            target_kbps: profile.params().initial_kbps,
+        });
+
         let closed = Arc::new(AtomicBool::new(false));
         let abr = Arc::new(Mutex::new(AbrController::new(profile)));
         let pending_pings: Arc<Mutex<HashMap<u64, Instant>>> =
@@ -1285,12 +1471,16 @@ impl QuicClientSession {
         });
 
         // 7. Periodic Ping + Stats + ABR BitrateHint loop.
+        let conn_stats = conn.clone();
         let ctrl_stats = control_tx.clone();
         let evt_stats = event_tx.clone();
         let abr_stats = Arc::clone(&abr);
         let closed_stats = Arc::clone(&closed);
         let pending_pings_stats = Arc::clone(&pending_pings);
-        let mut sd_stats = shutdown_rx;
+        let frames_stats = Arc::clone(&frames_window);
+        let bytes_stats = Arc::clone(&bytes_window);
+        let dropped_stats = Arc::clone(&dropped_window);
+        let mut sd_stats = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(STATS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1330,16 +1520,28 @@ impl QuicClientSession {
                     }
                 }
 
-                let frames = frames_window.swap(0, Ordering::Relaxed);
-                let bytes = bytes_window.swap(0, Ordering::Relaxed);
-                let dropped = dropped_window.swap(0, Ordering::Relaxed);
-                let rtt_ms = (rtt_us_atomic.load(Ordering::Relaxed) as f32) / 1000.0;
-                let total = frames.saturating_add(dropped);
-                let loss_pct = if total > 0 {
-                    (dropped as f32 / total as f32) * 100.0
+                let frames = frames_stats.swap(0, Ordering::Relaxed);
+                let bytes = bytes_stats.swap(0, Ordering::Relaxed);
+                let dropped = dropped_stats.swap(0, Ordering::Relaxed);
+
+                let quic_rtt_ms = conn_stats.rtt().as_secs_f32() * 1000.0;
+                let ping_rtt_us = rtt_us_atomic.load(Ordering::Relaxed);
+                let rtt_ms = if ping_rtt_us > 0 {
+                    let ping_rtt_ms = (ping_rtt_us as f32) / 1000.0;
+                    ping_rtt_ms.max(quic_rtt_ms)
+                } else {
+                    quic_rtt_ms
+                };
+
+                // Report only observed downlink media drops (never client-side uplink path loss,
+                // which would reflect Pings/ACKs rather than host-to-client video packets).
+                let frame_total = frames.saturating_add(dropped);
+                let loss_pct = if frame_total > 0 {
+                    ((dropped as f32 / frame_total as f32) * 100.0).clamp(0.0, 100.0)
                 } else {
                     0.0
                 };
+
                 let stats = SessionStats {
                     rtt_ms,
                     fps: frames as f32,
@@ -1352,6 +1554,231 @@ impl QuicClientSession {
                 if let Some(target_kbps) = next_bitrate {
                     let _ = ctrl_stats.try_send(ControlMessage::BitrateHint { target_kbps });
                 }
+            }
+        });
+
+        // 8. Inbound Media-over-QUIC per-GOP Video Uni-Stream Reader.
+        let conn_uni = conn.clone();
+        let evt_uni = event_tx;
+        let ctrl_uni = control_tx.clone();
+        let active_gop_id = Arc::new(AtomicU32::new(0));
+        let (active_gop_tx, _active_gop_rx) = watch::channel(0u32);
+        let active_gop_tx = Arc::new(active_gop_tx);
+        let last_uni_idr: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let delivery_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let mut sd_uni = shutdown_rx;
+        tokio::spawn(async move {
+            loop {
+                let mut recv = tokio::select! {
+                    _ = wait_for_shutdown(&mut sd_uni) => break,
+                    res = conn_uni.accept_uni() => {
+                        let Ok(stream) = res else { break; };
+                        stream
+                    }
+                };
+                let evt = evt_uni.clone();
+                let ctrl = ctrl_uni.clone();
+                let frames = Arc::clone(&frames_window);
+                let bytes = Arc::clone(&bytes_window);
+                let dropped = Arc::clone(&dropped_window);
+                let gop_atomic = Arc::clone(&active_gop_id);
+                let gop_tx = Arc::clone(&active_gop_tx);
+                let last_idr = Arc::clone(&last_uni_idr);
+                let gate = Arc::clone(&delivery_gate);
+                let mut sd_gop = sd_uni.clone();
+                tokio::spawn(async move {
+                    let mut stream_hdr = [0u8; VIDEO_STREAM_HEADER_LEN];
+                    let hdr_ok = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut sd_gop) => {
+                            let _ = recv.stop(0u32.into());
+                            return;
+                        }
+                        res = recv.read_exact(&mut stream_hdr) => res.is_ok(),
+                    };
+                    if !hdr_ok || stream_hdr[0] != STREAM_TAG_VIDEO {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    let gop_id = u32::from_be_bytes([
+                        stream_hdr[1],
+                        stream_hdr[2],
+                        stream_hdr[3],
+                        stream_hdr[4],
+                    ]);
+                    if gop_id == 0 {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+
+                    // Advance active_gop_id monotonically; immediately abort stale/duplicate GOPs.
+                    let accepted = loop {
+                        let current = gop_atomic.load(Ordering::Acquire);
+                        if gop_id <= current {
+                            break false;
+                        }
+                        if gop_atomic
+                            .compare_exchange_weak(
+                                current,
+                                gop_id,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            break true;
+                        }
+                    };
+                    if !accepted {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    gop_tx.send_if_modified(|cur| {
+                        if gop_id > *cur {
+                            *cur = gop_id;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    let mut gop_rx = gop_tx.subscribe();
+                    bytes.fetch_add(VIDEO_STREAM_HEADER_LEN as u64, Ordering::Relaxed);
+
+                    loop {
+                        if gop_atomic.load(Ordering::Acquire) > gop_id {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                        let mut frame_hdr = [0u8; VIDEO_FRAME_RECORD_HEADER_LEN];
+                        let hdr_res = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut sd_gop) => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                            _ = wait_for_newer_gop(&mut gop_rx, &gop_atomic, gop_id) => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                            res = recv.read_exact(&mut frame_hdr) => res,
+                        };
+                        match hdr_res {
+                            Ok(()) => {}
+                            Err(quinn::ReadExactError::FinishedEarly(0)) => {
+                                // Clean EOF between frames (normal GOP rollover).
+                                break;
+                            }
+                            Err(
+                                quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_))
+                                | quinn::ReadExactError::FinishedEarly(_),
+                            ) => {
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                                request_keyframe_throttled(&gop_atomic, gop_id, &last_idr, &ctrl);
+                                break;
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+
+                        let payload_len = u32::from_be_bytes([
+                            frame_hdr[0],
+                            frame_hdr[1],
+                            frame_hdr[2],
+                            frame_hdr[3],
+                        ]) as usize;
+                        let frame_id = u32::from_be_bytes([
+                            frame_hdr[4],
+                            frame_hdr[5],
+                            frame_hdr[6],
+                            frame_hdr[7],
+                        ]);
+                        let timestamp_us = u32::from_be_bytes([
+                            frame_hdr[8],
+                            frame_hdr[9],
+                            frame_hdr[10],
+                            frame_hdr[11],
+                        ]);
+                        let Ok(codec) = CodecId::try_from(frame_hdr[12]) else {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        };
+                        if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                        let flags = frame_hdr[13];
+                        if (flags & !VIDEO_FRAME_FLAG_KEYFRAME) != 0 {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                        let is_keyframe = (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0;
+                        if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+
+                        let mut payload = vec![0u8; payload_len];
+                        let body_res = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut sd_gop) => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                            _ = wait_for_newer_gop(&mut gop_rx, &gop_atomic, gop_id) => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                            res = recv.read_exact(&mut payload) => res,
+                        };
+                        match body_res {
+                            Ok(()) => {}
+                            Err(
+                                quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_))
+                                | quinn::ReadExactError::FinishedEarly(_),
+                            ) => {
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                                request_keyframe_throttled(&gop_atomic, gop_id, &last_idr, &ctrl);
+                                break;
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+
+                        let frame = AssembledFrame {
+                            frame_id,
+                            timestamp_us,
+                            media: MediaKind::Video,
+                            codec,
+                            is_keyframe,
+                            payload,
+                        };
+                        // Serialize GOP freshness check + channel enqueue so an older GOP task can
+                        // never push a stale P-frame after a newer GOP's IDR has been enqueued.
+                        let stale_gop = {
+                            let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                            if gop_atomic.load(Ordering::Acquire) > gop_id {
+                                true
+                            } else {
+                                frames.fetch_add(1, Ordering::Relaxed);
+                                bytes.fetch_add(
+                                    (VIDEO_FRAME_RECORD_HEADER_LEN + payload_len) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                if evt.try_send(ClientEvent::VideoFrame(frame)).is_err() {
+                                    dropped.fetch_add(1, Ordering::Relaxed);
+                                    request_keyframe_throttled(&gop_atomic, gop_id, &last_idr, &ctrl);
+                                }
+                                false
+                            }
+                        };
+                        if stale_gop {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                    }
+                });
             }
         });
 
@@ -1501,7 +1928,7 @@ mod tests {
             .expect("some");
         assert!(matches!(connected, HostEvent::ClientConnected(_)));
 
-        // 3. Send a multi-fragment 16 KB synthetic keyframe over QUIC datagrams.
+        // 3. Send a 16 KB synthetic keyframe over the Media-over-QUIC video uni-stream.
         let synthetic_frame: Vec<u8> = (0..16_384usize).map(|i| (i % 251) as u8).collect();
         let frags = server
             .send_media_frame(
@@ -1714,19 +2141,27 @@ mod tests {
         )
         .await
         .expect("client B connects");
-        let ev2 = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
-            .await
-            .expect("ev2")
-            .expect("some");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, HostEvent::ClientConnected(_)) {
+                    return ev;
+                }
+            }
+            panic!("host event stream ended before Client-B connected");
+        })
+        .await
+        .expect("ev2");
         assert!(matches!(ev2, HostEvent::ClientConnected(ref p) if p.client_name == "Client-B"));
 
         drop(client_a);
         // No ClientDisconnected should be emitted for the already-replaced Client-A.
-        let spurious = tokio::time::timeout(Duration::from_millis(200), host_events.recv()).await;
-        assert!(
-            !matches!(spurious, Ok(Some(HostEvent::ClientDisconnected { .. }))),
-            "replaced client must not emit spurious ClientDisconnected"
-        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, host_events.recv()).await {
+            assert!(
+                !matches!(ev, HostEvent::ClientDisconnected { .. }),
+                "replaced client must not emit spurious ClientDisconnected"
+            );
+        }
         assert!(server.has_client().await);
 
         server.shutdown_nonblocking();
@@ -1802,5 +2237,173 @@ mod tests {
 
         drop(client);
         server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn moq_video_uni_stream_gop_rollover_and_audio_datagram_end_to_end() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::Hevc,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind host");
+        let addr = server.local_addr();
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "Pixel-MoQ".to_owned(),
+            preferred_codec: CodecId::Hevc,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+
+        let (client, mut client_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            hello,
+            QualityProfile::CellularLow,
+        )
+        .await
+        .expect("connect");
+
+        // Verify ClientConnected AND immediate initial profile BitrateHint (2500 kbps).
+        let mut got_connected = false;
+        let mut initial_hint_kbps = None;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(got_connected && initial_hint_kbps.is_some()) {
+                match host_events.recv().await {
+                    Some(HostEvent::ClientConnected(_)) => got_connected = true,
+                    Some(HostEvent::BitrateHint { target_kbps }) => {
+                        initial_hint_kbps = Some(target_kbps);
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("connected + initial bitrate hint");
+        assert!(got_connected);
+        assert_eq!(
+            initial_hint_kbps,
+            Some(QualityProfile::CellularLow.params().initial_kbps)
+        );
+
+        // GOP 1: Keyframe (64 KiB) + P-frame (8 KiB) over video uni-stream, plus Opus audio datagram.
+        let gop1_idr: Vec<u8> = (0..65_536usize).map(|i| ((i * 7) % 251) as u8).collect();
+        let gop1_p: Vec<u8> = (0..8_192usize).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+        let opus_pkt: Vec<u8> = (0..120usize).map(|i| (i as u8).wrapping_mul(5)).collect();
+
+        let idr_chunks = server
+            .send_media_frame(1, 16_666, MediaKind::Video, CodecId::Hevc, true, &gop1_idr)
+            .await
+            .expect("send gop1 keyframe");
+        assert!(idr_chunks > 1);
+        let p_chunks = server
+            .send_media_frame(2, 33_333, MediaKind::Video, CodecId::Hevc, false, &gop1_p)
+            .await
+            .expect("send gop1 p-frame");
+        assert!(p_chunks > 1);
+        let audio_dgrams = server
+            .send_media_frame(1, 20_000, MediaKind::Audio, CodecId::Opus, false, &opus_pkt)
+            .await
+            .expect("send audio datagram");
+        assert_eq!(audio_dgrams, 1);
+
+        let mut gop1_videos = Vec::new();
+        let mut got_audio = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while gop1_videos.len() < 2 || got_audio.is_none() {
+                match client_events.recv().await {
+                    Some(ClientEvent::VideoFrame(frame)) => gop1_videos.push(frame),
+                    Some(ClientEvent::AudioFrame(frame)) => got_audio = Some(frame),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("receive gop1 frames + audio");
+
+        assert_eq!(gop1_videos.len(), 2);
+        assert_eq!(gop1_videos[0].frame_id, 1);
+        assert_eq!(gop1_videos[0].codec, CodecId::Hevc);
+        assert!(gop1_videos[0].is_keyframe);
+        assert_eq!(gop1_videos[0].payload, gop1_idr);
+
+        assert_eq!(gop1_videos[1].frame_id, 2);
+        assert_eq!(gop1_videos[1].codec, CodecId::Hevc);
+        assert!(!gop1_videos[1].is_keyframe);
+        assert_eq!(gop1_videos[1].payload, gop1_p);
+
+        let audio = got_audio.expect("audio frame");
+        assert_eq!(audio.frame_id, 1);
+        assert_eq!(audio.media, MediaKind::Audio);
+        assert_eq!(audio.codec, CodecId::Opus);
+        assert_eq!(audio.payload, opus_pkt);
+
+        // GOP 2 rollover: new keyframe opens a fresh uni-stream and finishes GOP 1 cleanly.
+        let gop2_idr: Vec<u8> = (0..49_152usize).map(|i| ((i * 11 + 1) % 251) as u8).collect();
+        let gop2_p: Vec<u8> = (0..4_096usize).map(|i| ((i * 17 + 9) % 251) as u8).collect();
+        server
+            .send_media_frame(3, 50_000, MediaKind::Video, CodecId::Hevc, true, &gop2_idr)
+            .await
+            .expect("send gop2 keyframe");
+        server
+            .send_media_frame(4, 66_666, MediaKind::Video, CodecId::Hevc, false, &gop2_p)
+            .await
+            .expect("send gop2 p-frame");
+
+        let mut gop2_videos = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while gop2_videos.len() < 2 {
+                match client_events.recv().await {
+                    Some(ClientEvent::VideoFrame(frame)) => gop2_videos.push(frame),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("receive gop2 rollover frames");
+
+        assert_eq!(gop2_videos.len(), 2);
+        assert_eq!(gop2_videos[0].frame_id, 3);
+        assert!(gop2_videos[0].is_keyframe);
+        assert_eq!(gop2_videos[0].payload, gop2_idr);
+        assert_eq!(gop2_videos[1].frame_id, 4);
+        assert!(!gop2_videos[1].is_keyframe);
+        assert_eq!(gop2_videos[1].payload, gop2_p);
+
+        // Invalid video payload/codec checks.
+        assert!(server
+            .send_media_frame(5, 83_333, MediaKind::Video, CodecId::Opus, true, &gop2_p)
+            .await
+            .is_err());
+        assert!(server
+            .send_media_frame(5, 83_333, MediaKind::Video, CodecId::Hevc, true, &[])
+            .await
+            .is_err());
+
+        client.disconnect("test complete");
+        server.shutdown().await;
     }
 }

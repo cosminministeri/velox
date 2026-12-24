@@ -3,6 +3,7 @@ mod clipboard;
 mod decode;
 mod input_map;
 mod probe;
+mod render_d3d11;
 mod target;
 mod window;
 
@@ -37,8 +38,9 @@ use crate::window::{run_viewer_window, ViewerWindowConfig, WindowError, WindowHa
 const SELF_TEST_FRAME_LEN: usize = 4096;
 const SELF_TEST_FRAME_ID: u32 = 1;
 const SELF_TEST_TIMESTAMP_US: u32 = 16_667;
-const VIDEO_DECODE_QUEUE_CAP: usize = 4;
+const VIDEO_DECODE_QUEUE_CAP: usize = 8;
 const KEYFRAME_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1000);
 
 const USAGE: &str = "\
 velox-client - Velox native Windows remote viewer client (PC->PC & PC->Android)
@@ -628,6 +630,33 @@ fn spawn_video_decoder_thread(
     (tx, join)
 }
 
+/// Computes the negotiated `(max_width, max_height)` advertised in `ControlMessage::Hello`,
+/// bounding the client's physical monitor resolution by the selected `QualityProfile` target.
+fn negotiate_client_resolution(
+    primary_width: i32,
+    primary_height: i32,
+    profile: QualityProfile,
+) -> (u16, u16) {
+    let profile_params = profile.params();
+    let target_w = profile_params.target_width;
+    let target_h = profile_params.target_height;
+    let max_width = if primary_width > 0 {
+        (primary_width.clamp(640, i32::from(u16::MAX)) as u16)
+            .min(target_w)
+            .max(640)
+    } else {
+        target_w
+    };
+    let max_height = if primary_height > 0 {
+        (primary_height.clamp(480, i32::from(u16::MAX)) as u16)
+            .min(target_h)
+            .max(480)
+    } else {
+        target_h
+    };
+    (max_width, max_height)
+}
+
 fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     init_dpi_awareness();
     let caps = probe_capabilities();
@@ -661,16 +690,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         .map_err(|err| ClientError::Runtime(err.to_string()))?;
 
     let profile_params = opts.profile.params();
-    let max_width = if caps.primary_width > 0 {
-        caps.primary_width.clamp(640, 16_384) as u16
-    } else {
-        profile_params.target_width
-    };
-    let max_height = if caps.primary_height > 0 {
-        caps.primary_height.clamp(480, 16_384) as u16
-    } else {
-        profile_params.target_height
-    };
+    let (max_width, max_height) =
+        negotiate_client_resolution(caps.primary_width, caps.primary_height, opts.profile);
 
     let hello = ControlMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -796,9 +817,13 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 is_keyframe: frame.is_keyframe,
                                 payload: frame.payload,
                             };
-                            if let Err(TrySendError::Full(_)) = video_tx.try_send(work) {
+                            if let Err(TrySendError::Full(dropped)) = video_tx.try_send(work) {
+                                tracing::debug!(
+                                    is_keyframe = dropped.is_keyframe,
+                                    "video decode queue full; dropped encoded frame"
+                                );
                                 if last_drop_idr
-                                    .is_none_or(|t| t.elapsed() >= KEYFRAME_RETRY_COOLDOWN)
+                                    .is_none_or(|t| t.elapsed() >= DROP_KEYFRAME_COOLDOWN)
                                 {
                                     last_drop_idr = Some(Instant::now());
                                     let _ = pump_session.request_keyframe();
@@ -1156,6 +1181,38 @@ mod tests {
             parse_args(["velox-client", "--dry-run"]),
             Err(ClientError::MissingConnectTarget)
         ));
+    }
+
+    #[test]
+    fn negotiate_client_resolution_clamps_monitor_by_profile_target() {
+        // 1920x1200 laptop: Auto -> 1920x1080, 4G -> 1280x720, Ultra -> 1920x1200.
+        assert_eq!(
+            negotiate_client_resolution(1920, 1200, QualityProfile::Auto),
+            (1920, 1080)
+        );
+        assert_eq!(
+            negotiate_client_resolution(1920, 1200, QualityProfile::CellularLow),
+            (1280, 720)
+        );
+        assert_eq!(
+            negotiate_client_resolution(1920, 1200, QualityProfile::LanUltra),
+            (1920, 1200)
+        );
+        // 4K display under Ultra caps at profile target 2560x1440.
+        assert_eq!(
+            negotiate_client_resolution(3840, 2160, QualityProfile::LanUltra),
+            (2560, 1440)
+        );
+        // Smaller laptop display respects native dimensions.
+        assert_eq!(
+            negotiate_client_resolution(1366, 768, QualityProfile::Auto),
+            (1366, 768)
+        );
+        // Headless fallback uses profile targets directly.
+        assert_eq!(
+            negotiate_client_resolution(0, 0, QualityProfile::Balanced),
+            (1920, 1080)
+        );
     }
 
     #[cfg(windows)]

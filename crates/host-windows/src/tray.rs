@@ -137,7 +137,10 @@ mod platform {
     use std::sync::{Arc, Mutex};
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+        WAIT_OBJECT_0, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
@@ -149,6 +152,7 @@ mod platform {
         PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     use windows::Win32::UI::Controls::{
         DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_DISABLED, ODS_SELECTED,
     };
@@ -160,9 +164,11 @@ mod platform {
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
         FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, LoadCursorW,
+        LoadIconW, MoveWindow,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        UnregisterClassW,
         BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL,
         CB_RESETCONTENT, CB_SETCURSEL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICONINFO,
         ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
@@ -178,6 +184,8 @@ mod platform {
     use crate::clipboard::write_clipboard_text;
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
+    const APP_VERSION_TAG: &str = "v0.3";
+    const WINDOW_TITLE: &str = "Velox v0.3";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -261,6 +269,38 @@ mod platform {
         }
     }
 
+    struct ProcessHandleGuard(HANDLE);
+
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn parse_velox_window_version(title: &str) -> (u32, u32) {
+        let trimmed = title.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("Velox v")
+            .or_else(|| trimmed.strip_prefix("Velox V"))
+        else {
+            return (0, 0);
+        };
+        let mut parts = rest.split('.');
+        let major = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let minor = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        (major, minor)
+    }
+
     pub(super) fn activate_existing_dashboard() -> bool {
         let class_wide = encode_wide_null(DASHBOARD_CLASS_NAME);
         let Ok(hwnd) =
@@ -271,6 +311,62 @@ mod platform {
         if hwnd.0.is_null() {
             return false;
         }
+
+        let existing_title = read_window_text(hwnd);
+        let existing_ver = parse_velox_window_version(&existing_title);
+        let current_ver = parse_velox_window_version(WINDOW_TITLE);
+        // Never kill a same-version or newer Velox instance; focus it directly.
+        if existing_ver >= current_ver {
+            let _ = unsafe { PostMessageW(hwnd, WM_VELOX_SHOW_DASHBOARD, WPARAM(0), LPARAM(0)) };
+            return true;
+        }
+
+        // Resolve owning PID before requesting exit so we can wait deterministically for full
+        // process teardown (guaranteeing UDP 47984 is closed before this new version binds).
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        let proc_guard = if pid != 0 {
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                .ok()
+                .map(ProcessHandleGuard)
+        } else {
+            None
+        };
+
+        tracing::info!(
+            existing_title = %existing_title,
+            target_title = WINDOW_TITLE,
+            pid,
+            "older Velox instance detected; requesting deterministic handover"
+        );
+        let posted_cmd =
+            unsafe { PostMessageW(hwnd, WM_COMMAND, WPARAM(CMD_EXIT), LPARAM(0)) }.is_ok();
+        let posted_quit =
+            unsafe { PostMessageW(hwnd, WM_VELOX_QUIT, WPARAM(0), LPARAM(0)) }.is_ok();
+
+        if posted_cmd || posted_quit {
+            if let Some(guard) = proc_guard {
+                let wait_res = unsafe { WaitForSingleObject(guard.0, 3_000) };
+                if wait_res == WAIT_OBJECT_0 {
+                    return false;
+                }
+            } else {
+                for _ in 0..30 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if !unsafe { IsWindow(hwnd).as_bool() } {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        return false;
+                    }
+                }
+            }
+        }
+
+        tracing::warn!(
+            existing_title = %existing_title,
+            "older Velox instance did not exit (likely running elevated as Administrator); focusing existing window to avoid port collision"
+        );
         let _ = unsafe { PostMessageW(hwnd, WM_VELOX_SHOW_DASHBOARD, WPARAM(0), LPARAM(0)) };
         true
     }
@@ -841,7 +937,7 @@ mod platform {
         };
         let hinstance = HINSTANCE::from(hmodule);
         let class_name = encode_wide_null(DASHBOARD_CLASS_NAME);
-        let window_title = encode_wide_null("Velox");
+        let window_title = encode_wide_null(WINDOW_TITLE);
 
         let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or_default();
         let wnd_class = WNDCLASSEXW {
@@ -1031,7 +1127,7 @@ mod platform {
                 class_name: "EDIT",
                 text: initial_key_text,
                 style: edit_style,
-                rect: rect_wh(s(34), s(404), s(282), s(28)),
+                rect: rect_wh(s(34), s(404), s(254), s(28)),
                 id: ID_EDIT_PIN,
                 font: gdi.font_mono,
             },
@@ -1056,12 +1152,12 @@ mod platform {
                 class_name: "COMBOBOX",
                 text: "",
                 style: combo_style,
-                rect: rect_wh(s(326), s(404), s(104), s(120)),
+                rect: rect_wh(s(298), s(404), s(132), s(120)),
                 id: ID_COMBO_PROFILE,
                 font: gdi.font_body,
             },
         );
-        for item in ["Auto", "4G", "Ultra"] {
+        for item in ["Auto (1080p)", "4G (720p)", "Ultra (1440p)"] {
             let wide = encode_wide_null(item);
             unsafe {
                 SendMessageW(
@@ -1177,7 +1273,7 @@ mod platform {
             hIcon: tray_icon,
             ..NOTIFYICONDATAW::default()
         };
-        let tooltip = encode_wide_null("Velox");
+        let tooltip = encode_wide_null(WINDOW_TITLE);
         let copy_len = tooltip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tooltip[..copy_len]);
         if let Some(last) = nid.szTip.last_mut() {
@@ -1281,7 +1377,15 @@ mod platform {
             ctx.gdi.font_title,
             COL_TEXT_PRIMARY,
             "Velox",
-            rect_wh(s(22), s(16), s(140), s(30)),
+            rect_wh(s(22), s(16), s(74), s(30)),
+            TextAlign::Left,
+        );
+        draw_text_line(
+            hdc,
+            ctx.gdi.font_small,
+            COL_TEXT_MUTED,
+            APP_VERSION_TAG,
+            rect_wh(s(96), s(23), s(56), s(20)),
             TextAlign::Left,
         );
 
@@ -1420,7 +1524,7 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Chiave o PIN",
-            rect_wh(s(34), s(384), s(282), s(18)),
+            rect_wh(s(34), s(384), s(254), s(18)),
             TextAlign::Left,
         );
         draw_text_line(
@@ -1428,7 +1532,7 @@ mod platform {
             ctx.gdi.font_small,
             COL_TEXT_MUTED,
             "Qualità",
-            rect_wh(s(326), s(384), s(104), s(18)),
+            rect_wh(s(298), s(384), s(132), s(18)),
             TextAlign::Left,
         );
 
@@ -1612,6 +1716,11 @@ mod platform {
                 LRESULT(0)
             }
             WM_VELOX_QUIT => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    ctx.hwnd_slot.store(0, Ordering::SeqCst);
+                    ctx.config.shutdown.store(true, Ordering::SeqCst);
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -1870,6 +1979,15 @@ mod platform {
         fn summarizes_pairing_and_timeout_failures_clearly() {
             assert!(summarize_client_failure("ERROR: invalid pairing code").contains("PIN"));
             assert!(summarize_client_failure("handshake timed out").contains("Condividi"));
+        }
+
+        #[test]
+        fn parses_velox_window_versions_cleanly() {
+            use super::parse_velox_window_version;
+            assert_eq!(parse_velox_window_version("Velox"), (0, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.3"), (0, 3));
+            assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12));
+            assert!(parse_velox_window_version("Velox v0.4") > parse_velox_window_version("Velox v0.3"));
         }
     }
 }

@@ -220,44 +220,75 @@ class HardwareDecoder(
         activeCodec: MediaCodec,
         onFormatSize: (Int, Int) -> Unit,
     ) {
+        var pendingRenderIndex = -1
         var iterations = 0
-        while (iterations < MAX_DRAIN_ITERATIONS) {
-            iterations++
-            val outputIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
-            when {
-                outputIndex >= 0 -> {
-                    val render = bufferInfo.size > 0 &&
-                        (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-                    activeCodec.releaseOutputBuffer(outputIndex, render)
-                }
+        try {
+            while (iterations < MAX_DRAIN_ITERATIONS) {
+                iterations++
+                val outputIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
+                when {
+                    outputIndex >= 0 -> {
+                        val shouldRender = bufferInfo.size > 0 &&
+                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        if (shouldRender) {
+                            // Keep only the newest decoded frame; drop any older queued frame so
+                            // SurfaceTexture never accumulates display latency.
+                            val previousIndex = pendingRenderIndex
+                            pendingRenderIndex = outputIndex
+                            if (previousIndex >= 0) {
+                                activeCodec.releaseOutputBuffer(previousIndex, false)
+                            }
+                        } else {
+                            activeCodec.releaseOutputBuffer(outputIndex, false)
+                        }
+                    }
 
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val outFormat = activeCodec.outputFormat
-                    val hasCrop = outFormat.containsKey(KEY_CROP_LEFT) &&
-                        outFormat.containsKey(KEY_CROP_RIGHT) &&
-                        outFormat.containsKey(KEY_CROP_TOP) &&
-                        outFormat.containsKey(KEY_CROP_BOTTOM)
-                    val cropW = if (hasCrop) {
-                        outFormat.getIntegerOrDefault(KEY_CROP_RIGHT) -
-                            outFormat.getIntegerOrDefault(KEY_CROP_LEFT) + 1
-                    } else {
-                        0
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFormat = activeCodec.outputFormat
+                        val hasCrop = outFormat.containsKey(KEY_CROP_LEFT) &&
+                            outFormat.containsKey(KEY_CROP_RIGHT) &&
+                            outFormat.containsKey(KEY_CROP_TOP) &&
+                            outFormat.containsKey(KEY_CROP_BOTTOM)
+                        val cropW = if (hasCrop) {
+                            outFormat.getIntegerOrDefault(KEY_CROP_RIGHT) -
+                                outFormat.getIntegerOrDefault(KEY_CROP_LEFT) + 1
+                        } else {
+                            0
+                        }
+                        val cropH = if (hasCrop) {
+                            outFormat.getIntegerOrDefault(KEY_CROP_BOTTOM) -
+                                outFormat.getIntegerOrDefault(KEY_CROP_TOP) + 1
+                        } else {
+                            0
+                        }
+                        val w = if (cropW > 0) cropW else outFormat.getIntegerOrDefault(MediaFormat.KEY_WIDTH)
+                        val h = if (cropH > 0) cropH else outFormat.getIntegerOrDefault(MediaFormat.KEY_HEIGHT)
+                        if (w > 0 && h > 0) {
+                            onFormatSize(w, h)
+                        }
                     }
-                    val cropH = if (hasCrop) {
-                        outFormat.getIntegerOrDefault(KEY_CROP_BOTTOM) -
-                            outFormat.getIntegerOrDefault(KEY_CROP_TOP) + 1
-                    } else {
-                        0
-                    }
-                    val w = if (cropW > 0) cropW else outFormat.getIntegerOrDefault(MediaFormat.KEY_WIDTH)
-                    val h = if (cropH > 0) cropH else outFormat.getIntegerOrDefault(MediaFormat.KEY_HEIGHT)
-                    if (w > 0 && h > 0) {
-                        onFormatSize(w, h)
-                    }
-                }
 
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                else -> continue
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                    else -> continue
+                }
+            }
+
+            if (pendingRenderIndex >= 0) {
+                val indexToRender = pendingRenderIndex
+                pendingRenderIndex = -1
+                activeCodec.releaseOutputBuffer(indexToRender, true)
+            }
+        } finally {
+            if (pendingRenderIndex >= 0) {
+                val leakedIndex = pendingRenderIndex
+                pendingRenderIndex = -1
+                try {
+                    activeCodec.releaseOutputBuffer(leakedIndex, false)
+                } catch (_: MediaCodec.CodecException) {
+                    // Codec already in error state; caller will flush or recreate.
+                } catch (_: IllegalStateException) {
+                    // Codec already stopped or released.
+                }
             }
         }
     }
@@ -329,7 +360,7 @@ class HardwareDecoder(
         private const val MAX_INPUT_BUFFER_BYTES = 2 * 1024 * 1024
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val KEYFRAME_DEQUEUE_TIMEOUT_US = 5_000L
-        private const val MAX_DRAIN_ITERATIONS = 16
+        private const val MAX_DRAIN_ITERATIONS = 32
         private const val KEY_CROP_LEFT = "crop-left"
         private const val KEY_CROP_RIGHT = "crop-right"
         private const val KEY_CROP_TOP = "crop-top"

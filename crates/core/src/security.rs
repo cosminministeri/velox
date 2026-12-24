@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::protocol::{PairingPayload, ProtocolError};
 
 pub const VELOX_ALPN: &[u8] = b"velox/1";
-pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 128 * 1024;
 pub const QUIC_INITIAL_MTU: u16 = 1250;
 pub const QUIC_MIN_MTU: u16 = 1200;
 /// Cap PMTU discovery at 1250 bytes so Tailscale/WireGuard (MTU 1280) and 4G/5G tunnels
@@ -321,6 +321,12 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn build_transport_config() -> quinn::TransportConfig {
     let mut cfg = quinn::TransportConfig::default();
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    cfg.initial_rtt(Duration::from_millis(20));
+    cfg.send_window(512 * 1024);
+    cfg.stream_receive_window((512 * 1024u32).into());
+    cfg.receive_window((1024 * 1024u32).into());
+    cfg.max_concurrent_uni_streams(32u32.into());
     cfg.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
     cfg.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
     cfg.initial_mtu(QUIC_INITIAL_MTU);

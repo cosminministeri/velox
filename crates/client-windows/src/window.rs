@@ -66,8 +66,8 @@ impl WindowHandle {
         }
     }
 
-    /// Publishes the newest decoded BGRA32 frame (overwriting any unrendered older frame for
-    /// minimum latency) and wakes the Win32 UI thread to paint.
+    /// Publishes the newest decoded NV12 frame (overwriting any unrendered older frame for
+    /// minimum latency) and wakes the Win32 UI thread to present.
     pub fn present_frame(&self, frame: DecodedFrame) {
         if let Ok(mut dims) = self.shared.last_video_dims.lock() {
             *dims = (frame.width, frame.height);
@@ -146,9 +146,9 @@ mod win_impl {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
         DeleteDC, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect,
-        MonitorFromWindow, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
-        UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP,
-        HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
+        MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits, UpdateWindow,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -177,6 +177,7 @@ mod win_impl {
         translate_android_shortcut, translate_win32_pointer_for_platform, PointerEventKind,
         VideoRect,
     };
+    use crate::render_d3d11::D3d11VideoRenderer;
 
     pub const WM_APP_NEW_FRAME: u32 = WM_USER + 1;
     pub const WM_APP_UPDATE_TITLE: u32 = WM_USER + 2;
@@ -323,50 +324,49 @@ mod win_impl {
                     .saturating_mul(4);
                 if let (Ok(fw), Ok(fh)) = (i32::try_from(frame.width), i32::try_from(frame.height))
                 {
-                    if fw > 0
-                        && fh > 0
-                        && video_rect.width > 0
-                        && video_rect.height > 0
-                        && frame.bgra.len() >= expected_bytes
-                    {
-                        let bmi = BITMAPINFO {
-                            bmiHeader: BITMAPINFOHEADER {
-                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                biWidth: fw,
-                                // Negative height specifies a top-down DIB matching `DecodedFrame::bgra`.
-                                biHeight: -fh,
-                                biPlanes: 1,
-                                biBitCount: 32,
-                                biCompression: BI_RGB.0,
-                                biSizeImage: 0,
-                                biXPelsPerMeter: 0,
-                                biYPelsPerMeter: 0,
-                                biClrUsed: 0,
-                                biClrImportant: 0,
-                            },
-                            bmiColors: [Default::default()],
-                        };
+                    if fw > 0 && fh > 0 && video_rect.width > 0 && video_rect.height > 0 {
+                        if let Ok(bgra) = frame.to_bgra() {
+                            if bgra.len() >= expected_bytes {
+                                let bmi = BITMAPINFO {
+                                    bmiHeader: BITMAPINFOHEADER {
+                                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                        biWidth: fw,
+                                        // Negative height specifies a top-down DIB matching `to_bgra`.
+                                        biHeight: -fh,
+                                        biPlanes: 1,
+                                        biBitCount: 32,
+                                        biCompression: BI_RGB.0,
+                                        biSizeImage: 0,
+                                        biXPelsPerMeter: 0,
+                                        biYPelsPerMeter: 0,
+                                        biClrUsed: 0,
+                                        biClrImportant: 0,
+                                    },
+                                    bmiColors: [Default::default()],
+                                };
 
-                        // SAFETY: `frame.bgra` holds at least `width * height * 4` bytes and `bmi`
-                        // describes the exact top-down 32bpp BGRA layout.
-                        unsafe {
-                            SetStretchBltMode(target_dc, HALFTONE);
-                            let _ = SetBrushOrgEx(target_dc, 0, 0, None);
-                            StretchDIBits(
-                                target_dc,
-                                video_rect.x,
-                                video_rect.y,
-                                video_rect.width,
-                                video_rect.height,
-                                0,
-                                0,
-                                fw,
-                                fh,
-                                Some(frame.bgra.as_ptr().cast()),
-                                &bmi,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
+                                // SAFETY: `bgra` holds at least `width * height * 4` bytes and `bmi`
+                                // describes the exact top-down 32bpp BGRA layout. `COLORONCOLOR`
+                                // avoids GDI's ultra-slow software `HALFTONE` filter on fallback.
+                                unsafe {
+                                    SetStretchBltMode(target_dc, COLORONCOLOR);
+                                    StretchDIBits(
+                                        target_dc,
+                                        video_rect.x,
+                                        video_rect.y,
+                                        video_rect.width,
+                                        video_rect.height,
+                                        0,
+                                        0,
+                                        fw,
+                                        fh,
+                                        Some(bgra.as_ptr().cast()),
+                                        &bmi,
+                                        DIB_RGB_COLORS,
+                                        SRCCOPY,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -414,6 +414,10 @@ mod win_impl {
         is_fullscreen: bool,
         saved_style: WINDOW_STYLE,
         saved_placement: WINDOWPLACEMENT,
+        d3d11: Option<D3d11VideoRenderer>,
+        d3d11_in_use: bool,
+        d3d11_retry_after: Option<std::time::Instant>,
+        d3d11_retry_attempts: u8,
         backbuffer: Option<Backbuffer>,
     }
 
@@ -449,6 +453,163 @@ mod win_impl {
         // `GWLP_USERDATA` on the UI thread; the borrow ends before returning.
         let cell: &RefCell<WindowState> = unsafe { &*ptr };
         cell.try_borrow_mut().ok().map(|mut guard| f(&mut guard))
+    }
+
+    const D3D11_MAX_RECOVERY_RETRIES: u8 = 5;
+    const D3D11_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+    enum D3d11Acquire {
+        InUse,
+        Unavailable,
+        Ready {
+            renderer: Option<D3d11VideoRenderer>,
+            frame: Option<Arc<DecodedFrame>>,
+            video_rect: VideoRect,
+            cw: i32,
+            ch: i32,
+        },
+    }
+
+    /// Presents the current frame via D3D11 without holding a `RefCell<WindowState>` borrow
+    /// across DXGI/D3D11 calls. Returns `true` if D3D11 handled presentation (or is actively
+    /// presenting / minimized), or `false` if the caller should paint with the GDI fallback.
+    fn present_with_d3d11(hwnd: HWND) -> bool {
+        let acquired = with_state_mut(hwnd, |state| {
+            // Re-entrant WM_PAINT/WM_SIZE while ResizeBuffers/Present/CreateSwapChain is on the
+            // stack: never fall through to illegal GDI BitBlt over a FLIP_DISCARD SwapChain.
+            if state.d3d11_in_use {
+                return D3d11Acquire::InUse;
+            }
+            if let Some(renderer) = state.d3d11.take() {
+                state.d3d11_in_use = true;
+                return D3d11Acquire::Ready {
+                    renderer: Some(renderer),
+                    frame: state.current_frame.clone(),
+                    video_rect: state.video_rect,
+                    cw: state.client_w,
+                    ch: state.client_h,
+                };
+            }
+            // Retry D3D11 recovery after transient GPU TDR or display hot-plug backoff.
+            if state.client_w > 0
+                && state.client_h > 0
+                && state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES
+                && state
+                    .d3d11_retry_after
+                    .is_some_and(|at| std::time::Instant::now() >= at)
+            {
+                state.d3d11_in_use = true;
+                state.d3d11_retry_after = None;
+                state.d3d11_retry_attempts = state.d3d11_retry_attempts.saturating_add(1);
+                return D3d11Acquire::Ready {
+                    renderer: None,
+                    frame: state.current_frame.clone(),
+                    video_rect: state.video_rect,
+                    cw: state.client_w,
+                    ch: state.client_h,
+                };
+            }
+            D3d11Acquire::Unavailable
+        })
+        .unwrap_or(D3d11Acquire::Unavailable);
+
+        let (renderer_opt, frame, video_rect, cw, ch) = match acquired {
+            D3d11Acquire::InUse => return true,
+            D3d11Acquire::Unavailable => return false,
+            D3d11Acquire::Ready {
+                renderer,
+                frame,
+                video_rect,
+                cw,
+                ch,
+            } => (renderer, frame, video_rect, cw, ch),
+        };
+
+        if cw <= 0 || ch <= 0 {
+            let _ = with_state_mut(hwnd, |state| {
+                if state.d3d11.is_none() {
+                    state.d3d11 = renderer_opt;
+                }
+                state.d3d11_in_use = false;
+            });
+            return true;
+        }
+
+        if let Some(mut renderer) = renderer_opt {
+            match renderer.render(frame.as_deref(), video_rect, cw as u32, ch as u32) {
+                Ok(()) => {
+                    let _ = with_state_mut(hwnd, |state| {
+                        if state.d3d11.is_none() {
+                            state.d3d11 = Some(renderer);
+                        }
+                        state.d3d11_retry_attempts = 0;
+                        state.d3d11_retry_after = None;
+                        state.d3d11_in_use = false;
+                    });
+                    return true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "D3D11 presentation failed; attempting device recovery"
+                    );
+                    drop(renderer);
+                }
+            }
+        }
+
+        // Do not recreate if `WM_DESTROY` detached state while rendering.
+        if with_state(hwnd, |_| ()).is_none() {
+            return true;
+        }
+
+        match D3d11VideoRenderer::new(hwnd, cw as u32, ch as u32) {
+            Ok(mut recovered) => {
+                match recovered.render(frame.as_deref(), video_rect, cw as u32, ch as u32) {
+                    Ok(()) => {
+                        tracing::info!("D3D11 video renderer recovered cleanly");
+                        let _ = with_state_mut(hwnd, |state| {
+                            if state.d3d11.is_none() {
+                                state.d3d11 = Some(recovered);
+                            }
+                            state.d3d11_retry_attempts = 0;
+                            state.d3d11_retry_after = None;
+                            state.d3d11_in_use = false;
+                        });
+                        true
+                    }
+                    Err(retry_err) => {
+                        drop(recovered);
+                        tracing::warn!(
+                            error = %retry_err,
+                            "D3D11 post-recovery render failed; using temporary GDI fallback"
+                        );
+                        let _ = with_state_mut(hwnd, |state| {
+                            if state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES {
+                                state.d3d11_retry_after =
+                                    Some(std::time::Instant::now() + D3D11_RETRY_BACKOFF);
+                            }
+                            state.d3d11_in_use = false;
+                        });
+                        false
+                    }
+                }
+            }
+            Err(recreate_err) => {
+                tracing::warn!(
+                    error = %recreate_err,
+                    "D3D11 recovery failed; using temporary GDI fallback"
+                );
+                let _ = with_state_mut(hwnd, |state| {
+                    if state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES {
+                        state.d3d11_retry_after =
+                            Some(std::time::Instant::now() + D3D11_RETRY_BACKOFF);
+                    }
+                    state.d3d11_in_use = false;
+                });
+                false
+            }
+        }
     }
 
     /// Toggles borderless fullscreen without holding any `RefCell<WindowState>` borrow across
@@ -668,12 +829,14 @@ mod win_impl {
                         state.client_h = ch;
                         state.recompute_video_rect();
                     });
+                    if cw > 0 && ch > 0 && !present_with_d3d11(hwnd) {
+                        let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
+                    }
                 }
-                let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
                 LRESULT(0)
             }
             WM_APP_NEW_FRAME => {
-                let _ = with_state_mut(hwnd, |state| {
+                let has_frame = with_state_mut(hwnd, |state| {
                     let next_frame = state
                         .shared
                         .latest_frame
@@ -685,9 +848,18 @@ mod win_impl {
                         state.video_h = frame.height.min(u32::from(u16::MAX)) as u16;
                         state.current_frame = Some(Arc::new(frame));
                         state.recompute_video_rect();
+                        true
+                    } else {
+                        false
                     }
-                });
-                let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
+                })
+                .unwrap_or(false);
+
+                // Present immediately via D3D11 (zero InvalidateRect -> WM_PAINT delay);
+                // only fall back to GDI invalidation when D3D11 is unavailable.
+                if has_frame && !present_with_d3d11(hwnd) {
+                    let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
+                }
                 LRESULT(0)
             }
             WM_APP_UPDATE_TITLE => {
@@ -718,26 +890,30 @@ mod win_impl {
                     if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
                         let cw = rc.right - rc.left;
                         let ch = rc.bottom - rc.top;
-                        let paint_ctx = with_state_mut(hwnd, |state| {
+                        let _ = with_state_mut(hwnd, |state| {
                             state.client_w = cw;
                             state.client_h = ch;
                             state.recompute_video_rect();
-                            (
-                                state.backbuffer.take(),
-                                state.current_frame.clone(),
-                                state.video_rect,
-                            )
                         });
-                        if let Some((Some(mut backbuffer), frame, video_rect)) = paint_ctx {
-                            backbuffer.paint(paint_dc, &rc, frame.as_deref(), video_rect);
-                            let _unrestored = with_state_mut(hwnd, |state| {
-                                if state.backbuffer.is_none() {
-                                    state.backbuffer = Some(backbuffer);
-                                    None
-                                } else {
-                                    Some(backbuffer)
-                                }
+                        if !present_with_d3d11(hwnd) {
+                            let paint_ctx = with_state_mut(hwnd, |state| {
+                                (
+                                    state.backbuffer.take(),
+                                    state.current_frame.clone(),
+                                    state.video_rect,
+                                )
                             });
+                            if let Some((Some(mut backbuffer), frame, video_rect)) = paint_ctx {
+                                backbuffer.paint(paint_dc, &rc, frame.as_deref(), video_rect);
+                                let _unrestored = with_state_mut(hwnd, |state| {
+                                    if state.backbuffer.is_none() {
+                                        state.backbuffer = Some(backbuffer);
+                                        None
+                                    } else {
+                                        Some(backbuffer)
+                                    }
+                                });
+                            }
                         }
                     }
                     let _ = unsafe { EndPaint(hwnd, &ps) };
@@ -990,14 +1166,17 @@ mod win_impl {
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
                 if !owned_ptr.is_null() {
-                    // SAFETY: Extract and destroy GDI backbuffer resources cleanly via
-                    // `try_borrow_mut()` before `Box::from_raw` teardown.
-                    let bb = unsafe { &*owned_ptr }
+                    // SAFETY: Extract and destroy D3D11 swapchain + GDI backbuffer resources cleanly
+                    // via `try_borrow_mut()` before `Box::from_raw` and window teardown.
+                    let resources = unsafe { &*owned_ptr }
                         .try_borrow_mut()
                         .ok()
-                        .and_then(|mut state| state.backbuffer.take());
-                    if let Some(mut bb) = bb {
-                        bb.destroy_all();
+                        .map(|mut state| (state.d3d11.take(), state.backbuffer.take()));
+                    if let Some((d3d11, bb)) = resources {
+                        drop(d3d11);
+                        if let Some(mut bb) = bb {
+                            bb.destroy_all();
+                        }
                     }
                     // SAFETY: `owned_ptr` was allocated via `Box::into_raw(Box::new(RefCell::new(..)))`
                     // in `run_viewer_window_impl` and detached from `GWLP_USERDATA` above.
@@ -1130,6 +1309,28 @@ mod win_impl {
             config.initial_video_height,
         );
 
+        let d3d11 = match D3d11VideoRenderer::new(
+            hwnd,
+            init_cw.max(1) as u32,
+            init_ch.max(1) as u32,
+        ) {
+            Ok(renderer) => {
+                tracing::info!(
+                    width = init_cw.max(1),
+                    height = init_ch.max(1),
+                    "D3D11 hardware NV12 video renderer initialized"
+                );
+                Some(renderer)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "D3D11 video renderer unavailable; falling back to GDI COLORONCOLOR"
+                );
+                None
+            }
+        };
+
         let state_ptr = Box::into_raw(Box::new(RefCell::new(WindowState {
             host_platform: config.host_platform,
             capabilities: config.capabilities,
@@ -1147,6 +1348,10 @@ mod win_impl {
             is_fullscreen: false,
             saved_style: style,
             saved_placement: WINDOWPLACEMENT::default(),
+            d3d11,
+            d3d11_in_use: false,
+            d3d11_retry_after: None,
+            d3d11_retry_attempts: 0,
             backbuffer: Some(Backbuffer::new()),
         })));
 
@@ -1209,13 +1414,17 @@ mod win_impl {
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
             if !leftover_ptr.is_null() {
-                // SAFETY: `leftover_ptr` was detached from `GWLP_USERDATA` on the UI thread.
-                let bb = unsafe { &*leftover_ptr }
+                // SAFETY: `leftover_ptr` was detached from `GWLP_USERDATA` on the UI thread;
+                // drop D3D11 swapchain and GDI backbuffer before `DestroyWindow(hwnd)`.
+                let resources = unsafe { &*leftover_ptr }
                     .try_borrow_mut()
                     .ok()
-                    .and_then(|mut state| state.backbuffer.take());
-                if let Some(mut bb) = bb {
-                    bb.destroy_all();
+                    .map(|mut state| (state.d3d11.take(), state.backbuffer.take()));
+                if let Some((d3d11, bb)) = resources {
+                    drop(d3d11);
+                    if let Some(mut bb) = bb {
+                        bb.destroy_all();
+                    }
                 }
                 drop(unsafe { Box::from_raw(leftover_ptr) });
             }

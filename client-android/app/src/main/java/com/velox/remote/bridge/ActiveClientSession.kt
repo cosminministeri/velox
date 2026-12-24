@@ -59,7 +59,9 @@ class ActiveClientSession private constructor(
     private val _qualityProfile = MutableStateFlow(initialProfile)
     val qualityProfile: StateFlow<FfiQualityProfile> = _qualityProfile.asStateFlow()
 
-    private val _videoSize = MutableStateFlow(DEFAULT_VIDEO_WIDTH to DEFAULT_VIDEO_HEIGHT)
+    private val _videoSize = MutableStateFlow(
+        profileTarget(initialProfile).let { it.maxWidth to it.maxHeight },
+    )
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
 
     val isClosed: Boolean
@@ -287,12 +289,47 @@ class ActiveClientSession private constructor(
         }
     }
 
+    /**
+     * Negotiated video target matching `velox-core` [FfiQualityProfile] presets sent inside the
+     * QUIC `Hello` handshake by [VeloxClientHandle.connect].
+     */
+    data class VideoProfileTarget(
+        val maxWidth: Int,
+        val maxHeight: Int,
+        val maxFps: Int,
+    )
+
     companion object {
-        private const val DEFAULT_VIDEO_WIDTH = 1920
-        private const val DEFAULT_VIDEO_HEIGHT = 1080
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31
+
+        /**
+         * Returns the expected negotiation cap (`maxWidth x maxHeight @ maxFps`) for [profile],
+         * matching `velox_core::abr::QualityProfile::params()`.
+         */
+        fun profileTarget(profile: FfiQualityProfile): VideoProfileTarget = when (profile) {
+            FfiQualityProfile.AUTO -> VideoProfileTarget(
+                maxWidth = 1920,
+                maxHeight = 1080,
+                maxFps = 60,
+            )
+            FfiQualityProfile.CELLULAR_LOW -> VideoProfileTarget(
+                maxWidth = 1280,
+                maxHeight = 720,
+                maxFps = 30,
+            )
+            FfiQualityProfile.BALANCED -> VideoProfileTarget(
+                maxWidth = 1920,
+                maxHeight = 1080,
+                maxFps = 60,
+            )
+            FfiQualityProfile.LAN_ULTRA -> VideoProfileTarget(
+                maxWidth = 2560,
+                maxHeight = 1440,
+                maxFps = 60,
+            )
+        }
 
         /**
          * Connects synchronously to a Velox host. Must be invoked off the main thread (`Dispatchers.IO`).
@@ -329,6 +366,7 @@ class ActiveClientSession private constructor(
             val welcomeInfo = try {
                 clientHandle.welcome()
             } catch (e: RuntimeException) {
+                session.closed.set(true)
                 try {
                     clientHandle.disconnect()
                 } catch (_: IllegalStateException) {
@@ -343,8 +381,9 @@ class ActiveClientSession private constructor(
             }
             session.handle = clientHandle
             session.welcome = welcomeInfo
-            val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: DEFAULT_VIDEO_WIDTH
-            val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: DEFAULT_VIDEO_HEIGHT
+            val target = profileTarget(profile)
+            val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
+            val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)
             return session
         }

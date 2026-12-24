@@ -25,7 +25,7 @@ pub enum EncodeError {
     ConfigureFailed(String),
     #[error("Media Foundation encoding failed: {0}")]
     EncodeFailed(String),
-    #[error("invalid BGRA input buffer: expected at least {expected} bytes, got {actual}")]
+    #[error("invalid video input buffer: expected at least {expected} bytes, got {actual}")]
     InvalidInputBuffer { expected: usize, actual: usize },
     #[cfg(not(windows))]
     #[error("Media Foundation hardware encoding is only supported on Windows")]
@@ -209,7 +209,8 @@ mod platform {
         MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnumEx, MFSampleExtension_CleanPoint,
         MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonMeanBitRate,
+        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformDrainComplete,
@@ -393,10 +394,6 @@ mod platform {
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
             mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| EncodeError::ConfigureFailed(e.to_string()))?;
-            let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-            let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             if include_yuv_matrix {
                 let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                 let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
@@ -413,11 +410,14 @@ mod platform {
         let rate_control_cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
         // Use a long GOP (5s) + on-demand PLI keyframes to prevent periodic IDR luma pumping.
         let gop_size = VARIANT::from(fps.clamp(15, 240).saturating_mul(5));
-        let mean_bitrate = VARIANT::from(
-            bitrate_kbps
-                .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
-                .saturating_mul(1_000),
-        );
+        let bitrate_bps = bitrate_kbps
+            .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+            .saturating_mul(1_000);
+        let mean_bitrate = VARIANT::from(bitrate_bps);
+        // 250ms VBV buffer window in bytes (`bitrate_bps / 8 / 4`, min 64 KiB) to prevent
+        // huge keyframe bursts on sudden motion while keeping IDR quality crisp.
+        let vbv_buffer_size = VARIANT::from((bitrate_bps / 32).max(65_536));
+        let max_speed = VARIANT::from(0u32);
 
         // SAFETY: Best-effort low-latency CBR tuning via standard `ICodecAPI` GUIDs.
         unsafe {
@@ -426,6 +426,8 @@ mod platform {
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rate_control_cbr);
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop_size);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_bitrate);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_buffer_size);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &max_speed);
         }
     }
 
@@ -682,7 +684,7 @@ mod platform {
             let y_len = (even_w as usize)
                 .checked_mul(even_h as usize)
                 .ok_or(EncodeError::InvalidDimensions { width, height })?;
-            let nv12_len = y_len
+            let _ = y_len
                 .checked_add(y_len / 2)
                 .ok_or(EncodeError::InvalidDimensions { width, height })?;
             let fps_u32 = u32::from(fps.max(1));
@@ -730,7 +732,7 @@ mod platform {
                 output_stream_id: activated.output_stream_id,
                 output_stream_info: activated.output_stream_info,
                 pending_need_input: 0,
-                nv12_scratch: Vec::with_capacity(nv12_len),
+                nv12_scratch: Vec::new(),
             })
         }
 
@@ -746,17 +748,53 @@ mod platform {
             (self.width, self.height)
         }
 
+        pub const fn fps(&self) -> u32 {
+            self.fps
+        }
+
         pub fn set_bitrate_kbps(&mut self, kbps: u32) {
             let bps = kbps
                 .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
                 .saturating_mul(1_000);
             if let Some(ref api) = self.codec_api {
                 let val = VARIANT::from(bps);
-                // SAFETY: Valid `ICodecAPI` interface and `VT_UI4` VARIANT.
+                let vbv_bytes = VARIANT::from((bps / 32).max(65_536));
+                // SAFETY: Valid `ICodecAPI` interface and `VT_UI4` VARIANTs.
                 if let Err(err) = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &val) } {
                     tracing::debug!(kbps, error = %err, "dynamic bitrate update rejected by MFT");
                 }
+                let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_bytes) };
             }
+        }
+
+        /// Encodes a tightly-packed BT.709 NV12 frame (`width * height * 3 / 2` bytes), skipping
+        /// CPU BGRA->NV12 conversion completely.
+        pub fn encode_nv12(
+            &mut self,
+            nv12: &[u8],
+            width: u32,
+            height: u32,
+            timestamp_100ns: i64,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedPacket>, EncodeError> {
+            let (even_w, even_h) = align_even_dimensions(width, height)?;
+            if even_w != self.width || even_h != self.height {
+                return Err(EncodeError::InvalidDimensions { width, height });
+            }
+            let expected_len = (even_w as usize)
+                .checked_mul(even_h as usize)
+                .and_then(|y| y.checked_add(y / 2))
+                .ok_or(EncodeError::InvalidDimensions { width, height })?;
+            if nv12.len() < expected_len {
+                return Err(EncodeError::InvalidInputBuffer {
+                    expected: expected_len,
+                    actual: nv12.len(),
+                });
+            }
+
+            let sample =
+                self.build_input_sample_from_nv12(&nv12[..expected_len], timestamp_100ns)?;
+            self.submit_sample(&sample, timestamp_100ns, force_keyframe)
         }
 
         /// Converts BGRA to NV12 and encodes one frame, returning 0 or more Annex-B access units.
@@ -775,8 +813,16 @@ mod platform {
             }
 
             bgra_to_nv12(bgra, even_w, even_h, stride, &mut self.nv12_scratch)?;
-            let sample = self.build_input_sample(timestamp_100ns)?;
+            let sample = self.build_input_sample_from_nv12(&self.nv12_scratch, timestamp_100ns)?;
+            self.submit_sample(&sample, timestamp_100ns, force_keyframe)
+        }
 
+        fn submit_sample(
+            &mut self,
+            sample: &IMFSample,
+            timestamp_100ns: i64,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedPacket>, EncodeError> {
             if let Some(api) = self.codec_api.as_ref().filter(|_| force_keyframe) {
                 let kf = VARIANT::from(1u32);
                 // SAFETY: Standard `CODECAPI_AVEncVideoForceKeyFrame` property.
@@ -784,9 +830,9 @@ mod platform {
             }
 
             if self.event_gen.is_some() {
-                self.encode_sample_async(&sample, timestamp_100ns)
+                self.encode_sample_async(sample, timestamp_100ns)
             } else {
-                self.encode_sample_sync(&sample, timestamp_100ns)
+                self.encode_sample_sync(sample, timestamp_100ns)
             }
         }
 
@@ -838,15 +884,19 @@ mod platform {
             Ok(packets)
         }
 
-        fn build_input_sample(&self, timestamp_100ns: i64) -> Result<IMFSample, EncodeError> {
-            let len_u32 = u32::try_from(self.nv12_scratch.len()).map_err(|_| {
-                EncodeError::InvalidInputBuffer {
-                    expected: u32::MAX as usize,
-                    actual: self.nv12_scratch.len(),
-                }
+        fn build_input_sample_from_nv12(
+            &self,
+            nv12: &[u8],
+            timestamp_100ns: i64,
+        ) -> Result<IMFSample, EncodeError> {
+            let len_u32 = u32::try_from(nv12.len()).map_err(|_| EncodeError::InvalidInputBuffer {
+                expected: u32::MAX as usize,
+                actual: nv12.len(),
             })?;
 
-            // SAFETY: Allocates MF memory buffer + sample and copies NV12 bytes under `BufferLockGuard`.
+            // SAFETY: Allocates a fresh MF memory buffer + sample per frame (100% race-free with
+            // async NVENC MFTs that retain in-flight input samples) and copies NV12 bytes under
+            // `BufferLockGuard`.
             unsafe {
                 let buffer = MFCreateMemoryBuffer(len_u32)
                     .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
@@ -858,16 +908,12 @@ mod platform {
                         .Lock(&mut ptr, Some(&mut max_len), None)
                         .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
                     let _lock = BufferLockGuard(&buffer);
-                    if ptr.is_null() || (max_len as usize) < self.nv12_scratch.len() {
+                    if ptr.is_null() || (max_len as usize) < nv12.len() {
                         return Err(EncodeError::EncodeFailed(
                             "MF input buffer smaller than NV12 frame".to_owned(),
                         ));
                     }
-                    std::ptr::copy_nonoverlapping(
-                        self.nv12_scratch.as_ptr(),
-                        ptr,
-                        self.nv12_scratch.len(),
-                    );
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
                 }
 
                 buffer
@@ -1212,7 +1258,22 @@ mod platform {
             (0, 0)
         }
 
+        pub const fn fps(&self) -> u32 {
+            0
+        }
+
         pub fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+
+        pub fn encode_nv12(
+            &mut self,
+            _nv12: &[u8],
+            _width: u32,
+            _height: u32,
+            _timestamp_100ns: i64,
+            _force_keyframe: bool,
+        ) -> Result<Vec<EncodedPacket>, EncodeError> {
+            Err(EncodeError::UnsupportedPlatform)
+        }
 
         pub fn encode_bgra(
             &mut self,
