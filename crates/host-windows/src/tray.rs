@@ -303,7 +303,7 @@ pub(crate) fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
 
 #[cfg(windows)]
 mod platform {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
     use std::os::windows::process::CommandExt;
@@ -328,23 +328,20 @@ mod platform {
     };
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, RoundRect,
-        SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
-        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
-        DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH,
-        HDC, HFONT, HGDIOBJ, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject,
+        DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
+        SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+        FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-    use windows::Win32::UI::Controls::{
-        GetComboBoxInfo, SetWindowTheme, COMBOBOXINFO, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL,
-        MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_SELECTED, ODT_COMBOBOX,
-    };
+    use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+        EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+        VK_TAB,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -355,23 +352,29 @@ mod platform {
         FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
         GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
         KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-        BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
-        CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL,
-        CB_SETITEMHEIGHT, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICONINFO,
-        ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-        MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-        WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_MEASUREITEM, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_TIMER,
-        WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
-        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+        RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        UnregisterClassW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
+        HICON, HMENU, HTCLIENT, ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+        IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXSCREEN, SM_CYSCREEN,
+        SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+        WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
     use super::{TailscalePeer, TrayConfig};
     use crate::clipboard::{read_clipboard_text, write_clipboard_text};
+    use crate::ui_d2d::{
+        compute_grid_max_scroll, hit_test, BadgeTone, CardChip, D2dUiRenderer, DashboardHit,
+        DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, HitRegion, HostStatusTone,
+        ModalHit, ModalRenderVm, ModalVmKind, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W,
+        MODAL_INVITE_H, MODAL_INVITE_W, RECT_EDIT_ACCESS_KEY, RECT_EDIT_PIN, RECT_EDIT_TARGET,
+        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME,
+    };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
         APP_VERSION,
@@ -380,20 +383,9 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.6.1";
-    const WINDOW_TITLE: &str = "Velox v0.6.1";
+    const APP_VERSION_TAG: &str = "v0.7.0";
+    const WINDOW_TITLE: &str = "Velox v0.7.0";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    // Dashboard client canvas & shared DIP input boxes (single source of truth for paint + layout).
-    // 640 DIP client keeps outer window <= ~1010 px at 150% DPI on 1080p laptops.
-    const DASHBOARD_CLIENT_W: i32 = 520;
-    const DASHBOARD_CLIENT_H: i32 = 640;
-    const RECT_EDIT_ACCESS_KEY: (i32, i32, i32, i32) = (34, 194, 304, 30);
-    const RECT_EDIT_TARGET: (i32, i32, i32, i32) = (34, 361, 452, 30);
-    const RECT_EDIT_PIN: (i32, i32, i32, i32) = (34, 421, 210, 30);
-    const RECT_MODAL_INVITE_NAME: (i32, i32, i32, i32) = (20, 40, 340, 30);
-    const RECT_MODAL_ADD_CODE: (i32, i32, i32, i32) = (20, 38, 400, 30);
-    const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (20, 154, 276, 30);
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     pub(super) const WM_VELOX_SHOW_DASHBOARD: u32 = WM_APP + 2;
@@ -406,64 +398,30 @@ mod platform {
     const TIMER_LIVE_STATUS_ID: usize = 1;
     const LIVE_STATUS_POLL_MS: u32 = 2_000;
 
-    // Tray & button command IDs
+    // Tray context-menu command IDs
     const CMD_OPEN_DASHBOARD: usize = 1000;
     const CMD_COPY_PRIMARY_URI: usize = 1001;
     const CMD_COPY_LAN_URI: usize = 1002;
     const CMD_COPY_PIN: usize = 1003;
-    const CMD_SAVE_ACCESS_KEY: usize = 1004;
-    const CMD_REFRESH_PEERS: usize = 1005;
-    const CMD_CONNECT_CLIENT: usize = 1006;
-    const CMD_HIDE_TRAY: usize = 1007;
     const CMD_EXIT: usize = 1008;
-    const CMD_CHECK_OR_APPLY_UPDATE: usize = 1009;
     const CMD_INVITE_FRIEND: usize = 1010;
-    const CMD_ADD_FRIEND_DIALOG: usize = 1011;
-    const CMD_REMOVE_FRIEND: usize = 1012;
 
-    // Input control IDs
+    // Native EDIT control IDs
     const ID_EDIT_ACCESS_KEY: usize = 2000;
-    const ID_COMBO_PEERS: usize = 2001;
     const ID_EDIT_TARGET: usize = 2002;
     const ID_EDIT_PIN: usize = 2003;
-    const ID_COMBO_PROFILE: usize = 2004;
-    const ID_COMBO_CODEC: usize = 2005;
 
-    // Modal control IDs
+    // Modal native EDIT control IDs
     const ID_MODAL_EDIT_PRIMARY: usize = 3001;
-    const ID_MODAL_COMBO_ACCESS: usize = 3002;
     const ID_MODAL_EDIT_SIGNALING: usize = 3003;
-    const CMD_MODAL_SUBMIT: usize = 3101;
-    const CMD_MODAL_SAVE_SIGNALING: usize = 3102;
-    const CMD_MODAL_CANCEL: usize = 3103;
 
-    // Velox Obsidian Minimal Palette (COLORREF = 0x00BBGGRR)
+    // Dark EDIT matching colors (`ui_d2d::C_INPUT_BG = #09101D`, `C_TEXT_PRIMARY = #F1F5F9`)
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
     }
 
-    const COL_BG: COLORREF = rgb(0x0B, 0x0F, 0x17);
-    const COL_CARD: COLORREF = rgb(0x11, 0x18, 0x27);
-    const COL_BORDER: COLORREF = rgb(0x22, 0x30, 0x47);
-    const COL_INPUT_BG: COLORREF = rgb(0x14, 0x1D, 0x2F);
-    const COL_COMBO_SEL: COLORREF = rgb(0x1C, 0x2C, 0x47);
+    const COL_INPUT_BG: COLORREF = rgb(0x09, 0x10, 0x1D);
     const COL_TEXT_PRIMARY: COLORREF = rgb(0xF1, 0xF5, 0xF9);
-    const COL_TEXT_MUTED: COLORREF = rgb(0x94, 0xA3, 0xB8);
-    const COL_CYAN: COLORREF = rgb(0x22, 0xD3, 0xEE);
-    const COL_CYAN_PRESSED: COLORREF = rgb(0x06, 0xB6, 0xD4);
-    const COL_CYAN_TEXT: COLORREF = rgb(0x04, 0x1A, 0x21);
-    const COL_CYAN_BG: COLORREF = rgb(0x08, 0x29, 0x36);
-    const COL_EMERALD: COLORREF = rgb(0x34, 0xD3, 0x99);
-    const COL_EMERALD_BG: COLORREF = rgb(0x0A, 0x29, 0x22);
-    const COL_AMBER: COLORREF = rgb(0xFB, 0xBF, 0x24);
-    const COL_AMBER_BG: COLORREF = rgb(0x2B, 0x20, 0x09);
-    const COL_ROSE: COLORREF = rgb(0xF8, 0x71, 0x71);
-    const COL_BTN_SEC: COLORREF = rgb(0x1B, 0x26, 0x3B);
-    const COL_BTN_SEC_PRESSED: COLORREF = rgb(0x26, 0x33, 0x4A);
-    const COL_BTN_DISABLED: COLORREF = rgb(0x14, 0x1D, 0x2D);
-    const COL_BTN_DANGER: COLORREF = rgb(0x2E, 0x12, 0x17);
-    const COL_BTN_DANGER_PRESSED: COLORREF = rgb(0x5E, 0x1F, 0x27);
-    const COL_BTN_DANGER_BORDER: COLORREF = rgb(0x99, 0x1B, 0x1B);
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct PeerEntry {
@@ -476,29 +434,15 @@ mod platform {
         RemoteFriend {
             entry: FriendEntry,
             online: bool,
+            #[cfg(test)]
             label: String,
         },
         LocalInvite {
             entry: FriendEntry,
+            #[cfg(test)]
             label: String,
         },
         TailscalePeer(PeerEntry),
-    }
-
-    impl ComboEntry {
-        fn label(&self) -> &str {
-            match self {
-                Self::RemoteFriend { label, .. } | Self::LocalInvite { label, .. } => label,
-                Self::TailscalePeer(p) => &p.label,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum TextAlign {
-        Left,
-        Center,
-        Right,
     }
 
     fn encode_wide_null(s: &str) -> Vec<u16> {
@@ -529,6 +473,7 @@ mod platform {
         entry.velox_id.starts_with("INV-") || entry.os.eq_ignore_ascii_case("invite")
     }
 
+    #[cfg(test)]
     fn format_friend_combo_label(entry: &FriendEntry, online: bool) -> String {
         if is_local_invite_entry(entry) {
             let perm = match entry.access {
@@ -593,16 +538,23 @@ mod platform {
             remote_friends.len() + local_invites.len() + ts_peers.len(),
         );
         for (online, _, entry) in remote_friends {
+            #[cfg(test)]
             let label = format_friend_combo_label(&entry, online);
             items.push(ComboEntry::RemoteFriend {
                 entry,
                 online,
+                #[cfg(test)]
                 label,
             });
         }
         for entry in local_invites {
+            #[cfg(test)]
             let label = format_friend_combo_label(&entry, false);
-            items.push(ComboEntry::LocalInvite { entry, label });
+            items.push(ComboEntry::LocalInvite {
+                entry,
+                #[cfg(test)]
+                label,
+            });
         }
         for peer in ts_peers.iter().cloned() {
             items.push(ComboEntry::TailscalePeer(format_tailscale_peer_entry(peer)));
@@ -1062,77 +1014,40 @@ mod platform {
         icon
     }
 
+    /// Minimal GDI resources needed ONLY for the 3 dark native `EDIT` controls (`WM_CTLCOLOREDIT`)
+    /// and the system tray fallback icon. All visible UI chrome is rendered in Direct2D (`ui_d2d`).
     struct DashboardGdi {
-        font_title: HFONT,
-        font_section: HFONT,
-        font_body: HFONT,
-        font_body_bold: HFONT,
-        font_cta: HFONT,
-        font_ip: HFONT,
         font_mono: HFONT,
-        font_small: HFONT,
-        font_micro: HFONT,
-        brush_bg: HBRUSH,
-        brush_card: HBRUSH,
         brush_input: HBRUSH,
-        brush_combo_sel: HBRUSH,
-        brush_border: HBRUSH,
-        brush_cyan: HBRUSH,
-        brush_cyan_bg: HBRUSH,
-        brush_emerald_bg: HBRUSH,
-        brush_amber_bg: HBRUSH,
-        pen_border: HPEN,
         custom_icon: Option<HICON>,
     }
 
     impl DashboardGdi {
         fn new(dpi: u32) -> Self {
-            fn make_font(face: &str, dip_height: i32, weight: i32, dpi: u32) -> HFONT {
-                let name = encode_wide_null(face);
-                let mut face_buf = [0u16; 32];
-                let len = name.len().min(face_buf.len());
-                face_buf[..len].copy_from_slice(&name[..len]);
-                unsafe {
-                    CreateFontW(
-                        -scale_px(dip_height, dpi),
-                        0,
-                        0,
-                        0,
-                        weight,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET.0 as u32,
-                        OUT_DEFAULT_PRECIS.0 as u32,
-                        CLIP_DEFAULT_PRECIS.0 as u32,
-                        DEFAULT_QUALITY.0 as u32,
-                        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                        PCWSTR::from_raw(face_buf.as_ptr()),
-                    )
-                }
-            }
-
+            let name = encode_wide_null("Consolas");
+            let mut face_buf = [0u16; 32];
+            let len = name.len().min(face_buf.len());
+            face_buf[..len].copy_from_slice(&name[..len]);
             unsafe {
+                let font_mono = CreateFontW(
+                    -scale_px(13, dpi),
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    DEFAULT_QUALITY.0 as u32,
+                    (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                    PCWSTR::from_raw(face_buf.as_ptr()),
+                );
                 Self {
-                    font_title: make_font("Segoe UI", 24, FW_BOLD.0 as i32, dpi),
-                    font_section: make_font("Segoe UI", 11, FW_BOLD.0 as i32, dpi),
-                    font_body: make_font("Segoe UI", 13, FW_NORMAL.0 as i32, dpi),
-                    font_body_bold: make_font("Segoe UI", 13, FW_SEMIBOLD.0 as i32, dpi),
-                    font_cta: make_font("Segoe UI", 14, FW_BOLD.0 as i32, dpi),
-                    font_ip: make_font("Consolas", 21, FW_BOLD.0 as i32, dpi),
-                    font_mono: make_font("Consolas", 13, FW_BOLD.0 as i32, dpi),
-                    font_small: make_font("Segoe UI", 12, FW_NORMAL.0 as i32, dpi),
-                    font_micro: make_font("Segoe UI", 11, FW_NORMAL.0 as i32, dpi),
-                    brush_bg: CreateSolidBrush(COL_BG),
-                    brush_card: CreateSolidBrush(COL_CARD),
+                    font_mono,
                     brush_input: CreateSolidBrush(COL_INPUT_BG),
-                    brush_combo_sel: CreateSolidBrush(COL_COMBO_SEL),
-                    brush_border: CreateSolidBrush(COL_BORDER),
-                    brush_cyan: CreateSolidBrush(COL_CYAN),
-                    brush_cyan_bg: CreateSolidBrush(COL_CYAN_BG),
-                    brush_emerald_bg: CreateSolidBrush(COL_EMERALD_BG),
-                    brush_amber_bg: CreateSolidBrush(COL_AMBER_BG),
-                    pen_border: CreatePen(PS_SOLID, 1, COL_BORDER),
                     custom_icon: create_velox_icon(),
                 }
             }
@@ -1142,27 +1057,7 @@ mod platform {
     impl Drop for DashboardGdi {
         fn drop(&mut self) {
             unsafe {
-                for obj in [
-                    HGDIOBJ(self.font_title.0),
-                    HGDIOBJ(self.font_section.0),
-                    HGDIOBJ(self.font_body.0),
-                    HGDIOBJ(self.font_body_bold.0),
-                    HGDIOBJ(self.font_cta.0),
-                    HGDIOBJ(self.font_ip.0),
-                    HGDIOBJ(self.font_mono.0),
-                    HGDIOBJ(self.font_small.0),
-                    HGDIOBJ(self.font_micro.0),
-                    HGDIOBJ(self.brush_bg.0),
-                    HGDIOBJ(self.brush_card.0),
-                    HGDIOBJ(self.brush_input.0),
-                    HGDIOBJ(self.brush_combo_sel.0),
-                    HGDIOBJ(self.brush_border.0),
-                    HGDIOBJ(self.brush_cyan.0),
-                    HGDIOBJ(self.brush_cyan_bg.0),
-                    HGDIOBJ(self.brush_emerald_bg.0),
-                    HGDIOBJ(self.brush_amber_bg.0),
-                    HGDIOBJ(self.pen_border.0),
-                ] {
+                for obj in [HGDIOBJ(self.font_mono.0), HGDIOBJ(self.brush_input.0)] {
                     if !obj.0.is_null() {
                         let _ = DeleteObject(obj);
                     }
@@ -1252,18 +1147,19 @@ mod platform {
     }
 
     struct DashboardState {
-        btn_update: HWND,
-        edit_access_key: HWND,
-        combo_peers: HWND,
-        edit_target: HWND,
-        edit_pin: HWND,
-        combo_profile: HWND,
-        combo_codec: HWND,
         combo_items: Vec<ComboEntry>,
         tailscale_peers: Vec<TailscalePeer>,
         online_friend_ids: HashSet<String>,
         selected_friend_id: Option<String>,
+        selected_card_idx: Option<usize>,
         selected_route_hint: String,
+        selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
+        selected_codec: usize,   // 0 = H.264, 1 = HEVC
+        scroll_y: f32,
+        focused_edit: usize, // 0 = none, 1 = access_key, 2 = target, 3 = pin
+        hovered: Option<DashboardHit>,
+        pressed: Option<DashboardHit>,
+        mouse_tracked: bool,
         suppress_target_change: bool,
         live: LiveDisplayInfo,
         host_feedback: String,
@@ -1274,6 +1170,9 @@ mod platform {
         config: TrayConfig,
         dpi: u32,
         hinstance: HINSTANCE,
+        edit_access_key: HWND,
+        edit_target: HWND,
+        edit_pin: HWND,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
@@ -1281,7 +1180,97 @@ mod platform {
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
         peer_refresh_in_flight: Arc<AtomicBool>,
         gdi: DashboardGdi,
+        d2d: RefCell<Option<D2dUiRenderer>>,
+        hits: RefCell<Vec<HitRegion<DashboardHit>>>,
+        modal_open: Cell<bool>,
         state: RefCell<DashboardState>,
+    }
+
+    struct ModalOpenGuard<'a>(&'a Cell<bool>);
+
+    impl<'a> ModalOpenGuard<'a> {
+        fn try_enter(flag: &'a Cell<bool>) -> Option<Self> {
+            if flag.get() {
+                return None;
+            }
+            flag.set(true);
+            Some(Self(flag))
+        }
+    }
+
+    impl Drop for ModalOpenGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    fn dip_box_contains((x, y, w, h): (i32, i32, i32, i32), dx: f32, dy: f32) -> bool {
+        DipRect::new(x as f32, y as f32, w as f32, h as f32).contains(dx, dy)
+    }
+
+    /// Restores `edit_pin` back to the user's personal access key (or empty) if it currently
+    /// holds the `friend_secret` of the previously selected friend, preventing stale friend
+    /// secrets from being sent to a different Tailscale host or after removing a friend.
+    fn restore_pin_if_matches_friend(ctx: &DashboardContext, prev_friend_id: Option<&str>) {
+        let Some(prev_id) = prev_friend_id else {
+            return;
+        };
+        let prev_secret = ctx
+            .config
+            .friends_store
+            .read()
+            .ok()
+            .and_then(|s| s.find_by_id(prev_id).map(|e| e.friend_secret.clone()));
+        if let Some(secret) = prev_secret {
+            if read_window_text(ctx.edit_pin).trim() == secret.trim() {
+                let fallback = read_window_text(ctx.edit_access_key);
+                set_window_text(ctx.edit_pin, fallback.trim());
+            }
+        }
+    }
+
+    unsafe fn paint_gdi_fallback(
+        hdc: HDC,
+        client_rect: RECT,
+        gdi: &DashboardGdi,
+        message: &str,
+        button_label: &str,
+        btn_dip: DipRect,
+        dpi: u32,
+    ) {
+        let _ = FillRect(hdc, &client_rect, gdi.brush_input);
+        let prev_font = SelectObject(hdc, HGDIOBJ(gdi.font_mono.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COL_TEXT_PRIMARY);
+        let mut msg_rc = RECT {
+            left: scale_px(24, dpi),
+            top: scale_px(24, dpi),
+            right: client_rect.right - scale_px(24, dpi),
+            bottom: scale_px(80, dpi),
+        };
+        let mut msg_w = encode_wide_null(message);
+        let msg_len = msg_w.len().saturating_sub(1);
+        let _ = DrawTextW(
+            hdc,
+            &mut msg_w[..msg_len],
+            &mut msg_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        let mut btn_rc = rect_wh(
+            scale_px(btn_dip.x as i32, dpi),
+            scale_px(btn_dip.y as i32, dpi),
+            scale_px(btn_dip.w as i32, dpi),
+            scale_px(btn_dip.h as i32, dpi),
+        );
+        let mut btn_w = encode_wide_null(button_label);
+        let btn_len = btn_w.len().saturating_sub(1);
+        let _ = DrawTextW(
+            hdc,
+            &mut btn_w[..btn_len],
+            &mut btn_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(hdc, prev_font);
     }
 
     struct NotifyIconGuard(NOTIFYICONDATAW);
@@ -1318,49 +1307,6 @@ mod platform {
         }
     }
 
-    fn read_combo_index(hwnd: HWND) -> i32 {
-        if hwnd.0.is_null() {
-            return 0;
-        }
-        unsafe { SendMessageW(hwnd, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as i32 }
-    }
-
-    fn populate_unified_combo(
-        combo: HWND,
-        items: &[ComboEntry],
-        select_friend_id: Option<&str>,
-    ) {
-        if combo.0.is_null() {
-            return;
-        }
-        let mut target_sel: usize = 0;
-        unsafe {
-            SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            let header = if items.is_empty() {
-                encode_wide_null("Nessun amico salvato · clicca + Amico")
-            } else {
-                encode_wide_null("Scegli un amico o dispositivo...")
-            };
-            SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(header.as_ptr() as isize));
-            for (idx, item) in items.iter().enumerate() {
-                let wide = encode_wide_null(item.label());
-                SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
-                if let Some(wanted) = select_friend_id {
-                    match item {
-                        ComboEntry::RemoteFriend { entry, .. }
-                        | ComboEntry::LocalInvite { entry, .. }
-                            if entry.velox_id.eq_ignore_ascii_case(wanted) =>
-                        {
-                            target_sel = idx + 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            SendMessageW(combo, CB_SETCURSEL, WPARAM(target_sel), LPARAM(0));
-        }
-    }
-
     fn rebuild_combo_from_store(ctx: &DashboardContext, select_friend_id: Option<&str>) {
         let friends_entries = ctx
             .config
@@ -1368,22 +1314,26 @@ mod platform {
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let (combo_peers, items, desired_sel) = {
-            let mut st = ctx.state.borrow_mut();
-            let items = build_unified_combo_entries(
-                &friends_entries,
-                &st.online_friend_ids,
-                &st.tailscale_peers,
-            );
-            let desired_sel = select_friend_id
-                .map(ToOwned::to_owned)
-                .or_else(|| st.selected_friend_id.clone());
-            st.combo_items = items.clone();
-            (st.combo_peers, items, desired_sel)
-        };
-        // Invoke Win32 CB_* messages ONLY after releasing the RefCell borrow: owner-drawn
-        // comboboxes synchronously re-enter `dashboard_wnd_proc` with WM_DRAWITEM/WM_MEASUREITEM.
-        populate_unified_combo(combo_peers, &items, desired_sel.as_deref());
+        let mut st = ctx.state.borrow_mut();
+        let items = build_unified_combo_entries(
+            &friends_entries,
+            &st.online_friend_ids,
+            &st.tailscale_peers,
+        );
+        let desired_sel = select_friend_id
+            .map(ToOwned::to_owned)
+            .or_else(|| st.selected_friend_id.clone());
+        st.selected_card_idx = desired_sel.as_deref().and_then(|wanted| {
+            items.iter().position(|item| match item {
+                ComboEntry::RemoteFriend { entry, .. } | ComboEntry::LocalInvite { entry, .. } => {
+                    entry.velox_id.eq_ignore_ascii_case(wanted)
+                }
+                ComboEntry::TailscalePeer(_) => false,
+            })
+        });
+        let max_scroll = compute_grid_max_scroll(items.len());
+        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+        st.combo_items = items;
     }
 
     fn sync_live_status_from_sources(ctx: &DashboardContext) {
@@ -1575,33 +1525,20 @@ mod platform {
     }
 
     unsafe fn sync_update_button_ui(hwnd: HWND, ctx: &DashboardContext) {
-        let (busy, available_ver, pending_feedback, should_shutdown) = {
+        let (pending_feedback, should_shutdown) = {
             let Ok(mut guard) = ctx.update_ui.lock() else {
                 return;
             };
             (
-                guard.busy,
-                guard.available_update.as_ref().map(|u| u.version.clone()),
                 guard.pending_feedback.take(),
                 guard.pending_shutdown_for_apply,
             )
         };
 
-        let btn_update = {
+        if let Some((msg, is_err)) = pending_feedback {
             let mut st = ctx.state.borrow_mut();
-            if let Some((msg, is_err)) = pending_feedback {
-                st.host_feedback = msg;
-                st.host_feedback_is_err = is_err;
-            }
-            st.btn_update
-        };
-
-        let label = format_update_pill_label(busy, available_ver.as_deref());
-        let enabled = busy == UpdateBusy::Idle && !should_shutdown;
-        set_window_text(btn_update, &label);
-        if !btn_update.0.is_null() {
-            let _ = EnableWindow(btn_update, enabled);
-            let _ = InvalidateRect(btn_update, None, false);
+            st.host_feedback = msg;
+            st.host_feedback_is_err = is_err;
         }
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -1793,26 +1730,20 @@ mod platform {
             guard.show_check_result_feedback = true;
             drop(guard);
 
-            let btn_update = {
+            {
                 let mut st = ctx.state.borrow_mut();
                 st.host_feedback = "Controllo aggiornamenti...".to_owned();
                 st.host_feedback_is_err = false;
-                st.btn_update
-            };
-            set_window_text(btn_update, "Controllo...");
+            }
             unsafe {
-                if !btn_update.0.is_null() {
-                    let _ = EnableWindow(btn_update, false);
-                    let _ = InvalidateRect(btn_update, None, false);
-                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
 
+        let typed_target = read_window_text(ctx.edit_target);
         let (candidate_ips, self_ts_ip) = {
             let st = ctx.state.borrow();
             let mut ips = Vec::with_capacity(9);
-            let typed_target = read_window_text(st.edit_target);
             if let Some(ip) = extract_host_ip_from_target(&typed_target) {
                 ips.push(ip);
             }
@@ -1939,18 +1870,12 @@ mod platform {
         }
 
         let clean_ver = update.version.trim_start_matches(['v', 'V']).to_owned();
-        let btn_update = {
+        {
             let mut st = ctx.state.borrow_mut();
             st.host_feedback = format!("Download v{clean_ver} ({})...", update.source_label);
             st.host_feedback_is_err = false;
-            st.btn_update
-        };
-        set_window_text(btn_update, "Download...");
+        }
         unsafe {
-            if !btn_update.0.is_null() {
-                let _ = EnableWindow(btn_update, false);
-                let _ = InvalidateRect(btn_update, None, false);
-            }
             let _ = InvalidateRect(hwnd, None, false);
         }
 
@@ -2099,29 +2024,21 @@ mod platform {
     }
 
     fn launch_client_from_ui(hwnd: HWND, ctx: &DashboardContext) {
-        let (
-            target_raw,
-            pin_raw,
-            access_key_raw,
-            profile_idx,
-            codec_idx,
-            selected_friend_id,
-            fallback_sig,
-        ) = {
+        let target_raw = read_window_text(ctx.edit_target);
+        let pin_raw = read_window_text(ctx.edit_pin);
+        let access_key_raw = read_window_text(ctx.edit_access_key);
+        let (profile_idx, codec_idx, selected_friend_id, fallback_sig) = {
             let st = ctx.state.borrow();
             (
-                read_window_text(st.edit_target),
-                read_window_text(st.edit_pin),
-                read_window_text(st.edit_access_key),
-                read_combo_index(st.combo_profile),
-                read_combo_index(st.combo_codec),
+                st.selected_quality,
+                st.selected_codec as i32,
                 st.selected_friend_id.clone(),
                 st.live.signaling_server.clone(),
             )
         };
 
         let profile = match profile_idx {
-            1 => "cellular",
+            0 => "cellular",
             2 => "ultra",
             _ => "auto",
         };
@@ -2276,196 +2193,13 @@ mod platform {
                 class_name: "EDIT",
                 text: spec.text,
                 style,
-                rect: rect_wh(s(x + 3), s(y + 5), s(w - 6), s(h - 9)),
+                rect: rect_wh(s(x + 7), s(y + (h - 17) / 2), s(w - 14), s(18)),
                 id: spec.id,
                 font: spec.font,
             },
         );
         apply_edit_padding_and_limit(edit, spec.limit, dpi);
         edit
-    }
-
-    fn apply_dark_combobox_style(combo: HWND, dpi: u32) {
-        if combo.0.is_null() {
-            return;
-        }
-        let combo_theme = encode_wide_null("DarkMode_CFD");
-        let list_theme = encode_wide_null("DarkMode_Explorer");
-        unsafe {
-            let _ = SetWindowTheme(
-                combo,
-                PCWSTR::from_raw(combo_theme.as_ptr()),
-                PCWSTR::null(),
-            );
-            let mut cbi = COMBOBOXINFO {
-                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
-                ..COMBOBOXINFO::default()
-            };
-            if GetComboBoxInfo(combo, &mut cbi).is_ok() && !cbi.hwndList.0.is_null() {
-                let _ = SetWindowTheme(
-                    cbi.hwndList,
-                    PCWSTR::from_raw(list_theme.as_ptr()),
-                    PCWSTR::null(),
-                );
-            }
-            // Match closed selection height (`-1`) with 30 DIP dark inputs and list rows (`0`) to 26 DIPs.
-            let closed_h = scale_px(24, dpi).max(18) as isize;
-            let row_h = scale_px(26, dpi).max(18) as isize;
-            SendMessageW(combo, CB_SETITEMHEIGHT, WPARAM(usize::MAX), LPARAM(closed_h));
-            SendMessageW(combo, CB_SETITEMHEIGHT, WPARAM(0), LPARAM(row_h));
-        }
-    }
-
-    fn read_combo_item_text(combo: HWND, item_id: u32) -> Option<String> {
-        if combo.0.is_null() || item_id == u32::MAX {
-            return None;
-        }
-        let len = unsafe {
-            SendMessageW(combo, CB_GETLBTEXTLEN, WPARAM(item_id as usize), LPARAM(0)).0
-        };
-        if !(1..=4096).contains(&len) {
-            return None;
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        let copied = unsafe {
-            SendMessageW(
-                combo,
-                CB_GETLBTEXT,
-                WPARAM(item_id as usize),
-                LPARAM(buf.as_mut_ptr() as isize),
-            )
-            .0
-        };
-        if copied <= 0 {
-            return None;
-        }
-        let end = (copied as usize).min(buf.len());
-        Some(String::from_utf16_lossy(&buf[..end]))
-    }
-
-    unsafe fn draw_owner_combobox(dis: &DRAWITEMSTRUCT, gdi: &DashboardGdi, dpi: u32) {
-        let is_combo_edit = (dis.itemState.0 & ODS_COMBOBOXEDIT.0) != 0;
-        let is_selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-        let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
-        let is_placeholder = dis.CtlID as usize == ID_COMBO_PEERS && dis.itemID == 0;
-        let highlight = is_selected && !is_disabled;
-
-        let bg_brush = if highlight {
-            gdi.brush_combo_sel
-        } else {
-            gdi.brush_input
-        };
-        let _ = FillRect(dis.hDC, &dis.rcItem, bg_brush);
-
-        if highlight {
-            if !is_combo_edit {
-                let accent_w = scale_px(3, dpi).max(2);
-                let accent_rc = RECT {
-                    left: dis.rcItem.left,
-                    top: dis.rcItem.top,
-                    right: (dis.rcItem.left + accent_w).min(dis.rcItem.right),
-                    bottom: dis.rcItem.bottom,
-                };
-                let _ = FillRect(dis.hDC, &accent_rc, gdi.brush_cyan);
-            }
-            let _ = FrameRect(dis.hDC, &dis.rcItem, gdi.brush_border);
-        }
-
-        let Some(text) = read_combo_item_text(dis.hwndItem, dis.itemID) else {
-            return;
-        };
-
-        let text_col = if highlight {
-            COL_CYAN
-        } else if is_disabled || is_placeholder {
-            COL_TEXT_MUTED
-        } else {
-            COL_TEXT_PRIMARY
-        };
-        let font = if highlight && !is_combo_edit {
-            gdi.font_body_bold
-        } else {
-            gdi.font_body
-        };
-
-        let pad_l = scale_px(8, dpi);
-        let pad_r = scale_px(6, dpi);
-        let text_rc = RECT {
-            left: (dis.rcItem.left + pad_l).min(dis.rcItem.right),
-            top: dis.rcItem.top,
-            right: (dis.rcItem.right - pad_r).max(dis.rcItem.left),
-            bottom: dis.rcItem.bottom,
-        };
-        draw_text_line(dis.hDC, font, text_col, &text, text_rc, TextAlign::Left);
-    }
-
-    unsafe fn draw_dark_input_frame(
-        hdc: HDC,
-        gdi: &DashboardGdi,
-        dpi: u32,
-        (x, y, w, h): (i32, i32, i32, i32),
-    ) {
-        let s = |dip: i32| scale_px(dip, dpi);
-        let prev_brush = SelectObject(hdc, HGDIOBJ(gdi.brush_input.0));
-        let prev_pen = SelectObject(hdc, HGDIOBJ(gdi.pen_border.0));
-        let r = s(8);
-        let _ = RoundRect(hdc, s(x), s(y), s(x + w), s(y + h), r, r);
-        SelectObject(hdc, prev_pen);
-        SelectObject(hdc, prev_brush);
-    }
-
-    struct PillBadgeSpec<'a> {
-        rect: RECT,
-        radius: i32,
-        bg: HBRUSH,
-        text_col: COLORREF,
-        font: HFONT,
-        text: &'a str,
-    }
-
-    unsafe fn draw_pill_badge(hdc: HDC, pen_border: HPEN, spec: PillBadgeSpec<'_>) {
-        let prev_brush = SelectObject(hdc, HGDIOBJ(spec.bg.0));
-        let prev_pen = SelectObject(hdc, HGDIOBJ(pen_border.0));
-        let _ = RoundRect(
-            hdc,
-            spec.rect.left,
-            spec.rect.top,
-            spec.rect.right,
-            spec.rect.bottom,
-            spec.radius,
-            spec.radius,
-        );
-        SelectObject(hdc, prev_pen);
-        SelectObject(hdc, prev_brush);
-        draw_text_line(
-            hdc,
-            spec.font,
-            spec.text_col,
-            spec.text,
-            spec.rect,
-            TextAlign::Center,
-        );
-    }
-
-    unsafe fn draw_text_wrapped(
-        hdc: HDC,
-        font: HFONT,
-        color: COLORREF,
-        text: &str,
-        mut rect: RECT,
-    ) {
-        let prev_font = SelectObject(hdc, HGDIOBJ(font.0));
-        SetTextColor(hdc, color);
-        SetBkMode(hdc, TRANSPARENT);
-        let mut wide = encode_wide_null(text);
-        let wide_len = wide.len().saturating_sub(1);
-        let _ = DrawTextW(
-            hdc,
-            &mut wide[..wide_len],
-            &mut rect,
-            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        SelectObject(hdc, prev_font);
     }
 
     fn compute_outer_window_size(
@@ -2491,8 +2225,27 @@ mod platform {
         }
     }
 
+    fn lparam_to_dip(lparam: LPARAM, dpi: u32) -> (f32, f32) {
+        let px_x = (lparam.0 & 0xFFFF) as u16 as i16 as f32;
+        let px_y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+        let scale = 96.0 / (dpi.max(96) as f32);
+        (px_x * scale, px_y * scale)
+    }
+
+    fn request_mouse_leave_tracking(hwnd: HWND) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Native Dark Win32 Modals (`Invita Amico` & `+ Amico / Signaling`)
+    // Modern Direct2D Modals (`Invita Amico` & `Aggiungi Amico & Signaling`)
     // -------------------------------------------------------------------------
 
     struct ParentEnableGuard(HWND);
@@ -2539,144 +2292,172 @@ mod platform {
         SignalingUpdated(Option<String>),
     }
 
+    struct ModalUiState {
+        selected_access: usize,
+        focused_edit: usize,
+        hovered: Option<ModalHit>,
+        pressed: Option<ModalHit>,
+        mouse_tracked: bool,
+        feedback: (String, bool),
+        done: bool,
+        outcome: Option<ModalOutcome>,
+    }
+
     struct ModalContext<'a> {
         kind: ModalKind,
         dpi: u32,
         gdi: &'a DashboardGdi,
         edit_primary: HWND,
-        combo_access: HWND,
         edit_signaling: HWND,
         on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
-        feedback: RefCell<(String, bool)>,
-        done: RefCell<bool>,
-        outcome: RefCell<Option<ModalOutcome>>,
+        d2d: RefCell<Option<D2dUiRenderer>>,
+        hits: RefCell<Vec<HitRegion<ModalHit>>>,
+        state: RefCell<ModalUiState>,
     }
 
     unsafe fn paint_modal(hwnd: HWND, mctx: &ModalContext<'_>) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.0.is_null() {
-            return;
-        }
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let _ = FillRect(hdc, &rc, mctx.gdi.brush_bg);
+        let mut client_rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client_rect);
 
-        let s = |dip: i32| scale_px(dip, mctx.dpi);
-        let (fb_msg, fb_err) = mctx.feedback.borrow().clone();
-
-        match mctx.kind {
-            ModalKind::InviteFriend => {
-                draw_text_line(
-                    hdc,
-                    mctx.gdi.font_section,
-                    COL_CYAN,
-                    "NOME DELL'AMICO (ES. MARCO)",
-                    rect_wh(s(20), s(18), s(340), s(18)),
-                    TextAlign::Left,
-                );
-                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_INVITE_NAME);
-                draw_text_line(
-                    hdc,
-                    mctx.gdi.font_section,
-                    COL_CYAN,
-                    "PERMESSO DI ACCESSO",
-                    rect_wh(s(20), s(84), s(340), s(18)),
-                    TextAlign::Left,
-                );
-                if !fb_msg.is_empty() {
-                    draw_text_line(
-                        hdc,
-                        mctx.gdi.font_small,
-                        if fb_err { COL_ROSE } else { COL_EMERALD },
-                        &fb_msg,
-                        rect_wh(s(20), s(144), s(340), s(18)),
-                        TextAlign::Left,
-                    );
-                }
+        let vm = {
+            let st = mctx.state.borrow();
+            match mctx.kind {
+                ModalKind::InviteFriend => ModalRenderVm {
+                    kind: ModalVmKind::InviteFriend,
+                    title: "Invita un Amico".to_owned(),
+                    subtitle: "Scegli un nome e il livello di controllo su questo PC".to_owned(),
+                    selected_access: st.selected_access,
+                    feedback: st.feedback.0.clone(),
+                    feedback_is_err: st.feedback.1,
+                    focused_edit: st.focused_edit,
+                    hovered: st.hovered,
+                    pressed: st.pressed,
+                },
+                ModalKind::AddFriend => ModalRenderVm {
+                    kind: ModalVmKind::AddFriend,
+                    title: "Aggiungi Amico & Signaling".to_owned(),
+                    subtitle: "Incolla un codice invito permanente (velox://friend?...)".to_owned(),
+                    selected_access: 0,
+                    feedback: st.feedback.0.clone(),
+                    feedback_is_err: st.feedback.1,
+                    focused_edit: st.focused_edit,
+                    hovered: st.hovered,
+                    pressed: st.pressed,
+                },
             }
-            ModalKind::AddFriend => {
-                draw_text_line(
+        };
+
+        let maybe_hits = if let Ok(mut d2d_opt) = mctx.d2d.try_borrow_mut() {
+            if let Some(ref mut d2d) = *d2d_opt {
+                d2d.paint_modal(hdc, client_rect, &vm)
+            } else {
+                let close_rc = DipRect::new(24.0, 120.0, 140.0, 34.0);
+                paint_gdi_fallback(
                     hdc,
-                    mctx.gdi.font_section,
-                    COL_CYAN,
-                    "INCOLLA CODICE INVITO (velox://friend?...)",
-                    rect_wh(s(20), s(16), s(400), s(18)),
-                    TextAlign::Left,
+                    client_rect,
+                    mctx.gdi,
+                    "Direct2D non disponibile",
+                    "[ Chiudi ]",
+                    close_rc,
+                    mctx.dpi,
                 );
-                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_ADD_CODE);
-                let div_rect = rect_wh(s(20), s(122), s(400), s(1).max(1));
-                let _ = FillRect(hdc, &div_rect, mctx.gdi.brush_border);
-                draw_text_line(
-                    hdc,
-                    mctx.gdi.font_section,
-                    COL_TEXT_MUTED,
-                    "SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)",
-                    rect_wh(s(20), s(132), s(400), s(18)),
-                    TextAlign::Left,
-                );
-                draw_dark_input_frame(hdc, mctx.gdi, mctx.dpi, RECT_MODAL_ADD_SIG);
-                if !fb_msg.is_empty() {
-                    draw_text_wrapped(
-                        hdc,
-                        mctx.gdi.font_small,
-                        if fb_err { COL_ROSE } else { COL_EMERALD },
-                        &fb_msg,
-                        rect_wh(s(20), s(194), s(400), s(36)),
-                    );
-                }
+                Some(vec![HitRegion {
+                    rect: close_rc,
+                    hit: ModalHit::Cancel,
+                }])
+            }
+        } else {
+            None
+        };
+        if let Some(new_hits) = maybe_hits {
+            if let Ok(mut h) = mctx.hits.try_borrow_mut() {
+                *h = new_hits;
             }
         }
-
         let _ = EndPaint(hwnd, &ps);
     }
 
-    unsafe fn draw_modal_button(dis: &DRAWITEMSTRUCT, mctx: &ModalContext<'_>) {
-        let cmd_id = dis.CtlID as usize;
-        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-        let (bg_col, border_col, text_col) = if cmd_id == CMD_MODAL_SUBMIT {
-            (
-                if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
-                COL_CYAN,
-                COL_CYAN_TEXT,
-            )
-        } else {
-            (
-                if pressed { COL_BTN_SEC_PRESSED } else { COL_BTN_SEC },
-                COL_BORDER,
-                COL_TEXT_PRIMARY,
-            )
-        };
-
-        let _ = FillRect(dis.hDC, &dis.rcItem, mctx.gdi.brush_bg);
-        let brush = CreateSolidBrush(bg_col);
-        let pen = CreatePen(PS_SOLID, 1, border_col);
-        let prev_brush = SelectObject(dis.hDC, HGDIOBJ(brush.0));
-        let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
-        let radius = scale_px(9, mctx.dpi);
-        let _ = RoundRect(
-            dis.hDC,
-            dis.rcItem.left,
-            dis.rcItem.top,
-            dis.rcItem.right,
-            dis.rcItem.bottom,
-            radius,
-            radius,
-        );
-        SelectObject(dis.hDC, prev_pen);
-        SelectObject(dis.hDC, prev_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-
-        let label = read_window_text(dis.hwndItem);
-        draw_text_line(
-            dis.hDC,
-            mctx.gdi.font_body_bold,
-            text_col,
-            &label,
-            dis.rcItem,
-            TextAlign::Center,
-        );
+    unsafe fn handle_modal_hit(hwnd: HWND, mctx: &ModalContext<'_>, hit: ModalHit) {
+        match hit {
+            ModalHit::AccessOption(idx) => {
+                mctx.state.borrow_mut().selected_access = idx.min(2);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            ModalHit::Submit => match mctx.kind {
+                ModalKind::InviteFriend => {
+                    let name = read_window_text(mctx.edit_primary);
+                    let access_idx = mctx.state.borrow().selected_access;
+                    let access = match access_idx {
+                        1 => FriendAccess::Unattended,
+                        2 => FriendAccess::ViewOnly,
+                        _ => FriendAccess::AskApproval,
+                    };
+                    {
+                        let mut st = mctx.state.borrow_mut();
+                        st.outcome = Some(ModalOutcome::InviteCreated {
+                            friend_name: name,
+                            access,
+                        });
+                        st.done = true;
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
+                ModalKind::AddFriend => {
+                    let raw_code = read_window_text(mctx.edit_primary);
+                    match parse_add_friend_modal_input(&raw_code) {
+                        Ok(entry) => {
+                            {
+                                let mut st = mctx.state.borrow_mut();
+                                st.outcome = Some(ModalOutcome::FriendAdded(entry));
+                                st.done = true;
+                            }
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(msg) => {
+                            mctx.state.borrow_mut().feedback = (msg, true);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            },
+            ModalHit::SaveSignaling => {
+                let raw_sig = read_window_text(mctx.edit_signaling);
+                let trimmed = raw_sig.trim().to_owned();
+                let opt = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                if let Some(cb) = mctx.on_signaling_saved {
+                    match cb(opt) {
+                        Ok(saved) => {
+                            let msg = match saved {
+                                Some(ref s) => format!("Signaling salvato: {s}"),
+                                None => "Server Signaling rimosso.".to_owned(),
+                            };
+                            let mut st = mctx.state.borrow_mut();
+                            st.feedback = (msg, false);
+                            st.outcome = Some(ModalOutcome::SignalingUpdated(saved));
+                        }
+                        Err(err) => {
+                            let msg = if err.starts_with("Servizio protetto:") {
+                                err
+                            } else {
+                                format!("Errore: {err}")
+                            };
+                            mctx.state.borrow_mut().feedback = (msg, true);
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            ModalHit::Cancel => {
+                mctx.state.borrow_mut().done = true;
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 
     unsafe extern "system" fn modal_wnd_proc(
@@ -2687,6 +2468,7 @@ mod platform {
     ) -> LRESULT {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ModalContext<'_>;
         match msg {
+            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 if !ptr.is_null() {
                     paint_modal(hwnd, &*ptr);
@@ -2694,35 +2476,7 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_MEASUREITEM => {
-                if lparam.0 != 0 {
-                    let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-                    if mis.CtlType == ODT_COMBOBOX {
-                        let dpi = if !ptr.is_null() {
-                            (*ptr).dpi
-                        } else {
-                            GetDpiForWindow(hwnd).max(96)
-                        };
-                        mis.itemHeight = scale_px(26, dpi).max(18) as u32;
-                        return LRESULT(1);
-                    }
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_DRAWITEM => {
-                if !ptr.is_null() && lparam.0 != 0 {
-                    let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-                    let mctx = &*ptr;
-                    if dis.CtlType == ODT_COMBOBOX {
-                        draw_owner_combobox(dis, mctx.gdi, mctx.dpi);
-                    } else {
-                        draw_modal_button(dis, mctx);
-                    }
-                    return LRESULT(1);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            WM_CTLCOLOREDIT => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
                     let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
@@ -2732,104 +2486,139 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_MOUSEMOVE => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
-                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                    SetTextColor(hdc, COL_TEXT_PRIMARY);
-                    SetBkColor(hdc, COL_BG);
-                    return LRESULT(mctx.gdi.brush_bg.0 as isize);
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let hit = hit_test(&mctx.hits.borrow(), dx, dy);
+                    let (changed, need_track) = {
+                        let mut st = mctx.state.borrow_mut();
+                        let ch = st.hovered != hit;
+                        st.hovered = hit;
+                        let nt = !st.mouse_tracked;
+                        if nt {
+                            st.mouse_tracked = true;
+                        }
+                        (ch, nt)
+                    };
+                    if need_track {
+                        request_mouse_leave_tracking(hwnd);
+                    }
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let changed = {
+                        let mut st = mctx.state.borrow_mut();
+                        let ch = st.hovered.is_some() || st.pressed.is_some();
+                        st.hovered = None;
+                        st.pressed = None;
+                        st.mouse_tracked = false;
+                        ch
+                    };
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if !ptr.is_null() && ((lparam.0 & 0xFFFF) as u32) == HTCLIENT {
+                    let mctx = &*ptr;
+                    if mctx.state.borrow().hovered.is_some() {
+                        if let Ok(hand) = LoadCursorW(HINSTANCE::default(), IDC_HAND) {
+                            let _ = SetCursor(hand);
+                            return LRESULT(1);
+                        }
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
+            WM_LBUTTONDOWN => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
-                    match cmd {
-                        CMD_MODAL_SUBMIT => match mctx.kind {
-                            ModalKind::InviteFriend => {
-                                let name = read_window_text(mctx.edit_primary);
-                                let access = match read_combo_index(mctx.combo_access) {
-                                    1 => FriendAccess::Unattended,
-                                    2 => FriendAccess::ViewOnly,
-                                    _ => FriendAccess::AskApproval,
-                                };
-                                *mctx.outcome.borrow_mut() = Some(ModalOutcome::InviteCreated {
-                                    friend_name: name,
-                                    access,
-                                });
-                                *mctx.done.borrow_mut() = true;
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            ModalKind::AddFriend => {
-                                let raw_code = read_window_text(mctx.edit_primary);
-                                match parse_add_friend_modal_input(&raw_code) {
-                                    Ok(entry) => {
-                                        *mctx.outcome.borrow_mut() =
-                                            Some(ModalOutcome::FriendAdded(entry));
-                                        *mctx.done.borrow_mut() = true;
-                                        let _ = DestroyWindow(hwnd);
-                                    }
-                                    Err(msg) => {
-                                        *mctx.feedback.borrow_mut() = (msg, true);
-                                        let _ = InvalidateRect(hwnd, None, false);
-                                    }
-                                }
-                            }
-                        },
-                        CMD_MODAL_SAVE_SIGNALING => {
-                            let raw_sig = read_window_text(mctx.edit_signaling);
-                            let trimmed = raw_sig.trim().to_owned();
-                            let opt = if trimmed.is_empty() {
-                                None
-                            } else {
-                                Some(trimmed)
-                            };
-                            if let Some(cb) = mctx.on_signaling_saved {
-                                match cb(opt) {
-                                    Ok(saved) => {
-                                        let msg = match saved {
-                                            Some(ref s) => format!("Signaling salvato: {s}"),
-                                            None => "Server Signaling rimosso.".to_owned(),
-                                        };
-                                        *mctx.feedback.borrow_mut() = (msg, false);
-                                        *mctx.outcome.borrow_mut() =
-                                            Some(ModalOutcome::SignalingUpdated(saved));
-                                    }
-                                    Err(err) => {
-                                        let msg = if err.starts_with("Servizio protetto:") {
-                                            err
-                                        } else {
-                                            format!("Errore: {err}")
-                                        };
-                                        *mctx.feedback.borrow_mut() = (msg, true);
-                                    }
-                                }
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let focus_target = match mctx.kind {
+                        ModalKind::InviteFriend if dip_box_contains(RECT_MODAL_INVITE_NAME, dx, dy) => {
+                            Some(mctx.edit_primary)
                         }
-                        CMD_MODAL_CANCEL => {
-                            *mctx.done.borrow_mut() = true;
-                            let _ = DestroyWindow(hwnd);
+                        ModalKind::AddFriend if dip_box_contains(RECT_MODAL_ADD_CODE, dx, dy) => {
+                            Some(mctx.edit_primary)
                         }
-                        _ => {}
+                        ModalKind::AddFriend if dip_box_contains(RECT_MODAL_ADD_SIG, dx, dy) => {
+                            Some(mctx.edit_signaling)
+                        }
+                        _ => None,
+                    };
+                    let hit = hit_test(&mctx.hits.borrow(), dx, dy);
+                    let had_edit_focus = {
+                        let mut st = mctx.state.borrow_mut();
+                        st.pressed = hit;
+                        st.focused_edit != 0
+                    };
+                    if let Some(edit) = focus_target {
+                        let _ = SetFocus(edit);
+                    } else if had_edit_focus {
+                        let _ = SetFocus(hwnd);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let hit = hit_test(&mctx.hits.borrow(), dx, dy);
+                    let pressed = {
+                        let mut st = mctx.state.borrow_mut();
+                        st.pressed.take()
+                    };
+                    let _ = InvalidateRect(hwnd, None, false);
+                    if let Some(target) = hit {
+                        if pressed == Some(target) {
+                            handle_modal_hit(hwnd, mctx, target);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let id = wparam.0 & 0xFFFF;
+                    let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                    if notif == EN_SETFOCUS || notif == EN_KILLFOCUS {
+                        let focus_slot = if notif == EN_SETFOCUS {
+                            match id {
+                                ID_MODAL_EDIT_PRIMARY => 1,
+                                ID_MODAL_EDIT_SIGNALING => 2,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        mctx.state.borrow_mut().focused_edit = focus_slot;
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
                 if !ptr.is_null() {
-                    let mctx = &*ptr;
-                    *mctx.done.borrow_mut() = true;
+                    (&*ptr).state.borrow_mut().done = true;
                 }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
                 if !ptr.is_null() {
-                    let mctx = &*ptr;
-                    *mctx.done.borrow_mut() = true;
+                    (&*ptr).state.borrow_mut().done = true;
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 LRESULT(0)
@@ -2850,50 +2639,32 @@ mod platform {
     }
 
     unsafe fn run_modal_dialog(params: ModalDialogParams<'_>) -> Option<ModalOutcome> {
-        let ModalDialogParams {
-            parent,
-            hinstance,
-            dpi,
-            gdi,
-            kind,
-            default_primary,
-            default_signaling,
-            on_signaling_saved,
-        } = params;
         let class_wide = encode_wide_null(MODAL_CLASS_NAME);
         let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(modal_wnd_proc),
-            hInstance: hinstance,
+            hInstance: params.hinstance,
             hCursor: cursor,
             lpszClassName: PCWSTR::from_raw(class_wide.as_ptr()),
             ..WNDCLASSEXW::default()
         };
-        if RegisterClassExW(&wc) == 0 {
-            return None;
-        }
-        let _class_guard = ModalClassGuard {
+        let registered = RegisterClassExW(&wc) != 0;
+        let _class_guard = registered.then(|| ModalClassGuard {
             class_wide: class_wide.clone(),
-            hinstance,
-        };
+            hinstance: params.hinstance,
+        });
 
-        let s = |dip: i32| scale_px(dip, dpi);
-        let modal_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let (client_w_dip, client_h_dip, title) = match kind {
-            ModalKind::InviteFriend => (380, 224, "Invita Amico"),
-            ModalKind::AddFriend => (440, 292, "Aggiungi Amico & Signaling"),
+        let (title, client_w, client_h) = match params.kind {
+            ModalKind::InviteFriend => ("Invita Amico — Velox", MODAL_INVITE_W, MODAL_INVITE_H),
+            ModalKind::AddFriend => ("Aggiungi Amico — Velox", MODAL_ADD_W, MODAL_ADD_H),
         };
-        let (win_w, win_h) = compute_outer_window_size(
-            client_w_dip,
-            client_h_dip,
-            modal_style,
-            WS_EX_DLGMODALFRAME,
-            dpi,
-        );
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let ex_style = WS_EX_DLGMODALFRAME;
+        let (win_w, win_h) = compute_outer_window_size(client_w, client_h, style, ex_style, params.dpi);
 
         let mut parent_rc = RECT::default();
-        let (pos_x, pos_y) = if GetWindowRect(parent, &mut parent_rc).is_ok() {
+        let (pos_x, pos_y) = if GetWindowRect(params.parent, &mut parent_rc).is_ok() {
             let pw = parent_rc.right - parent_rc.left;
             let ph = parent_rc.bottom - parent_rc.top;
             (
@@ -2901,22 +2672,22 @@ mod platform {
                 (parent_rc.top + (ph - win_h) / 2).max(16),
             )
         } else {
-            (100, 100)
+            (120, 120)
         };
 
-        let title_wide = encode_wide_null(title);
+        let title_w = encode_wide_null(title);
         let Ok(dlg) = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            ex_style,
             PCWSTR::from_raw(class_wide.as_ptr()),
-            PCWSTR::from_raw(title_wide.as_ptr()),
-            modal_style,
+            PCWSTR::from_raw(title_w.as_ptr()),
+            style,
             pos_x,
             pos_y,
             win_w,
             win_h,
-            parent,
+            params.parent,
             HMENU::default(),
-            hinstance,
+            params.hinstance,
             None,
         ) else {
             return None;
@@ -2930,171 +2701,88 @@ mod platform {
             std::mem::size_of::<i32>() as u32,
         );
 
-        let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-        let combo_style = WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
-
-        let (edit_primary, combo_access, edit_signaling) = match kind {
+        let (edit_primary, edit_signaling) = match params.kind {
             ModalKind::InviteFriend => {
                 let edit_name = create_dark_edit(
                     dlg,
-                    hinstance,
-                    dpi,
+                    params.hinstance,
+                    params.dpi,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_INVITE_NAME,
                         id: ID_MODAL_EDIT_PRIMARY,
-                        text: default_primary,
-                        font: gdi.font_body,
+                        text: params.default_primary,
+                        font: params.gdi.font_mono,
                         limit: 64,
                     },
                 );
-
-                let combo = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "COMBOBOX",
-                        text: "",
-                        style: combo_style,
-                        rect: rect_wh(s(20), s(106), s(340), s(140)),
-                        id: ID_MODAL_COMBO_ACCESS,
-                        font: gdi.font_body,
-                    },
-                );
-                apply_dark_combobox_style(combo, dpi);
-                for opt in [
-                    "Chiedi conferma (Consigliato)",
-                    "Accesso libero (Senza conferma)",
-                    "Solo vista (Senza controllo)",
-                ] {
-                    let wide = encode_wide_null(opt);
-                    SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
-                }
-                SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-
-                let _btn_ok = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "BUTTON",
-                        text: "Crea & Copia Invito",
-                        style: btn_style,
-                        rect: rect_wh(s(20), s(170), s(222), s(36)),
-                        id: CMD_MODAL_SUBMIT,
-                        font: gdi.font_body_bold,
-                    },
-                );
-                let _btn_cancel = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "BUTTON",
-                        text: "Annulla",
-                        style: btn_style,
-                        rect: rect_wh(s(252), s(170), s(108), s(36)),
-                        id: CMD_MODAL_CANCEL,
-                        font: gdi.font_body_bold,
-                    },
-                );
-                (edit_name, combo, HWND::default())
+                (edit_name, HWND::default())
             }
             ModalKind::AddFriend => {
                 let edit_code = create_dark_edit(
                     dlg,
-                    hinstance,
-                    dpi,
+                    params.hinstance,
+                    params.dpi,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_ADD_CODE,
                         id: ID_MODAL_EDIT_PRIMARY,
-                        text: default_primary,
-                        font: gdi.font_mono,
+                        text: params.default_primary,
+                        font: params.gdi.font_mono,
                         limit: 2048,
                     },
                 );
-
-                let _btn_add = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "BUTTON",
-                        text: "Aggiungi Amico",
-                        style: btn_style,
-                        rect: rect_wh(s(20), s(76), s(400), s(34)),
-                        id: CMD_MODAL_SUBMIT,
-                        font: gdi.font_body_bold,
-                    },
-                );
-
                 let edit_sig = create_dark_edit(
                     dlg,
-                    hinstance,
-                    dpi,
+                    params.hinstance,
+                    params.dpi,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_ADD_SIG,
                         id: ID_MODAL_EDIT_SIGNALING,
-                        text: default_signaling,
-                        font: gdi.font_mono,
+                        text: params.default_signaling,
+                        font: params.gdi.font_mono,
                         limit: 256,
                     },
                 );
-
-                let _btn_save_sig = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "BUTTON",
-                        text: "Salva Server",
-                        style: btn_style,
-                        rect: rect_wh(s(304), s(154), s(116), s(30)),
-                        id: CMD_MODAL_SAVE_SIGNALING,
-                        font: gdi.font_body_bold,
-                    },
-                );
-
-                let _btn_close = create_child_control(
-                    dlg,
-                    hinstance,
-                    ControlSpec {
-                        class_name: "BUTTON",
-                        text: "Chiudi",
-                        style: btn_style,
-                        rect: rect_wh(s(304), s(240), s(116), s(34)),
-                        id: CMD_MODAL_CANCEL,
-                        font: gdi.font_body_bold,
-                    },
-                );
-                (edit_code, HWND::default(), edit_sig)
+                (edit_code, edit_sig)
             }
         };
 
-        let mctx = ModalContext {
-            kind,
-            dpi,
-            gdi,
+        let d2d = D2dUiRenderer::new(params.dpi).ok();
+        let mctx = Box::new(ModalContext {
+            kind: params.kind,
+            dpi: params.dpi,
+            gdi: params.gdi,
             edit_primary,
-            combo_access,
             edit_signaling,
-            on_signaling_saved,
-            feedback: RefCell::new((String::new(), false)),
-            done: RefCell::new(false),
-            outcome: RefCell::new(None),
-        };
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, std::ptr::from_ref(&mctx) as isize);
+            on_signaling_saved: params.on_signaling_saved,
+            d2d: RefCell::new(d2d),
+            hits: RefCell::new(Vec::new()),
+            state: RefCell::new(ModalUiState {
+                selected_access: 0,
+                focused_edit: 1,
+                hovered: None,
+                pressed: None,
+                mouse_tracked: false,
+                feedback: (String::new(), false),
+                done: false,
+                outcome: None,
+            }),
+        });
+        let mctx_ptr = std::ptr::from_ref(mctx.as_ref()) as isize;
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, mctx_ptr);
 
-        let _enable_guard = ParentEnableGuard(parent);
-        let _ = EnableWindow(parent, false);
+        let _ = EnableWindow(params.parent, false);
+        let _parent_guard = ParentEnableGuard(params.parent);
+
         let _ = ShowWindow(dlg, SW_SHOW);
         let _ = SetForegroundWindow(dlg);
         let _ = SetFocus(edit_primary);
         SendMessageW(edit_primary, EM_SETSEL, WPARAM(0), LPARAM(-1));
 
         let mut msg = MSG::default();
-        while !*mctx.done.borrow() && IsWindow(dlg).as_bool() {
-            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
-            if ret <= 0 {
-                if ret == 0 {
+        while !mctx.state.borrow().done && IsWindow(dlg).as_bool() {
+            let res = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if res <= 0 {
+                if res == 0 {
                     PostQuitMessage(msg.wParam.0 as i32);
                 }
                 break;
@@ -3102,16 +2790,25 @@ mod platform {
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_ESCAPE.0 {
-                    let _ = PostMessageW(dlg, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    handle_modal_hit(dlg, &mctx, ModalHit::Cancel);
                     continue;
                 }
                 if vk == VK_RETURN.0 {
-                    let target_cmd = if !edit_signaling.0.is_null() && msg.hwnd == edit_signaling {
-                        CMD_MODAL_SAVE_SIGNALING
+                    let hit = if !edit_signaling.0.is_null() && msg.hwnd == edit_signaling {
+                        ModalHit::SaveSignaling
                     } else {
-                        CMD_MODAL_SUBMIT
+                        ModalHit::Submit
                     };
-                    let _ = PostMessageW(dlg, WM_COMMAND, WPARAM(target_cmd), LPARAM(0));
+                    handle_modal_hit(dlg, &mctx, hit);
+                    continue;
+                }
+                if vk == VK_TAB.0 && !edit_signaling.0.is_null() {
+                    let next = if msg.hwnd == edit_primary {
+                        edit_signaling
+                    } else {
+                        edit_primary
+                    };
+                    let _ = SetFocus(next);
                     continue;
                 }
             }
@@ -3123,9 +2820,13 @@ mod platform {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
             let _ = DestroyWindow(dlg);
         }
-
-        mctx.outcome.into_inner()
+        let outcome = mctx.state.borrow_mut().outcome.take();
+        outcome
     }
+
+    // -------------------------------------------------------------------------
+    // Main Widescreen Direct2D Dashboard (`860 × 550` DIPs)
+    // -------------------------------------------------------------------------
 
     pub(super) fn run_dashboard_loop(
         config: TrayConfig,
@@ -3163,10 +2864,10 @@ mod platform {
                 PCWSTR::from_raw(class_name.as_ptr()),
                 PCWSTR::from_raw(window_title.as_ptr()),
                 style,
-                ((screen_w - DASHBOARD_CLIENT_W) / 2).max(20),
-                ((screen_h - DASHBOARD_CLIENT_H) / 2).max(20),
-                DASHBOARD_CLIENT_W,
-                DASHBOARD_CLIENT_H,
+                ((screen_w - DASHBOARD_W) / 2).max(20),
+                ((screen_h - DASHBOARD_H) / 2).max(20),
+                DASHBOARD_W,
+                DASHBOARD_H,
                 HWND::default(),
                 HMENU::default(),
                 hinstance,
@@ -3195,6 +2896,13 @@ mod platform {
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let gdi = DashboardGdi::new(dpi);
+        let d2d = match D2dUiRenderer::new(dpi) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                tracing::error!(error = %err, "Direct2D UI renderer init failed");
+                None
+            }
+        };
 
         let embedded_icon =
             unsafe { LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance(1))) }.ok();
@@ -3218,14 +2926,8 @@ mod platform {
             }
         }
 
-        let s = |dip: i32| scale_px(dip, dpi);
-        let (win_w, win_h) = compute_outer_window_size(
-            DASHBOARD_CLIENT_W,
-            DASHBOARD_CLIENT_H,
-            style,
-            WINDOW_EX_STYLE(0),
-            dpi,
-        );
+        let (win_w, win_h) =
+            compute_outer_window_size(DASHBOARD_W, DASHBOARD_H, style, WINDOW_EX_STYLE(0), dpi);
         unsafe {
             let _ = MoveWindow(
                 hwnd,
@@ -3237,53 +2939,8 @@ mod platform {
             );
         }
 
-        let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-        let combo_style = WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
-        let combo_peers_style = combo_style | WS_VSCROLL;
-
-        // Top Bar: 1-click Auto-Updater pill between v0.6.0 pill and status badge
-        let btn_update = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Aggiorna",
-                style: btn_style,
-                rect: rect_wh(s(262), s(13), s(106), s(28)),
-                id: CMD_CHECK_OR_APPLY_UPDATE,
-                font: gdi.font_section,
-            },
-        );
-
-        // Card 1: Questo PC (Invita Amico + Copia Link + Chiave Personale)
-        let _btn_invite = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Invita Amico",
-                style: btn_style,
-                rect: rect_wh(s(346), s(80), s(140), s(32)),
-                id: CMD_INVITE_FRIEND,
-                font: gdi.font_body_bold,
-            },
-        );
-        let _btn_copy = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Copia Link",
-                style: btn_style,
-                rect: rect_wh(s(346), s(118), s(140), s(32)),
-                id: CMD_COPY_PRIMARY_URI,
-                font: gdi.font_body_bold,
-            },
-        );
-
+        // Only 3 dark borderless EDIT boxes live as native Win32 child windows; every card,
+        // button, pill, segmented control, icon, and glow is Direct2D GPU-rendered.
         let initial_key_text = config.initial_access_key.as_deref().unwrap_or("");
         let edit_access_key = create_dark_edit(
             hwnd,
@@ -3297,79 +2954,6 @@ mod platform {
                 limit: 64,
             },
         );
-        let _btn_save_key = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Salva",
-                style: btn_style,
-                rect: rect_wh(s(346), s(194), s(140), s(30)),
-                id: CMD_SAVE_ACCESS_KEY,
-                font: gdi.font_body_bold,
-            },
-        );
-
-        // Card 2: Amici & Dispositivi (Dark owner-drawn selector + Target + 3-col Key/Quality/Codec + CTA)
-        let combo_peers = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "COMBOBOX",
-                text: "",
-                style: combo_peers_style,
-                rect: rect_wh(s(34), s(301), s(280), s(240)),
-                id: ID_COMBO_PEERS,
-                font: gdi.font_body,
-            },
-        );
-        apply_dark_combobox_style(combo_peers, dpi);
-        let _btn_add_friend = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "+ Amico",
-                style: btn_style,
-                rect: rect_wh(s(322), s(301), s(80), s(30)),
-                id: CMD_ADD_FRIEND_DIALOG,
-                font: gdi.font_section,
-            },
-        );
-        let _btn_remove_friend = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "−",
-                style: btn_style,
-                rect: rect_wh(s(408), s(301), s(36), s(30)),
-                id: CMD_REMOVE_FRIEND,
-                font: gdi.font_body_bold,
-            },
-        );
-        let _btn_refresh = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "↻",
-                style: btn_style,
-                rect: rect_wh(s(450), s(301), s(36), s(30)),
-                id: CMD_REFRESH_PEERS,
-                font: gdi.font_body_bold,
-            },
-        );
-
-        let initial_friends = config
-            .friends_store
-            .read()
-            .map(|s| s.entries.clone())
-            .unwrap_or_default();
-        let initial_combo_items =
-            build_unified_combo_entries(&initial_friends, &HashSet::new(), &[]);
-        populate_unified_combo(combo_peers, &initial_combo_items, None);
-
         let saved_target = load_last_target(&config.config_dir).unwrap_or_default();
         let edit_target = create_dark_edit(
             hwnd,
@@ -3396,115 +2980,23 @@ mod platform {
             },
         );
 
-        let combo_profile = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "COMBOBOX",
-                text: "",
-                style: combo_style,
-                rect: rect_wh(s(250), s(421), s(134), s(150)),
-                id: ID_COMBO_PROFILE,
-                font: gdi.font_body,
-            },
-        );
-        apply_dark_combobox_style(combo_profile, dpi);
-        for item in ["Auto 1080p", "4G 720p", "Ultra 1440p"] {
-            let wide = encode_wide_null(item);
-            unsafe {
-                SendMessageW(
-                    combo_profile,
-                    CB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(wide.as_ptr() as isize),
-                );
-            }
-        }
-        unsafe {
-            SendMessageW(combo_profile, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-        }
-
-        let combo_codec = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "COMBOBOX",
-                text: "",
-                style: combo_style,
-                rect: rect_wh(s(390), s(421), s(96), s(120)),
-                id: ID_COMBO_CODEC,
-                font: gdi.font_body,
-            },
-        );
-        apply_dark_combobox_style(combo_codec, dpi);
-        for item in ["H.264", "HEVC"] {
-            let wide = encode_wide_null(item);
-            unsafe {
-                SendMessageW(
-                    combo_codec,
-                    CB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(wide.as_ptr() as isize),
-                );
-            }
-        }
-        unsafe {
-            SendMessageW(combo_codec, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-        }
-
-        let _btn_connect = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Connetti",
-                style: btn_style,
-                rect: rect_wh(s(34), s(463), s(452), s(40)),
-                id: CMD_CONNECT_CLIENT,
-                font: gdi.font_cta,
-            },
-        );
-
-        // Footer
-        let _btn_hide = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: "Riduci nel Tray",
-                style: btn_style,
-                rect: rect_wh(s(20), s(592), s(234), s(36)),
-                id: CMD_HIDE_TRAY,
-                font: gdi.font_body_bold,
-            },
-        );
-        let exit_label = if config.companion_service_mode {
-            "Chiudi UI"
-        } else {
-            "Esci"
-        };
-        let _btn_exit = create_child_control(
-            hwnd,
-            hinstance,
-            ControlSpec {
-                class_name: "BUTTON",
-                text: exit_label,
-                style: btn_style,
-                rect: rect_wh(s(266), s(592), s(234), s(36)),
-                id: CMD_EXIT,
-                font: gdi.font_body_bold,
-            },
-        );
+        let initial_friends = config
+            .friends_store
+            .read()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
+        let initial_combo_items =
+            build_unified_combo_entries(&initial_friends, &HashSet::new(), &[]);
 
         let show_on_start = config.show_on_start;
         let initial_feedback = if config.companion_service_mode {
             "Servizio SYSTEM+UAC attivo · UAC e Ctrl+Alt+Canc abilitati".to_owned()
         } else if !config.elevated {
-            "Non Admin: esegui scripts\\install-host-elevated.ps1 per UAC & Lock Screen".to_owned()
+            "Non Admin: esegui install-host-elevated.ps1 per UAC & Lock Screen".to_owned()
         } else if config.initial_access_key.is_some() {
-            "Chiave fissa attiva · invita amici o usa la chiave sui tuoi device".to_owned()
+            "Chiave fissa attiva · condividi o usa la chiave sui tuoi device".to_owned()
         } else {
-            "Usa 'Invita Amico' o imposta una Chiave Personale fissa".to_owned()
+            "Usa '+ Invita Amico' o imposta una Chiave Personale fissa".to_owned()
         };
         let initial_feedback_err = !config.elevated && !config.companion_service_mode;
 
@@ -3527,6 +3019,9 @@ mod platform {
             config,
             dpi,
             hinstance,
+            edit_access_key,
+            edit_target,
+            edit_pin,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
             client_feedback,
@@ -3534,19 +3029,23 @@ mod platform {
             peer_refresh_state,
             peer_refresh_in_flight,
             gdi,
+            d2d: RefCell::new(d2d),
+            hits: RefCell::new(Vec::new()),
+            modal_open: Cell::new(false),
             state: RefCell::new(DashboardState {
-                btn_update,
-                edit_access_key,
-                combo_peers,
-                edit_target,
-                edit_pin,
-                combo_profile,
-                combo_codec,
                 combo_items: initial_combo_items,
                 tailscale_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
                 selected_friend_id: None,
+                selected_card_idx: None,
                 selected_route_hint: String::new(),
+                selected_quality: 1, // Auto 1080p default
+                selected_codec: 0,   // H.264 default
+                scroll_y: 0.0,
+                focused_edit: 0,
+                hovered: None,
+                pressed: None,
+                mouse_tracked: false,
                 suppress_target_change: false,
                 live,
                 host_feedback: initial_feedback,
@@ -3590,7 +3089,7 @@ mod platform {
         }
 
         let _icon_guard = if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
-            tracing::info!("Velox native dashboard and system tray active");
+            tracing::info!("Velox native Direct2D dashboard and system tray active");
             Some(NotifyIconGuard(nid))
         } else {
             None
@@ -3613,6 +3112,31 @@ mod platform {
         if !ctx_box.config.shutdown.load(Ordering::SeqCst) {
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
+                if msg.message == WM_KEYDOWN {
+                    let vk = msg.wParam.0 as u16;
+                    if vk == VK_RETURN.0 {
+                        if msg.hwnd == edit_access_key {
+                            unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::SaveAccessKey) };
+                            continue;
+                        }
+                        if msg.hwnd == edit_target || msg.hwnd == edit_pin {
+                            unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::QuickConnect) };
+                            continue;
+                        }
+                    } else if vk == VK_TAB.0 {
+                        let next = if msg.hwnd == edit_access_key {
+                            edit_target
+                        } else if msg.hwnd == edit_target {
+                            edit_pin
+                        } else {
+                            edit_access_key
+                        };
+                        unsafe {
+                            let _ = SetFocus(next);
+                        }
+                        continue;
+                    }
+                }
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -3633,490 +3157,781 @@ mod platform {
         drop(ctx_box);
     }
 
-    unsafe fn draw_text_line(
-        hdc: HDC,
-        font: HFONT,
-        color: COLORREF,
-        text: &str,
-        mut rect: RECT,
-        align: TextAlign,
-    ) {
-        let prev_font = SelectObject(hdc, HGDIOBJ(font.0));
-        SetTextColor(hdc, color);
-        SetBkMode(hdc, TRANSPARENT);
-        let mut wide = encode_wide_null(text);
-        let wide_len = wide.len().saturating_sub(1);
-        let align_flag = match align {
-            TextAlign::Left => DT_LEFT,
-            TextAlign::Center => DT_CENTER,
-            TextAlign::Right => DT_RIGHT,
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut wide[..wide_len],
-            &mut rect,
-            align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        SelectObject(hdc, prev_font);
+    fn build_device_cards_vm(
+        items: &[ComboEntry],
+        ts_peers: &[TailscalePeer],
+        selected_idx: Option<usize>,
+        fallback_sig: Option<&str>,
+    ) -> Vec<DeviceCardVm> {
+        let mut cards = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let selected = selected_idx == Some(idx);
+            match item {
+                ComboEntry::RemoteFriend { entry, online, .. } => {
+                    let icon = if entry.os.eq_ignore_ascii_case("android") {
+                        DeviceIconKind::AndroidPhone
+                    } else {
+                        DeviceIconKind::WindowsPc
+                    };
+                    let mut chips = Vec::with_capacity(4);
+                    if entry.lan_ip.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        chips.push(CardChip {
+                            label: "LAN".to_owned(),
+                            tone: BadgeTone::Emerald,
+                        });
+                    }
+                    if entry
+                        .signaling_server
+                        .as_deref()
+                        .or(fallback_sig)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        chips.push(CardChip {
+                            label: "P2P".to_owned(),
+                            tone: BadgeTone::Cyan,
+                        });
+                    }
+                    if entry
+                        .public_endpoint
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        chips.push(CardChip {
+                            label: "Pub".to_owned(),
+                            tone: BadgeTone::Cyan,
+                        });
+                    }
+                    if entry
+                        .tailscale_ip
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        chips.push(CardChip {
+                            label: "TS".to_owned(),
+                            tone: BadgeTone::Indigo,
+                        });
+                    }
+                    let (acc_lbl, acc_tone) = match entry.access {
+                        FriendAccess::Unattended => ("Libero", BadgeTone::Emerald),
+                        FriendAccess::AskApproval => ("Conferma", BadgeTone::Cyan),
+                        FriendAccess::ViewOnly => ("Vista", BadgeTone::Amber),
+                    };
+                    chips.push(CardChip {
+                        label: acc_lbl.to_owned(),
+                        tone: acc_tone,
+                    });
+                    cards.push(DeviceCardVm {
+                        index: idx,
+                        title: entry.name.clone(),
+                        subtitle: entry.velox_id.clone(),
+                        icon,
+                        online: *online,
+                        selected,
+                        connectable: true,
+                        removable: true,
+                        chips,
+                    });
+                }
+                ComboEntry::LocalInvite { entry, .. } => {
+                    let (acc_lbl, acc_tone) = match entry.access {
+                        FriendAccess::Unattended => ("Libero", BadgeTone::Emerald),
+                        FriendAccess::AskApproval => ("Conferma", BadgeTone::Cyan),
+                        FriendAccess::ViewOnly => ("Solo vista", BadgeTone::Amber),
+                    };
+                    cards.push(DeviceCardVm {
+                        index: idx,
+                        title: entry.name.clone(),
+                        subtitle: "Chiave ospite attiva".to_owned(),
+                        icon: DeviceIconKind::GuestKey,
+                        online: false,
+                        selected,
+                        connectable: false,
+                        removable: true,
+                        chips: vec![
+                            CardChip {
+                                label: "Ospite".to_owned(),
+                                tone: BadgeTone::Amber,
+                            },
+                            CardChip {
+                                label: acc_lbl.to_owned(),
+                                tone: acc_tone,
+                            },
+                        ],
+                    });
+                }
+                ComboEntry::TailscalePeer(peer) => {
+                    let ts_meta = ts_peers.iter().find(|p| p.ip == peer.ip);
+                    let online = ts_meta
+                        .map(|p| p.online)
+                        .unwrap_or_else(|| peer.label.starts_with('●'));
+                    let is_android = ts_meta
+                        .map(|p| p.os.eq_ignore_ascii_case("android"))
+                        .unwrap_or(false);
+                    let title = ts_meta
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| peer.ip.clone());
+                    let mut chips = vec![CardChip {
+                        label: "Tailscale".to_owned(),
+                        tone: BadgeTone::Indigo,
+                    }];
+                    if online {
+                        chips.push(CardChip {
+                            label: "Online".to_owned(),
+                            tone: BadgeTone::Emerald,
+                        });
+                    }
+                    cards.push(DeviceCardVm {
+                        index: idx,
+                        title,
+                        subtitle: peer.ip.clone(),
+                        icon: if is_android {
+                            DeviceIconKind::AndroidPhone
+                        } else {
+                            DeviceIconKind::WindowsPc
+                        },
+                        online,
+                        selected,
+                        connectable: true,
+                        removable: false,
+                        chips,
+                    });
+                }
+            }
+        }
+        cards
     }
 
     unsafe fn paint_dashboard(hwnd: HWND, ctx: &DashboardContext) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.0.is_null() {
-            return;
-        }
-
         let mut client_rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rect);
-        let _ = FillRect(hdc, &client_rect, ctx.gdi.brush_bg);
 
-        let dpi = ctx.dpi;
-        let (host_fb, host_fb_err, route_hint, live) = {
-            let st = ctx.state.borrow();
-            (
-                st.host_feedback.clone(),
-                st.host_feedback_is_err,
-                st.selected_route_hint.clone(),
-                st.live.clone(),
-            )
-        };
         let (client_fb, client_fb_err) = ctx
             .client_feedback
             .lock()
             .map(|g| (g.message.clone(), g.is_err))
             .unwrap_or_else(|_| (String::new(), false));
-        let connected_peer = ctx
-            .connected_client
+        let connected_peer = ctx.connected_client.lock().ok().and_then(|g| g.clone());
+        let (upd_busy, upd_ver) = ctx
+            .update_ui
             .lock()
             .ok()
-            .and_then(|g| g.clone());
-        let s = |dip: i32| scale_px(dip, dpi);
+            .map(|u| (u.busy, u.available_update.as_ref().map(|a| a.version.clone())))
+            .unwrap_or((UpdateBusy::Idle, None));
 
-        // Top Bar (`y = 14..52`, `x = 20..500`)
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_title,
-            COL_TEXT_PRIMARY,
-            "Velox",
-            rect_wh(s(20), s(10), s(78), s(32)),
-            TextAlign::Left,
-        );
-        draw_pill_badge(
-            hdc,
-            ctx.gdi.pen_border,
-            PillBadgeSpec {
-                rect: rect_wh(s(104), s(16), s(54), s(22)),
-                radius: s(11),
-                bg: ctx.gdi.brush_input,
-                text_col: COL_TEXT_MUTED,
-                font: ctx.gdi.font_section,
-                text: APP_VERSION_TAG,
-            },
-        );
+        let vm = {
+            let st = ctx.state.borrow();
+            let live = &st.live;
 
-        let is_system_active =
-            (ctx.config.companion_service_mode && live.service_online) || live.running_as_system;
-        let (badge_brush, badge_col, badge_text) = if is_system_active {
-            (ctx.gdi.brush_emerald_bg, COL_EMERALD, "● SYSTEM+UAC")
-        } else if ctx.config.companion_service_mode && !live.service_online {
-            (ctx.gdi.brush_amber_bg, COL_AMBER, "Servizio Off")
-        } else if ctx.config.elevated {
-            (ctx.gdi.brush_emerald_bg, COL_EMERALD, "● Admin")
-        } else {
-            (ctx.gdi.brush_amber_bg, COL_AMBER, "Non Admin")
-        };
-        draw_pill_badge(
-            hdc,
-            ctx.gdi.pen_border,
-            PillBadgeSpec {
-                rect: rect_wh(s(378), s(13), s(122), s(28)),
-                radius: s(13),
-                bg: badge_brush,
-                text_col: badge_col,
-                font: ctx.gdi.font_section,
-                text: badge_text,
-            },
-        );
-
-        let prev_brush = SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        let prev_pen = SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
-
-        // Card 1: QUESTO PC (`x = 20..500`, `w = 480`, `y = 48..258`)
-        let _ = RoundRect(hdc, s(20), s(48), s(500), s(258), s(14), s(14));
-
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_section,
-            COL_CYAN,
-            "QUESTO PC",
-            rect_wh(s(34), s(58), s(130), s(18)),
-            TextAlign::Left,
-        );
-        let (peer_label, peer_col) = match connected_peer {
-            Some(peer) => (format!("● {peer}"), COL_EMERALD),
-            None if ctx.config.companion_service_mode => (
-                if live.service_online {
-                    "Companion · Servizio attivo".to_owned()
-                } else {
-                    "Companion · Servizio fermo".to_owned()
-                },
-                if live.service_online {
-                    COL_EMERALD
-                } else {
-                    COL_AMBER
-                },
-            ),
-            None => (
-                format!("{} · {} FPS", ctx.config.resolution, ctx.config.fps),
-                COL_TEXT_MUTED,
-            ),
-        };
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            peer_col,
-            &peer_label,
-            rect_wh(s(172), s(58), s(314), s(18)),
-            TextAlign::Right,
-        );
-
-        // Hero Velox ID (large bold cyan)
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_ip,
-            COL_CYAN,
-            &live.velox_id,
-            rect_wh(s(34), s(80), s(300), s(28)),
-            TextAlign::Left,
-        );
-
-        // Endpoint badge pill + primary address
-        let (net_badge_w, net_badge_bg, net_badge_col, net_badge_label, primary_addr) =
-            if let Some(ref pub_ep) = live.public_endpoint {
-                if live.upnp_active {
-                    (
-                        114,
-                        ctx.gdi.brush_emerald_bg,
-                        COL_EMERALD,
-                        "● Pubblico UPnP",
-                        pub_ep.clone(),
-                    )
-                } else {
-                    (
-                        84,
-                        ctx.gdi.brush_cyan_bg,
-                        COL_CYAN,
-                        "● Pubblico",
-                        pub_ep.clone(),
-                    )
-                }
-            } else if let Some(ref ts) = live.tailscale_ip {
-                (
-                    84,
-                    ctx.gdi.brush_cyan_bg,
-                    COL_CYAN,
-                    "● Tailscale",
-                    ts.clone(),
-                )
+            let is_system_active = (ctx.config.companion_service_mode && live.service_online)
+                || live.running_as_system;
+            let (host_status_label, host_status_tone) = if is_system_active {
+                ("SYSTEM+UAC · Controllo totale".to_owned(), HostStatusTone::Emerald)
+            } else if ctx.config.companion_service_mode && !live.service_online {
+                ("Servizio Velox fermo".to_owned(), HostStatusTone::Amber)
+            } else if ctx.config.elevated {
+                ("Admin attivo · UIPI abilitato".to_owned(), HostStatusTone::Emerald)
             } else {
-                (
-                    58,
-                    ctx.gdi.brush_input,
-                    COL_TEXT_MUTED,
-                    "● LAN",
-                    format!("{}:{}", live.lan_ip, live.port),
-                )
+                ("Non Admin · Solo app utente".to_owned(), HostStatusTone::Amber)
             };
-        draw_pill_badge(
-            hdc,
-            ctx.gdi.pen_border,
-            PillBadgeSpec {
-                rect: rect_wh(s(34), s(113), s(net_badge_w), s(22)),
-                radius: s(10),
-                bg: net_badge_bg,
-                text_col: net_badge_col,
-                font: ctx.gdi.font_section,
-                text: net_badge_label,
-            },
-        );
-        let addr_x = 34 + net_badge_w + 8;
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_PRIMARY,
-            &primary_addr,
-            rect_wh(s(addr_x), s(113), s(336 - addr_x), s(22)),
-            TextAlign::Left,
-        );
 
-        // Secondary endpoint + widened PIN badge (`110 DIP` prevents clipping wide glyphs)
-        let secondary_ep = if let Some(ref ts) = live.tailscale_ip {
-            if live.public_endpoint.is_some() {
-                format!("Tailscale: {ts}")
+            let (host_right_meta, host_right_connected) = match connected_peer {
+                Some(peer) => (format!("● {peer}"), true),
+                None => (format!("{} · {} fps", ctx.config.resolution, ctx.config.fps), false),
+            };
+
+            let (net_badge_label, net_badge_tone, primary_addr) =
+                if let Some(ref pub_ep) = live.public_endpoint {
+                    if live.upnp_active {
+                        ("UPnP".to_owned(), BadgeTone::Emerald, pub_ep.clone())
+                    } else {
+                        ("Pubblico".to_owned(), BadgeTone::Cyan, pub_ep.clone())
+                    }
+                } else if let Some(ref ts) = live.tailscale_ip {
+                    ("Tailscale".to_owned(), BadgeTone::Indigo, ts.clone())
+                } else {
+                    (
+                        "LAN".to_owned(),
+                        BadgeTone::Muted,
+                        format!("{}:{}", live.lan_ip, live.port),
+                    )
+                };
+
+            let secondary_ep = if let Some(ref ts) = live.tailscale_ip {
+                if live.public_endpoint.is_some() {
+                    format!("Tailscale: {ts}")
+                } else {
+                    format!("LAN: {}:{}", live.lan_ip, live.port)
+                }
             } else {
                 format!("LAN: {}:{}", live.lan_ip, live.port)
+            };
+
+            let (signaling_badge, signaling_tone) = if live.signaling_status.starts_with("Online") {
+                ("● Signaling P2P".to_owned(), BadgeTone::Emerald)
+            } else if live.signaling_server.is_some() {
+                ("Signaling...".to_owned(), BadgeTone::Amber)
+            } else if live.upnp_active {
+                ("● UPnP Diretto".to_owned(), BadgeTone::Emerald)
+            } else {
+                ("LAN · UPnP · TS".to_owned(), BadgeTone::Muted)
+            };
+
+            let cards = build_device_cards_vm(
+                &st.combo_items,
+                &st.tailscale_peers,
+                st.selected_card_idx,
+                live.signaling_server.as_deref(),
+            );
+            let online_cnt = cards.iter().filter(|c| c.online).count();
+            let total_cnt = cards.len();
+            let devices_subtitle = if total_cnt == 0 {
+                "Aggiungi un amico o usa Connessione Rapida".to_owned()
+            } else {
+                format!("{total_cnt} dispositivi · {online_cnt} online")
+            };
+
+            DashboardRenderVm {
+                version_tag: APP_VERSION_TAG.to_owned(),
+                host_status_label,
+                host_status_tone,
+                host_right_meta,
+                host_right_connected,
+                velox_id: live.velox_id.clone(),
+                net_badge_label,
+                net_badge_tone,
+                primary_addr,
+                secondary_ep,
+                pairing_pin: live.pairing_code.clone(),
+                host_feedback: st.host_feedback.clone(),
+                host_feedback_is_err: st.host_feedback_is_err,
+                update_label: format_update_pill_label(upd_busy, upd_ver.as_deref()),
+                update_highlighted: upd_busy == UpdateBusy::Idle && upd_ver.is_some(),
+                update_disabled: upd_busy != UpdateBusy::Idle,
+                exit_label: if ctx.config.companion_service_mode {
+                    "Chiudi".to_owned()
+                } else {
+                    "Esci".to_owned()
+                },
+                devices_subtitle,
+                signaling_badge,
+                signaling_tone,
+                cards,
+                scroll_y: st.scroll_y,
+                selected_quality: st.selected_quality,
+                selected_codec: st.selected_codec,
+                route_hint: st.selected_route_hint.clone(),
+                client_feedback: client_fb,
+                client_feedback_is_err: client_fb_err,
+                focused_edit: st.focused_edit,
+                hovered: st.hovered,
+                pressed: st.pressed,
+            }
+        };
+
+        let maybe_hits = if let Ok(mut d2d_opt) = ctx.d2d.try_borrow_mut() {
+            if let Some(ref mut d2d) = *d2d_opt {
+                d2d.paint_dashboard(hdc, client_rect, &vm)
+            } else {
+                let exit_rc = DipRect::new(186.0, 494.0, 120.0, 34.0);
+                paint_gdi_fallback(
+                    hdc,
+                    client_rect,
+                    &ctx.gdi,
+                    "Velox: Direct2D non disponibile",
+                    "[ Esci ]",
+                    exit_rc,
+                    ctx.dpi,
+                );
+                Some(vec![HitRegion {
+                    rect: exit_rc,
+                    hit: DashboardHit::ExitApp,
+                }])
             }
         } else {
-            format!("LAN: {}:{}", live.lan_ip, live.port)
+            None
         };
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            &secondary_ep,
-            rect_wh(s(34), s(140), s(186), s(18)),
-            TextAlign::Left,
-        );
-        let pin_label = format!("PIN {}", live.pairing_code);
-        draw_pill_badge(
-            hdc,
-            ctx.gdi.pen_border,
-            PillBadgeSpec {
-                rect: rect_wh(s(226), s(139), s(110), s(20)),
-                radius: s(8),
-                bg: ctx.gdi.brush_input,
-                text_col: COL_TEXT_PRIMARY,
-                font: ctx.gdi.font_section,
-                text: &pin_label,
-            },
-        );
-
-        // Subtle divider inside Card 1
-        let div1 = rect_wh(s(34), s(165), s(452), s(1).max(1));
-        let _ = FillRect(hdc, &div1, ctx.gdi.brush_border);
-
-        // Personal Access Key label + dark rounded input frame
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Chiave Personale (accesso fisso senza PIN)",
-            rect_wh(s(34), s(173), s(452), s(18)),
-            TextAlign::Left,
-        );
-        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_ACCESS_KEY);
-
-        // Host feedback
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            if host_fb_err { COL_AMBER } else { COL_EMERALD },
-            &host_fb,
-            rect_wh(s(34), s(230), s(452), s(18)),
-            TextAlign::Left,
-        );
-
-        // Card 2: AMICI & DISPOSITIVI (`x = 20..500`, `w = 480`, `y = 268..582`)
-        SelectObject(hdc, HGDIOBJ(ctx.gdi.brush_card.0));
-        SelectObject(hdc, HGDIOBJ(ctx.gdi.pen_border.0));
-        let _ = RoundRect(hdc, s(20), s(268), s(500), s(582), s(14), s(14));
-
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_section,
-            COL_CYAN,
-            "AMICI & DISPOSITIVI",
-            rect_wh(s(34), s(278), s(210), s(18)),
-            TextAlign::Left,
-        );
-        let (sig_badge, sig_col) = if live.signaling_status.starts_with("Online") {
-            (format!("Signaling: ● {}", live.signaling_status), COL_EMERALD)
-        } else if live.signaling_server.is_some() {
-            (
-                format!(
-                    "Signaling: {}",
-                    if live.signaling_status.is_empty() {
-                        "Connessione..."
-                    } else {
-                        &live.signaling_status
-                    }
-                ),
-                COL_AMBER,
-            )
-        } else if live.upnp_active {
-            ("NAT: ● UPnP diretto".to_owned(), COL_EMERALD)
-        } else {
-            ("LAN / UPnP / Tailscale".to_owned(), COL_TEXT_MUTED)
-        };
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            sig_col,
-            &sig_badge,
-            rect_wh(s(252), s(278), s(234), s(18)),
-            TextAlign::Right,
-        );
-
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Indirizzo IP o link (velox://pair · velox://friend)",
-            rect_wh(s(34), s(340), s(452), s(18)),
-            TextAlign::Left,
-        );
-        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_TARGET);
-
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Chiave / PIN",
-            rect_wh(s(34), s(400), s(210), s(18)),
-            TextAlign::Left,
-        );
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Qualità",
-            rect_wh(s(250), s(400), s(134), s(18)),
-            TextAlign::Left,
-        );
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_small,
-            COL_TEXT_MUTED,
-            "Codec",
-            rect_wh(s(390), s(400), s(96), s(18)),
-            TextAlign::Left,
-        );
-        draw_dark_input_frame(hdc, &ctx.gdi, dpi, RECT_EDIT_PIN);
-
-        if !client_fb.is_empty() {
-            draw_text_line(
-                hdc,
-                ctx.gdi.font_small,
-                if client_fb_err { COL_ROSE } else { COL_EMERALD },
-                &client_fb,
-                rect_wh(s(34), s(510), s(452), s(18)),
-                TextAlign::Left,
-            );
+        if let Some(new_hits) = maybe_hits {
+            if let Ok(mut h) = ctx.hits.try_borrow_mut() {
+                *h = new_hits;
+            }
         }
-        if !route_hint.is_empty() {
-            draw_text_line(
-                hdc,
-                ctx.gdi.font_small,
-                COL_TEXT_MUTED,
-                &route_hint,
-                rect_wh(s(34), s(530), s(452), s(18)),
-                TextAlign::Left,
-            );
-        }
-
-        // Micro shortcuts bar at bottom of Card 2
-        let div2 = rect_wh(s(34), s(553), s(452), s(1).max(1));
-        let _ = FillRect(hdc, &div2, ctx.gdi.brush_border);
-        draw_text_line(
-            hdc,
-            ctx.gdi.font_micro,
-            COL_TEXT_MUTED,
-            "Ctrl+Alt+End = CAD · Ctrl+Alt+1/2/3 = Bitrate ABR · F11 = Fullscreen",
-            rect_wh(s(34), s(558), s(452), s(18)),
-            TextAlign::Center,
-        );
-
-        SelectObject(hdc, prev_pen);
-        SelectObject(hdc, prev_brush);
         let _ = EndPaint(hwnd, &ps);
     }
 
-    unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT, ctx: &DashboardContext) {
-        let cmd_id = dis.CtlID as usize;
-        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-        let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+    unsafe fn select_card_by_index(hwnd: HWND, ctx: &DashboardContext, idx: usize) -> bool {
+        let (selected_item, prev_friend_id, fallback_sig) = {
+            let st = ctx.state.borrow();
+            (
+                st.combo_items.get(idx).cloned(),
+                st.selected_friend_id.clone(),
+                st.live.signaling_server.clone(),
+            )
+        };
+        match selected_item {
+            Some(ComboEntry::RemoteFriend { entry, .. }) => {
+                let primary_disp = ordered_connect_candidates(&entry)
+                    .into_iter()
+                    .next()
+                    .map(|(_, ep)| ep)
+                    .unwrap_or_else(|| entry.velox_id.clone());
+                let route_hint = summarize_friend_routes(&entry, fallback_sig.as_deref());
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.suppress_target_change = true;
+                    st.selected_card_idx = Some(idx);
+                    st.selected_friend_id = Some(entry.velox_id.clone());
+                    st.selected_route_hint = route_hint;
+                }
+                set_window_text(ctx.edit_target, &primary_disp);
+                set_window_text(ctx.edit_pin, &entry.friend_secret);
+                ctx.state.borrow_mut().suppress_target_change = false;
+                set_client_feedback(
+                    ctx,
+                    format!("Pronto: {} ({})", entry.name, entry.velox_id),
+                    false,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                true
+            }
+            Some(ComboEntry::LocalInvite { entry, .. }) => {
+                restore_pin_if_matches_friend(ctx, prev_friend_id.as_deref());
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.selected_card_idx = Some(idx);
+                    st.selected_friend_id = Some(entry.velox_id.clone());
+                    st.selected_route_hint =
+                        "Chiave ospite per QUESTO PC · clicca × sulla card per revocare"
+                            .to_owned();
+                }
+                set_client_feedback(
+                    ctx,
+                    format!("Ospite '{}': clicca × sulla card per revocare.", entry.name),
+                    false,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                false
+            }
+            Some(ComboEntry::TailscalePeer(peer)) => {
+                restore_pin_if_matches_friend(ctx, prev_friend_id.as_deref());
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.suppress_target_change = true;
+                    st.selected_card_idx = Some(idx);
+                    st.selected_friend_id = None;
+                    st.selected_route_hint = "Percorso: Tailscale diretto".to_owned();
+                }
+                set_window_text(ctx.edit_target, &peer.ip);
+                ctx.state.borrow_mut().suppress_target_change = false;
+                set_client_feedback(ctx, format!("Pronto: {}", peer.ip), false);
+                let _ = InvalidateRect(hwnd, None, false);
+                true
+            }
+            None => false,
+        }
+    }
 
-        let (bg_col, border_col, text_col) = if disabled {
-            (COL_BTN_DISABLED, COL_BORDER, COL_TEXT_MUTED)
-        } else {
-            match cmd_id {
-                CMD_CONNECT_CLIENT | CMD_INVITE_FRIEND => (
-                    if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
-                    COL_CYAN,
-                    COL_CYAN_TEXT,
-                ),
-                CMD_CHECK_OR_APPLY_UPDATE => {
-                    let has_update = ctx
-                        .update_ui
-                        .lock()
-                        .ok()
-                        .is_some_and(|u| u.available_update.is_some());
-                    if has_update {
-                        (
-                            if pressed { COL_CYAN_PRESSED } else { COL_CYAN },
-                            COL_CYAN,
-                            COL_CYAN_TEXT,
-                        )
+    unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
+        match hit {
+            DashboardHit::CopyVeloxId => {
+                sync_live_status_from_sources(ctx);
+                let id = ctx.state.borrow().live.velox_id.clone();
+                let ok = write_clipboard_text(&id);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.host_feedback = if ok {
+                        format!("Velox ID {id} copiato!")
                     } else {
-                        (
-                            if pressed { COL_BTN_SEC_PRESSED } else { COL_BTN_SEC },
-                            COL_BORDER,
-                            COL_TEXT_PRIMARY,
-                        )
+                        "Errore copia negli appunti.".to_owned()
+                    };
+                    st.host_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CopyPin => {
+                sync_live_status_from_sources(ctx);
+                let pin = ctx.state.borrow().live.pairing_code.clone();
+                let ok = write_clipboard_text(&pin);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.host_feedback = if ok {
+                        format!("PIN {pin} copiato negli appunti!")
+                    } else {
+                        "Errore copia negli appunti.".to_owned()
+                    };
+                    st.host_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CopyPrimaryLink => {
+                sync_live_status_from_sources(ctx);
+                let uri = {
+                    let st = ctx.state.borrow();
+                    st.live
+                        .tailscale_uri
+                        .clone()
+                        .unwrap_or_else(|| st.live.pairing_uri.clone())
+                };
+                let ok = write_clipboard_text(&uri);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.host_feedback = if ok {
+                        "Link rapido copiato negli appunti!".to_owned()
+                    } else {
+                        "Errore copia negli appunti.".to_owned()
+                    };
+                    st.host_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::InviteFriend => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(&ctx.modal_open) else {
+                    return;
+                };
+                sync_live_status_from_sources(ctx);
+                let (live, default_name) = {
+                    let st = ctx.state.borrow();
+                    let next_idx = ctx
+                        .config
+                        .friends_store
+                        .read()
+                        .map(|s| s.entries.len() + 1)
+                        .unwrap_or(1);
+                    (st.live.clone(), format!("Amico #{next_idx}"))
+                };
+
+                if let Some(ModalOutcome::InviteCreated {
+                    friend_name,
+                    access,
+                }) = run_modal_dialog(ModalDialogParams {
+                    parent: hwnd,
+                    hinstance: ctx.hinstance,
+                    dpi: ctx.dpi,
+                    gdi: &ctx.gdi,
+                    kind: ModalKind::InviteFriend,
+                    default_primary: &default_name,
+                    default_signaling: "",
+                    on_signaling_saved: None,
+                }) {
+                    let params = InviteBuildParams {
+                        host_name: &ctx.config.host_name,
+                        velox_id: &live.velox_id,
+                        cert_sha256: &live.cert_sha256,
+                        port: live.port,
+                        lan_ip: &live.lan_ip,
+                        public_endpoint: live.public_endpoint.as_deref(),
+                        tailscale_ip: live.tailscale_ip.as_deref(),
+                        signaling_server: live.signaling_server.as_deref(),
+                        friend_name: &friend_name,
+                        access,
+                    };
+                    let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                    let result = ctx
+                        .config
+                        .friends_store
+                        .write()
+                        .map_err(|_| "lock friends_store fallito".to_owned())
+                        .and_then(|mut store| {
+                            create_and_store_friend_invite(&params, &mut store, &friends_path)
+                        });
+                    match result {
+                        Ok((uri, guest)) => {
+                            let copied = write_clipboard_text(&uri);
+                            rebuild_combo_from_store(ctx, None);
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = if copied {
+                                format!("Invito per '{}' copiato! Invialo all'amico.", guest.name)
+                            } else {
+                                format!("Invito per '{}' salvato (errore copia).", guest.name)
+                            };
+                            st.host_feedback_is_err = !copied;
+                        }
+                        Err(err) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = if err.starts_with("Servizio protetto:") {
+                                err
+                            } else {
+                                format!("Errore invito: {err}")
+                            };
+                            st.host_feedback_is_err = true;
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::AddFriend => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(&ctx.modal_open) else {
+                    return;
+                };
+                sync_live_status_from_sources(ctx);
+                let current_sig = ctx
+                    .state
+                    .borrow()
+                    .live
+                    .signaling_server
+                    .clone()
+                    .unwrap_or_default();
+                let clipboard_prefill = read_clipboard_text()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| starts_with_ignore_ascii_case(s, "velox://friend?"))
+                    .unwrap_or_default();
+
+                let outcome = run_modal_dialog(ModalDialogParams {
+                    parent: hwnd,
+                    hinstance: ctx.hinstance,
+                    dpi: ctx.dpi,
+                    gdi: &ctx.gdi,
+                    kind: ModalKind::AddFriend,
+                    default_primary: &clipboard_prefill,
+                    default_signaling: &current_sig,
+                    on_signaling_saved: ctx.config.on_signaling_saved.as_ref(),
+                });
+                match outcome {
+                    Some(ModalOutcome::FriendAdded(entry)) => {
+                        sync_live_status_from_sources(ctx);
+                        let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                        let save_res = ctx
+                            .config
+                            .friends_store
+                            .write()
+                            .map_err(|_| "lock friends_store fallito".to_owned())
+                            .and_then(|mut store| {
+                                upsert_and_save_friend(&mut store, entry.clone(), &friends_path)
+                            });
+                        match save_res {
+                            Ok(()) => {
+                                rebuild_combo_from_store(ctx, Some(&entry.velox_id));
+                                let fallback_sig = ctx.state.borrow().live.signaling_server.clone();
+                                let primary_disp = ordered_connect_candidates(&entry)
+                                    .into_iter()
+                                    .next()
+                                    .map(|(_, ep)| ep)
+                                    .unwrap_or_else(|| entry.velox_id.clone());
+                                let hint =
+                                    summarize_friend_routes(&entry, fallback_sig.as_deref());
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.suppress_target_change = true;
+                                    st.selected_friend_id = Some(entry.velox_id.clone());
+                                    st.selected_route_hint = hint;
+                                }
+                                set_window_text(ctx.edit_target, &primary_disp);
+                                set_window_text(ctx.edit_pin, &entry.friend_secret);
+                                ctx.state.borrow_mut().suppress_target_change = false;
+                                set_client_feedback(
+                                    ctx,
+                                    format!("Amico '{}' aggiunto e selezionato!", entry.name),
+                                    false,
+                                );
+                                spawn_background_peer_refresh(hwnd, ctx, false);
+                            }
+                            Err(err) => {
+                                let msg = if err.starts_with("Servizio protetto:") {
+                                    err
+                                } else {
+                                    format!("Errore salvataggio amico: {err}")
+                                };
+                                set_client_feedback(ctx, msg, true);
+                            }
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    Some(ModalOutcome::SignalingUpdated(saved)) => {
+                        sync_live_status_from_sources(ctx);
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = match saved {
+                                Some(s) => format!("Server Signaling attivo: {s}"),
+                                None => "Server Signaling disattivato.".to_owned(),
+                            };
+                            st.host_feedback_is_err = false;
+                        }
+                        spawn_background_peer_refresh(hwnd, ctx, false);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    _ => {}
+                }
+            }
+            DashboardHit::SaveAccessKey => {
+                let raw_key = read_window_text(ctx.edit_access_key);
+                let trimmed = raw_key.trim().to_owned();
+                if !trimmed.is_empty() && trimmed.len() < 4 {
+                    let mut st = ctx.state.borrow_mut();
+                    st.host_feedback = "Minimo 4 caratteri (o vuoto per rimuovere).".to_owned();
+                    st.host_feedback_is_err = true;
+                } else if let Some(ref cb) = ctx.config.on_access_key_saved {
+                    let opt = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.clone())
+                    };
+                    match cb(opt) {
+                        Ok(true) => {
+                            if read_window_text(ctx.edit_pin).trim().is_empty() {
+                                set_window_text(ctx.edit_pin, &trimmed);
+                            }
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback =
+                                "Chiave salvata! Impostala uguale sui tuoi device.".to_owned();
+                            st.host_feedback_is_err = false;
+                        }
+                        Ok(false) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = "Chiave rimossa (solo PIN).".to_owned();
+                            st.host_feedback_is_err = false;
+                        }
+                        Err(err) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = if err.starts_with("Servizio protetto:") {
+                                err
+                            } else {
+                                format!("Errore: {err}")
+                            };
+                            st.host_feedback_is_err = true;
+                        }
                     }
                 }
-                CMD_EXIT | CMD_REMOVE_FRIEND => (
-                    if pressed {
-                        COL_BTN_DANGER_PRESSED
-                    } else {
-                        COL_BTN_DANGER
-                    },
-                    COL_BTN_DANGER_BORDER,
-                    COL_ROSE,
-                ),
-                _ => (
-                    if pressed { COL_BTN_SEC_PRESSED } else { COL_BTN_SEC },
-                    COL_BORDER,
-                    COL_TEXT_PRIMARY,
-                ),
+                let _ = InvalidateRect(hwnd, None, false);
             }
-        };
+            DashboardHit::CheckOrApplyUpdate => {
+                enum UpdateClickAction {
+                    Apply(AvailableUpdate),
+                    CheckNow,
+                    AttachToRunningCheck,
+                    Ignore,
+                }
+                let action = ctx
+                    .update_ui
+                    .lock()
+                    .ok()
+                    .map(|mut u| match u.busy {
+                        UpdateBusy::Idle => match u.available_update.clone() {
+                            Some(upd) => UpdateClickAction::Apply(upd),
+                            None => UpdateClickAction::CheckNow,
+                        },
+                        UpdateBusy::Checking => {
+                            u.show_check_result_feedback = true;
+                            UpdateClickAction::AttachToRunningCheck
+                        }
+                        UpdateBusy::Downloading => UpdateClickAction::Ignore,
+                    })
+                    .unwrap_or(UpdateClickAction::Ignore);
 
-        let parent_brush = match cmd_id {
-            CMD_HIDE_TRAY | CMD_EXIT | CMD_CHECK_OR_APPLY_UPDATE => ctx.gdi.brush_bg,
-            _ => ctx.gdi.brush_card,
-        };
-        let _ = FillRect(dis.hDC, &dis.rcItem, parent_brush);
-
-        let brush = CreateSolidBrush(bg_col);
-        let pen = CreatePen(PS_SOLID, 1, border_col);
-        let prev_brush = SelectObject(dis.hDC, HGDIOBJ(brush.0));
-        let prev_pen = SelectObject(dis.hDC, HGDIOBJ(pen.0));
-        let dpi = ctx.dpi;
-        let radius = if cmd_id == CMD_CHECK_OR_APPLY_UPDATE {
-            scale_px(13, dpi)
-        } else {
-            scale_px(9, dpi)
-        };
-        let _ = RoundRect(
-            dis.hDC,
-            dis.rcItem.left,
-            dis.rcItem.top,
-            dis.rcItem.right,
-            dis.rcItem.bottom,
-            radius,
-            radius,
-        );
-        SelectObject(dis.hDC, prev_pen);
-        SelectObject(dis.hDC, prev_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-
-        let label = read_window_text(dis.hwndItem);
-        let label_font = match cmd_id {
-            CMD_CHECK_OR_APPLY_UPDATE | CMD_ADD_FRIEND_DIALOG => ctx.gdi.font_section,
-            CMD_CONNECT_CLIENT => ctx.gdi.font_cta,
-            _ => ctx.gdi.font_body_bold,
-        };
-        draw_text_line(
-            dis.hDC,
-            label_font,
-            text_col,
-            &label,
-            dis.rcItem,
-            TextAlign::Center,
-        );
+                match action {
+                    UpdateClickAction::Apply(upd) => {
+                        spawn_update_download_and_apply(hwnd, ctx, upd);
+                    }
+                    UpdateClickAction::CheckNow => {
+                        spawn_background_update_check(hwnd, ctx, true, Duration::ZERO);
+                    }
+                    UpdateClickAction::AttachToRunningCheck => {
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = "Controllo aggiornamenti...".to_owned();
+                            st.host_feedback_is_err = false;
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    UpdateClickAction::Ignore => {}
+                }
+            }
+            DashboardHit::HideToTray => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            DashboardHit::ExitApp => {
+                tracing::info!("Exit requested from Velox Desktop UI / tray");
+                ctx.hwnd_slot.store(0, Ordering::SeqCst);
+                ctx.config.shutdown.store(true, Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+            }
+            DashboardHit::RefreshPeers => {
+                sync_live_status_from_sources(ctx);
+                spawn_background_peer_refresh(hwnd, ctx, true);
+            }
+            DashboardHit::CardSelect(idx) => {
+                let _ = select_card_by_index(hwnd, ctx, idx);
+            }
+            DashboardHit::CardConnect(idx) => {
+                if select_card_by_index(hwnd, ctx, idx) {
+                    launch_client_from_ui(hwnd, ctx);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::CardRemove(idx) => {
+                let target_friend = {
+                    let st = ctx.state.borrow();
+                    match st.combo_items.get(idx) {
+                        Some(ComboEntry::RemoteFriend { entry, .. })
+                        | Some(ComboEntry::LocalInvite { entry, .. }) => Some(entry.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(entry) = target_friend {
+                    let removing_selected = ctx
+                        .state
+                        .borrow()
+                        .selected_friend_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&entry.velox_id));
+                    let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                    let removed = ctx
+                        .config
+                        .friends_store
+                        .write()
+                        .map_err(|_| "lock friends_store fallito".to_owned())
+                        .and_then(|mut store| {
+                            remove_and_save_friend(&mut store, &entry.velox_id, &friends_path)
+                        });
+                    match removed {
+                        Ok(true) => {
+                            if removing_selected {
+                                if read_window_text(ctx.edit_pin).trim()
+                                    == entry.friend_secret.trim()
+                                {
+                                    let fallback = read_window_text(ctx.edit_access_key);
+                                    set_window_text(ctx.edit_pin, fallback.trim());
+                                }
+                                let mut st = ctx.state.borrow_mut();
+                                st.selected_friend_id = None;
+                                st.selected_card_idx = None;
+                                st.selected_route_hint.clear();
+                            }
+                            rebuild_combo_from_store(ctx, None);
+                            set_client_feedback(
+                                ctx,
+                                format!("'{}' rimosso dalla lista amici.", entry.name),
+                                false,
+                            );
+                        }
+                        Ok(false) => {
+                            set_client_feedback(ctx, "Voce già rimossa.".to_owned(), false);
+                        }
+                        Err(err) => {
+                            let msg = if err.starts_with("Servizio protetto:") {
+                                err
+                            } else {
+                                format!("Errore rimozione: {err}")
+                            };
+                            set_client_feedback(ctx, msg, true);
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::QualityProfile(idx) => {
+                ctx.state.borrow_mut().selected_quality = idx.min(2);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CodecSelect(idx) => {
+                ctx.state.borrow_mut().selected_codec = idx.min(1);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QuickConnect => {
+                launch_client_from_ui(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
     }
 
     unsafe fn show_dashboard_window(hwnd: HWND) {
@@ -4213,7 +4028,11 @@ mod platform {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DashboardContext;
 
         match msg {
+            WM_ERASEBKGND => LRESULT(1),
             WM_TRAY_ICON => {
+                if !ptr.is_null() && (&*ptr).modal_open.get() {
+                    return LRESULT(0);
+                }
                 let event = lparam.0 as u32;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     show_dashboard_window(hwnd);
@@ -4223,6 +4042,9 @@ mod platform {
                 LRESULT(0)
             }
             WM_VELOX_SHOW_DASHBOARD => {
+                if !ptr.is_null() && (&*ptr).modal_open.get() {
+                    return LRESULT(0);
+                }
                 show_dashboard_window(hwnd);
                 LRESULT(0)
             }
@@ -4312,35 +4134,7 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_MEASUREITEM => {
-                if lparam.0 != 0 {
-                    let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-                    if mis.CtlType == ODT_COMBOBOX {
-                        let dpi = if !ptr.is_null() {
-                            (*ptr).dpi
-                        } else {
-                            GetDpiForWindow(hwnd).max(96)
-                        };
-                        mis.itemHeight = scale_px(26, dpi).max(18) as u32;
-                        return LRESULT(1);
-                    }
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_DRAWITEM => {
-                if !ptr.is_null() && lparam.0 != 0 {
-                    let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-                    let ctx = &*ptr;
-                    if dis.CtlType == ODT_COMBOBOX {
-                        draw_owner_combobox(dis, &ctx.gdi, ctx.dpi);
-                    } else {
-                        draw_owner_button(dis, ctx);
-                    }
-                    return LRESULT(1);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            WM_CTLCOLOREDIT => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
@@ -4350,391 +4144,172 @@ mod platform {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_MOUSEMOVE => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
-                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                    SetTextColor(hdc, COL_TEXT_PRIMARY);
-                    SetBkColor(hdc, COL_CARD);
-                    return LRESULT(ctx.gdi.brush_card.0 as isize);
+                    let (dx, dy) = lparam_to_dip(lparam, ctx.dpi);
+                    let hit = hit_test(&ctx.hits.borrow(), dx, dy);
+                    let (changed, need_track) = {
+                        let mut st = ctx.state.borrow_mut();
+                        let ch = st.hovered != hit;
+                        st.hovered = hit;
+                        let nt = !st.mouse_tracked;
+                        if nt {
+                            st.mouse_tracked = true;
+                        }
+                        (ch, nt)
+                    };
+                    if need_track {
+                        request_mouse_leave_tracking(hwnd);
+                    }
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let changed = {
+                        let mut st = ctx.state.borrow_mut();
+                        let ch = st.hovered.is_some() || st.pressed.is_some();
+                        st.hovered = None;
+                        st.pressed = None;
+                        st.mouse_tracked = false;
+                        ch
+                    };
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if !ptr.is_null() && ((lparam.0 & 0xFFFF) as u32) == HTCLIENT {
+                    let ctx = &*ptr;
+                    if ctx.state.borrow().hovered.is_some() {
+                        if let Ok(hand) = LoadCursorW(HINSTANCE::default(), IDC_HAND) {
+                            let _ = SetCursor(hand);
+                            return LRESULT(1);
+                        }
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDOWN => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let (dx, dy) = lparam_to_dip(lparam, ctx.dpi);
+                    let focus_target = if dip_box_contains(RECT_EDIT_ACCESS_KEY, dx, dy) {
+                        Some(ctx.edit_access_key)
+                    } else if dip_box_contains(RECT_EDIT_TARGET, dx, dy) {
+                        Some(ctx.edit_target)
+                    } else if dip_box_contains(RECT_EDIT_PIN, dx, dy) {
+                        Some(ctx.edit_pin)
+                    } else {
+                        None
+                    };
+                    let hit = hit_test(&ctx.hits.borrow(), dx, dy);
+                    let had_edit_focus = {
+                        let mut st = ctx.state.borrow_mut();
+                        st.pressed = hit;
+                        st.focused_edit != 0
+                    };
+                    if let Some(edit) = focus_target {
+                        let _ = SetFocus(edit);
+                    } else if had_edit_focus {
+                        let _ = SetFocus(hwnd);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let (dx, dy) = lparam_to_dip(lparam, ctx.dpi);
+                    let hit = hit_test(&ctx.hits.borrow(), dx, dy);
+                    let pressed = ctx.state.borrow_mut().pressed.take();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    if let Some(target) = hit {
+                        if pressed == Some(target) {
+                            handle_dashboard_hit(hwnd, ctx, target);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    let changed = {
+                        let mut st = ctx.state.borrow_mut();
+                        let max_scroll = compute_grid_max_scroll(st.combo_items.len());
+                        if max_scroll > 0.0 {
+                            let next = (st.scroll_y - (delta as f32 / 120.0) * 44.0)
+                                .clamp(0.0, max_scroll);
+                            let ch = (next - st.scroll_y).abs() > 0.5;
+                            st.scroll_y = next;
+                            ch
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
             }
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xFFFF;
                 let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if !ptr.is_null() {
                     let ctx = &*ptr;
-                    if cmd == ID_EDIT_TARGET && notif == EN_CHANGE {
-                        let mut st = ctx.state.borrow_mut();
-                        if !st.suppress_target_change && st.selected_friend_id.is_some() {
-                            st.selected_friend_id = None;
-                            st.selected_route_hint.clear();
-                            drop(st);
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
+                    if notif == EN_SETFOCUS || notif == EN_KILLFOCUS {
+                        let focus_slot = if notif == EN_SETFOCUS {
+                            match cmd {
+                                ID_EDIT_ACCESS_KEY => 1,
+                                ID_EDIT_TARGET => 2,
+                                ID_EDIT_PIN => 3,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        ctx.state.borrow_mut().focused_edit = focus_slot;
+                        let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    if cmd == ID_COMBO_PEERS && notif == CBN_SELCHANGE {
-                        let (selected_item, edit_target, edit_pin, fallback_sig) = {
-                            let st = ctx.state.borrow();
-                            let sel = read_combo_index(st.combo_peers);
-                            let item = if sel > 0 {
-                                st.combo_items.get((sel - 1) as usize).cloned()
-                            } else {
-                                None
-                            };
-                            (
-                                item,
-                                st.edit_target,
-                                st.edit_pin,
-                                st.live.signaling_server.clone(),
-                            )
-                        };
-                        match selected_item {
-                            Some(ComboEntry::RemoteFriend { entry, .. }) => {
-                                let primary_disp = ordered_connect_candidates(&entry)
-                                    .into_iter()
-                                    .next()
-                                    .map(|(_, ep)| ep)
-                                    .unwrap_or_else(|| entry.velox_id.clone());
-                                let route_hint =
-                                    summarize_friend_routes(&entry, fallback_sig.as_deref());
-                                {
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.suppress_target_change = true;
-                                    st.selected_friend_id = Some(entry.velox_id.clone());
-                                    st.selected_route_hint = route_hint;
-                                }
-                                set_window_text(edit_target, &primary_disp);
-                                set_window_text(edit_pin, &entry.friend_secret);
-                                ctx.state.borrow_mut().suppress_target_change = false;
-                                set_client_feedback(
-                                    ctx,
-                                    format!("Pronto: {} ({})", entry.name, entry.velox_id),
-                                    false,
-                                );
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            Some(ComboEntry::LocalInvite { entry, .. }) => {
-                                {
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.selected_friend_id = Some(entry.velox_id.clone());
-                                    st.selected_route_hint =
-                                        "Chiave ospite attiva per questo PC · premi − per revocare"
-                                            .to_owned();
-                                }
-                                set_client_feedback(
-                                    ctx,
-                                    format!("Ospite '{}': usa − per revocare l'accesso.", entry.name),
-                                    false,
-                                );
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            Some(ComboEntry::TailscalePeer(peer)) => {
-                                {
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.suppress_target_change = true;
-                                    st.selected_friend_id = None;
-                                    st.selected_route_hint = "Percorso: Tailscale".to_owned();
-                                }
-                                set_window_text(edit_target, &peer.ip);
-                                ctx.state.borrow_mut().suppress_target_change = false;
-                                set_client_feedback(ctx, format!("Pronto: {}", peer.ip), false);
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            None => {
-                                let mut st = ctx.state.borrow_mut();
+                    if cmd == ID_EDIT_TARGET && notif == EN_CHANGE {
+                        let should_repaint = {
+                            let mut st = ctx.state.borrow_mut();
+                            if !st.suppress_target_change
+                                && (st.selected_friend_id.is_some()
+                                    || st.selected_card_idx.is_some())
+                            {
                                 st.selected_friend_id = None;
+                                st.selected_card_idx = None;
                                 st.selected_route_hint.clear();
-                                drop(st);
-                                let _ = InvalidateRect(hwnd, None, false);
+                                true
+                            } else {
+                                false
                             }
+                        };
+                        if should_repaint {
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
                         return LRESULT(0);
                     }
                     match cmd {
                         CMD_OPEN_DASHBOARD => show_dashboard_window(hwnd),
                         CMD_INVITE_FRIEND => {
-                            // Never hold `ctx.state` borrow across a modal dialog!
-                            sync_live_status_from_sources(ctx);
-                            let dpi = ctx.dpi;
-                            let hinstance = ctx.hinstance;
-                            let (live, default_name) = {
-                                let st = ctx.state.borrow();
-                                let next_idx = ctx
-                                    .config
-                                    .friends_store
-                                    .read()
-                                    .map(|s| s.entries.len() + 1)
-                                    .unwrap_or(1);
-                                (st.live.clone(), format!("Amico #{next_idx}"))
-                            };
-
-                            if let Some(ModalOutcome::InviteCreated {
-                                friend_name,
-                                access,
-                            }) = run_modal_dialog(ModalDialogParams {
-                                parent: hwnd,
-                                hinstance,
-                                dpi,
-                                gdi: &ctx.gdi,
-                                kind: ModalKind::InviteFriend,
-                                default_primary: &default_name,
-                                default_signaling: "",
-                                on_signaling_saved: None,
-                            }) {
-                                let params = InviteBuildParams {
-                                    host_name: &ctx.config.host_name,
-                                    velox_id: &live.velox_id,
-                                    cert_sha256: &live.cert_sha256,
-                                    port: live.port,
-                                    lan_ip: &live.lan_ip,
-                                    public_endpoint: live.public_endpoint.as_deref(),
-                                    tailscale_ip: live.tailscale_ip.as_deref(),
-                                    signaling_server: live.signaling_server.as_deref(),
-                                    friend_name: &friend_name,
-                                    access,
-                                };
-                                let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                                let result = ctx
-                                    .config
-                                    .friends_store
-                                    .write()
-                                    .map_err(|_| "lock friends_store fallito".to_owned())
-                                    .and_then(|mut store| {
-                                        create_and_store_friend_invite(
-                                            &params,
-                                            &mut store,
-                                            &friends_path,
-                                        )
-                                    });
-                                match result {
-                                    Ok((uri, guest)) => {
-                                        let copied = write_clipboard_text(&uri);
-                                        rebuild_combo_from_store(ctx, None);
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = if copied {
-                                            format!(
-                                                "Invito per '{}' copiato! Inviaglielo per collegarsi.",
-                                                guest.name
-                                            )
-                                        } else {
-                                            format!(
-                                                "Invito per '{}' salvato (errore copia appunti).",
-                                                guest.name
-                                            )
-                                        };
-                                        st.host_feedback_is_err = !copied;
-                                    }
-                                    Err(err) => {
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = if err.starts_with("Servizio protetto:")
-                                        {
-                                            err
-                                        } else {
-                                            format!("Errore invito: {err}")
-                                        };
-                                        st.host_feedback_is_err = true;
-                                    }
-                                }
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                        }
-                        CMD_ADD_FRIEND_DIALOG => {
-                            // Never hold `ctx.state` borrow across a modal dialog!
-                            sync_live_status_from_sources(ctx);
-                            let dpi = ctx.dpi;
-                            let hinstance = ctx.hinstance;
-                            let current_sig = ctx
-                                .state
-                                .borrow()
-                                .live
-                                .signaling_server
-                                .clone()
-                                .unwrap_or_default();
-                            let clipboard_prefill = read_clipboard_text()
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| starts_with_ignore_ascii_case(s, "velox://friend?"))
-                                .unwrap_or_default();
-
-                            let outcome = run_modal_dialog(ModalDialogParams {
-                                parent: hwnd,
-                                hinstance,
-                                dpi,
-                                gdi: &ctx.gdi,
-                                kind: ModalKind::AddFriend,
-                                default_primary: &clipboard_prefill,
-                                default_signaling: &current_sig,
-                                on_signaling_saved: ctx.config.on_signaling_saved.as_ref(),
-                            });
-                            match outcome {
-                                Some(ModalOutcome::FriendAdded(entry)) => {
-                                    sync_live_status_from_sources(ctx);
-                                    let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                                    let save_res = ctx
-                                        .config
-                                        .friends_store
-                                        .write()
-                                        .map_err(|_| "lock friends_store fallito".to_owned())
-                                        .and_then(|mut store| {
-                                            upsert_and_save_friend(
-                                                &mut store,
-                                                entry.clone(),
-                                                &friends_path,
-                                            )
-                                        });
-                                    match save_res {
-                                        Ok(()) => {
-                                            rebuild_combo_from_store(ctx, Some(&entry.velox_id));
-                                            let (edit_target, edit_pin, fallback_sig) = {
-                                                let st = ctx.state.borrow();
-                                                (
-                                                    st.edit_target,
-                                                    st.edit_pin,
-                                                    st.live.signaling_server.clone(),
-                                                )
-                                            };
-                                            let primary_disp = ordered_connect_candidates(&entry)
-                                                .into_iter()
-                                                .next()
-                                                .map(|(_, ep)| ep)
-                                                .unwrap_or_else(|| entry.velox_id.clone());
-                                            let hint = summarize_friend_routes(
-                                                &entry,
-                                                fallback_sig.as_deref(),
-                                            );
-                                            {
-                                                let mut st = ctx.state.borrow_mut();
-                                                st.suppress_target_change = true;
-                                                st.selected_friend_id =
-                                                    Some(entry.velox_id.clone());
-                                                st.selected_route_hint = hint;
-                                            }
-                                            set_window_text(edit_target, &primary_disp);
-                                            set_window_text(edit_pin, &entry.friend_secret);
-                                            ctx.state.borrow_mut().suppress_target_change = false;
-                                            set_client_feedback(
-                                                ctx,
-                                                format!("Amico '{}' aggiunto e selezionato!", entry.name),
-                                                false,
-                                            );
-                                            spawn_background_peer_refresh(hwnd, ctx, false);
-                                        }
-                                        Err(err) => {
-                                            let msg = if err.starts_with("Servizio protetto:") {
-                                                err
-                                            } else {
-                                                format!("Errore salvataggio amico: {err}")
-                                            };
-                                            set_client_feedback(ctx, msg, true);
-                                        }
-                                    }
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
-                                Some(ModalOutcome::SignalingUpdated(saved)) => {
-                                    sync_live_status_from_sources(ctx);
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.host_feedback = match saved {
-                                        Some(s) => format!("Server Signaling attivo: {s}"),
-                                        None => "Server Signaling disattivato.".to_owned(),
-                                    };
-                                    st.host_feedback_is_err = false;
-                                    drop(st);
-                                    spawn_background_peer_refresh(hwnd, ctx, false);
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
-                                _ => {}
-                            }
-                        }
-                        CMD_REMOVE_FRIEND => {
-                            let selected_entry = {
-                                let st = ctx.state.borrow();
-                                let sel = read_combo_index(st.combo_peers);
-                                if sel > 0 {
-                                    st.combo_items.get((sel - 1) as usize).cloned()
-                                } else {
-                                    None
-                                }
-                            };
-                            let target_friend = match selected_entry {
-                                Some(ComboEntry::RemoteFriend { entry, .. })
-                                | Some(ComboEntry::LocalInvite { entry, .. }) => Some(entry),
-                                _ => None,
-                            };
-                            if let Some(entry) = target_friend {
-                                let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                                let removed = ctx
-                                    .config
-                                    .friends_store
-                                    .write()
-                                    .map_err(|_| "lock friends_store fallito".to_owned())
-                                    .and_then(|mut store| {
-                                        remove_and_save_friend(
-                                            &mut store,
-                                            &entry.velox_id,
-                                            &friends_path,
-                                        )
-                                    });
-                                match removed {
-                                    Ok(true) => {
-                                        {
-                                            let mut st = ctx.state.borrow_mut();
-                                            st.selected_friend_id = None;
-                                            st.selected_route_hint.clear();
-                                        }
-                                        rebuild_combo_from_store(ctx, None);
-                                        set_client_feedback(
-                                            ctx,
-                                            format!("'{}' rimosso dalla lista amici.", entry.name),
-                                            false,
-                                        );
-                                    }
-                                    Ok(false) => {
-                                        set_client_feedback(
-                                            ctx,
-                                            "Voce già rimossa.".to_owned(),
-                                            false,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        let msg = if err.starts_with("Servizio protetto:") {
-                                            err
-                                        } else {
-                                            format!("Errore rimozione: {err}")
-                                        };
-                                        set_client_feedback(ctx, msg, true);
-                                    }
-                                }
-                            } else {
-                                set_client_feedback(
-                                    ctx,
-                                    "Seleziona un amico o ospite salvato per rimuoverlo.".to_owned(),
-                                    true,
-                                );
-                            }
-                            let _ = InvalidateRect(hwnd, None, false);
+                            handle_dashboard_hit(hwnd, ctx, DashboardHit::InviteFriend)
                         }
                         CMD_COPY_PRIMARY_URI => {
-                            sync_live_status_from_sources(ctx);
-                            let uri = {
-                                let st = ctx.state.borrow();
-                                st.live
-                                    .tailscale_uri
-                                    .clone()
-                                    .unwrap_or_else(|| st.live.pairing_uri.clone())
-                            };
-                            let ok = write_clipboard_text(&uri);
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                st.host_feedback = if ok {
-                                    "Link copiato negli appunti!".to_owned()
-                                } else {
-                                    "Errore copia negli appunti.".to_owned()
-                                };
-                                st.host_feedback_is_err = !ok;
-                            }
-                            let _ = InvalidateRect(hwnd, None, false);
+                            handle_dashboard_hit(hwnd, ctx, DashboardHit::CopyPrimaryLink)
                         }
                         CMD_COPY_LAN_URI => {
                             sync_live_status_from_sources(ctx);
@@ -4751,138 +4326,8 @@ mod platform {
                             }
                             let _ = InvalidateRect(hwnd, None, false);
                         }
-                        CMD_COPY_PIN => {
-                            sync_live_status_from_sources(ctx);
-                            let pin = ctx.state.borrow().live.pairing_code.clone();
-                            let ok = write_clipboard_text(&pin);
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                st.host_feedback = if ok {
-                                    format!("PIN {pin} copiato!")
-                                } else {
-                                    "Errore copia negli appunti.".to_owned()
-                                };
-                                st.host_feedback_is_err = !ok;
-                            }
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                        CMD_SAVE_ACCESS_KEY => {
-                            let (raw_key, edit_pin) = {
-                                let st = ctx.state.borrow();
-                                (read_window_text(st.edit_access_key), st.edit_pin)
-                            };
-                            let trimmed = raw_key.trim().to_owned();
-                            if !trimmed.is_empty() && trimmed.len() < 4 {
-                                let mut st = ctx.state.borrow_mut();
-                                st.host_feedback =
-                                    "Minimo 4 caratteri (o vuoto per rimuovere).".to_owned();
-                                st.host_feedback_is_err = true;
-                            } else if let Some(ref cb) = ctx.config.on_access_key_saved {
-                                let opt = if trimmed.is_empty() {
-                                    None
-                                } else {
-                                    Some(trimmed.clone())
-                                };
-                                match cb(opt) {
-                                    Ok(true) => {
-                                        if read_window_text(edit_pin).trim().is_empty() {
-                                            set_window_text(edit_pin, &trimmed);
-                                        }
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback =
-                                            "Chiave salvata! Impostala uguale sui tuoi device."
-                                                .to_owned();
-                                        st.host_feedback_is_err = false;
-                                    }
-                                    Ok(false) => {
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = "Chiave rimossa (solo PIN).".to_owned();
-                                        st.host_feedback_is_err = false;
-                                    }
-                                    Err(err) => {
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = if err.starts_with("Servizio protetto:")
-                                        {
-                                            err
-                                        } else {
-                                            format!("Errore: {err}")
-                                        };
-                                        st.host_feedback_is_err = true;
-                                    }
-                                }
-                            }
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                        CMD_REFRESH_PEERS => {
-                            sync_live_status_from_sources(ctx);
-                            spawn_background_peer_refresh(hwnd, ctx, true);
-                        }
-                        CMD_CONNECT_CLIENT => {
-                            launch_client_from_ui(hwnd, ctx);
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                        CMD_CHECK_OR_APPLY_UPDATE => {
-                            enum UpdateClickAction {
-                                Apply(AvailableUpdate),
-                                CheckNow,
-                                AttachToRunningCheck,
-                                Ignore,
-                            }
-                            let action = ctx
-                                .update_ui
-                                .lock()
-                                .ok()
-                                .map(|mut u| match u.busy {
-                                    UpdateBusy::Idle => match u.available_update.clone() {
-                                        Some(upd) => UpdateClickAction::Apply(upd),
-                                        None => UpdateClickAction::CheckNow,
-                                    },
-                                    UpdateBusy::Checking => {
-                                        u.show_check_result_feedback = true;
-                                        UpdateClickAction::AttachToRunningCheck
-                                    }
-                                    UpdateBusy::Downloading => UpdateClickAction::Ignore,
-                                })
-                                .unwrap_or(UpdateClickAction::Ignore);
-
-                            match action {
-                                UpdateClickAction::Apply(upd) => {
-                                    spawn_update_download_and_apply(hwnd, ctx, upd);
-                                }
-                                UpdateClickAction::CheckNow => {
-                                    spawn_background_update_check(
-                                        hwnd,
-                                        ctx,
-                                        true,
-                                        Duration::ZERO,
-                                    );
-                                }
-                                UpdateClickAction::AttachToRunningCheck => {
-                                    let btn_update = {
-                                        let mut st = ctx.state.borrow_mut();
-                                        st.host_feedback = "Controllo aggiornamenti...".to_owned();
-                                        st.host_feedback_is_err = false;
-                                        st.btn_update
-                                    };
-                                    set_window_text(btn_update, "Controllo...");
-                                    if !btn_update.0.is_null() {
-                                        let _ = EnableWindow(btn_update, false);
-                                        let _ = InvalidateRect(btn_update, None, false);
-                                    }
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
-                                UpdateClickAction::Ignore => {}
-                            }
-                        }
-                        CMD_HIDE_TRAY => {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        }
-                        CMD_EXIT => {
-                            tracing::info!("Exit requested from Velox Desktop UI / tray");
-                            ctx.hwnd_slot.store(0, Ordering::SeqCst);
-                            ctx.config.shutdown.store(true, Ordering::SeqCst);
-                            let _ = DestroyWindow(hwnd);
-                        }
+                        CMD_COPY_PIN => handle_dashboard_hit(hwnd, ctx, DashboardHit::CopyPin),
+                        CMD_EXIT => handle_dashboard_hit(hwnd, ctx, DashboardHit::ExitApp),
                         _ => {}
                     }
                 }
@@ -5293,25 +4738,26 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.4.1"), (0, 4, 1));
             assert_eq!(parse_velox_window_version("Velox v0.5.0"), (0, 5, 0));
             assert_eq!(parse_velox_window_version("Velox v0.6.0"), (0, 6, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 6, 1));
+            assert_eq!(parse_velox_window_version("Velox v0.6.1"), (0, 6, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.6.1")
-                    > parse_velox_window_version("Velox v0.6.0")
+                parse_velox_window_version("Velox v0.7.0")
+                    > parse_velox_window_version("Velox v0.6.1")
             );
             assert!(
-                parse_velox_window_version("Velox v0.6.2")
+                parse_velox_window_version("Velox v0.7.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.7")
+                parse_velox_window_version("Velox v0.8")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 
             assert_eq!(format_update_pill_label(UpdateBusy::Idle, None), "Aggiorna");
             assert_eq!(
-                format_update_pill_label(UpdateBusy::Idle, Some("v0.6.2")),
-                "⬆ v0.6.2"
+                format_update_pill_label(UpdateBusy::Idle, Some("v0.7.1")),
+                "⬆ v0.7.1"
             );
             assert_eq!(
                 format_update_pill_label(UpdateBusy::Checking, None),

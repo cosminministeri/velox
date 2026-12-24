@@ -7,6 +7,8 @@ mod input;
 mod probe;
 pub mod service;
 mod tray;
+#[cfg(windows)]
+mod ui_d2d;
 mod updater;
 
 use std::ffi::OsString;

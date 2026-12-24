@@ -11,18 +11,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object VeloxColors {
-    val Obsidian = Color(0xFF0B0F17)
-    val SlateSurface = Color(0xFF111827)
-    val SlateContainer = Color(0xFF151E2E)
-    val SlateElevated = Color(0xFF1B263B)
-    val SlateBorder = Color(0xFF26334A)
-    val SlateBorderSubtle = Color(0xFF1C273B)
+    val Obsidian = Color(0xFF070B12)
+    val SlateSurface = Color(0xFF0E1524)
+    val SlateContainer = Color(0xFF131C2E)
+    val SlateElevated = Color(0xFF1A263D)
+    val SlateBorder = Color(0xFF23334F)
+    val SlateBorderSubtle = Color(0xFF192439)
 
     val Cyan = Color(0xFF22D3EE)
-    val CyanDeep = Color(0xFF041A21)
+    val Sky = Color(0xFF0EA5E9)
+    val CyanDeep = Color(0xFF04151E)
     val CyanContainer = Color(0xFF0B2C38)
     val CyanBorder = Color(0xFF164E63)
     val CyanOnContainer = Color(0xFFA5F3FC)
+    val CyanGlow = Color(0x2622D3EE)
+
+    val Indigo = Color(0xFF818CF8)
+    val IndigoContainer = Color(0xFF171C3A)
+    val IndigoBorder = Color(0xFF323B73)
 
     val TextPrimary = Color(0xFFF1F5F9)
     val TextSecondary = Color(0xFF94A3B8)

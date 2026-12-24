@@ -27,7 +27,7 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.6** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.7** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Runtime** | **100% nativo** (`Velox.exe` singolo ~9.4 MB, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
@@ -103,9 +103,9 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.6)
-- **ABR Queuing-Delay + Finestre QUIC WAN `2 MiB` + H.264 High / HEVC (`v0.6.0`):** l'ABR usa la variazione di queuing delay (`rtt_ms - min_rtt_ms` su finestra scorrevole BBR 20 tick con isteresi 2 tick) invece di soglie RTT fisse, mantenendo 1440p60 / 1080p60 cristallini anche su link WAN/Tailscale da `70–100 ms`; finestre QUIC alzate a `2 MiB` (`4 MiB` conn), NVENC in **H.264 High Profile** (8×8 DCT) o **HEVC** selezionabile 1-tap con `QualityVsSpeed=50` e VBV `500 ms`.
-- **Dashboard Win32 100% Dark + UI Android Moderna (`v0.6.0`):** ComboBox Win32 owner-drawn dark (`CBS_OWNERDRAWFIXED`), layout compatto `520×640` DIP perfetto anche a 150% DPI su laptop 1080p, selettore **Codec (`H.264`/`HEVC`)** con fallback automatico lato Android, badge rotta colorati (`LAN`/`P2P`/`Pub`/`TS`) e HUD traslucido color-coded su `StreamScreen`.
+### Scelte tecniche chiave (Velox v0.7)
+- **Interfaccia GPU Direct2D + DirectWrite (`Velox.exe`) & Flagship Compose Android (`v0.7.0`):** dashboard widescreen `860×550` DIPs stile Parsec renderizzata via **Direct2D + DirectWrite ClearType** (zero Electron, zero WebView, zero dropdown bianchi Win32) con sidebar host (`Velox ID`, stato `● SYSTEM+UAC`, PIN 1-click), **griglia 2 colonne scrollabile di card dispositivi** con icone vettoriali PC/Android/Ospite e tasto diretto **`Avvia ▶`**, pillole segmentate `Qualità`/`Codec` e UI Android coordinata Midnight Obsidian + Aurora con 1-tap quick-connect.
+- **ABR Queuing-Delay + Finestre QUIC WAN `2 MiB` + H.264 High / HEVC:** l'ABR usa la variazione di queuing delay (`rtt_ms - min_rtt_ms` su finestra scorrevole BBR 20 tick con isteresi 2 tick) invece di soglie RTT fisse, mantenendo 1440p60 / 1080p60 cristallini anche su link WAN/Tailscale da `70–100 ms`; finestre QUIC alzate a `2 MiB` (`4 MiB` conn), NVENC in **H.264 High Profile** (8×8 DCT) o **HEVC** selezionabile 1-tap con `QualityVsSpeed=50` e VBV `500 ms`.
 - **Servizio Windows `SYSTEM` + Secure Desktop UAC + `WH_KEYBOARD_LL`:** `VeloxService` (`NT AUTHORITY\SYSTEM` in `C:\Program Files\Velox` con ACL bloccate e `C:\ProgramData\Velox` blindato) avvia `--system-host` nella sessione console attiva con switch dinamico `OpenInputDesktop`/`SetThreadDesktop` (`Default` ↔ `Winlogon` UAC & Lock Screen) e `sas.dll!SendSAS` per `Ctrl+Alt+Del`. Lato viewer Windows, un hook `WH_KEYBOARD_LL` lock-free inoltra `Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc` e `Alt+F4` al PC remoto.
 - **Lista Amici stile Parsec & P2P senza Tailscale:** ogni dispositivo genera un `Velox ID` permanente (`VLX-XXXX-XXXX`) derivato dal certificato ECDSA P-256. Con **Invita Amico** (`velox://friend?...`) imposti permessi per amico (**Libero**, **Chiedi conferma** con popup nativo stile Parsec 25s, o **Solo vista** con blocco input e clipboard). La connessione sceglie automaticamente **LAN → Signaling P2P hole-punching (`VeloxMuxUdpSocket` sulla stessa porta `47984`) → Pubblico (STUN RFC 5389 + UPnP IGD) → Tailscale (fallback opzionale)**.
 - **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`) + BBR + GPU `ID3D11VideoProcessor` su host e client (`< 1 ms`).
@@ -125,7 +125,7 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
 | **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~9.4 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS) |
 | **Dimensione APK Android Release (R8 Full Mode)** | **`~5.87 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI) |
-| **Qualità & Verifica automatica** | **`157/157` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Qualità & Verifica automatica** | **`160/160` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
 
 ---
 
@@ -233,7 +233,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (157 test)
+# 1. Lint rigoroso & suite completa test Rust (160 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
