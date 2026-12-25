@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,6 +77,79 @@ pub fn is_running_as_system() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Resolves the real interactive user profile directory (e.g. `C:\Users\<User>`).
+///
+/// When running as `NT AUTHORITY\SYSTEM` (`VeloxService`), queries the active physical console
+/// session token (`WTSGetActiveConsoleSessionId` -> `WTSQueryUserToken` -> `GetUserProfileDirectoryW`)
+/// so received files and directory browsing target the real desktop user rather than
+/// `C:\Windows\System32\config\systemprofile`. Returns `None` if no interactive console user is
+/// currently logged in.
+pub fn resolve_active_user_profile_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        win::resolve_active_user_profile_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+}
+
+/// Returns `true` if the calling thread is already attached to the active Win32 input desktop
+/// (without invoking `SetThreadDesktop`, which fails with `ERROR_BUSY` while windows exist on the thread).
+pub fn is_thread_on_active_input_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_thread_on_active_input_desktop()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Thread-affine RAII guard that reverts active-user impersonation (`RevertToSelf`) on drop.
+///
+/// Explicitly `!Send` so callers cannot accidentally hold Win32 thread impersonation across
+/// async `.await` points; `FsSecurityScope::enter` wraps it inside synchronous `spawn_blocking`
+/// scopes where creation and drop happen on the exact same OS thread.
+pub struct ActiveUserImpersonationGuard {
+    #[cfg(windows)]
+    active: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for ActiveUserImpersonationGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            win::revert_to_self();
+        }
+    }
+}
+
+/// Impersonates the active interactive console user on the calling OS thread when running as
+/// `NT AUTHORITY\SYSTEM` (`WTSGetActiveConsoleSessionId` -> `WTSQueryUserToken` ->
+/// `ImpersonateLoggedOnUser`).
+///
+/// Prevents local privilege escalation (LPE) when `VeloxService` performs filesystem operations
+/// (`ListDir`, `PushStart`, `PullStart`, `Ctrl+C` scan) on behalf of a remote session.
+/// When not running as `SYSTEM`, returns a no-op guard.
+pub fn impersonate_active_console_user() -> Result<ActiveUserImpersonationGuard, String> {
+    #[cfg(windows)]
+    {
+        win::impersonate_active_console_user()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(ActiveUserImpersonationGuard {
+            _not_send: PhantomData,
+        })
     }
 }
 
@@ -1065,13 +1139,15 @@ impl<'a> JsonParser<'a> {
 mod win {
     use super::{
         fill_default_service_args, filter_safe_service_args, parse_install_service_options,
-        split_windows_command_line, DesktopSyncResult, InstallServiceOptions, SERVICE_MODE_MARKER,
-        SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
+        split_windows_command_line, ActiveUserImpersonationGuard, DesktopSyncResult,
+        InstallServiceOptions, SERVICE_MODE_MARKER, SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT,
+        SYSTEM_HOST_STOP_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
     use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::marker::PhantomData;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::FromRawHandle;
@@ -1095,13 +1171,14 @@ mod win {
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
-        EqualSid, GetSecurityDescriptorDacl, LookupPrivilegeValueW, SetTokenInformation,
-        SecurityIdentification, TokenPrimary, TokenSessionId, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
-        SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
+        EqualSid, GetSecurityDescriptorDacl, ImpersonateLoggedOnUser, LookupPrivilegeValueW,
+        RevertToSelf, SetTokenInformation, SecurityIdentification, TokenPrimary, TokenSessionId,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
+        LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FindClose, FindFirstFileW, GetFileInformationByHandle,
@@ -1122,7 +1199,9 @@ mod win {
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
         REG_DWORD, REG_OPTION_NON_VOLATILE,
     };
-    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
         CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
@@ -1155,8 +1234,8 @@ mod win {
         PROCESS_SYNCHRONIZE, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, IShellLinkW,
-        SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
+        FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, GetUserProfileDirectoryW,
+        IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
@@ -1438,6 +1517,129 @@ mod win {
 
     pub(super) fn is_running_as_system() -> bool {
         is_member_of_well_known_sid(WinLocalSystemSid)
+    }
+
+    pub(super) fn resolve_active_user_profile_dir() -> Option<PathBuf> {
+        if !is_running_as_system() {
+            return std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir());
+        }
+
+        // SAFETY: Queries the active physical console session ID (`0xFFFFFFFF` if none).
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == NO_ACTIVE_CONSOLE_SESSION {
+            return None;
+        }
+
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `WTSQueryUserToken` requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`) and
+        // returns a primary user token owned by the caller, wrapped immediately in `HandleGuard`.
+        unsafe { WTSQueryUserToken(session_id, &mut raw_token) }.ok()?;
+        let token = HandleGuard::new(raw_token)?;
+
+        let mut buf = vec![0u16; 512];
+        let mut cch = buf.len() as u32;
+        // SAFETY: `token.raw()` is a valid user token and `buf` is valid writable UTF-16 storage.
+        let res = unsafe {
+            GetUserProfileDirectoryW(
+                token.raw(),
+                PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut cch,
+            )
+        };
+        if res.is_err() {
+            if (cch as usize) > buf.len() && cch <= 32_768 {
+                buf.resize(cch as usize, 0);
+                // SAFETY: `buf` has been resized to the exact `cch` requested by Windows.
+                unsafe {
+                    GetUserProfileDirectoryW(
+                        token.raw(),
+                        PWSTR::from_raw(buf.as_mut_ptr()),
+                        &mut cch,
+                    )
+                }
+                .ok()?;
+            } else {
+                return None;
+            }
+        }
+
+        let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+        if end == 0 {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_wide(&buf[..end]));
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("systemprofile") {
+            return None;
+        }
+        path.is_dir().then_some(path)
+    }
+
+    pub(super) fn impersonate_active_console_user() -> Result<ActiveUserImpersonationGuard, String> {
+        if !is_running_as_system() {
+            return Ok(ActiveUserImpersonationGuard {
+                active: false,
+                _not_send: PhantomData,
+            });
+        }
+
+        // SAFETY: Queries the active physical console session ID (`0xFFFFFFFF` if none).
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == NO_ACTIVE_CONSOLE_SESSION {
+            return Err("no active console session available for user impersonation".to_owned());
+        }
+
+        let mut raw_token = HANDLE::default();
+        // SAFETY: Requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`); wrapped in `HandleGuard`
+        // immediately so `CloseHandle` always runs after `ImpersonateLoggedOnUser` finishes.
+        unsafe { WTSQueryUserToken(session_id, &mut raw_token) }
+            .map_err(|e| format!("WTSQueryUserToken(session={session_id}) failed: {e}"))?;
+        let token = HandleGuard::new(raw_token)
+            .ok_or_else(|| "WTSQueryUserToken returned invalid handle".to_owned())?;
+
+        // SAFETY: Attaches the active user's token to the calling thread for least-privilege I/O.
+        // Windows retains an internal thread reference, so dropping `token` right after is safe.
+        unsafe { ImpersonateLoggedOnUser(token.raw()) }
+            .map_err(|e| format!("ImpersonateLoggedOnUser(session={session_id}) failed: {e}"))?;
+        drop(token);
+
+        Ok(ActiveUserImpersonationGuard {
+            active: true,
+            _not_send: PhantomData,
+        })
+    }
+
+    pub(super) fn revert_to_self() {
+        // SAFETY: Paired strictly with a successful `ImpersonateLoggedOnUser` on this OS thread.
+        if let Err(err) = unsafe { RevertToSelf() } {
+            tracing::error!(error = %err, "RevertToSelf failed after user impersonation scope");
+        }
+    }
+
+    pub(super) fn is_thread_on_active_input_desktop() -> bool {
+        // SAFETY: Opens a temporary handle to query the active input desktop name without switching.
+        let Ok(input_desk) = unsafe {
+            OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCH_RIGHTS)
+        }
+        .or_else(|_| unsafe {
+            OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_MAXIMUM_ALLOWED)
+        }) else {
+            return true;
+        };
+        let input_guard = DesktopGuard(input_desk);
+        let Ok(input_name) = query_desktop_name(input_guard.raw()) else {
+            return true;
+        };
+        // SAFETY: `GetThreadDesktop` returns a borrowed system handle (must not be closed).
+        let Ok(current_desk) = (unsafe { GetThreadDesktop(GetCurrentThreadId()) }) else {
+            return true;
+        };
+        let Ok(current_name) = query_desktop_name(current_desk) else {
+            return true;
+        };
+        current_name.eq_ignore_ascii_case(&input_name)
     }
 
     pub(super) fn is_running_as_admin() -> bool {

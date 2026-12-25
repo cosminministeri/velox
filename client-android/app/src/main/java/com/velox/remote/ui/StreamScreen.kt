@@ -1,5 +1,6 @@
 package com.velox.remote.ui
 
+import android.content.ActivityNotFoundException
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
@@ -7,6 +8,11 @@ import android.os.SystemClock
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -73,6 +79,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardSync
+import com.velox.remote.bridge.FileSyncStorage
 import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiHostTelemetry
@@ -116,6 +123,14 @@ fun StreamScreen(
     val hostTelemetry by session.hostTelemetry.collectAsState()
     val audioMuted by session.audioMuted.collectAsState()
     val decodeMs by session.decodeMs.collectAsState()
+    val fileTransferStatus by session.fileTransferStatus.collectAsState()
+    val remoteDirListing by session.remoteDirListing.collectAsState()
+    val remoteDirLoading by session.remoteDirLoading.collectAsState()
+    val transferNotice by session.transferNotice.collectAsState()
+
+    LaunchedEffect(session, context) {
+        session.initializeContext(context)
+    }
 
     val defaultMode = remember(welcome.hostPlatform) {
         if (welcome.hostPlatform == FfiPlatform.ANDROID) {
@@ -128,9 +143,27 @@ fun StreamScreen(
 
     var showStatsHud by remember(context) { mutableStateOf(VeloxPrefs.isStatsHudEnabled(context)) }
     var showImeBar by remember { mutableStateOf(false) }
+    var showFileTransferSheet by remember(session) { mutableStateOf(false) }
+    var smartExcludeEnabled by remember { mutableStateOf(true) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
+
+    val pickFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            session.sendFilesFromUris(uris, smartExclude = smartExcludeEnabled)
+        }
+    }
+
+    val pickProjectFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            session.sendProjectFolderFromTreeUri(treeUri, smartExclude = smartExcludeEnabled)
+        }
+    }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val recoveryState = remember(session) { DecoderRecoveryState() }
@@ -175,9 +208,15 @@ fun StreamScreen(
             if (!session.isClosed) {
                 session.attachAudioPlayer(AudioPlayer())
                 if (welcome.supportsClipboard) {
-                    val clip = ClipboardSync(context.applicationContext ?: context) { localText ->
-                        session.sendClipboardSafe(localText)
-                    }
+                    val clip = ClipboardSync(
+                        context = context.applicationContext ?: context,
+                        onLocalClipboardChanged = { localText ->
+                            session.sendClipboardSafe(localText)
+                        },
+                        onLocalClipboardImageChanged = { width, height, pngBytes ->
+                            session.sendClipboardImageSafe(width, height, pngBytes)
+                        },
+                    )
                     session.attachClipboardSync(clip)
                 }
             }
@@ -338,10 +377,11 @@ fun StreamScreen(
         }
     }
 
-    // System back button: exit immediately if disconnected, close IME bar first if open, otherwise confirm disconnect.
+    // System back button: exit immediately if disconnected, close sheets/IME first, otherwise confirm disconnect.
     BackHandler {
         when {
             disconnectReason != null -> exitStreamSafely()
+            showFileTransferSheet -> showFileTransferSheet = false
             showImeBar -> showImeBar = false
             else -> showDisconnectConfirm = true
         }
@@ -508,8 +548,17 @@ fun StreamScreen(
                 audioMuted = audioMuted,
                 onSwitchDisplay = { displayIndex -> session.switchDisplay(displayIndex) },
                 onToggleAudioMute = { session.toggleAudioMute() },
+                fileTransferActive = fileTransferStatus.active,
+                onOpenFileTransfer = {
+                    showImeBar = false
+                    showFileTransferSheet = true
+                },
+                onSendClipboardNow = {
+                    session.sendClipboardNow()
+                },
                 onDisconnectClick = {
                     showImeBar = false
+                    showFileTransferSheet = false
                     showDisconnectConfirm = true
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -545,6 +594,83 @@ fun StreamScreen(
                                     .only(WindowInsetsSides.Bottom),
                             ),
                     ),
+            )
+        }
+
+        // Non-invasive bottom notice banner for clipboard/file sync events
+        AnimatedVisibility(
+            visible = transferNotice != null && !effectiveShowImeBar && disconnectReason == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+                )
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            Surface(
+                onClick = { session.dismissTransferNotice() },
+                shape = RoundedCornerShape(24.dp),
+                color = VeloxColors.Obsidian.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(VeloxColors.Cyan, CircleShape),
+                    )
+                    Text(
+                        text = transferNotice.orEmpty(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Bidirectional Ag-Sync File & Project Transfer Bottom Sheet
+        if (showFileTransferSheet && disconnectReason == null) {
+            FileTransferSheet(
+                transferStatus = fileTransferStatus,
+                remoteDirListing = remoteDirListing,
+                remoteDirLoading = remoteDirLoading,
+                smartExclude = smartExcludeEnabled,
+                onSmartExcludeChange = { smartExcludeEnabled = it },
+                onPickFiles = {
+                    try {
+                        pickFilesLauncher.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        session.showNotice("Selettore file di sistema non disponibile")
+                    }
+                },
+                onPickProjectFolder = {
+                    try {
+                        pickProjectFolderLauncher.launch(null)
+                    } catch (_: ActivityNotFoundException) {
+                        session.showNotice("Selettore cartelle di sistema non disponibile")
+                    }
+                },
+                onNavigateRemoteDir = { path -> session.listRemoteDir(path) },
+                onPullRemotePath = { path, smart -> session.pullRemotePath(path, smart) },
+                onCancelTransfer = { session.cancelFileTransfer() },
+                onDismissTransferStatus = { session.dismissTransferStatus() },
+                onOpenReceivedFolder = { savedPath ->
+                    if (!FileSyncStorage.openReceivedLocation(context, savedPath)) {
+                        session.showNotice(
+                            savedPath?.takeIf { it.isNotBlank() }?.let { "Salvato in: $it" }
+                                ?: "Cartella Download/Velox",
+                        )
+                    }
+                },
+                onDismiss = { showFileTransferSheet = false },
             )
         }
 

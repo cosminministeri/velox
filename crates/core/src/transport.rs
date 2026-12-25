@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -19,9 +20,10 @@ use crate::fec::{
 };
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
-    decode_message, encode_message, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities,
-    DisplayInfo, InputEvent, MediaKind, PairingPayload, PlatformKind, ProtocolError,
-    ResolutionRequestMode, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
+    decode_message, decode_message_with_limit, encode_message, encode_message_with_limit,
+    ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent,
+    MediaKind, PairingPayload, PlatformKind, ProtocolError, ResolutionRequestMode,
+    MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -34,6 +36,14 @@ const STREAM_TAG_CONTROL: u8 = 0x01;
 const STREAM_TAG_INPUT: u8 = 0x02;
 const STREAM_TAG_CLIPBOARD: u8 = 0x03;
 const STREAM_TAG_VIDEO: u8 = 0x04;
+pub const STREAM_TAG_FILE_TRANSFER: u8 = 0x05;
+
+/// Async handler invoked for incoming QUIC bi-streams tagged with [`STREAM_TAG_FILE_TRANSFER`] (`0x05`).
+pub type FileSyncStreamHandler = Arc<
+    dyn Fn(quinn::SendStream, quinn::RecvStream) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 const VIDEO_STREAM_HEADER_LEN: usize = 5;
 const VIDEO_FRAME_RECORD_HEADER_LEN: usize = 14;
@@ -53,6 +63,7 @@ const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(400);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
+const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
 const MAX_PENDING_PINGS: usize = 32;
 const PAIRING_MAX_FAILURES: u32 = 5;
 const PAIRING_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
@@ -202,20 +213,21 @@ pub enum TransportError {
     ChannelClosed,
 }
 
-async fn write_framed<W: AsyncWriteExt + Unpin>(
+async fn write_framed_with_limit<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     payload: &[u8],
+    max_bytes: usize,
 ) -> Result<(), TransportError> {
-    if payload.len() > MAX_CONTROL_MESSAGE_BYTES {
+    if payload.len() > max_bytes {
         return Err(TransportError::Protocol(ProtocolError::MessageTooLarge {
             actual: payload.len(),
-            max: MAX_CONTROL_MESSAGE_BYTES,
+            max: max_bytes,
         }));
     }
     let len = u32::try_from(payload.len()).map_err(|_| {
         TransportError::Protocol(ProtocolError::MessageTooLarge {
             actual: payload.len(),
-            max: MAX_CONTROL_MESSAGE_BYTES,
+            max: max_bytes,
         })
     })?;
     writer.write_all(&len.to_be_bytes()).await?;
@@ -223,19 +235,33 @@ async fn write_framed<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-async fn read_framed<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, TransportError> {
+async fn write_framed<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), TransportError> {
+    write_framed_with_limit(writer, payload, MAX_CONTROL_MESSAGE_BYTES).await
+}
+
+async fn read_framed_with_limit<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TransportError> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_CONTROL_MESSAGE_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(TransportError::Protocol(ProtocolError::MessageTooLarge {
             actual: len,
-            max: MAX_CONTROL_MESSAGE_BYTES,
+            max: max_bytes,
         }));
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+async fn read_framed<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, TransportError> {
+    read_framed_with_limit(reader, MAX_CONTROL_MESSAGE_BYTES).await
 }
 
 fn now_epoch_us() -> u64 {
@@ -632,6 +658,7 @@ struct ActiveClient {
     next_gop_id: Arc<AtomicU32>,
     has_active_gop: Arc<AtomicBool>,
     supports_fec: Arc<AtomicBool>,
+    input_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,6 +702,8 @@ struct HostSharedState {
     expected_pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
+    file_transfer_sem: Arc<Semaphore>,
     reject_loopback_clients: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -732,6 +761,7 @@ pub struct QuicHostServer {
     pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     reject_loopback_clients: Arc<AtomicBool>,
     fec_enabled: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
@@ -821,6 +851,9 @@ impl QuicHostServer {
         let active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
+        let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
+            Arc::new(Mutex::new(None));
+        let file_transfer_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
         let fec_enabled = Arc::new(AtomicBool::new(true));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
@@ -834,6 +867,8 @@ impl QuicHostServer {
             expected_pairing_code: pairing_code.clone(),
             persistent_access_key: Arc::clone(&persistent_access_key),
             auth_hook: Arc::clone(&auth_hook),
+            file_sync_handler: Arc::clone(&file_sync_handler),
+            file_transfer_sem,
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             active_client: Arc::clone(&active_client),
             active_client_fec: Arc::clone(&active_client_fec),
@@ -911,6 +946,7 @@ impl QuicHostServer {
                 pairing_code,
                 persistent_access_key,
                 auth_hook,
+                file_sync_handler,
                 reject_loopback_clients,
                 fec_enabled,
                 active_client,
@@ -968,6 +1004,40 @@ impl QuicHostServer {
         if let Ok(mut guard) = self.auth_hook.lock() {
             *guard = hook;
         }
+    }
+
+    /// Registers an async handler for incoming [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-streams
+    /// (PushStart, ListDir, PullStart). Automatically gated off for `AllowViewOnly` clients.
+    pub fn set_file_sync_handler(&self, handler: Option<FileSyncStreamHandler>) {
+        if let Ok(mut guard) = self.file_sync_handler.lock() {
+            *guard = handler;
+        }
+    }
+
+    /// Opens an outbound [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-stream to the active full-control
+    /// client (e.g. for Host Ctrl+C file auto-push). Writes the `0x05` stream tag byte before returning.
+    pub async fn open_file_transfer_stream(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), TransportError> {
+        let active = {
+            let guard = self.active_client.read().await;
+            guard.clone()
+        };
+        let Some(active) = active else {
+            return Err(TransportError::NotConnected);
+        };
+        if !active.input_allowed {
+            return Err(TransportError::Stream(
+                "file transfer disabled for view-only client".to_owned(),
+            ));
+        }
+        let (mut send, recv) = active
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        send.write_all(&[STREAM_TAG_FILE_TRANSFER]).await?;
+        Ok((send, recv))
     }
 
     /// Rejects incoming QUIC connections originating from loopback (`127.0.0.1` / `::1`) when
@@ -1591,6 +1661,7 @@ async fn handle_host_connection(
             next_gop_id: Arc::new(AtomicU32::new(1)),
             has_active_gop: Arc::new(AtomicBool::new(false)),
             supports_fec: Arc::clone(&client_supports_fec),
+            input_allowed,
         }) {
             prev.conn.close(0u32.into(), b"replaced by new session");
         }
@@ -1700,7 +1771,7 @@ async fn handle_host_connection(
             if !allow_clipboard_out {
                 continue;
             }
-            let Ok(wire) = encode_message(&payload) else {
+            let Ok(wire) = encode_message_with_limit(&payload, MAX_CLIPBOARD_MESSAGE_BYTES) else {
                 continue;
             };
             if send_stream.is_none() {
@@ -1721,7 +1792,7 @@ async fn handle_host_connection(
             if let Some(ref mut s) = send_stream {
                 let write_res = tokio::select! {
                     _ = wait_for_shutdown(&mut sd_clip) => break,
-                    res = write_framed(s, &wire) => res,
+                    res = write_framed_with_limit(s, &wire, MAX_CLIPBOARD_MESSAGE_BYTES) => res,
                 };
                 if write_res.is_err() {
                     break;
@@ -1730,9 +1801,9 @@ async fn handle_host_connection(
         }
     });
 
-    // Accept secondary bi-streams (Input, Clipboard) until connection closes or host shuts down.
+    // Accept secondary bi-streams (Input, Clipboard, FileTransfer) until connection closes or host shuts down.
     loop {
-        let (_send, mut recv) = tokio::select! {
+        let (mut send, mut recv) = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
             res = conn.accept_bi() => {
                 let Ok(streams) = res else { break; };
@@ -1740,6 +1811,8 @@ async fn handle_host_connection(
             }
         };
         let evt = shared.event_tx.clone();
+        let file_handler_slot = Arc::clone(&shared.file_sync_handler);
+        let file_sem = Arc::clone(&shared.file_transfer_sem);
         let mut sd_stream = shutdown_rx.clone();
         let allow_input = input_allowed;
         tokio::spawn(async move {
@@ -1769,30 +1842,63 @@ async fn handle_host_connection(
                         }
                     }
                 },
-                STREAM_TAG_CLIPBOARD => loop {
-                    let buf = tokio::select! {
-                        _ = wait_for_shutdown(&mut sd_stream) => break,
-                        res = read_framed(&mut recv) => {
-                            let Ok(buf) = res else { break; };
-                            buf
-                        }
-                    };
+                STREAM_TAG_CLIPBOARD => {
                     if !allow_input {
-                        continue;
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        return;
                     }
-                    if let Ok(clip) = decode_message::<ClipboardPayload>(&buf) {
-                        if clip.validate().is_ok() {
-                            tokio::select! {
-                                _ = wait_for_shutdown(&mut sd_stream) => break,
-                                res = evt.send(HostEvent::ClipboardReceived(clip)) => {
-                                    if res.is_err() {
-                                        break;
+                    loop {
+                        let buf = tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_stream) => break,
+                            res = read_framed_with_limit(&mut recv, MAX_CLIPBOARD_MESSAGE_BYTES) => {
+                                let Ok(buf) = res else { break; };
+                                buf
+                            }
+                        };
+                        if let Ok(clip) = decode_message_with_limit::<ClipboardPayload>(
+                            &buf,
+                            MAX_CLIPBOARD_MESSAGE_BYTES,
+                        ) {
+                            if clip.validate().is_ok() {
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut sd_stream) => break,
+                                    res = evt.send(HostEvent::ClipboardReceived(clip)) => {
+                                        if res.is_err() {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                },
+                }
+                STREAM_TAG_FILE_TRANSFER => {
+                    if !allow_input {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    let Ok(_ft_permit) = Arc::clone(&file_sem).try_acquire_owned() else {
+                        tracing::warn!(
+                            max = MAX_CONCURRENT_FILE_TRANSFER_STREAMS,
+                            "host rejecting excess concurrent file transfer stream"
+                        );
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    };
+                    let maybe_handler = file_handler_slot.lock().ok().and_then(|g| g.clone());
+                    if let Some(handler) = maybe_handler {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_stream) => {}
+                            _ = handler(send, recv) => {}
+                        }
+                    } else {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                    }
+                }
                 _ => {}
             }
         });
@@ -1883,6 +1989,7 @@ pub struct QuicClientSession {
     input_tx: mpsc::Sender<InputEvent>,
     control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
+    file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     abr: Arc<Mutex<AbrController>>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -2120,11 +2227,19 @@ impl QuicClientSession {
                 .map_err(|e| TransportError::Stream(e.to_string()))?;
             input_send.write_all(&[STREAM_TAG_INPUT]).await?;
 
-            Ok::<_, TransportError>((ctrl_send, ctrl_recv, input_send, welcome))
+            // Open dedicated Clipboard bi-stream eagerly so the first Ctrl+C/Ctrl+V pays zero open_bi RTT.
+            let (mut clip_send_eager, _clip_recv_eager) = conn
+                .open_bi()
+                .await
+                .map_err(|e| TransportError::Stream(e.to_string()))?;
+            clip_send_eager.write_all(&[STREAM_TAG_CLIPBOARD]).await?;
+
+            Ok::<_, TransportError>((ctrl_send, ctrl_recv, input_send, clip_send_eager, welcome))
         })
         .await;
 
-        let (mut ctrl_send, mut ctrl_recv, mut input_send, welcome) = match welcome_result {
+        let (mut ctrl_send, mut ctrl_recv, mut input_send, clip_send_eager, welcome) =
+            match welcome_result {
             Ok(Ok(parts)) => parts,
             Ok(Err(err)) => {
                 endpoint.close(0u32.into(), b"handshake failed");
@@ -2155,6 +2270,8 @@ impl QuicClientSession {
         });
 
         let closed = Arc::new(AtomicBool::new(false));
+        let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
+            Arc::new(Mutex::new(None));
         let abr = Arc::new(Mutex::new(AbrController::new(profile)));
         let pending_pings: Arc<Mutex<HashMap<u64, Instant>>> =
             Arc::new(Mutex::new(HashMap::with_capacity(MAX_PENDING_PINGS)));
@@ -2299,11 +2416,11 @@ impl QuicClientSession {
             }
         });
 
-        // 4. Outbound clipboard writer.
+        // 4. Outbound clipboard writer (uses eagerly opened 0x03 stream with reopen fallback if reset).
         let conn_clip_out = conn.clone();
         let mut sd_clip_out = shutdown_rx.clone();
         tokio::spawn(async move {
-            let mut clip_send: Option<quinn::SendStream> = None;
+            let mut clip_send: Option<quinn::SendStream> = Some(clip_send_eager);
             loop {
                 let payload = tokio::select! {
                     _ = wait_for_shutdown(&mut sd_clip_out) => break,
@@ -2315,43 +2432,59 @@ impl QuicClientSession {
                 if payload.validate().is_err() {
                     continue;
                 }
-                let Ok(wire) = encode_message(&payload) else {
+                let Ok(wire) = encode_message_with_limit(&payload, MAX_CLIPBOARD_MESSAGE_BYTES)
+                else {
                     continue;
                 };
-                if clip_send.is_none() {
+
+                let mut sent = false;
+                if let Some(ref mut s) = clip_send {
+                    let write_res = tokio::select! {
+                        _ = wait_for_shutdown(&mut sd_clip_out) => break,
+                        res = write_framed_with_limit(s, &wire, MAX_CLIPBOARD_MESSAGE_BYTES) => res,
+                    };
+                    if write_res.is_ok() {
+                        sent = true;
+                    } else {
+                        clip_send = None;
+                    }
+                }
+
+                if !sent {
                     let opened = tokio::select! {
                         _ = wait_for_shutdown(&mut sd_clip_out) => break,
                         res = conn_clip_out.open_bi() => res,
                     };
-                    if let Ok((mut s, _r)) = opened {
-                        let tag_ok = tokio::select! {
-                            _ = wait_for_shutdown(&mut sd_clip_out) => break,
-                            res = s.write_all(&[STREAM_TAG_CLIPBOARD]) => res.is_ok(),
-                        };
-                        if tag_ok {
-                            clip_send = Some(s);
-                        }
+                    let Ok((mut s, _r)) = opened else {
+                        break;
+                    };
+                    let tag_ok = tokio::select! {
+                        _ = wait_for_shutdown(&mut sd_clip_out) => break,
+                        res = s.write_all(&[STREAM_TAG_CLIPBOARD]) => res.is_ok(),
+                    };
+                    if !tag_ok {
+                        continue;
                     }
-                }
-                if let Some(ref mut s) = clip_send {
                     let write_res = tokio::select! {
                         _ = wait_for_shutdown(&mut sd_clip_out) => break,
-                        res = write_framed(s, &wire) => res,
+                        res = write_framed_with_limit(&mut s, &wire, MAX_CLIPBOARD_MESSAGE_BYTES) => res,
                     };
-                    if write_res.is_err() {
-                        break;
+                    if write_res.is_ok() {
+                        clip_send = Some(s);
                     }
                 }
             }
         });
 
-        // 5. Inbound host-initiated streams (Clipboard from host).
+        // 5. Inbound host-initiated streams (Clipboard and FileTransfer from host).
         let conn_in_streams = conn.clone();
         let evt_clip_in = event_tx.clone();
+        let file_handler_in = Arc::clone(&file_sync_handler);
+        let client_file_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
         let mut sd_accept = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                let (_s, mut recv) = tokio::select! {
+                let (mut send, mut recv) = tokio::select! {
                     _ = wait_for_shutdown(&mut sd_accept) => break,
                     res = conn_in_streams.accept_bi() => {
                         let Ok(streams) = res else { break; };
@@ -2359,6 +2492,8 @@ impl QuicClientSession {
                     }
                 };
                 let evt = evt_clip_in.clone();
+                let handler_slot = Arc::clone(&file_handler_in);
+                let file_sem = Arc::clone(&client_file_sem);
                 let mut sd_stream = sd_accept.clone();
                 tokio::spawn(async move {
                     let mut tag = [0u8; 1];
@@ -2369,16 +2504,19 @@ impl QuicClientSession {
                     if !tag_ok {
                         return;
                     }
-                    if tag[0] == STREAM_TAG_CLIPBOARD {
-                        loop {
+                    match tag[0] {
+                        STREAM_TAG_CLIPBOARD => loop {
                             let buf = tokio::select! {
                                 _ = wait_for_shutdown(&mut sd_stream) => break,
-                                res = read_framed(&mut recv) => {
+                                res = read_framed_with_limit(&mut recv, MAX_CLIPBOARD_MESSAGE_BYTES) => {
                                     let Ok(buf) = res else { break; };
                                     buf
                                 }
                             };
-                            if let Ok(clip) = decode_message::<ClipboardPayload>(&buf) {
+                            if let Ok(clip) = decode_message_with_limit::<ClipboardPayload>(
+                                &buf,
+                                MAX_CLIPBOARD_MESSAGE_BYTES,
+                            ) {
                                 if clip.validate().is_ok() {
                                     tokio::select! {
                                         _ = wait_for_shutdown(&mut sd_stream) => break,
@@ -2390,7 +2528,29 @@ impl QuicClientSession {
                                     }
                                 }
                             }
+                        },
+                        STREAM_TAG_FILE_TRANSFER => {
+                            let Ok(_ft_permit) = Arc::clone(&file_sem).try_acquire_owned() else {
+                                tracing::warn!(
+                                    max = MAX_CONCURRENT_FILE_TRANSFER_STREAMS,
+                                    "client rejecting excess concurrent file transfer stream"
+                                );
+                                let _ = send.reset(0u32.into());
+                                let _ = recv.stop(0u32.into());
+                                return;
+                            };
+                            let maybe_handler = handler_slot.lock().ok().and_then(|g| g.clone());
+                            if let Some(handler) = maybe_handler {
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut sd_stream) => {}
+                                    _ = handler(send, recv) => {}
+                                }
+                            } else {
+                                let _ = send.reset(0u32.into());
+                                let _ = recv.stop(0u32.into());
+                            }
                         }
+                        _ => {}
                     }
                 });
             }
@@ -2862,6 +3022,7 @@ impl QuicClientSession {
                 input_tx,
                 control_tx,
                 clipboard_tx,
+                file_sync_handler,
                 abr,
                 closed,
                 shutdown_tx,
@@ -2931,6 +3092,31 @@ impl QuicClientSession {
         self.control_tx
             .try_send(msg)
             .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Registers an async handler for incoming host-initiated [`STREAM_TAG_FILE_TRANSFER`] (`0x05`)
+    /// bi-streams (e.g. files copied with Ctrl+C on the Host and pushed to the Client).
+    pub fn set_file_sync_handler(&self, handler: Option<FileSyncStreamHandler>) {
+        if let Ok(mut guard) = self.file_sync_handler.lock() {
+            *guard = handler;
+        }
+    }
+
+    /// Opens an outbound [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-stream to the Host for
+    /// `PushStart`, `ListDir`, or `PullStart`. Writes the `0x05` stream tag byte before returning.
+    pub async fn open_file_transfer_stream(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::NotConnected);
+        }
+        let (mut send, recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        send.write_all(&[STREAM_TAG_FILE_TRANSFER]).await?;
+        Ok((send, recv))
     }
 
     pub fn disconnect(&self, reason: &str) {
@@ -4112,5 +4298,700 @@ mod tests {
 
         no_fec_client.disconnect("done");
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v09_ag_sync_push_listdir_pull_sha_mismatch_rich_clipboard_and_view_only() {
+        use crate::file_sync::{
+            generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir,
+            request_pull_stream, scan_paths_for_transfer, send_push_stream, write_sync_msg,
+            FileRecordHeader, FileRecordTrailer, FileStreamHeader, FileSyncError,
+            IncomingFileSyncConfig, PushComplete, ReceivedPushResult, VELOX_BACKUPS_DIR,
+            VELOX_STAGING_PREFIX,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "velox_quic_sync_test_{}_{}",
+            std::process::id(),
+            generate_transfer_id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let client_proj = base.join("client_src/DemoProj");
+        let host_rx_dir = base.join("host_rx");
+        let client_pull_dir = base.join("client_pull");
+        let client_rx_dir = base.join("client_rx");
+        std::fs::create_dir_all(client_proj.join("src")).expect("src");
+        std::fs::create_dir_all(client_proj.join(".git")).expect(".git");
+        std::fs::create_dir_all(client_proj.join(".agent")).expect(".agent");
+        std::fs::create_dir_all(client_proj.join("node_modules/pkg")).expect("nm");
+        std::fs::create_dir_all(client_proj.join("target/debug")).expect("target");
+        std::fs::create_dir_all(&host_rx_dir).expect("host_rx");
+        std::fs::create_dir_all(&client_pull_dir).expect("client_pull");
+        std::fs::create_dir_all(&client_rx_dir).expect("client_rx");
+
+        let large_code = "let x = 42;\n".repeat(12_000); // > 140 KiB, multi-chunk
+        std::fs::write(client_proj.join("src/main.rs"), large_code.as_bytes()).expect("main.rs");
+        std::fs::write(client_proj.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(client_proj.join(".agent/notes.md"), b"# Notes").expect("agent");
+        std::fs::write(client_proj.join(".env"), b"KEY=VALUE").expect(".env");
+        std::fs::write(client_proj.join("PROJECT_GRAPH.md"), b"# Graph").expect("graph");
+        std::fs::write(client_proj.join("src/empty.txt"), b"").expect("empty file");
+        std::fs::write(client_proj.join("node_modules/pkg/a.js"), b"junk").expect("nm");
+        std::fs::write(client_proj.join("target/debug/bin.exe"), b"junk").expect("target");
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        server.set_auth_hook(Some(Arc::new(|req: IncomingAuthRequest| {
+            match req.provided_code.as_str() {
+                "FULL" => HostAuthDecision::AllowFullControl,
+                "VIEW" => HostAuthDecision::AllowViewOnly,
+                _ => HostAuthDecision::Deny("denied".to_owned()),
+            }
+        })));
+
+        let host_pushed_log: Arc<Mutex<Vec<ReceivedPushResult>>> = Arc::new(Mutex::new(Vec::new()));
+        let host_rx_for_handler = host_rx_dir.clone();
+        let host_log_for_handler = Arc::clone(&host_pushed_log);
+        server.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let rx_dir = host_rx_for_handler.clone();
+            let log = Arc::clone(&host_log_for_handler);
+            Box::pin(async move {
+                let _ = handle_incoming_file_sync_stream(
+                    send,
+                    recv,
+                    IncomingFileSyncConfig {
+                        receive_dir: Some(rx_dir.clone()),
+                        allow_push: true,
+                        allow_browse_and_pull: true,
+                        allowed_browse_roots: Some(vec![rx_dir]),
+                        cancel: None,
+                        on_progress: None,
+                        on_push_received: Some(Arc::new(move |res| {
+                            if let Ok(mut g) = log.lock() {
+                                g.push(res);
+                            }
+                        })),
+                        fs_scope: None,
+                    },
+                )
+                .await;
+            })
+        })));
+
+        let addr = server.local_addr();
+        let make_hello = |code: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "Sync-Client".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(code.to_owned()),
+        };
+
+        // 1. Connect full-control client & register inbound file sync handler on client too.
+        let (client, mut client_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("FULL"),
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("connect full client");
+
+        let client_received_push: Arc<Mutex<Option<ReceivedPushResult>>> =
+            Arc::new(Mutex::new(None));
+        let client_rx_for_handler = client_rx_dir.clone();
+        let client_log_for_handler = Arc::clone(&client_received_push);
+        client.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let rx_dir = client_rx_for_handler.clone();
+            let slot = Arc::clone(&client_log_for_handler);
+            Box::pin(async move {
+                let _ = handle_incoming_file_sync_stream(
+                    send,
+                    recv,
+                    IncomingFileSyncConfig {
+                        receive_dir: Some(rx_dir),
+                        allow_push: true,
+                        allow_browse_and_pull: false,
+                        allowed_browse_roots: None,
+                        cancel: None,
+                        on_progress: None,
+                        on_push_received: Some(Arc::new(move |res| {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(res);
+                            }
+                        })),
+                        fs_scope: None,
+                    },
+                )
+                .await;
+            })
+        })));
+
+        let connected = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connect event")
+            .expect("some");
+        assert!(matches!(connected, HostEvent::ClientConnected(_)));
+
+        // 2. Push project with smart_exclude = true -> verifies node_modules & target skipped,
+        // .git/.agent/.env/PROJECT_GRAPH.md/src/main.rs transferred with exact SHA-256.
+        let bundle = scan_paths_for_transfer(std::slice::from_ref(&client_proj), true)
+            .expect("scan project");
+        assert_eq!(bundle.excluded_dirs_count, 2);
+
+        let (send, recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open push stream");
+        let ack = send_push_stream(
+            send,
+            recv,
+            generate_transfer_id(),
+            &bundle,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("push project");
+        assert!(ack.ok);
+        assert!(ack.backup_dir.is_none());
+        assert_eq!(
+            std::fs::read_to_string(host_rx_dir.join("DemoProj/src/main.rs")).expect("read main"),
+            large_code
+        );
+        assert!(host_rx_dir.join("DemoProj/.git/HEAD").is_file());
+        assert!(host_rx_dir.join("DemoProj/.agent/notes.md").is_file());
+        assert!(host_rx_dir.join("DemoProj/.env").is_file());
+        assert!(host_rx_dir.join("DemoProj/PROJECT_GRAPH.md").is_file());
+        assert!(!host_rx_dir.join("DemoProj/node_modules").exists());
+        assert!(!host_rx_dir.join("DemoProj/target").exists());
+
+        // 3. Second push overwrites safely with preventive backup in .velox-backups/.
+        std::fs::write(client_proj.join(".env"), b"KEY=UPDATED").expect("update .env");
+        let bundle2 = scan_paths_for_transfer(std::slice::from_ref(&client_proj), true)
+            .expect("scan project 2");
+        let (send2, recv2) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open push stream 2");
+        let ack2 = send_push_stream(
+            send2,
+            recv2,
+            generate_transfer_id(),
+            &bundle2,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("second push");
+        assert!(ack2.ok);
+        let backup_dir_str = ack2.backup_dir.expect("backup dir created on overwrite");
+        assert!(std::path::Path::new(&backup_dir_str).starts_with(host_rx_dir.join(VELOX_BACKUPS_DIR)));
+        assert_eq!(
+            std::fs::read(std::path::Path::new(&backup_dir_str).join("DemoProj/.env"))
+                .expect("backed up .env"),
+            b"KEY=VALUE"
+        );
+        assert_eq!(
+            std::fs::read(host_rx_dir.join("DemoProj/.env")).expect("updated .env"),
+            b"KEY=UPDATED"
+        );
+
+        // 4. SHA-256 mismatch over real QUIC stream is rejected AND leaves no .velox-staging-* dir.
+        let bad_tid = generate_transfer_id();
+        let (mut bad_send, mut bad_recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open bad push stream");
+        write_sync_msg(
+            &mut bad_send,
+            &FileStreamHeader::PushStart {
+                transfer_id: bad_tid,
+                root_name: "CorruptFile.bin".to_owned(),
+                is_project: false,
+                smart_exclude: false,
+                place_in_clipboard: false,
+                total_files: 1,
+                total_bytes: 5,
+                excluded_dirs_count: 0,
+            },
+        )
+        .await
+        .expect("write bad PushStart");
+        write_sync_msg(
+            &mut bad_send,
+            &FileRecordHeader {
+                rel_path: "CorruptFile.bin".to_owned(),
+                size: 5,
+            },
+        )
+        .await
+        .expect("write bad FileRecordHeader");
+        bad_send.write_all(b"hello").await.expect("write payload");
+        write_sync_msg(
+            &mut bad_send,
+            &FileRecordTrailer {
+                sha256: [0xFF; 32],
+            },
+        )
+        .await
+        .expect("write wrong sha256");
+        write_sync_msg(&mut bad_send, &PushComplete { transfer_id: bad_tid })
+            .await
+            .expect("write PushComplete");
+        bad_send.finish().expect("finish bad send");
+
+        let bad_ack: crate::file_sync::PushAck =
+            crate::file_sync::read_sync_msg(&mut bad_recv)
+                .await
+                .expect("read bad ack");
+        assert!(!bad_ack.ok);
+        assert!(bad_ack
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("sha256")));
+        assert!(!host_rx_dir.join("CorruptFile.bin").exists());
+        for entry in std::fs::read_dir(&host_rx_dir).expect("read host_rx") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.starts_with(VELOX_STAGING_PREFIX),
+                "unexpected leftover staging dir {name} after SHA mismatch"
+            );
+        }
+
+        // 4b. Zip-Slip path traversal in FileRecordHeader is rejected with specific InvalidPath error
+        // (not masked by generic staging-closed error) and leaves no staging dir.
+        let slip_tid = generate_transfer_id();
+        let (mut slip_send, mut slip_recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open slip stream");
+        write_sync_msg(
+            &mut slip_send,
+            &FileStreamHeader::PushStart {
+                transfer_id: slip_tid,
+                root_name: "SafeRoot".to_owned(),
+                is_project: true,
+                smart_exclude: false,
+                place_in_clipboard: false,
+                total_files: 1,
+                total_bytes: 4,
+                excluded_dirs_count: 0,
+            },
+        )
+        .await
+        .expect("write slip header");
+        write_sync_msg(
+            &mut slip_send,
+            &FileRecordHeader {
+                rel_path: "../escape.txt".to_owned(),
+                size: 4,
+            },
+        )
+        .await
+        .expect("write slip record");
+        let _ = slip_send.finish();
+        let slip_ack: crate::file_sync::PushAck =
+            crate::file_sync::read_sync_msg(&mut slip_recv)
+                .await
+                .expect("read slip ack");
+        assert!(!slip_ack.ok);
+        assert!(
+            slip_ack
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("invalid path")),
+            "expected invalid path error for zip-slip, got: {:?}",
+            slip_ack.error
+        );
+        assert!(!base.join("escape.txt").exists());
+        assert!(!host_rx_dir.join("SafeRoot").exists());
+
+        // 5. ListDir & PullStart over QUIC 0x05.
+        let (ls_send, ls_recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open list_dir stream");
+        let roots = request_list_dir(ls_send, ls_recv, "")
+            .await
+            .expect("list roots");
+        assert!(roots.error.is_none());
+        assert_eq!(roots.entries.len(), 1);
+
+        let (ls2_send, ls2_recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open list_dir sub");
+        let listing = request_list_dir(ls2_send, ls2_recv, &host_rx_dir.to_string_lossy())
+            .await
+            .expect("list host_rx");
+        assert!(listing.entries.iter().any(|e| e.name == "DemoProj" && e.is_dir));
+
+        let (pull_send, pull_recv) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open pull stream");
+        let pulled = request_pull_stream(
+            pull_send,
+            pull_recv,
+            generate_transfer_id(),
+            &host_rx_dir.join("DemoProj").to_string_lossy(),
+            true,
+            &client_pull_dir,
+            None,
+            None,
+        )
+        .await
+        .expect("pull DemoProj");
+        assert!(pulled.is_project);
+        assert_eq!(pulled.root_name, "DemoProj");
+        assert_eq!(
+            std::fs::read(client_pull_dir.join("DemoProj/.env")).expect("pulled .env"),
+            b"KEY=UPDATED"
+        );
+
+        // 6. Host -> Client file push (e.g. Ctrl+C file auto-push with place_in_clipboard=true).
+        let clip_file_src = base.join("host_clip_file.txt");
+        std::fs::write(&clip_file_src, b"copied on PC").expect("write clip file");
+        let host_bundle = scan_paths_for_transfer(std::slice::from_ref(&clip_file_src), false)
+            .expect("scan clip file");
+        let (h_send, h_recv) = server
+            .open_file_transfer_stream()
+            .await
+            .expect("host open file stream");
+        let h_ack = send_push_stream(
+            h_send,
+            h_recv,
+            generate_transfer_id(),
+            &host_bundle,
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("host push file to client");
+        assert!(h_ack.ok);
+        assert_eq!(
+            std::fs::read(client_rx_dir.join("host_clip_file.txt")).expect("client rx file"),
+            b"copied on PC"
+        );
+        assert!(client_received_push
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(|r| r.place_in_clipboard));
+
+        // 7. Rich Clipboard over stream 0x03 (> 128 KiB Text + > 256 KiB ImagePng + Files).
+        let big_text = "x".repeat(300_000);
+        let mut big_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        big_png.resize(400_000, 0x5A);
+
+        let text_payload = ClipboardPayload::Text {
+            hash: 0,
+            content: big_text.clone(),
+        };
+        let img_payload = ClipboardPayload::ImagePng {
+            hash: 0,
+            width: 1280,
+            height: 720,
+            png_bytes: big_png.clone(),
+        };
+        let files_payload = ClipboardPayload::Files {
+            hash: 0,
+            transfer_id: 99,
+            names: vec!["host_clip_file.txt".to_owned()],
+            total_bytes: 12,
+        };
+
+        client
+            .send_clipboard(text_payload.clone())
+            .expect("send large text clipboard");
+        client
+            .send_clipboard(img_payload.clone())
+            .expect("send large png clipboard");
+        server
+            .send_clipboard(files_payload.clone())
+            .await
+            .expect("host send files clipboard");
+        server
+            .send_clipboard(img_payload.clone())
+            .await
+            .expect("host send png clipboard");
+
+        let mut host_got_text = false;
+        let mut host_got_img = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(host_got_text && host_got_img) {
+                match host_events.recv().await {
+                    Some(HostEvent::ClipboardReceived(ClipboardPayload::Text { content, .. }))
+                        if content.len() == big_text.len() =>
+                    {
+                        host_got_text = true;
+                    }
+                    Some(HostEvent::ClipboardReceived(ClipboardPayload::ImagePng {
+                        width: 1280,
+                        height: 720,
+                        png_bytes,
+                        ..
+                    })) if png_bytes == big_png => {
+                        host_got_img = true;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("host receives rich clipboard");
+        assert!(host_got_text && host_got_img);
+
+        let mut client_got_files = false;
+        let mut client_got_img = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(client_got_files && client_got_img) {
+                match client_events.recv().await {
+                    Some(ClientEvent::ClipboardReceived(ClipboardPayload::Files {
+                        transfer_id: 99,
+                        ..
+                    })) => client_got_files = true,
+                    Some(ClientEvent::ClipboardReceived(ClipboardPayload::ImagePng {
+                        width: 1280,
+                        height: 720,
+                        png_bytes,
+                        ..
+                    })) if png_bytes == big_png => client_got_img = true,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("client receives rich clipboard");
+        assert!(client_got_files && client_got_img);
+
+        client.disconnect("switch to view-only");
+
+        // 8. ViewOnly security gate: incoming 0x05 stream is immediately rejected AND
+        // host cannot open outbound 0x05 stream to ViewOnly client.
+        let (view_client, _view_evts) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("VIEW"),
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("connect view-only client");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(server.open_file_transfer_stream().await.is_err());
+
+        let (vo_send, vo_recv) = view_client
+            .open_file_transfer_stream()
+            .await
+            .expect("view-only client opens stream");
+        let vo_res = request_list_dir(vo_send, vo_recv, "").await;
+        assert!(
+            matches!(
+                vo_res,
+                Err(FileSyncError::Io(_))
+                    | Err(FileSyncError::Protocol(_))
+                    | Err(FileSyncError::StreamRead(_))
+                    | Err(FileSyncError::StreamWrite(_))
+            ),
+            "view-only ListDir must be rejected by host, got: {vo_res:?}"
+        );
+
+        view_client.disconnect("done");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v09_file_transfer_semaphore_limits_concurrency_and_fs_scope_enters_blocking_threads() {
+        use crate::file_sync::{
+            generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir,
+            FileSyncError, FsSecurityScope, IncomingFileSyncConfig,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingScope {
+            enters: Arc<AtomicUsize>,
+            exits: Arc<AtomicUsize>,
+        }
+        struct ScopeGuard(Arc<AtomicUsize>);
+        impl Drop for ScopeGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl FsSecurityScope for CountingScope {
+            fn enter(&self) -> Result<Box<dyn Send>, FileSyncError> {
+                self.enters.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(ScopeGuard(Arc::clone(&self.exits))))
+            }
+        }
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, _host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind host");
+
+        // 1. Verify Semaphore(4) caps concurrent 0x05 streams and rejects the 5th immediately.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let in_handler = Arc::new(AtomicUsize::new(0));
+        let gate_h = Arc::clone(&gate);
+        let in_h = Arc::clone(&in_handler);
+        server.set_file_sync_handler(Some(Arc::new(move |mut send, _recv| {
+            let g = Arc::clone(&gate_h);
+            let cnt = Arc::clone(&in_h);
+            Box::pin(async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                g.notified().await;
+                let _ = send.finish();
+            })
+        })));
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "Sem-Client".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+        let (client, _client_events) = QuicClientSession::connect(
+            server.local_addr(),
+            Some(&valid_fp),
+            hello,
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("connect");
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_FILE_TRANSFER_STREAMS {
+            held.push(client.open_file_transfer_stream().await.expect("open 0x05"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_handler.load(Ordering::SeqCst) < MAX_CONCURRENT_FILE_TRANSFER_STREAMS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("4 handlers active");
+
+        // 5th concurrent stream must be rejected immediately by Semaphore(4).
+        let (s5, r5) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open 5th stream");
+        let excess_res = tokio::time::timeout(Duration::from_secs(2), request_list_dir(s5, r5, ""))
+            .await
+            .expect("5th stream did not hang");
+        assert!(
+            excess_res.is_err(),
+            "5th concurrent 0x05 stream must be rejected by Semaphore(4)"
+        );
+
+        gate.notify_waiters();
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2. Verify FsSecurityScope enters & cleanly drops inside blocking thread for ListDir.
+        let enters = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let scope: Arc<dyn FsSecurityScope> = Arc::new(CountingScope {
+            enters: Arc::clone(&enters),
+            exits: Arc::clone(&exits),
+        });
+        let base = std::env::temp_dir().join(format!(
+            "velox_scope_test_{}_{}",
+            std::process::id(),
+            generate_transfer_id()
+        ));
+        std::fs::create_dir_all(&base).expect("create base");
+        let base_h = base.clone();
+        server.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let sc = Arc::clone(&scope);
+            let root = base_h.clone();
+            Box::pin(async move {
+                let _ = handle_incoming_file_sync_stream(
+                    send,
+                    recv,
+                    IncomingFileSyncConfig {
+                        receive_dir: Some(root.clone()),
+                        allow_push: true,
+                        allow_browse_and_pull: true,
+                        allowed_browse_roots: Some(vec![root]),
+                        cancel: None,
+                        on_progress: None,
+                        on_push_received: None,
+                        fs_scope: Some(sc),
+                    },
+                )
+                .await;
+            })
+        })));
+
+        let (ls_s, ls_r) = client.open_file_transfer_stream().await.expect("open ls");
+        let resp = request_list_dir(ls_s, ls_r, "")
+            .await
+            .expect("list_dir with fs_scope");
+        assert!(resp.error.is_none());
+        assert_eq!(enters.load(Ordering::SeqCst), 1);
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+
+        client.disconnect("done");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

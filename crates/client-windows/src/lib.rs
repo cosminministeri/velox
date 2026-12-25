@@ -1,6 +1,7 @@
 mod audio;
 mod clipboard;
 mod decode;
+mod file_dialog;
 mod input_map;
 mod overlay_d2d;
 mod probe;
@@ -11,8 +12,9 @@ mod window;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +24,11 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use velox_core::abr::QualityProfile;
+use velox_core::file_sync::{
+    generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir, request_pull_stream,
+    scan_paths_for_transfer, send_push_stream, FileSyncError, FileTransferCancelToken,
+    FileTransferDirection, FileTransferProgress, IncomingFileSyncConfig, ReceivedPushResult,
+};
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
     decode_message, encode_message, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
@@ -37,12 +44,18 @@ use velox_signaling::protocol::{
 };
 
 use crate::audio::AudioPlayer;
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{
+    encode_dib_to_clipboard_payload, prepare_remote_clipboard, MAX_CLIPBOARD_AUTO_PUSH_BYTES,
+    MAX_CLIPBOARD_AUTO_PUSH_FILES,
+};
 use crate::decode::mf_hw::MfVideoDecoder;
+use crate::file_dialog::default_client_receive_dir;
 use crate::overlay_d2d::OverlayResolutionChoice;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::target::{parse_target, TargetEndpoint, TargetParseError};
-use crate::window::{run_viewer_window, ViewerWindowConfig, WindowError, WindowHandle};
+use crate::window::{
+    run_viewer_window, FileSyncCommand, ViewerWindowConfig, WindowError, WindowHandle,
+};
 
 const SELF_TEST_FRAME_LEN: usize = 4096;
 const SELF_TEST_FRAME_ID: u32 = 1;
@@ -1467,37 +1480,507 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         None
     };
     let audio_mute_flag = audio_player.as_ref().map(AudioPlayer::mute_flag);
-    let clipboard = Arc::new(Mutex::new(ClipboardSync::new()));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let pump_session = Arc::clone(&session);
     let pump_window = window_handle.clone();
     let supports_clipboard = welcome.capabilities.supports_clipboard;
 
-    // Offload blocking Win32 clipboard writes onto Tokio's blocking pool with latest-wins
-    // coalescing so `pump_handle` never stalls video/audio or blocks an async worker thread.
+    // Track all active transfer cancellation tokens independently by unique key so concurrent
+    // incoming host pushes and client-initiated uploads/downloads can never clobber each other's
+    // cancellation token or `outgoing_in_flight` guard.
+    let active_cancels: Arc<Mutex<Vec<(u64, FileTransferCancelToken)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let next_cancel_key = Arc::new(AtomicU64::new(1));
+    let outgoing_in_flight = Arc::new(AtomicBool::new(false));
+
+    struct CancelRegistrationGuard {
+        key: u64,
+        cancels: Arc<Mutex<Vec<(u64, FileTransferCancelToken)>>>,
+        outgoing_flag: Option<Arc<AtomicBool>>,
+    }
+    impl Drop for CancelRegistrationGuard {
+        fn drop(&mut self) {
+            if let Some(ref flag) = self.outgoing_flag {
+                flag.store(false, Ordering::Release);
+            }
+            if let Ok(mut list) = self.cancels.lock() {
+                list.retain(|(k, _)| *k != self.key);
+            }
+        }
+    }
+
+    // Register incoming Host -> Client Ag-Sync handler (`allow_push = true`,
+    // `allow_browse_and_pull = false` for local client privacy by default).
+    {
+        let wh_incoming = window_handle.clone();
+        let cancels_in = Arc::clone(&active_cancels);
+        let key_gen_in = Arc::clone(&next_cancel_key);
+        session.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let wh = wh_incoming.clone();
+            let cancels = Arc::clone(&cancels_in);
+            let key_gen = Arc::clone(&key_gen_in);
+            Box::pin(async move {
+                let receive_dir = default_client_receive_dir();
+                if let Err(err) = std::fs::create_dir_all(&receive_dir) {
+                    tracing::warn!(
+                        dir = %receive_dir.display(),
+                        error = %err,
+                        "failed to ensure client receive dir exists"
+                    );
+                }
+
+                let cancel_token: FileTransferCancelToken = Arc::new(AtomicBool::new(false));
+                let key = key_gen.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut list) = cancels.lock() {
+                    list.push((key, Arc::clone(&cancel_token)));
+                }
+                let _guard = CancelRegistrationGuard {
+                    key,
+                    cancels,
+                    outgoing_flag: None,
+                };
+
+                let wh_prog = wh.clone();
+                let wh_done = wh.clone();
+                let cfg = IncomingFileSyncConfig {
+                    receive_dir: Some(receive_dir),
+                    allow_push: true,
+                    allow_browse_and_pull: false,
+                    allowed_browse_roots: None,
+                    cancel: Some(cancel_token),
+                    on_progress: Some(Arc::new(move |prog: FileTransferProgress| {
+                        wh_prog.update_file_transfer_progress(prog);
+                    })),
+                    on_push_received: Some(Arc::new(move |res: ReceivedPushResult| {
+                        let saved_first = res.saved_paths.first().cloned();
+                        if res.place_in_clipboard && !res.saved_paths.is_empty() {
+                            let paths: Vec<PathBuf> =
+                                res.saved_paths.iter().map(PathBuf::from).collect();
+                            wh_done.apply_remote_clipboard_files(paths);
+                            wh_done.set_file_transfer_success(
+                                res.root_name,
+                                saved_first,
+                                res.files_count,
+                                res.total_bytes,
+                                res.excluded_dirs_count,
+                                Some("✓ File copiati da Host: premi Ctrl+V sul PC".to_owned()),
+                            );
+                        } else {
+                            wh_done.set_file_transfer_success(
+                                res.root_name,
+                                saved_first,
+                                res.files_count,
+                                res.total_bytes,
+                                res.excluded_dirs_count,
+                                None,
+                            );
+                        }
+                    })),
+                    fs_scope: None,
+                };
+
+                if let Err(err) = handle_incoming_file_sync_stream(send, recv, cfg).await {
+                    match err {
+                        FileSyncError::Cancelled => {
+                            wh.set_file_transfer_error("Trasferimento annullato");
+                        }
+                        other => {
+                            tracing::warn!(error = %other, "incoming Host -> Client Ag-Sync stream failed");
+                            wh.set_file_transfer_error(format!("Ricezione fallita: {other}"));
+                        }
+                    }
+                }
+            })
+        })));
+    }
+
+    // Offload WIC PNG -> DIB decoding onto Tokio's blocking pool with latest-wins coalescing,
+    // then hand the pre-decoded clipboard item to the viewer UI thread so `OpenClipboard` ALWAYS
+    // uses the viewer's real owner `HWND` and never stalls video rendering.
     let (clip_tx, mut clip_rx) = watch::channel::<Option<ClipboardPayload>>(None);
     let clip_handle = if supports_clipboard {
-        let clip_sync = Arc::clone(&clipboard);
+        let wh_clip = window_handle.clone();
         Some(rt.spawn(async move {
             while clip_rx.changed().await.is_ok() {
                 let Some(payload) = clip_rx.borrow_and_update().clone() else {
                     continue;
                 };
-                let clip_sync = Arc::clone(&clip_sync);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut clip) = clip_sync.lock() {
-                        if let Err(err) = clip.apply_remote(&payload) {
-                            tracing::debug!(error = %err, "failed to apply remote clipboard");
-                        }
+                let prepared =
+                    tokio::task::spawn_blocking(move || prepare_remote_clipboard(payload)).await;
+                match prepared {
+                    Ok(Ok(Some(item))) => wh_clip.enqueue_remote_clipboard(item),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "failed to prepare remote clipboard payload");
                     }
-                })
-                .await;
+                    Err(err) => {
+                        tracing::debug!(error = %err, "remote clipboard decode task aborted");
+                    }
+                }
             }
         }))
     } else {
         drop(clip_rx);
         None
+    };
+
+    // Outbound Ag-Sync worker handling Drag&Drop, PickFiles/Folder, Ctrl+C CF_HDROP auto-push,
+    // remote directory browsing (`ListDir`), and remote download (`PullStart`).
+    let (file_sync_tx, mut file_sync_rx) =
+        tokio::sync::mpsc::unbounded_channel::<FileSyncCommand>();
+    let mut file_sync_handle = {
+        let fs_session = Arc::clone(&session);
+        let fs_window = window_handle.clone();
+        let fs_cancels = Arc::clone(&active_cancels);
+        let fs_key_gen = Arc::clone(&next_cancel_key);
+        let fs_in_flight = Arc::clone(&outgoing_in_flight);
+        let latest_dib_seq = Arc::new(AtomicU64::new(0));
+        let mut fs_shutdown_rx = shutdown_tx.subscribe();
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    res = fs_shutdown_rx.changed() => {
+                        if res.is_err() || *fs_shutdown_rx.borrow() {
+                            if let Ok(list) = fs_cancels.lock() {
+                                for (_, token) in list.iter() {
+                                    token.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    maybe_cmd = file_sync_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        match cmd {
+                            FileSyncCommand::CancelActiveTransfer => {
+                                if let Ok(list) = fs_cancels.lock() {
+                                    for (_, token) in list.iter() {
+                                        token.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            FileSyncCommand::EncodeAndSendDib { dib_bytes } => {
+                                let seq = latest_dib_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                let latest_seq = Arc::clone(&latest_dib_seq);
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                tokio::spawn(async move {
+                                    let encoded = tokio::task::spawn_blocking(move || {
+                                        encode_dib_to_clipboard_payload(&dib_bytes)
+                                    })
+                                    .await;
+                                    if latest_seq.load(Ordering::Acquire) != seq {
+                                        return;
+                                    }
+                                    match encoded {
+                                        Ok(Ok(payload)) => {
+                                            wh.record_sent_clipboard_hash(payload.content_hash());
+                                            if let Err(err) = sess.send_clipboard(payload) {
+                                                tracing::debug!(
+                                                    error = %err,
+                                                    "failed to send WIC-encoded clipboard PNG"
+                                                );
+                                            }
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "failed to encode local CF_DIB clipboard to PNG"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "local CF_DIB encoding task aborted"
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            FileSyncCommand::ListRemoteDir { path } => {
+                                fs_window.set_remote_dir_loading(true);
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                tokio::spawn(async move {
+                                    match sess.open_file_transfer_stream().await {
+                                        Ok((send, recv)) => {
+                                            match request_list_dir(send, recv, &path).await {
+                                                Ok(resp) => wh.update_remote_dir(resp),
+                                                Err(err) => wh.set_remote_dir_error(format!(
+                                                    "Errore browse: {err}"
+                                                )),
+                                            }
+                                        }
+                                        Err(err) => wh.set_remote_dir_error(format!(
+                                            "Stream non disponibile: {err}"
+                                        )),
+                                    }
+                                });
+                            }
+                            FileSyncCommand::PushPaths {
+                                paths,
+                                smart_exclude,
+                                place_in_clipboard,
+                                clipboard_limits,
+                            } => {
+                                if fs_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                                {
+                                    fs_window.set_file_transfer_toast(
+                                        "Trasferimento già in corso: attendi o annulla",
+                                    );
+                                    continue;
+                                }
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                let cancels = Arc::clone(&fs_cancels);
+                                let key = fs_key_gen.fetch_add(1, Ordering::Relaxed);
+                                let in_flight_flag = Arc::clone(&fs_in_flight);
+                                tokio::spawn(async move {
+                                    let cancel_token: FileTransferCancelToken =
+                                        Arc::new(AtomicBool::new(false));
+                                    if let Ok(mut list) = cancels.lock() {
+                                        list.push((key, Arc::clone(&cancel_token)));
+                                    }
+                                    let _guard = CancelRegistrationGuard {
+                                        key,
+                                        cancels,
+                                        outgoing_flag: Some(in_flight_flag),
+                                    };
+
+                                    let scan_res = tokio::task::spawn_blocking(move || {
+                                        scan_paths_for_transfer(&paths, smart_exclude)
+                                    })
+                                    .await;
+                                    let bundle = match scan_res {
+                                        Ok(Ok(b)) => b,
+                                        Ok(Err(err)) => {
+                                            wh.set_file_transfer_error(format!("Scansione: {err}"));
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            wh.set_file_transfer_error(format!(
+                                                "Scansione interrotta: {err}"
+                                            ));
+                                            return;
+                                        }
+                                    };
+
+                                    if clipboard_limits
+                                        && (bundle.total_bytes > MAX_CLIPBOARD_AUTO_PUSH_BYTES
+                                            || bundle.files.len() > MAX_CLIPBOARD_AUTO_PUSH_FILES)
+                                    {
+                                        wh.set_file_transfer_toast(
+                                            "File appunti > 256 MiB: trascina sulla finestra",
+                                        );
+                                        return;
+                                    }
+
+                                    let transfer_id = generate_transfer_id();
+                                    let total_files =
+                                        u32::try_from(bundle.files.len()).unwrap_or(u32::MAX);
+                                    wh.update_file_transfer_progress(FileTransferProgress {
+                                        transfer_id,
+                                        direction: FileTransferDirection::Upload,
+                                        root_name: bundle.root_name.clone(),
+                                        current_file: String::new(),
+                                        files_done: 0,
+                                        total_files,
+                                        bytes_done: 0,
+                                        total_bytes: bundle.total_bytes,
+                                        bytes_per_sec: 0,
+                                        excluded_dirs: bundle.excluded_dirs_count,
+                                        finished: false,
+                                        success: false,
+                                        saved_path: None,
+                                        error: None,
+                                    });
+
+                                    let (send, recv) = match sess.open_file_transfer_stream().await {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            wh.set_file_transfer_error(format!(
+                                                "Connessione stream: {err}"
+                                            ));
+                                            return;
+                                        }
+                                    };
+
+                                    let wh_prog = wh.clone();
+                                    let res = send_push_stream(
+                                        send,
+                                        recv,
+                                        transfer_id,
+                                        &bundle,
+                                        smart_exclude,
+                                        place_in_clipboard,
+                                        Some(cancel_token),
+                                        Some(Arc::new(move |prog| {
+                                            wh_prog.update_file_transfer_progress(prog);
+                                        })),
+                                    )
+                                    .await;
+
+                                    match res {
+                                        Ok(ack) if ack.ok => {
+                                            let toast = if place_in_clipboard {
+                                                Some(
+                                                    "✓ File pronti per Ctrl+V su Host".to_owned(),
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            wh.set_file_transfer_success(
+                                                bundle.root_name,
+                                                ack.saved_paths.first().cloned(),
+                                                total_files,
+                                                bundle.total_bytes,
+                                                bundle.excluded_dirs_count,
+                                                toast,
+                                            );
+                                        }
+                                        Ok(ack) => {
+                                            wh.set_file_transfer_error(
+                                                ack.error.unwrap_or_else(|| {
+                                                    "Host ha rifiutato il trasferimento".to_owned()
+                                                }),
+                                            );
+                                        }
+                                        Err(FileSyncError::Cancelled) => {
+                                            wh.set_file_transfer_error("Trasferimento annullato");
+                                        }
+                                        Err(err) => {
+                                            wh.set_file_transfer_error(format!("Invio fallito: {err}"));
+                                        }
+                                    }
+                                });
+                            }
+                            FileSyncCommand::PullRemotePath {
+                                remote_path,
+                                smart_exclude,
+                            } => {
+                                if fs_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                                {
+                                    fs_window.set_file_transfer_toast(
+                                        "Trasferimento già in corso: attendi o annulla",
+                                    );
+                                    continue;
+                                }
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                let cancels = Arc::clone(&fs_cancels);
+                                let key = fs_key_gen.fetch_add(1, Ordering::Relaxed);
+                                let in_flight_flag = Arc::clone(&fs_in_flight);
+                                tokio::spawn(async move {
+                                    let cancel_token: FileTransferCancelToken =
+                                        Arc::new(AtomicBool::new(false));
+                                    if let Ok(mut list) = cancels.lock() {
+                                        list.push((key, Arc::clone(&cancel_token)));
+                                    }
+                                    let _guard = CancelRegistrationGuard {
+                                        key,
+                                        cancels,
+                                        outgoing_flag: Some(in_flight_flag),
+                                    };
+
+                                    let dest_dir = default_client_receive_dir();
+                                    if let Err(err) = std::fs::create_dir_all(&dest_dir) {
+                                        wh.set_file_transfer_error(format!(
+                                            "Cartella Ricevuti: {err}"
+                                        ));
+                                        return;
+                                    }
+                                    let transfer_id = generate_transfer_id();
+
+                                    let display_name = remote_path
+                                        .rsplit(['\\', '/'])
+                                        .find(|s| !s.is_empty())
+                                        .unwrap_or(&remote_path)
+                                        .to_owned();
+                                    wh.update_file_transfer_progress(FileTransferProgress {
+                                        transfer_id,
+                                        direction: FileTransferDirection::Download,
+                                        root_name: display_name,
+                                        current_file: String::new(),
+                                        files_done: 0,
+                                        total_files: 0,
+                                        bytes_done: 0,
+                                        total_bytes: 0,
+                                        bytes_per_sec: 0,
+                                        excluded_dirs: 0,
+                                        finished: false,
+                                        success: false,
+                                        saved_path: None,
+                                        error: None,
+                                    });
+
+                                    let (send, recv) = match sess.open_file_transfer_stream().await {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            wh.set_file_transfer_error(format!(
+                                                "Connessione stream: {err}"
+                                            ));
+                                            return;
+                                        }
+                                    };
+
+                                    let wh_prog = wh.clone();
+                                    match request_pull_stream(
+                                        send,
+                                        recv,
+                                        transfer_id,
+                                        &remote_path,
+                                        smart_exclude,
+                                        &dest_dir,
+                                        Some(cancel_token),
+                                        Some(Arc::new(move |prog| {
+                                            wh_prog.update_file_transfer_progress(prog);
+                                        })),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => {
+                                            wh.set_file_transfer_success(
+                                                res.root_name,
+                                                res.saved_paths.first().cloned(),
+                                                res.files_count,
+                                                res.total_bytes,
+                                                res.excluded_dirs_count,
+                                                None,
+                                            );
+                                        }
+                                        Err(FileSyncError::Cancelled) => {
+                                            wh.set_file_transfer_error("Download annullato");
+                                        }
+                                        Err(err) => {
+                                            wh.set_file_transfer_error(format!(
+                                                "Download fallito: {err}"
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        })
     };
 
     let mut pump_handle = rt.spawn(async move {
@@ -1615,11 +2098,17 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             initial_resolution_choice: opts.resolution_mode.to_overlay_choice(),
             audio_mute_flag,
             session: Arc::clone(&session),
-            clipboard: Arc::clone(&clipboard),
+            file_sync_tx,
         },
         window_handle,
     );
 
+    session.set_file_sync_handler(None);
+    if let Ok(list) = active_cancels.lock() {
+        for (_, token) in list.iter() {
+            token.store(true, Ordering::SeqCst);
+        }
+    }
     session.disconnect("viewer closed");
     let _ = shutdown_tx.send(true);
     rt.block_on(async {
@@ -1628,6 +2117,12 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             .is_err()
         {
             pump_handle.abort();
+        }
+        if tokio::time::timeout(Duration::from_secs(1), &mut file_sync_handle)
+            .await
+            .is_err()
+        {
+            file_sync_handle.abort();
         }
         if let Some(mut handle) = clip_handle {
             if tokio::time::timeout(Duration::from_secs(1), &mut handle)

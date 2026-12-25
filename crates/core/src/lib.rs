@@ -1,6 +1,7 @@
 pub mod abr;
 pub mod audio;
 pub mod fec;
+pub mod file_sync;
 pub mod friends;
 pub mod nat;
 pub mod packetizer;

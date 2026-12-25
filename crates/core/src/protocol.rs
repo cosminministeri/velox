@@ -12,8 +12,15 @@ pub const MAX_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
 pub const MAX_CLIENT_NAME_BYTES: usize = 128;
 pub const MAX_DISCONNECT_REASON_BYTES: usize = 256;
 pub const MAX_TEXT_INPUT_BYTES: usize = 4096;
-pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CLIPBOARD_FILES: usize = 256;
+pub const MAX_CLIPBOARD_MESSAGE_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES + 65_536;
+pub const MAX_CLIPBOARD_IMAGE_DIMENSION: u32 = 16_384;
+pub const MAX_CLIPBOARD_FILE_NAME_BYTES: usize = 255;
 pub const MAX_PAIRING_FIELD_BYTES: usize = 256;
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const MAX_VIDEO_DIMENSION: u16 = 16_384;
 pub const MAX_VIDEO_FPS: u8 = 240;
 pub const MAX_DISPLAYS: usize = 16;
@@ -346,7 +353,22 @@ pub enum InputEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
-    Text { hash: u64, content: String },
+    Text {
+        hash: u64,
+        content: String,
+    },
+    ImagePng {
+        hash: u64,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
+    Files {
+        hash: u64,
+        transfer_id: u64,
+        names: Vec<String>,
+        total_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,11 +592,98 @@ impl InputEvent {
     }
 }
 
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 impl ClipboardPayload {
+    /// Computes a deterministic 64-bit content hash over the actual payload data
+    /// (never trusting the peer-supplied `hash` field).
+    pub fn content_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        match self {
+            Self::Text { content, .. } => fnv1a_update(FNV_OFFSET, content.as_bytes()),
+            Self::ImagePng {
+                width,
+                height,
+                png_bytes,
+                ..
+            } => {
+                let mut h = fnv1a_update(FNV_OFFSET, b"VELOX_CLIP_IMG_V1\0");
+                h = fnv1a_update(h, &width.to_be_bytes());
+                h = fnv1a_update(h, &height.to_be_bytes());
+                fnv1a_update(h, png_bytes)
+            }
+            Self::Files {
+                transfer_id,
+                names,
+                total_bytes,
+                ..
+            } => {
+                let mut h = fnv1a_update(FNV_OFFSET, b"VELOX_CLIP_FILES_V1\0");
+                h = fnv1a_update(h, &transfer_id.to_be_bytes());
+                h = fnv1a_update(h, &total_bytes.to_be_bytes());
+                for name in names {
+                    let len_u32 = u32::try_from(name.len()).unwrap_or(u32::MAX);
+                    h = fnv1a_update(h, &len_u32.to_be_bytes());
+                    h = fnv1a_update(h, name.as_bytes());
+                }
+                h
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        let Self::Text { content, .. } = self;
-        if content.len() > MAX_CLIPBOARD_BYTES || content.contains('\0') {
-            return Err(ProtocolError::InvalidField("clipboard content"));
+        match self {
+            Self::Text { content, .. } => {
+                if content.len() > MAX_CLIPBOARD_BYTES || content.contains('\0') {
+                    return Err(ProtocolError::InvalidField("clipboard content"));
+                }
+            }
+            Self::ImagePng {
+                width,
+                height,
+                png_bytes,
+                ..
+            } => {
+                if *width == 0
+                    || *width > MAX_CLIPBOARD_IMAGE_DIMENSION
+                    || *height == 0
+                    || *height > MAX_CLIPBOARD_IMAGE_DIMENSION
+                {
+                    return Err(ProtocolError::InvalidField("clipboard image dimensions"));
+                }
+                if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES || !png_bytes.starts_with(PNG_MAGIC)
+                {
+                    return Err(ProtocolError::InvalidField("clipboard image png"));
+                }
+            }
+            Self::Files {
+                transfer_id, names, ..
+            } => {
+                if *transfer_id == 0 {
+                    return Err(ProtocolError::InvalidField("clipboard files transfer_id"));
+                }
+                if names.is_empty() || names.len() > MAX_CLIPBOARD_FILES {
+                    return Err(ProtocolError::InvalidField("clipboard files count"));
+                }
+                for name in names {
+                    if name.is_empty()
+                        || name.len() > MAX_CLIPBOARD_FILE_NAME_BYTES
+                        || has_disallowed_control_chars(name, false)
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name == "."
+                        || name == ".."
+                    {
+                        return Err(ProtocolError::InvalidField("clipboard file name"));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -610,22 +719,28 @@ impl PairingPayload {
     }
 }
 
-pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+pub fn encode_message_with_limit<T: Serialize>(
+    msg: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ProtocolError> {
     let bytes = postcard::to_allocvec(msg).map_err(|e| ProtocolError::Codec(e.to_string()))?;
-    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+    if bytes.len() > max_bytes {
         return Err(ProtocolError::MessageTooLarge {
             actual: bytes.len(),
-            max: MAX_CONTROL_MESSAGE_BYTES,
+            max: max_bytes,
         });
     }
     Ok(bytes)
 }
 
-pub fn decode_message<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
-    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+pub fn decode_message_with_limit<T: DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<T, ProtocolError> {
+    if bytes.len() > max_bytes {
         return Err(ProtocolError::MessageTooLarge {
             actual: bytes.len(),
-            max: MAX_CONTROL_MESSAGE_BYTES,
+            max: max_bytes,
         });
     }
     let (msg, remaining) =
@@ -634,6 +749,14 @@ pub fn decode_message<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolEr
         return Err(ProtocolError::TrailingBytes(remaining.len()));
     }
     Ok(msg)
+}
+
+pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    encode_message_with_limit(msg, MAX_CONTROL_MESSAGE_BYTES)
+}
+
+pub fn decode_message<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    decode_message_with_limit(bytes, MAX_CONTROL_MESSAGE_BYTES)
 }
 
 #[cfg(test)]
@@ -1147,5 +1270,171 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn v09_rich_clipboard_variants_discriminants_validation_and_content_hash() {
+        // 1. Discriminant stability: Text = 0 (v0.8 compatible), ImagePng = 1, Files = 2.
+        let text = ClipboardPayload::Text {
+            hash: 999,
+            content: "fn main() { println!(\"hello\"); }".to_owned(),
+        };
+        text.validate().expect("valid text");
+        let text_wire = encode_message(&text).expect("encode text");
+        assert_eq!(text_wire[0], 0);
+        let decoded_text: ClipboardPayload = decode_message(&text_wire).expect("decode text");
+        assert_eq!(decoded_text, text);
+
+        // content_hash ignores peer-supplied hash field and matches audio::clipboard_hash for Text.
+        let spoofed_text = ClipboardPayload::Text {
+            hash: 123_456,
+            content: "fn main() { println!(\"hello\"); }".to_owned(),
+        };
+        assert_eq!(text.content_hash(), spoofed_text.content_hash());
+        assert_eq!(
+            text.content_hash(),
+            crate::audio::clipboard_hash("fn main() { println!(\"hello\"); }")
+        );
+
+        // Large text up to 2 MiB encodes/decodes with MAX_CLIPBOARD_MESSAGE_BYTES.
+        let big_text = ClipboardPayload::Text {
+            hash: 1,
+            content: "a".repeat(MAX_CLIPBOARD_BYTES),
+        };
+        big_text.validate().expect("2 MiB text valid");
+        let big_wire =
+            encode_message_with_limit(&big_text, MAX_CLIPBOARD_MESSAGE_BYTES).expect("encode 2MiB");
+        let big_dec: ClipboardPayload =
+            decode_message_with_limit(&big_wire, MAX_CLIPBOARD_MESSAGE_BYTES).expect("decode 2MiB");
+        assert_eq!(big_dec, big_text);
+        // Control message cap (128 KiB) still rejects 2 MiB payload!
+        assert!(matches!(
+            encode_message(&big_text),
+            Err(ProtocolError::MessageTooLarge { .. })
+        ));
+
+        // 2. ImagePng variant = discriminant 1.
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend_from_slice(&[0u8; 64]);
+        let img = ClipboardPayload::ImagePng {
+            hash: 1,
+            width: 1920,
+            height: 1080,
+            png_bytes: png.clone(),
+        };
+        img.validate().expect("valid png");
+        let img_wire =
+            encode_message_with_limit(&img, MAX_CLIPBOARD_MESSAGE_BYTES).expect("encode img");
+        assert_eq!(img_wire[0], 1);
+        let img_dec: ClipboardPayload =
+            decode_message_with_limit(&img_wire, MAX_CLIPBOARD_MESSAGE_BYTES).expect("decode img");
+        assert_eq!(img_dec, img);
+
+        let img_spoofed = ClipboardPayload::ImagePng {
+            hash: u64::MAX,
+            width: 1920,
+            height: 1080,
+            png_bytes: png.clone(),
+        };
+        assert_eq!(img.content_hash(), img_spoofed.content_hash());
+
+        // Invalid ImagePng cases: bad magic, zero/excessive dims, > 8 MiB.
+        assert!(ClipboardPayload::ImagePng {
+            hash: 1,
+            width: 100,
+            height: 100,
+            png_bytes: b"NOT_A_PNG_123456".to_vec(),
+        }
+        .validate()
+        .is_err());
+        assert!(ClipboardPayload::ImagePng {
+            hash: 1,
+            width: 0,
+            height: 100,
+            png_bytes: png.clone(),
+        }
+        .validate()
+        .is_err());
+        assert!(ClipboardPayload::ImagePng {
+            hash: 1,
+            width: MAX_CLIPBOARD_IMAGE_DIMENSION + 1,
+            height: 100,
+            png_bytes: png.clone(),
+        }
+        .validate()
+        .is_err());
+        let mut oversized_png = PNG_MAGIC.to_vec();
+        oversized_png.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0xAB);
+        assert!(ClipboardPayload::ImagePng {
+            hash: 1,
+            width: 100,
+            height: 100,
+            png_bytes: oversized_png,
+        }
+        .validate()
+        .is_err());
+
+        // 3. Files variant = discriminant 2.
+        let files = ClipboardPayload::Files {
+            hash: 7,
+            transfer_id: 42,
+            names: vec!["report.pdf".to_owned(), "MyProject".to_owned()],
+            total_bytes: 12_345,
+        };
+        files.validate().expect("valid files");
+        let files_wire =
+            encode_message_with_limit(&files, MAX_CLIPBOARD_MESSAGE_BYTES).expect("encode files");
+        assert_eq!(files_wire[0], 2);
+        let files_dec: ClipboardPayload =
+            decode_message_with_limit(&files_wire, MAX_CLIPBOARD_MESSAGE_BYTES)
+                .expect("decode files");
+        assert_eq!(files_dec, files);
+
+        let files_spoofed = ClipboardPayload::Files {
+            hash: 0,
+            transfer_id: 42,
+            names: vec!["report.pdf".to_owned(), "MyProject".to_owned()],
+            total_bytes: 12_345,
+        };
+        assert_eq!(files.content_hash(), files_spoofed.content_hash());
+
+        // Invalid Files cases: transfer_id == 0, empty names, > 256 names, traversal/slash/empty name.
+        assert!(ClipboardPayload::Files {
+            hash: 1,
+            transfer_id: 0,
+            names: vec!["a.txt".to_owned()],
+            total_bytes: 1,
+        }
+        .validate()
+        .is_err());
+        assert!(ClipboardPayload::Files {
+            hash: 1,
+            transfer_id: 1,
+            names: vec![],
+            total_bytes: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(ClipboardPayload::Files {
+            hash: 1,
+            transfer_id: 1,
+            names: (0..=MAX_CLIPBOARD_FILES).map(|i| format!("f{i}.txt")).collect(),
+            total_bytes: 100,
+        }
+        .validate()
+        .is_err());
+        for bad_name in ["", "..", ".", "a/b.txt", "a\\b.txt", "bad\0name"] {
+            assert!(
+                ClipboardPayload::Files {
+                    hash: 1,
+                    transfer_id: 1,
+                    names: vec![bad_name.to_owned()],
+                    total_bytes: 1,
+                }
+                .validate()
+                .is_err(),
+                "expected bad file name {bad_name:?} to fail"
+            );
+        }
     }
 }

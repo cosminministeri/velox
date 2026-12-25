@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, TrySendError};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -9,6 +11,13 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use velox_core::abr::QualityProfile;
 use velox_core::audio::{clipboard_hash, OpusAudioDecoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use velox_core::file_sync::{
+    generate_transfer_id, handle_incoming_file_sync_stream, is_excluded_project_dir,
+    request_list_dir, request_pull_stream, sanitize_rel_path, scan_paths_for_transfer,
+    send_push_stream, validate_single_name, FileTransferCancelToken, FileTransferDirection,
+    FileTransferProgress, IncomingFileSyncConfig, ScannedBundle, ScannedFile, MAX_TRANSFER_FILES,
+    MAX_TRANSFER_TOTAL_BYTES,
+};
 use velox_core::friends::{
     decode_friend_code, derive_velox_id as core_derive_velox_id, encode_friend_code,
     generate_friend_secret, FriendAccess, FriendEntry,
@@ -59,8 +68,139 @@ enum ClientCallbackMsg {
     VideoFrame(FfiVideoFrame),
     AudioOpus(Vec<u8>),
     Clipboard(String),
+    ClipboardImage {
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
+    FileReceived {
+        root_name: String,
+        saved_path: String,
+        files_count: u32,
+    },
     Stats(FfiSessionStats),
     Disconnected(String),
+}
+
+fn send_reliable_client_cb(cb_tx: &SyncSender<ClientCallbackMsg>, msg: ClientCallbackMsg) {
+    if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
+        let tx = cb_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(unsent);
+        });
+    }
+}
+
+struct TransferState {
+    status: FfiFileTransferStatus,
+    cancel: Option<FileTransferCancelToken>,
+}
+
+impl Default for TransferState {
+    fn default() -> Self {
+        Self {
+            status: FfiFileTransferStatus::idle(),
+            cancel: None,
+        }
+    }
+}
+
+fn begin_tracked_transfer(
+    state: &Arc<Mutex<TransferState>>,
+    transfer_id: u64,
+    is_upload: bool,
+    root_name: String,
+) -> Result<FileTransferCancelToken, FfiError> {
+    let mut guard = state.lock().map_err(|_| FfiError::FileSyncError {
+        detail: "transfer state lock poisoned".to_owned(),
+    })?;
+    if guard.status.active && !guard.status.finished {
+        return Err(FfiError::FileSyncError {
+            detail: "another file transfer is already in progress".to_owned(),
+        });
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    guard.status = FfiFileTransferStatus {
+        active: true,
+        transfer_id,
+        is_upload,
+        root_name,
+        current_file: String::new(),
+        files_done: 0,
+        total_files: 0,
+        bytes_done: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        excluded_dirs: 0,
+        finished: false,
+        success: false,
+        saved_path: None,
+        error: None,
+    };
+    guard.cancel = Some(Arc::clone(&cancel));
+    Ok(cancel)
+}
+
+fn update_tracked_progress(state: &Arc<Mutex<TransferState>>, p: FileTransferProgress) {
+    if let Ok(mut guard) = state.lock() {
+        if guard.status.transfer_id == p.transfer_id || !guard.status.active {
+            guard.status = FfiFileTransferStatus {
+                active: !p.finished,
+                transfer_id: p.transfer_id,
+                is_upload: p.direction == FileTransferDirection::Upload,
+                root_name: p.root_name,
+                current_file: p.current_file,
+                files_done: p.files_done,
+                total_files: p.total_files,
+                bytes_done: p.bytes_done,
+                total_bytes: p.total_bytes,
+                bytes_per_sec: p.bytes_per_sec,
+                excluded_dirs: p.excluded_dirs,
+                finished: p.finished,
+                success: p.success,
+                saved_path: p.saved_path,
+                error: p.error,
+            };
+            if p.finished {
+                guard.cancel = None;
+            }
+        }
+    }
+}
+
+fn finish_tracked_transfer_error(
+    state: &Arc<Mutex<TransferState>>,
+    transfer_id: u64,
+    err_msg: String,
+) {
+    if let Ok(mut guard) = state.lock() {
+        if guard.status.transfer_id == transfer_id {
+            guard.status.active = false;
+            guard.status.finished = true;
+            guard.status.success = false;
+            guard.status.error = Some(err_msg);
+            guard.cancel = None;
+        }
+    }
+}
+
+fn finish_tracked_transfer_ok(
+    state: &Arc<Mutex<TransferState>>,
+    transfer_id: u64,
+    saved_path: Option<String>,
+) {
+    if let Ok(mut guard) = state.lock() {
+        if guard.status.transfer_id == transfer_id {
+            guard.status.active = false;
+            guard.status.finished = true;
+            guard.status.success = true;
+            if saved_path.is_some() {
+                guard.status.saved_path = saved_path;
+            }
+            guard.status.error = None;
+            guard.cancel = None;
+        }
+    }
 }
 
 enum PhoneHostCallbackMsg {
@@ -72,7 +212,26 @@ enum PhoneHostCallbackMsg {
     KeyframeRequested,
     BitrateHint(u32),
     Clipboard(String),
+    ClipboardImage {
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
+    FileReceived {
+        root_name: String,
+        saved_path: String,
+        files_count: u32,
+    },
     ClientDisconnected(String),
+}
+
+fn send_reliable_phone_host_cb(cb_tx: &SyncSender<PhoneHostCallbackMsg>, msg: PhoneHostCallbackMsg) {
+    if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
+        let tx = cb_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(unsent);
+        });
+    }
 }
 
 struct OutboundVideoFrame {
@@ -114,6 +273,8 @@ pub enum FfiError {
     InvalidPairingUri { detail: String },
     #[error("host error: {detail}")]
     HostError { detail: String },
+    #[error("file sync error: {detail}")]
+    FileSyncError { detail: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -338,6 +499,77 @@ pub struct FfiHostTelemetry {
     pub fec_active: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRemoteDirEntry {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRemoteDirListing {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<FfiRemoteDirEntry>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFileTransferStatus {
+    pub active: bool,
+    pub transfer_id: u64,
+    pub is_upload: bool,
+    pub root_name: String,
+    pub current_file: String,
+    pub files_done: u32,
+    pub total_files: u32,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub excluded_dirs: u32,
+    pub finished: bool,
+    pub success: bool,
+    pub saved_path: Option<String>,
+    pub error: Option<String>,
+}
+
+impl FfiFileTransferStatus {
+    fn idle() -> Self {
+        Self {
+            active: false,
+            transfer_id: 0,
+            is_upload: false,
+            root_name: String::new(),
+            current_file: String::new(),
+            files_done: 0,
+            total_files: 0,
+            bytes_done: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0,
+            excluded_dirs: 0,
+            finished: false,
+            success: false,
+            saved_path: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiUploadEntry {
+    pub local_path: String,
+    pub rel_path: String,
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiRemoteInput {
     Touch {
@@ -371,6 +603,8 @@ pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
     fn on_audio_pcm(&self, pcm_le_bytes: Vec<u8>, sample_rate: u32, channels: u8);
     fn on_clipboard(&self, text: String);
+    fn on_clipboard_image(&self, width: u32, height: u32, png_bytes: Vec<u8>);
+    fn on_file_received(&self, root_name: String, saved_path: String, files_count: u32);
     fn on_stats(&self, stats: FfiSessionStats);
     fn on_disconnected(&self, reason: String);
 }
@@ -382,6 +616,8 @@ pub trait PhoneHostCallback: Send + Sync {
     fn on_keyframe_requested(&self);
     fn on_bitrate_hint(&self, target_kbps: u32);
     fn on_clipboard(&self, text: String);
+    fn on_clipboard_image(&self, width: u32, height: u32, png_bytes: Vec<u8>);
+    fn on_file_received(&self, root_name: String, saved_path: String, files_count: u32);
     fn on_client_disconnected(&self, reason: String);
 }
 
@@ -391,6 +627,9 @@ pub struct VeloxClientHandle {
     welcome: FfiWelcomeInfo,
     displays: Arc<RwLock<(Vec<FfiDisplayInfo>, u8)>>,
     host_telemetry: Arc<RwLock<FfiHostTelemetry>>,
+    file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
+    transfer_state: Arc<Mutex<TransferState>>,
+    cb_tx: SyncSender<ClientCallbackMsg>,
 }
 
 fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, FfiError> {
@@ -472,10 +711,13 @@ fn finish_client_session(
     let displays: Arc<RwLock<(Vec<FfiDisplayInfo>, u8)>> = Arc::new(RwLock::new((Vec::new(), 0)));
     let host_telemetry: Arc<RwLock<FfiHostTelemetry>> =
         Arc::new(RwLock::new(FfiHostTelemetry::default()));
+    let file_receive_dir: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
+    let transfer_state: Arc<Mutex<TransferState>> = Arc::new(Mutex::new(TransferState::default()));
     let displays_rx = Arc::clone(&displays);
     let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
     let (cb_tx, cb_rx) = sync_channel::<ClientCallbackMsg>(CALLBACK_CHANNEL_CAP);
+    let cb_tx_handle = cb_tx.clone();
 
     std::thread::Builder::new()
         .name("velox-client-cb".to_owned())
@@ -496,6 +738,16 @@ fn finish_client_session(
                         }
                     }
                     ClientCallbackMsg::Clipboard(text) => cb.on_clipboard(text),
+                    ClientCallbackMsg::ClipboardImage {
+                        width,
+                        height,
+                        png_bytes,
+                    } => cb.on_clipboard_image(width, height, png_bytes),
+                    ClientCallbackMsg::FileReceived {
+                        root_name,
+                        saved_path,
+                        files_count,
+                    } => cb.on_file_received(root_name, saved_path, files_count),
                     ClientCallbackMsg::Stats(stats) => cb.on_stats(stats),
                     ClientCallbackMsg::Disconnected(reason) => {
                         cb.on_disconnected(reason);
@@ -510,6 +762,50 @@ fn finish_client_session(
                 detail: format!("failed to spawn client callback thread: {e}"),
             }
         })?;
+
+    // Register inbound Host -> Client file sync handler (e.g. Ctrl+C files pushed from PC).
+    // Fail-closed: if `file_receive_dir` is not configured by Android, rejects incoming push
+    // cleanly with `"file receive directory not configured"` instead of writing to `temp_dir()`.
+    {
+        let rx_dir_slot = Arc::clone(&file_receive_dir);
+        let state_slot = Arc::clone(&transfer_state);
+        let cb_tx_file = cb_tx.clone();
+        session.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let maybe_dir = rx_dir_slot.read().ok().and_then(|g| g.clone());
+            let allow_push = maybe_dir.is_some();
+            let state_prog = Arc::clone(&state_slot);
+            let cb_tx_done = cb_tx_file.clone();
+            Box::pin(async move {
+                let _ = handle_incoming_file_sync_stream(
+                    send,
+                    recv,
+                    IncomingFileSyncConfig {
+                        receive_dir: maybe_dir,
+                        allow_push,
+                        allow_browse_and_pull: false,
+                        allowed_browse_roots: None,
+                        cancel: None,
+                        on_progress: Some(Arc::new(move |p| {
+                            update_tracked_progress(&state_prog, p);
+                        })),
+                        on_push_received: Some(Arc::new(move |res| {
+                            let saved_path = res.saved_paths.first().cloned().unwrap_or_default();
+                            send_reliable_client_cb(
+                                &cb_tx_done,
+                                ClientCallbackMsg::FileReceived {
+                                    root_name: res.root_name,
+                                    saved_path,
+                                    files_count: res.files_count,
+                                },
+                            );
+                        })),
+                        fs_scope: None,
+                    },
+                )
+                .await;
+            })
+        })));
+    }
 
     rt.spawn(async move {
         while let Some(ev) = events.recv().await {
@@ -526,9 +822,29 @@ fn finish_client_session(
                 ClientEvent::AudioFrame(frame) => {
                     let _ = cb_tx.try_send(ClientCallbackMsg::AudioOpus(frame.payload));
                 }
-                ClientEvent::ClipboardReceived(ClipboardPayload::Text { content, .. }) => {
-                    let _ = cb_tx.try_send(ClientCallbackMsg::Clipboard(content));
-                }
+                ClientEvent::ClipboardReceived(payload) => match payload {
+                    ClipboardPayload::Text { content, .. } => {
+                        let _ = cb_tx.try_send(ClientCallbackMsg::Clipboard(content));
+                    }
+                    ClipboardPayload::ImagePng {
+                        width,
+                        height,
+                        png_bytes,
+                        ..
+                    } => {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::ClipboardImage {
+                                width,
+                                height,
+                                png_bytes,
+                            },
+                        );
+                    }
+                    ClipboardPayload::Files { .. } => {
+                        // Actual files arrive over QUIC 0x05 stream and fire `on_file_received` once committed.
+                    }
+                },
                 ClientEvent::Stats(s) => {
                     let _ = cb_tx.try_send(ClientCallbackMsg::Stats(FfiSessionStats {
                         rtt_ms: s.rtt_ms,
@@ -575,13 +891,7 @@ fn finish_client_session(
                     }
                 }
                 ClientEvent::Disconnected { reason } => {
-                    let msg = ClientCallbackMsg::Disconnected(reason);
-                    if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
-                        let tx = cb_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(unsent);
-                        });
-                    }
+                    send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
                     break;
                 }
             }
@@ -593,6 +903,9 @@ fn finish_client_session(
         welcome,
         displays,
         host_telemetry,
+        file_receive_dir,
+        transfer_state,
+        cb_tx: cb_tx_handle,
     }))
 }
 
@@ -865,6 +1178,415 @@ impl VeloxClientHandle {
             .send_clipboard(ClipboardPayload::Text { hash, content: text });
     }
 
+    pub fn send_clipboard_image(
+        &self,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    ) -> Result<(), FfiError> {
+        let mut payload = ClipboardPayload::ImagePng {
+            hash: 0,
+            width,
+            height,
+            png_bytes,
+        };
+        payload.validate().map_err(|e| FfiError::FileSyncError {
+            detail: e.to_string(),
+        })?;
+        let computed = payload.content_hash();
+        if let ClipboardPayload::ImagePng { ref mut hash, .. } = payload {
+            *hash = computed;
+        }
+        self.session
+            .send_clipboard(payload)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    /// Configures the local destination folder where files pushed by the Host are saved.
+    pub fn set_file_receive_dir(&self, dir: String) {
+        let trimmed = dir.trim();
+        if let Ok(mut guard) = self.file_receive_dir.write() {
+            if trimmed.is_empty() {
+                *guard = None;
+            } else {
+                *guard = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    /// Scans `local_paths` (applying Ag-Sync Smart Exclude when `smart_exclude == true`) and
+    /// streams them asynchronously to the Host over QUIC stream `0x05`. Returns `transfer_id`.
+    pub fn send_paths(
+        &self,
+        local_paths: Vec<String>,
+        root_name: String,
+        smart_exclude: bool,
+    ) -> Result<u64, FfiError> {
+        if local_paths.is_empty() {
+            return Err(FfiError::FileSyncError {
+                detail: "no local paths supplied".to_owned(),
+            });
+        }
+        let override_root = if root_name.trim().is_empty() {
+            None
+        } else {
+            Some(
+                validate_single_name(root_name.trim()).map_err(|e| FfiError::FileSyncError {
+                    detail: e.to_string(),
+                })?,
+            )
+        };
+        let rt = shared_runtime()?;
+        let transfer_id = generate_transfer_id();
+        let initial_label = override_root
+            .clone()
+            .unwrap_or_else(|| "Uploading...".to_owned());
+        let cancel = begin_tracked_transfer(&self.transfer_state, transfer_id, true, initial_label)?;
+
+        let paths: Vec<PathBuf> = local_paths.into_iter().map(PathBuf::from).collect();
+        let session = Arc::clone(&self.session);
+        let state = Arc::clone(&self.transfer_state);
+
+        rt.spawn(async move {
+            let scan_res = tokio::task::spawn_blocking(move || {
+                scan_paths_for_transfer(&paths, smart_exclude)
+            })
+            .await;
+
+            let mut bundle = match scan_res {
+                Ok(Ok(b)) => b,
+                Ok(Err(err)) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                    return;
+                }
+                Err(err) => {
+                    finish_tracked_transfer_error(
+                        &state,
+                        transfer_id,
+                        format!("scan task failed: {err}"),
+                    );
+                    return;
+                }
+            };
+
+            if let Some(custom_root) = override_root {
+                bundle.root_name = custom_root;
+            }
+
+            if let Ok(mut guard) = state.lock() {
+                if guard.status.transfer_id == transfer_id {
+                    guard.status.root_name = bundle.root_name.clone();
+                    guard.status.total_files = bundle.files.len() as u32;
+                    guard.status.total_bytes = bundle.total_bytes;
+                    guard.status.excluded_dirs = bundle.excluded_dirs_count;
+                }
+            }
+
+            let (send, recv) = match session.open_file_transfer_stream().await {
+                Ok(s) => s,
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                    return;
+                }
+            };
+
+            let state_cb = Arc::clone(&state);
+            match send_push_stream(
+                send,
+                recv,
+                transfer_id,
+                &bundle,
+                smart_exclude,
+                false,
+                Some(cancel),
+                Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
+            )
+            .await
+            {
+                Ok(ack) => {
+                    finish_tracked_transfer_ok(&state, transfer_id, ack.saved_paths.first().cloned());
+                }
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                }
+            }
+        });
+
+        Ok(transfer_id)
+    }
+
+    /// Streams pre-staged local entries (e.g. Android SAF `DocumentFile` cache copies with
+    /// explicit relative paths) asynchronously to the Host over QUIC stream `0x05`.
+    pub fn send_staged_entries(
+        &self,
+        root_name: String,
+        is_project: bool,
+        smart_exclude: bool,
+        excluded_dirs_count: u32,
+        entries: Vec<FfiUploadEntry>,
+    ) -> Result<u64, FfiError> {
+        let valid_root =
+            validate_single_name(root_name.trim()).map_err(|e| FfiError::FileSyncError {
+                detail: e.to_string(),
+            })?;
+        if !is_project && entries.is_empty() {
+            return Err(FfiError::FileSyncError {
+                detail: "entries list cannot be empty for non-project upload".to_owned(),
+            });
+        }
+        if entries.len() > MAX_TRANSFER_FILES {
+            return Err(FfiError::FileSyncError {
+                detail: format!("entries exceed max limit of {MAX_TRANSFER_FILES}"),
+            });
+        }
+
+        let mut seen_lower: HashSet<String> = HashSet::with_capacity(entries.len());
+        for entry in &entries {
+            sanitize_rel_path(&entry.rel_path).map_err(|e| FfiError::FileSyncError {
+                detail: e.to_string(),
+            })?;
+            if !seen_lower.insert(entry.rel_path.to_ascii_lowercase()) {
+                return Err(FfiError::FileSyncError {
+                    detail: format!("duplicate relative path '{}'", entry.rel_path),
+                });
+            }
+        }
+
+        let rt = shared_runtime()?;
+        let transfer_id = generate_transfer_id();
+        let cancel =
+            begin_tracked_transfer(&self.transfer_state, transfer_id, true, valid_root.clone())?;
+        let session = Arc::clone(&self.session);
+        let state = Arc::clone(&self.transfer_state);
+
+        rt.spawn(async move {
+            let build_res = tokio::task::spawn_blocking(move || -> Result<ScannedBundle, String> {
+                let mut files = Vec::with_capacity(entries.len());
+                let mut total_bytes = 0u64;
+                for e in entries {
+                    let abs_path = PathBuf::from(&e.local_path);
+                    let meta = std::fs::symlink_metadata(&abs_path)
+                        .map_err(|err| format!("failed to stat '{}': {err}", e.local_path))?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(format!(
+                            "staged entry '{}' is not a regular file",
+                            e.rel_path
+                        ));
+                    }
+                    let size = meta.len();
+                    total_bytes = total_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| "total transfer size overflow".to_owned())?;
+                    if total_bytes > MAX_TRANSFER_TOTAL_BYTES {
+                        return Err(format!(
+                            "total transfer size exceeds {MAX_TRANSFER_TOTAL_BYTES} bytes"
+                        ));
+                    }
+                    files.push(ScannedFile {
+                        abs_path,
+                        rel_path: e.rel_path,
+                        size,
+                    });
+                }
+                files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                Ok(ScannedBundle {
+                    root_name: valid_root,
+                    is_project,
+                    files,
+                    total_bytes,
+                    excluded_dirs_count,
+                })
+            })
+            .await;
+
+            let bundle = match build_res {
+                Ok(Ok(b)) => b,
+                Ok(Err(detail)) => {
+                    finish_tracked_transfer_error(&state, transfer_id, detail);
+                    return;
+                }
+                Err(err) => {
+                    finish_tracked_transfer_error(
+                        &state,
+                        transfer_id,
+                        format!("staged scan task failed: {err}"),
+                    );
+                    return;
+                }
+            };
+
+            if let Ok(mut guard) = state.lock() {
+                if guard.status.transfer_id == transfer_id {
+                    guard.status.total_files = bundle.files.len() as u32;
+                    guard.status.total_bytes = bundle.total_bytes;
+                    guard.status.excluded_dirs = bundle.excluded_dirs_count;
+                }
+            }
+
+            let (send, recv) = match session.open_file_transfer_stream().await {
+                Ok(s) => s,
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                    return;
+                }
+            };
+
+            let state_cb = Arc::clone(&state);
+            match send_push_stream(
+                send,
+                recv,
+                transfer_id,
+                &bundle,
+                smart_exclude,
+                false,
+                Some(cancel),
+                Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
+            )
+            .await
+            {
+                Ok(ack) => {
+                    finish_tracked_transfer_ok(&state, transfer_id, ack.saved_paths.first().cloned());
+                }
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                }
+            }
+        });
+
+        Ok(transfer_id)
+    }
+
+    /// Queries the Host's remote filesystem (`""` lists Desktop, Documents, Downloads, Home & drives).
+    pub fn list_remote_dir(&self, path: String) -> Result<FfiRemoteDirListing, FfiError> {
+        let rt = shared_runtime()?;
+        let session = Arc::clone(&self.session);
+        rt.block_on(async move {
+            let fut = async {
+                let (send, recv) =
+                    session
+                        .open_file_transfer_stream()
+                        .await
+                        .map_err(|e| FfiError::ConnectionFailed {
+                            detail: e.to_string(),
+                        })?;
+                let resp = request_list_dir(send, recv, &path)
+                    .await
+                    .map_err(|e| FfiError::FileSyncError {
+                        detail: e.to_string(),
+                    })?;
+                Ok::<FfiRemoteDirListing, FfiError>(FfiRemoteDirListing {
+                    current_path: resp.current_path,
+                    parent_path: resp.parent_path,
+                    entries: resp
+                        .entries
+                        .into_iter()
+                        .map(|e| FfiRemoteDirEntry {
+                            name: e.name,
+                            full_path: e.full_path,
+                            is_dir: e.is_dir,
+                            size: e.size,
+                            modified_unix: e.modified_unix,
+                        })
+                        .collect(),
+                    error: resp.error,
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(15), fut)
+                .await
+                .map_err(|_| FfiError::FileSyncError {
+                    detail: "list_remote_dir timed out".to_owned(),
+                })?
+        })
+    }
+
+    /// Downloads a remote file or project folder from the Host into `dest_dir` asynchronously
+    /// with atomic staging, SHA-256 verification, and `.velox-backups/` protection.
+    pub fn pull_remote_path(
+        &self,
+        remote_path: String,
+        dest_dir: String,
+        smart_exclude: bool,
+    ) -> Result<u64, FfiError> {
+        let remote_clean = remote_path.trim().to_owned();
+        let dest_clean = dest_dir.trim().to_owned();
+        if remote_clean.is_empty() || dest_clean.is_empty() {
+            return Err(FfiError::FileSyncError {
+                detail: "remote_path and dest_dir must be non-empty".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        let transfer_id = generate_transfer_id();
+        let label = PathBuf::from(&remote_clean)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Downloading...".to_owned());
+        let cancel = begin_tracked_transfer(&self.transfer_state, transfer_id, false, label)?;
+
+        let session = Arc::clone(&self.session);
+        let state = Arc::clone(&self.transfer_state);
+        let cb_tx = self.cb_tx.clone();
+        let dest_path = PathBuf::from(dest_clean);
+
+        rt.spawn(async move {
+            let (send, recv) = match session.open_file_transfer_stream().await {
+                Ok(s) => s,
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                    return;
+                }
+            };
+            let state_cb = Arc::clone(&state);
+            match request_pull_stream(
+                send,
+                recv,
+                transfer_id,
+                &remote_clean,
+                smart_exclude,
+                &dest_path,
+                Some(cancel),
+                Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
+            )
+            .await
+            {
+                Ok(pulled) => {
+                    let saved = pulled.saved_paths.first().cloned().unwrap_or_default();
+                    finish_tracked_transfer_ok(&state, transfer_id, Some(saved.clone()));
+                    send_reliable_client_cb(
+                        &cb_tx,
+                        ClientCallbackMsg::FileReceived {
+                            root_name: pulled.root_name,
+                            saved_path: saved,
+                            files_count: pulled.files_count,
+                        },
+                    );
+                }
+                Err(err) => {
+                    finish_tracked_transfer_error(&state, transfer_id, err.to_string());
+                }
+            }
+        });
+
+        Ok(transfer_id)
+    }
+
+    pub fn cancel_file_transfer(&self) {
+        if let Ok(guard) = self.transfer_state.lock() {
+            if let Some(ref cancel) = guard.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn get_file_transfer_status(&self) -> FfiFileTransferStatus {
+        self.transfer_state
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_else(|_| FfiFileTransferStatus::idle())
+    }
+
     pub fn request_keyframe(&self) {
         let _ = self.session.request_keyframe();
     }
@@ -925,6 +1647,9 @@ pub struct VeloxPhoneHostHandle {
     server: Arc<QuicHostServer>,
     video_tx: mpsc::Sender<OutboundVideoFrame>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
+    file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
+    transfer_state: Arc<Mutex<TransferState>>,
+    active_cancels: Arc<Mutex<Vec<Weak<AtomicBool>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -972,6 +1697,11 @@ impl VeloxPhoneHostHandle {
             })?;
 
         let server = Arc::new(server);
+        let file_receive_dir: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
+        let transfer_state: Arc<Mutex<TransferState>> =
+            Arc::new(Mutex::new(TransferState::default()));
+        let active_cancels: Arc<Mutex<Vec<Weak<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
+
         let cb: Arc<dyn PhoneHostCallback> = Arc::from(callback);
         let (cb_tx, cb_rx) = sync_channel::<PhoneHostCallbackMsg>(CALLBACK_CHANNEL_CAP);
 
@@ -990,6 +1720,16 @@ impl VeloxPhoneHostHandle {
                             cb.on_bitrate_hint(target_kbps)
                         }
                         PhoneHostCallbackMsg::Clipboard(text) => cb.on_clipboard(text),
+                        PhoneHostCallbackMsg::ClipboardImage {
+                            width,
+                            height,
+                            png_bytes,
+                        } => cb.on_clipboard_image(width, height, png_bytes),
+                        PhoneHostCallbackMsg::FileReceived {
+                            root_name,
+                            saved_path,
+                            files_count,
+                        } => cb.on_file_received(root_name, saved_path, files_count),
                         PhoneHostCallbackMsg::ClientDisconnected(reason) => {
                             cb.on_client_disconnected(reason)
                         }
@@ -1002,6 +1742,58 @@ impl VeloxPhoneHostHandle {
                     detail: format!("failed to spawn host callback thread: {e}"),
                 }
             })?;
+
+        // Register Phone Host Ag-Sync handler scoped strictly to `file_receive_dir`
+        // (never exposes `identity_dir` or private app storage). Dispatches `on_file_received`
+        // exclusively onto the dedicated `velox-host-cb` OS thread.
+        {
+            let dir_slot = Arc::clone(&file_receive_dir);
+            let state_slot = Arc::clone(&transfer_state);
+            let cancels_slot = Arc::clone(&active_cancels);
+            let cb_tx_file = cb_tx.clone();
+            server.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+                let maybe_dir = dir_slot.read().ok().and_then(|g| g.clone());
+                let state_prog = Arc::clone(&state_slot);
+                let cb_tx_done = cb_tx_file.clone();
+                let cancel_tok = Arc::new(AtomicBool::new(false));
+                if let Ok(mut list) = cancels_slot.lock() {
+                    list.retain(|w| w.strong_count() > 0);
+                    list.push(Arc::downgrade(&cancel_tok));
+                }
+                Box::pin(async move {
+                    let allowed_roots = maybe_dir.as_ref().map(|d| vec![d.clone()]);
+                    let has_dir = maybe_dir.is_some();
+                    let _ = handle_incoming_file_sync_stream(
+                        send,
+                        recv,
+                        IncomingFileSyncConfig {
+                            receive_dir: maybe_dir,
+                            allow_push: has_dir,
+                            allow_browse_and_pull: has_dir,
+                            allowed_browse_roots: allowed_roots,
+                            cancel: Some(cancel_tok),
+                            on_progress: Some(Arc::new(move |p| {
+                                update_tracked_progress(&state_prog, p);
+                            })),
+                            on_push_received: Some(Arc::new(move |res| {
+                                let saved_path =
+                                    res.saved_paths.first().cloned().unwrap_or_default();
+                                send_reliable_phone_host_cb(
+                                    &cb_tx_done,
+                                    PhoneHostCallbackMsg::FileReceived {
+                                        root_name: res.root_name,
+                                        saved_path,
+                                        files_count: res.files_count,
+                                    },
+                                );
+                            })),
+                            fs_scope: None,
+                        },
+                    )
+                    .await;
+                })
+            })));
+        }
 
         let (video_tx, mut video_rx) = mpsc::channel::<OutboundVideoFrame>(HOST_VIDEO_QUEUE_CAP);
         let (clipboard_tx, mut clipboard_rx) =
@@ -1117,9 +1909,27 @@ impl VeloxPhoneHostHandle {
                     HostEvent::BitrateHint { target_kbps } => {
                         let _ = cb_tx.try_send(PhoneHostCallbackMsg::BitrateHint(target_kbps));
                     }
-                    HostEvent::ClipboardReceived(ClipboardPayload::Text { content, .. }) => {
-                        let _ = cb_tx.try_send(PhoneHostCallbackMsg::Clipboard(content));
-                    }
+                    HostEvent::ClipboardReceived(payload) => match payload {
+                        ClipboardPayload::Text { content, .. } => {
+                            let _ = cb_tx.try_send(PhoneHostCallbackMsg::Clipboard(content));
+                        }
+                        ClipboardPayload::ImagePng {
+                            width,
+                            height,
+                            png_bytes,
+                            ..
+                        } => {
+                            send_reliable_phone_host_cb(
+                                &cb_tx,
+                                PhoneHostCallbackMsg::ClipboardImage {
+                                    width,
+                                    height,
+                                    png_bytes,
+                                },
+                            );
+                        }
+                        ClipboardPayload::Files { .. } => {}
+                    },
                     HostEvent::ClientDisconnected { reason } => {
                         let msg = PhoneHostCallbackMsg::ClientDisconnected(reason);
                         if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
@@ -1140,6 +1950,9 @@ impl VeloxPhoneHostHandle {
             server,
             video_tx,
             clipboard_tx,
+            file_receive_dir,
+            transfer_state,
+            active_cancels,
             shutdown_tx,
         }))
     }
@@ -1202,6 +2015,70 @@ impl VeloxPhoneHostHandle {
             .try_send(ClipboardPayload::Text { hash, content: text });
     }
 
+    pub fn send_clipboard_image(
+        &self,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    ) -> Result<(), FfiError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(FfiError::HostError {
+                detail: "phone host is stopped".to_owned(),
+            });
+        }
+        let mut payload = ClipboardPayload::ImagePng {
+            hash: 0,
+            width,
+            height,
+            png_bytes,
+        };
+        payload.validate().map_err(|e| FfiError::FileSyncError {
+            detail: e.to_string(),
+        })?;
+        let computed = payload.content_hash();
+        if let ClipboardPayload::ImagePng { ref mut hash, .. } = payload {
+            *hash = computed;
+        }
+        self.clipboard_tx
+            .try_send(payload)
+            .map_err(|_| FfiError::HostError {
+                detail: "clipboard channel busy or closed".to_owned(),
+            })
+    }
+
+    /// Configures the directory on the phone used for receiving files from PC and serving
+    /// `ListDir`/`PullStart` requests (strictly sandboxed inside this folder).
+    pub fn set_file_receive_dir(&self, dir: String) {
+        let trimmed = dir.trim();
+        if let Ok(mut guard) = self.file_receive_dir.write() {
+            if trimmed.is_empty() {
+                *guard = None;
+            } else {
+                *guard = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    pub fn cancel_file_transfer(&self) {
+        if let Ok(mut list) = self.active_cancels.lock() {
+            list.retain(|w| {
+                if let Some(tok) = w.upgrade() {
+                    tok.store(true, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    pub fn get_file_transfer_status(&self) -> FfiFileTransferStatus {
+        self.transfer_state
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_else(|_| FfiFileTransferStatus::idle())
+    }
+
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
         self.server.shutdown_nonblocking();
@@ -1232,6 +2109,11 @@ pub fn max_datagram_payload() -> u16 {
 #[uniffi::export]
 pub fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+#[uniffi::export]
+pub fn is_excluded_project_dir_ffi(name: String) -> bool {
+    is_excluded_project_dir(&name)
 }
 
 #[uniffi::export]
@@ -1617,6 +2499,8 @@ mod tests {
         fn on_video_frame(&self, _frame: FfiVideoFrame) {}
         fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
         fn on_clipboard(&self, _text: String) {}
+        fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+        fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
         fn on_stats(&self, _stats: FfiSessionStats) {}
         fn on_disconnected(&self, _reason: String) {}
     }
@@ -1772,5 +2656,255 @@ mod tests {
         client.disconnect();
         let _ = shutdown_tx.send(true);
         let _ = rt.block_on(sig_task);
+    }
+
+    type RecordedImages = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
+    type RecordedFiles = Arc<Mutex<Vec<(String, String, u32)>>>;
+
+    struct RecordingClientCallback {
+        images: RecordedImages,
+        files: RecordedFiles,
+    }
+    impl ClientSessionCallback for RecordingClientCallback {
+        fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+        fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+        fn on_clipboard(&self, _text: String) {}
+        fn on_clipboard_image(&self, width: u32, height: u32, png_bytes: Vec<u8>) {
+            if let Ok(mut g) = self.images.lock() {
+                g.push((width, height, png_bytes));
+            }
+        }
+        fn on_file_received(&self, root_name: String, saved_path: String, files_count: u32) {
+            if let Ok(mut g) = self.files.lock() {
+                g.push((root_name, saved_path, files_count));
+            }
+        }
+        fn on_stats(&self, _stats: FfiSessionStats) {}
+        fn on_disconnected(&self, _reason: String) {}
+    }
+
+    struct RecordingPhoneHostCallback {
+        images: RecordedImages,
+        files: RecordedFiles,
+    }
+    impl PhoneHostCallback for RecordingPhoneHostCallback {
+        fn on_client_connected(&self, _client_name: String, _client_platform: FfiPlatform) {}
+        fn on_remote_input(&self, _input: FfiRemoteInput) {}
+        fn on_keyframe_requested(&self) {}
+        fn on_bitrate_hint(&self, _target_kbps: u32) {}
+        fn on_clipboard(&self, _text: String) {}
+        fn on_clipboard_image(&self, width: u32, height: u32, png_bytes: Vec<u8>) {
+            if let Ok(mut g) = self.images.lock() {
+                g.push((width, height, png_bytes));
+            }
+        }
+        fn on_file_received(&self, root_name: String, saved_path: String, files_count: u32) {
+            if let Ok(mut g) = self.files.lock() {
+                g.push((root_name, saved_path, files_count));
+            }
+        }
+        fn on_client_disconnected(&self, _reason: String) {}
+    }
+
+    #[test]
+    fn ffi_ag_sync_and_rich_clipboard_end_to_end_between_client_and_phone_host() {
+        let base = std::env::temp_dir().join(format!(
+            "velox_ffi_sync_test_{}_{}",
+            std::process::id(),
+            generate_transfer_id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_rx_dir = base.join("phone_rx");
+        let client_pull_dir = base.join("client_pull");
+        let proj_src = base.join("src_proj/AndroidApp");
+        std::fs::create_dir_all(&host_rx_dir).expect("host rx");
+        std::fs::create_dir_all(&client_pull_dir).expect("client pull");
+        std::fs::create_dir_all(proj_src.join("src")).expect("src");
+        std::fs::create_dir_all(proj_src.join("node_modules/a")).expect("nm");
+        std::fs::write(proj_src.join("src/app.kt"), b"fun main() {}").expect("app.kt");
+        std::fs::write(proj_src.join(".env"), b"API=123").expect(".env");
+        std::fs::write(proj_src.join("node_modules/a/skip.js"), b"skip").expect("skip");
+
+        let host_images: RecordedImages = Arc::new(Mutex::new(Vec::new()));
+        let host_files: RecordedFiles = Arc::new(Mutex::new(Vec::new()));
+        let host = VeloxPhoneHostHandle::start(
+            0,
+            1080,
+            2400,
+            60,
+            false,
+            String::new(),
+            Box::new(RecordingPhoneHostCallback {
+                images: Arc::clone(&host_images),
+                files: Arc::clone(&host_files),
+            }),
+        )
+        .expect("start phone host");
+        host.set_file_receive_dir(host_rx_dir.to_string_lossy().into_owned());
+
+        let images = Arc::new(Mutex::new(Vec::new()));
+        let files = Arc::new(Mutex::new(Vec::new()));
+        let client = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            host.local_port(),
+            Some(host.cert_sha256()),
+            None,
+            "FFI-Tester".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Auto,
+            Box::new(RecordingClientCallback {
+                images: Arc::clone(&images),
+                files: Arc::clone(&files),
+            }),
+        )
+        .expect("connect ffi client");
+
+        // 0. Fail-closed check: pushing Host -> Client while client `file_receive_dir` is unset
+        // must fail cleanly with "file receive directory not configured" instead of writing temp_dir.
+        let rt = shared_runtime().expect("rt");
+        let probe_file = base.join("unconfigured_push.txt");
+        std::fs::write(&probe_file, b"nope").expect("probe");
+        let probe_bundle = scan_paths_for_transfer(std::slice::from_ref(&probe_file), false)
+            .expect("scan probe");
+        let fail_closed_res = rt.block_on(async {
+            let (s, r) = host
+                .server
+                .open_file_transfer_stream()
+                .await
+                .expect("open host->client stream");
+            send_push_stream(s, r, generate_transfer_id(), &probe_bundle, false, false, None, None)
+                .await
+        });
+        assert!(
+            fail_closed_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("file receive directory not configured")),
+            "expected fail-closed error on unconfigured client receive_dir, got: {fail_closed_res:?}"
+        );
+
+        // 1. send_paths with smart_exclude = true
+        assert!(is_excluded_project_dir_ffi("node_modules".to_owned()));
+        assert!(!is_excluded_project_dir_ffi(".git".to_owned()));
+        let tid = client
+            .send_paths(
+                vec![proj_src.to_string_lossy().into_owned()],
+                String::new(),
+                true,
+            )
+            .expect("send_paths");
+        assert!(tid > 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = client.get_file_transfer_status();
+            if st.transfer_id == tid && st.finished {
+                assert!(st.success, "send_paths failed: {:?}", st.error);
+                assert_eq!(st.excluded_dirs, 1);
+                break;
+            }
+            assert!(Instant::now() < deadline, "send_paths timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(host_rx_dir.join("AndroidApp/src/app.kt").is_file());
+        assert!(host_rx_dir.join("AndroidApp/.env").is_file());
+        assert!(!host_rx_dir.join("AndroidApp/node_modules").exists());
+
+        // 2. send_staged_entries (Android SAF style)
+        let staged_file = base.join("cache_blob_1.tmp");
+        std::fs::write(&staged_file, b"staged payload bytes").expect("write staged");
+        let tid2 = client
+            .send_staged_entries(
+                "SafBundle".to_owned(),
+                true,
+                true,
+                2,
+                vec![FfiUploadEntry {
+                    local_path: staged_file.to_string_lossy().into_owned(),
+                    rel_path: "nested/hello.txt".to_owned(),
+                }],
+            )
+            .expect("send_staged_entries");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = client.get_file_transfer_status();
+            if st.transfer_id == tid2 && st.finished {
+                assert!(st.success, "send_staged_entries failed: {:?}", st.error);
+                break;
+            }
+            assert!(Instant::now() < deadline, "send_staged_entries timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            std::fs::read(host_rx_dir.join("SafBundle/nested/hello.txt")).expect("read staged"),
+            b"staged payload bytes"
+        );
+
+        // 3. list_remote_dir + pull_remote_path
+        let listing = client
+            .list_remote_dir(host_rx_dir.to_string_lossy().into_owned())
+            .expect("list_remote_dir");
+        assert!(listing.error.is_none());
+        assert!(listing.entries.iter().any(|e| e.name == "SafBundle" && e.is_dir));
+
+        let tid3 = client
+            .pull_remote_path(
+                host_rx_dir.join("SafBundle").to_string_lossy().into_owned(),
+                client_pull_dir.to_string_lossy().into_owned(),
+                true,
+            )
+            .expect("pull_remote_path");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = client.get_file_transfer_status();
+            if st.transfer_id == tid3 && st.finished {
+                assert!(st.success, "pull_remote_path failed: {:?}", st.error);
+                break;
+            }
+            assert!(Instant::now() < deadline, "pull_remote_path timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            std::fs::read(client_pull_dir.join("SafBundle/nested/hello.txt")).expect("pulled"),
+            b"staged payload bytes"
+        );
+
+        // 4. Rich Clipboard Image from Phone Host -> Client callback + Client -> Phone Host validation
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0x42; 512]);
+        assert!(client.send_clipboard_image(10, 10, b"bad".to_vec()).is_err());
+        client
+            .send_clipboard_image(64, 64, png.clone())
+            .expect("client send png");
+        host.send_clipboard_image(320, 240, png.clone())
+            .expect("host send png");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let got_img = !images.lock().expect("lock").is_empty();
+            let got_file = !files.lock().expect("lock").is_empty();
+            let host_got_img = !host_images.lock().expect("lock").is_empty();
+            let host_got_files = host_files.lock().expect("lock").len() >= 2;
+            if got_img && got_file && host_got_img && host_got_files {
+                break;
+            }
+            assert!(Instant::now() < deadline, "callbacks timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let rec_imgs = images.lock().expect("lock");
+        assert_eq!(rec_imgs[0], (320, 240, png.clone()));
+        let rec_files = files.lock().expect("lock");
+        assert_eq!(rec_files[0].0, "SafBundle");
+        assert_eq!(rec_files[0].2, 1);
+
+        let rec_host_imgs = host_images.lock().expect("lock");
+        assert_eq!(rec_host_imgs[0], (64, 64, png));
+        let rec_host_files = host_files.lock().expect("lock");
+        assert!(rec_host_files.iter().any(|f| f.0 == "AndroidApp" && f.2 == 2));
+        assert!(rec_host_files.iter().any(|f| f.0 == "SafBundle" && f.2 == 1));
+
+        client.disconnect();
+        host.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

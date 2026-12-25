@@ -27,9 +27,11 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.8.0** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.9.0** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **Runtime & UX Finestra** | **100% nativo** (`Velox.exe` singolo ~10.2 MB GPU Direct2D+DirectWrite, zero DLL esterne), **si apre sempre in finestra di default** (non invasivo!) + **pannello `⚙ Impostazioni`** + **Overlay `Ctrl+Shift+M`** | 150–400 MB RAM + browser Chromium, spesso invasivo a schermo intero |
+| **Runtime & UX Finestra** | **100% nativo** (`Velox.exe` singolo ~11.5 MB GPU Direct2D+DirectWrite, zero DLL esterne), **si apre sempre in finestra di default** (non invasivo!) + **pannello `⚙ Impostazioni`** + **Overlay `Ctrl+Shift+M` / `Ctrl+Shift+F`** | 150–400 MB RAM + browser Chromium, spesso invasivo a schermo intero |
+| **Ag-Sync Integrato (File & Progetti)** | **Trasferimento file & interi progetti PC ↔ PC e Android ↔ PC** sullo stesso tunnel QUIC cifrato (`0x05`): **Drag & Drop** sulla finestra, **Browser remoto** (`Desktop`/`Documenti`/`Download`), **Smart Exclude** (`node_modules`/`target`/`.gradle`/`dist`/`.venv` mantenendo `.git`/`.agent`/`.env`/`.sqlite`), **SHA-256** + **backup `.velox-backups/`** | Limiti dimensione, niente smart exclude progetti o upload su cloud terzi |
+| **Appunti Istantanei (`Ctrl+C` ↔ `Ctrl+V`)** | **Bidirezionali PC ↔ PC e Android ↔ PC** via `WM_CLIPBOARDUPDATE` + flush pre-`Ctrl+V` + `apply_remote_sync`: **Testo (2 MiB)**, **Immagini/Screenshot PNG & DIB (8 MiB, WIC nativo)** e **File `CF_HDROP`** (copi file in Esplora File su PC A e li incolli realmente su PC B!) | Spesso solo testo con ritardi o rotto con servizio Admin |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
 | **Controllo Admin & UAC** | **1-Click Zero PowerShell (`Attiva Admin + UAC`)** → Servizio Windows `SYSTEM` (`VeloxService`): clicca finestre Admin, popup UAC, Lock Screen + `Ctrl+Alt+Del` (`SendSAS`) + hook `Win`/`Alt+Tab` + **Relative Mouse `WM_INPUT`** (`Ctrl+Shift+R`) | Spesso bloccato su UAC o richiede versioni a pagamento |
 | **Pipeline Host PC** | **100% Zero-Copy VRAM**: DXGI `DuplicateOutput1` → `ID3D11VideoProcessor` (8-slot NV12 ring) → **NVENC MFT (`IMFDXGIDeviceManager`)** (**`3.23 ms`** encode · **`5.75 ms`** totali su RTX 3090 HDR) + **Multi-Monitor** + **`MatchClient`** risoluzione RAII | Cattura CPU / copie PCIe pesanti |
@@ -103,7 +105,9 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.8.0 — Parsec Killer Edition)
+### Scelte tecniche chiave (Velox v0.9.0 — Ag-Sync & Rich Clipboard Edition)
+- **Ag-Sync Integrato (File & Interi Progetti PC ↔ PC e Android ↔ PC):** sullo stream QUIC dedicato `STREAM_TAG_FILE_TRANSFER (0x05)` (`Semaphore(4)`, zero blocchi sul video) puoi trascinare file/cartelle direttamente nella finestra Viewer (`WM_DROPFILES`), aprire **`Ctrl+Shift+F`** (Windows) o **`File`** (Android) per inviare file/foto o **interi progetti con Smart Exclude Ag-Sync** (salta automaticamente `node_modules`, `target`, `.gradle`, `dist`, `build`, `.next`, `.venv` preservando `.git`, `.agent`, `PROJECT_GRAPH.md`, `.env` e `.sqlite`), oppure **sfogliare e scaricare** da `Desktop`/`Documenti`/`Download` del PC remoto. Ogni file è verificato **SHA-256** in streaming 64 KiB con staging RAII e **backup preventivo automatico** in `.velox-backups/`. In modalità `VeloxService` (`SYSTEM`), l'Host usa **`ImpersonateLoggedOnUser` + `RevertToSelf` RAII** (`WTSQueryUserToken`), bloccando junction NTFS/symlink e salvando nel vero profilo utente (`Desktop\Velox Received`).
+- **Appunti Ricchi Istantanei (`Ctrl+C` ↔ `Ctrl+V` — Testo, Screenshot PNG & File `CF_HDROP`):** `HostClipboardDaemon` dedicato su `WinSta0\Default` (`OpenClipboard(Some(hwnd))` reale + `AddClipboardFormatListener` `WM_CLIPBOARDUPDATE` < 1 ms + `apply_remote_sync(180ms)`), apertura eager dello stream `0x03`, Sync-on-Focus + pre-paste flush su `Ctrl+V` (barriera 40 ms a caldo), **Testo 2 MiB**, **Immagini PNG/DIB 8 MiB** via Windows WIC nativo (offload asincrono) e **File `CF_HDROP`** (copi file/cartelle con `Ctrl+C` su PC A → trasferimento automatico + `CF_HDROP` pronto per `Ctrl+V` in Esplora File su PC B!). Su Android: sync su `onWindowFocusChanged(true)` (Android 10–15), pill 1-tap **`Appunti`** in `QuickKeyBar` e immagini PNG via `FileProvider`.
 - **Zero-Copy VRAM End-to-End (Host & Client):** lato Host, `DxgiCapturer` (`DuplicateOutput1` con skip automatico del 1° frame warmup FP16 su Windows 11 HDR) scrive direttamente in un **ring pool VRAM a 8 slot NV12** tramite `ID3D11VideoProcessor` e consegna la texture GPU a **NVENC MFT** via `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` (**zero copie PCIe**, **`3.23 ms`** encode e **`5.75 ms`** totali su RTX 3090 HDR). Lato Client Windows, il decoder Media Foundation decodifica direttamente in VRAM D3D11 con guardia `device_generation` anti-TDR e consegna la texture a `IDXGISwapChain1` (`< 1 ms`, VSync ON/OFF).
 - **Sempre in Finestra di Default + Pannello `⚙ Impostazioni` + Overlay Nativo Direct2D (`Ctrl+Shift+M`):** sia la Dashboard che il Viewer continuano ad aprirsi **in finestra di default** (non invasivo rispetto a Parsec; `F11` o impostazione per schermo intero). La Dashboard integra una vista nativa Direct2D **`⚙ Impostazioni`** (`Host` + `Client`, salvataggio atomico `settings.json` con hot-reload 2s nel servizio `SYSTEM`) e il Viewer offre un **Overlay Direct2D layered** (`Ctrl+Shift+M` + badge discreto `V` `28×28` DIP) per cambiare monitor, profilo, risoluzione, VSync, Immersive, Relative Mouse, Audio Mute o inviare `Ctrl+Alt+Del` al volo.
 - **Multi-Monitor, Risoluzione `MatchClient` (RAII), Relative Mouse & WASAPI Echo Cancel:** enumerazione di tutti i monitor dell'host con switch live (`Ctrl+Shift+D`, Overlay Windows o pill `M1/2` su Android) e `SendInput` `MOUSEEVENTF_VIRTUALDESK`; cambio risoluzione host sicuro con ripristino garantito alla disconnessione (`DisplayResolutionGuard`); **Relative Mouse** hardware (`WM_INPUT` + `ClipCursor`, `Ctrl+Shift+R`) per giochi FPS/3D e CAD; **WASAPI Process Loopback Exclude** per escludere automaticamente Discord o Microsoft Teams dallo stream audio.
@@ -124,9 +128,9 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Encoding Hardware NVENC H.264 High Zero-Copy (1080p60 CBR)** | **`3.23 ms`** *(3.10–3.49 ms steady)* | Media Foundation Async MFT via `IMFDXGIDeviceManager`, High Profile, `QvS=50`, 0 B-frames |
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (D3D11 Zero-Copy → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`), VSync configurabile ON/OFF |
-| **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~10.16 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS), zero PowerShell |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.78 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~15.20 MB` (`v0.8.0` / `versionCode 10`) |
-| **Qualità & Verifica automatica** | **`191/191` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Ag-Sync + Updater)** | **`~11.47 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS), zero PowerShell |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~20.27 MB` (`v0.9.0` / `versionCode 11`) |
+| **Qualità & Verifica automatica** | **`220/220` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -148,7 +152,7 @@ Il client negozia automaticamente risoluzione, FPS, codec (`H.264`/`HEVC`) e bit
 Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cosminministeri/velox/releases/latest)**:
 
 ### 1. Windows — PC da controllare (Zero PowerShell · 1-Click Nativo!)
-1. Scarica direttamente il singolo file **`Velox.exe`** (`~10.2 MB`, zero installazione, zero PowerShell) e aprilo con doppio click.
+1. Scarica direttamente il singolo file **`Velox.exe`** (`~11.5 MB`, zero installazione, zero PowerShell) e aprilo con doppio click.
 2. Clicca il badge **`Attiva Admin + UAC (1-click) →`** in alto a sinistra e premi **Sì** sul prompt UAC nativo di Windows:
    - `Velox.exe` installa e avvia automaticamente **`VeloxService`** (`NT AUTHORITY\SYSTEM`) in `C:\Program Files\Velox\Velox.exe`, abilita UAC / Lock Screen / `Ctrl+Alt+Del` (`SoftwareSASGeneration`), apre il Firewall (`UDP 47984/47986`, `TCP 47987`), crea il collegamento sul Desktop e si riapre subito in **`● SYSTEM+UAC · Controllo totale`** — **permanente** anche dopo riavvii e futuri aggiornamenti in-app!
 3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**).
@@ -158,7 +162,7 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 2. Clicca **`Avvia ▶`** direttamente sulla card del tuo PC nella griglia dispositivi (o inserisci IP + **Chiave Personale** in *Connessione Rapida*).
 
 ### 3. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.8.0`, `versionCode 10`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.9.0`, `versionCode 11`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -178,12 +182,14 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 | **Modalità Trackpad** *(default)* | 1 dito muove il cursore · Tap 1 dito = Click sinistro · Tap 2 dita = Click destro · Scroll 2 dita = Rotella · Doppio tap + trascina = Drag |
 | **Modalità Touch Diretto** | Tocco diretto sulle coordinate esatte dello schermo del PC |
 | **Pinch-to-Zoom & Pan** | Zoom fluido **1× – 5×** con due dita per leggere codice, terminali e UI piccole |
-| **Tastiera, Monitor, Audio & Tasti Admin** | Pill **`Tastiera`** 1-tap (Gboard, accenti, emoji) · **Switch Multi-Monitor `M1/2`** · **Audio/Muto** 1-tap · **Stats HUD** (`Enc/Dec/Net/ZC/FEC`) · **`Win+X`** · **`Ctrl+Alt+Del`** (`SendSAS`) · `Esc`, `Tab`, `Ctrl`/`Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C`/`Ctrl+V` |
+| **File, Appunti, Tastiera, Monitor & Admin** | **`File`** (Bottom Sheet Ag-Sync: invia file/foto/progetti con Smart Exclude o sfoglia & scarica dal PC) · **`Appunti`** (1-tap sync testo & immagini PNG) · **`Tastiera`** 1-tap · **Multi-Monitor `M1/2`** · **Audio/Muto** · **Stats HUD** · **`Win+X`** · **`Ctrl+Alt+Del`** |
 
 ### Viewer Windows (`Velox.exe --viewer` / `velox-client.exe` — in finestra di default)
 | Scorciatoia | Azione |
 |---|---|
-| **`Ctrl + Shift + M`** *(o badge `V`)* | Apre/chiude l'**Overlay Menu nativo Direct2D** (Monitor, Qualità, Risoluzione, Audio Mute, VSync, Immersive, Relative Mouse, `Ctrl+Alt+Del`) |
+| **`Ctrl + Shift + F`** *(o Drag & Drop sulla finestra)* | Apre direttamente **`File & Progetti (Ag-Sync)`** nell'Overlay (invio file/progetti con Smart Exclude, browser remoto & download `↓`) |
+| **`Ctrl + C` / `Ctrl + V`** *(Testo, Screenshot, File)* | Sincronizzazione istantanea bidirezionale tra PC locale e PC remoto (inclusi **screenshot PNG/DIB** e **file/cartelle `CF_HDROP`** in Esplora File!) |
+| **`Ctrl + Shift + M`** *(o badge `V`)* | Apre/chiude l'**Overlay Menu nativo Direct2D** (Monitor, Qualità, Risoluzione, Audio Mute, VSync, Immersive, Relative Mouse, `File & Progetti`, `Ctrl+Alt+Del`) |
 | **`Ctrl + Shift + D`** | Cambia monitor remoto (**Multi-Monitor** live) |
 | **`Ctrl + Shift + R`** | Attiva/disattiva **Relative Mouse** hardware (`WM_INPUT` + `ClipCursor`, per giochi FPS/3D e CAD) |
 | **`Ctrl + Shift + I`** *(o `Ctrl+Alt+Shift+G`)* | Attiva/disattiva **Immersive Keys** (`[Keys: Remote]` / `[Keys: Local]`) |
@@ -238,7 +244,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (191 test)
+# 1. Lint rigoroso & suite completa test Rust (220 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

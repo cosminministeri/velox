@@ -1,9 +1,10 @@
 mod audio;
 mod capture;
-mod clipboard;
+pub mod clipboard;
 mod discovery;
 pub(crate) mod display_mgr;
 mod encode;
+pub mod file_sync_host;
 mod input;
 mod probe;
 pub mod service;
@@ -29,8 +30,8 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    CodecId, DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload, PlatformKind,
-    ResolutionRequestMode, MAX_DISPLAYS,
+    ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload,
+    PlatformKind, ResolutionRequestMode, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -50,7 +51,8 @@ use crate::capture::dxgi::D3d11Nv12CaptureOutcome;
 use crate::capture::dxgi::{
     compute_target_stream_dims, CaptureError, DxgiCapturer, Nv12CaptureOutcome,
 };
-use crate::clipboard::ClipboardSyncTracker;
+use crate::clipboard::{HostClipboardDaemon, LocalClipboardEvent};
+use crate::file_sync_host::ClipboardFilePushGuard;
 use crate::discovery::{start_discovery_responder, DiscoveryConfig};
 use crate::display_mgr::{
     display_rect_for_index, enumerate_displays, DisplayRect, DisplayResolutionGuard,
@@ -3018,36 +3020,57 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             }
         });
 
-        // Bidirectional clipboard sync monitor with anti-loop hash tracking.
-        let clipboard_tracker = Arc::new(Mutex::new(ClipboardSyncTracker::new()));
+        // Dedicated Win32 clipboard message-window daemon (instant WM_CLIPBOARDUPDATE, WIC PNG/DIB,
+        // CF_HDROP files, and UAC/Winlogon desktop-switch recovery for VeloxService).
+        let (clipboard_daemon, clipboard_handle, clip_event_rx) = match HostClipboardDaemon::start()
+        {
+            Ok((daemon, rx)) => {
+                let handle = daemon.handle();
+                (Some(daemon), Some(handle), Some(rx))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start HostClipboardDaemon; clipboard sync disabled");
+                (None, None, None)
+            }
+        };
+
+        // Register bidirectional Ag-Sync QUIC 0x05 handler (Push -> desktop receive dir + CF_HDROP,
+        // ListDir/Pull -> active user's safe folders excluding ProgramData\Velox and AppData).
+        server.set_file_sync_handler(Some(file_sync_host::build_host_file_sync_handler(
+            clipboard_handle.clone(),
+            Arc::clone(&shutdown),
+        )));
+
         let clip_server = Arc::clone(&server);
         let clip_shutdown = Arc::clone(&shutdown);
-        let clip_tracker = Arc::clone(&clipboard_tracker);
+        let clip_push_guard = Arc::new(ClipboardFilePushGuard::new());
         let clipboard_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(400));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
+            let Some(mut rx) = clip_event_rx else {
+                return;
+            };
+            while let Some(ev) = rx.recv().await {
                 if clip_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
                 if !clip_server.has_client().await {
                     continue;
                 }
-                let tracker_for_poll = Arc::clone(&clip_tracker);
-                let polled = tokio::task::spawn_blocking(move || {
-                    tracker_for_poll
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.poll_local_change())
-                })
-                .await
-                .ok()
-                .flatten();
-
-                if let Some(payload) = polled {
-                    if let Err(err) = clip_server.send_clipboard(payload).await {
-                        tracing::warn!(error = %err, "failed to send clipboard payload");
+                match ev {
+                    LocalClipboardEvent::Payload(payload) => {
+                        if let Err(err) = clip_server.send_clipboard(payload).await {
+                            tracing::warn!(error = %err, "failed to send clipboard payload");
+                        }
+                    }
+                    LocalClipboardEvent::FilesCopied { paths, hash } => {
+                        let srv = Arc::clone(&clip_server);
+                        let guard = Arc::clone(&clip_push_guard);
+                        let sd = Arc::clone(&clip_shutdown);
+                        tokio::spawn(async move {
+                            file_sync_host::push_clipboard_files_to_client(
+                                srv, paths, hash, guard, sd,
+                            )
+                            .await;
+                        });
                     }
                 }
             }
@@ -3433,6 +3456,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             active_codec.store(codec_to_u8(chosen), Ordering::Release);
                             force_keyframe.store(true, Ordering::Release);
                             client_active.store(true, Ordering::SeqCst);
+                            if let Some(ref clip) = clipboard_handle {
+                                clip.sync_baseline();
+                            }
                             if let Some(ref tray) = tray_handle {
                                 tray.set_connected_client(Some(format!(
                                     "{} ({})",
@@ -3454,15 +3480,30 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
                             target_bitrate_kbps.store(clamped, Ordering::Relaxed);
                         }
-                        HostEvent::ClipboardReceived(payload) => {
-                            let tracker_ref = Arc::clone(&clipboard_tracker);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(mut guard) = tracker_ref.lock() {
-                                    guard.apply_remote(&payload);
+                        HostEvent::ClipboardReceived(payload) => match payload {
+                            ClipboardPayload::Text { .. } | ClipboardPayload::ImagePng { .. } => {
+                                if let Some(ref clip) = clipboard_handle {
+                                    // Await completion on the dedicated Win32 clipboard thread (bounded 180ms)
+                                    // so a subsequent `HostEvent::Input(Ctrl+V)` never races ahead of SetClipboardData.
+                                    let _ = clip
+                                        .apply_remote_sync(payload, Duration::from_millis(180))
+                                        .await;
                                 }
-                            })
-                            .await;
-                        }
+                            }
+                            ClipboardPayload::Files {
+                                transfer_id,
+                                names,
+                                total_bytes,
+                                ..
+                            } => {
+                                tracing::info!(
+                                    transfer_id,
+                                    files = names.len(),
+                                    total_bytes,
+                                    "received remote clipboard file metadata (CF_HDROP applied on Ag-Sync stream commit)"
+                                );
+                            }
+                        },
                         HostEvent::ClientDisconnected { reason } => {
                             tracing::info!(reason = %reason, "client disconnected");
                             release_all_modifiers();
@@ -3614,6 +3655,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         drop(resolution_guard);
         shutdown.store(true, Ordering::SeqCst);
         client_active.store(false, Ordering::SeqCst);
+        server.set_file_sync_handler(None);
         server.shutdown().await;
 
         signaling_task.abort();
@@ -3622,6 +3664,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         audio_task.abort();
         video_task.abort();
 
+        if let Some(daemon) = clipboard_daemon {
+            daemon.stop();
+        }
         if let Some(discovery) = discovery_handle {
             discovery.stop();
         }

@@ -28,6 +28,7 @@ import androidx.core.content.IntentCompat
 import com.velox.remote.MainActivity
 import com.velox.remote.R
 import com.velox.remote.bridge.ClipboardSync
+import com.velox.remote.bridge.FileSyncStorage
 import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiCodec
@@ -230,6 +231,7 @@ class VeloxScreenHostService : Service() {
         encodedHeight: Int,
     ) {
         val identityDir = File(filesDir, IDENTITY_DIR_NAME).apply { mkdirs() }.absolutePath
+        val receiveDir = FileSyncStorage.resolveReceiveDir(applicationContext)
         val bindPort = try {
             defaultPort()
         } catch (_: LinkageError) {
@@ -279,6 +281,40 @@ class VeloxScreenHostService : Service() {
                 }
             }
 
+            override fun onClipboardImage(width: UInt, height: UInt, pngBytes: ByteArray) {
+                if (sessionGeneration.get() != generation) return
+                synchronized(sessionLock) {
+                    clipboardSync?.applyRemoteClipboardImage(
+                        width = width.toInt(),
+                        height = height.toInt(),
+                        pngBytes = pngBytes,
+                    )
+                }
+            }
+
+            override fun onFileReceived(rootName: String, savedPath: String, filesCount: UInt) {
+                if (sessionGeneration.get() != generation) return
+                val count = filesCount.toInt().coerceAtLeast(1)
+                val label = rootName.ifBlank { "file" }
+                val countLabel = if (count == 1) "1 file" else "$count file"
+                if (savedPath.isNotBlank()) {
+                    serviceScope.launch {
+                        FileSyncStorage.publishReceivedOutput(
+                            context = applicationContext,
+                            savedPath = savedPath,
+                            filesCount = count,
+                        )
+                    }
+                }
+                mainHandler.post {
+                    if (sessionGeneration.get() == generation) {
+                        val state = _uiState.value
+                        val portPrefix = if (state.localPort > 0) "UDP ${state.localPort} · " else ""
+                        updateNotificationText("${portPrefix}Ricevuto $label ($countLabel)")
+                    }
+                }
+            }
+
             override fun onClientDisconnected(reason: String) {
                 if (sessionGeneration.get() != generation) return
                 touchInjector.reset()
@@ -312,6 +348,15 @@ class VeloxScreenHostService : Service() {
         if (sessionGeneration.get() != generation) {
             closeHandleSafely(handle)
             return
+        }
+
+        // Configure sandboxed Ag-Sync receive & browse directory immediately (never exposes identity_dir).
+        try {
+            handle.setFileReceiveDir(receiveDir.absolutePath)
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        } catch (_: RuntimeException) {
+            // Best-effort file receive dir initialization.
         }
 
         // Apply saved permanent Personal Access Key so trusted PCs can connect without reading a PIN.
@@ -350,14 +395,27 @@ class VeloxScreenHostService : Service() {
             },
         )
 
-        val clipSync = ClipboardSync(applicationContext) { localText ->
-            if (sessionGeneration.get() != generation) return@ClipboardSync
-            try {
-                handle.sendClipboard(localText)
-            } catch (_: IllegalStateException) {
-                // Handle closed concurrently.
-            }
-        }
+        val clipSync = ClipboardSync(
+            context = applicationContext,
+            onLocalClipboardChanged = { localText ->
+                if (sessionGeneration.get() != generation) return@ClipboardSync
+                try {
+                    handle.sendClipboard(localText)
+                } catch (_: IllegalStateException) {
+                    // Handle closed concurrently.
+                }
+            },
+            onLocalClipboardImageChanged = { width, height, pngBytes ->
+                if (sessionGeneration.get() != generation) return@ClipboardSync
+                try {
+                    handle.sendClipboardImage(width.toUInt(), height.toUInt(), pngBytes)
+                } catch (_: FfiException) {
+                    // Best-effort image clipboard send.
+                } catch (_: IllegalStateException) {
+                    // Handle closed concurrently.
+                }
+            },
+        )
 
         val startedEncoder = try {
             encoder.start()
@@ -385,6 +443,7 @@ class VeloxScreenHostService : Service() {
                 screenEncoder = encoder
                 clipboardSync = clipSync
                 activeHostHandle = handle
+                activeClipboardSync = clipSync
                 clipSync.start()
                 true
             }
@@ -469,6 +528,9 @@ class VeloxScreenHostService : Service() {
             mediaProjection = null
             if (activeHostHandle === captured.handle) {
                 activeHostHandle = null
+            }
+            if (activeClipboardSync === captured.clipboard) {
+                activeClipboardSync = null
             }
             captured
         }
@@ -874,6 +936,13 @@ class VeloxScreenHostService : Service() {
 
         @Volatile
         private var activeHostHandle: VeloxPhoneHostHandle? = null
+
+        @Volatile
+        private var activeClipboardSync: ClipboardSync? = null
+
+        fun syncClipboardOnFocus() {
+            activeClipboardSync?.syncOnWindowFocus()
+        }
 
         /**
          * Builds a `velox://pair?...` URI for the active Phone Host session using the chosen LAN IP.

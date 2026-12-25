@@ -25,6 +25,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,8 +34,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -109,6 +112,9 @@ fun QuickKeyBar(
     audioMuted: Boolean = false,
     onSwitchDisplay: (Int) -> Unit = {},
     onToggleAudioMute: () -> Unit = {},
+    fileTransferActive: Boolean = false,
+    onOpenFileTransfer: () -> Unit = {},
+    onSendClipboardNow: () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -199,6 +205,81 @@ fun QuickKeyBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+            }
+
+            Surface(
+                onClick = onOpenFileTransfer,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = if (fileTransferActive) {
+                            "Trasferimento file attivo, apri pannello"
+                        } else {
+                            "Apri trasferimento file e progetti"
+                        }
+                    },
+                shape = RoundedCornerShape(24.dp),
+                color = if (fileTransferActive) {
+                    VeloxColors.CyanContainer.copy(alpha = 0.96f)
+                } else {
+                    VeloxColors.Obsidian.copy(alpha = 0.88f)
+                },
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (fileTransferActive) VeloxColors.Cyan else VeloxColors.SlateBorder,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (fileTransferActive) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(VeloxColors.Cyan, CircleShape),
+                        )
+                    }
+                    Text(
+                        text = "File",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (fileTransferActive) {
+                            VeloxColors.CyanOnContainer
+                        } else {
+                            VeloxColors.TextPrimary
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onSendClipboardNow,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = "Invia subito appunti locali al PC"
+                    },
+                shape = RoundedCornerShape(24.dp),
+                color = VeloxColors.Obsidian.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Appunti",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 

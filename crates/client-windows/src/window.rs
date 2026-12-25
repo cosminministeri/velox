@@ -1,20 +1,58 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
 use velox_core::abr::QualityProfile;
+use velox_core::file_sync::{FileTransferProgress, ListDirResp};
 use velox_core::protocol::{CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
 
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{
+    compute_files_clipboard_hash, LocalClipboardChange, PreparedRemoteClipboard,
+};
 use crate::decode::mf_hw::DecodedFrame;
+use crate::file_dialog::{default_client_receive_dir, open_folder_in_explorer};
 use crate::input_map::{
     codec_hud_label, format_hud_title_with_grab, quality_profile_from_wparam,
     quality_profile_to_wparam, HudTelemetry,
 };
-use crate::overlay_d2d::OverlayResolutionChoice;
+use crate::overlay_d2d::{
+    OverlayResolutionChoice, OverlayTransferStatus, OverlayView, RemoteDirListing,
+    REMOTE_LIST_VISIBLE_ROWS,
+};
+
+const MAX_PENDING_REMOTE_CLIPBOARD: usize = 8;
+
+/// Asynchronous Ag-Sync command dispatched from the Win32 UI thread to the background Tokio worker.
+#[derive(Debug, Clone)]
+pub enum FileSyncCommand {
+    PushPaths {
+        paths: Vec<PathBuf>,
+        smart_exclude: bool,
+        place_in_clipboard: bool,
+        clipboard_limits: bool,
+    },
+    /// Compresses a raw `CF_DIB`/`CF_DIBV5` snapshot to lossless PNG via WIC off the UI thread
+    /// and transmits `ClipboardPayload::ImagePng` to the Host without blocking D3D11 frames.
+    EncodeAndSendDib {
+        dib_bytes: Vec<u8>,
+    },
+    ListRemoteDir {
+        path: String,
+    },
+    PullRemotePath {
+        remote_path: String,
+        smart_exclude: bool,
+    },
+    CancelActiveTransfer,
+}
 
 #[derive(Debug, Error)]
 pub enum WindowError {
@@ -46,7 +84,7 @@ pub struct ViewerWindowConfig {
     pub initial_resolution_choice: OverlayResolutionChoice,
     pub audio_mute_flag: Option<Arc<AtomicBool>>,
     pub session: Arc<QuicClientSession>,
-    pub clipboard: Arc<Mutex<ClipboardSync>>,
+    pub file_sync_tx: UnboundedSender<FileSyncCommand>,
 }
 
 #[cfg(windows)]
@@ -88,6 +126,11 @@ struct SharedWindowState {
     latest_title: Mutex<Option<String>>,
     last_video_dims: Mutex<(u32, u32)>,
     last_stats: Mutex<Option<SessionStats>>,
+    transfer_status: Mutex<OverlayTransferStatus>,
+    remote_dir: Mutex<RemoteDirListing>,
+    remote_dir_loaded_once: AtomicBool,
+    pending_clipboard: Mutex<VecDeque<PreparedRemoteClipboard>>,
+    last_async_sent_clip_hash: AtomicU64,
     #[cfg(windows)]
     d3d11_device_slot: Mutex<D3d11DeviceSlot>,
     #[cfg(windows)]
@@ -187,6 +230,11 @@ impl WindowHandle {
                     u32::from(initial_height),
                 )),
                 last_stats: Mutex::new(None),
+                transfer_status: Mutex::new(OverlayTransferStatus::default()),
+                remote_dir: Mutex::new(RemoteDirListing::default()),
+                remote_dir_loaded_once: AtomicBool::new(false),
+                pending_clipboard: Mutex::new(VecDeque::new()),
+                last_async_sent_clip_hash: AtomicU64::new(0),
                 #[cfg(windows)]
                 d3d11_device_slot: Mutex::new(D3d11DeviceSlot::default()),
                 #[cfg(windows)]
@@ -360,6 +408,171 @@ impl WindowHandle {
             win_impl::WM_APP_SHUTDOWN,
         );
     }
+
+    /// Publishes live Ag-Sync upload/download progress to the Direct2D Overlay.
+    pub fn update_file_transfer_progress(&self, progress: FileTransferProgress) {
+        if let Ok(mut slot) = self.shared.transfer_status.lock() {
+            *slot = OverlayTransferStatus::from_progress(progress);
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Displays a lightweight informational toast inside the Ag-Sync Overlay status box.
+    pub fn set_file_transfer_toast(&self, message: impl Into<String>) {
+        if let Ok(mut slot) = self.shared.transfer_status.lock() {
+            if !slot.active {
+                slot.finished = false;
+                slot.error = None;
+            }
+            slot.toast_text = Some(message.into());
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Marks the latest Ag-Sync transfer as completed successfully with verified SHA-256.
+    pub fn set_file_transfer_success(
+        &self,
+        root_name: impl Into<String>,
+        saved_path: Option<String>,
+        files_done: u32,
+        total_bytes: u64,
+        excluded_dirs: u32,
+        toast: Option<String>,
+    ) {
+        if let Ok(mut slot) = self.shared.transfer_status.lock() {
+            slot.active = false;
+            slot.finished = true;
+            slot.success = true;
+            let root = root_name.into();
+            if !root.is_empty() {
+                slot.root_name = root;
+            }
+            slot.files_done = files_done;
+            slot.total_files = slot.total_files.max(files_done);
+            slot.bytes_done = total_bytes;
+            slot.total_bytes = total_bytes;
+            slot.excluded_dirs = excluded_dirs;
+            slot.saved_path = saved_path;
+            slot.error = None;
+            slot.toast_text = toast;
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Marks the latest Ag-Sync transfer as failed or cancelled with a human-readable reason.
+    pub fn set_file_transfer_error(&self, message: impl Into<String>) {
+        if let Ok(mut slot) = self.shared.transfer_status.lock() {
+            slot.active = false;
+            slot.finished = true;
+            slot.success = false;
+            slot.error = Some(message.into());
+            slot.toast_text = None;
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Marks the remote host directory browser as loading.
+    pub fn set_remote_dir_loading(&self, loading: bool) {
+        if let Ok(mut slot) = self.shared.remote_dir.lock() {
+            slot.loading = loading;
+            if loading {
+                slot.error = None;
+            }
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Updates the remote host directory listing received from `request_list_dir`.
+    pub fn update_remote_dir(&self, resp: ListDirResp) {
+        self.shared
+            .remote_dir_loaded_once
+            .store(true, Ordering::Release);
+        if let Ok(mut slot) = self.shared.remote_dir.lock() {
+            slot.current_path = resp.current_path;
+            slot.parent_path = resp.parent_path;
+            slot.entries = resp.entries;
+            slot.loading = false;
+            slot.error = resp.error;
+            slot.scroll_offset = 0;
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Displays an error state in the remote host directory browser.
+    pub fn set_remote_dir_error(&self, message: impl Into<String>) {
+        self.shared
+            .remote_dir_loaded_once
+            .store(true, Ordering::Release);
+        if let Ok(mut slot) = self.shared.remote_dir.lock() {
+            slot.loading = false;
+            slot.error = Some(message.into());
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Records the PNG content hash of an asynchronously encoded `RawDib -> ImagePng` upload so
+    /// an echoed remote payload can never bounce back onto the local clipboard.
+    pub fn record_sent_clipboard_hash(&self, hash: u64) {
+        if hash != 0 {
+            self.shared
+                .last_async_sent_clip_hash
+                .store(hash, Ordering::Release);
+        }
+    }
+
+    /// Enqueues a pre-decoded remote clipboard update to be applied on the UI thread with the
+    /// viewer's real owner `HWND`.
+    pub fn enqueue_remote_clipboard(&self, item: PreparedRemoteClipboard) {
+        if let Ok(mut q) = self.shared.pending_clipboard.lock() {
+            while q.len() >= MAX_PENDING_REMOTE_CLIPBOARD {
+                let _ = q.pop_front();
+            }
+            q.push_back(item);
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_APPLY_CLIPBOARD,
+        );
+    }
+
+    /// Enqueues received local file paths to be written as `CF_HDROP` on the UI thread with the
+    /// viewer's real owner `HWND` (with anti-loop hash tracking).
+    pub fn apply_remote_clipboard_files(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let hash = compute_files_clipboard_hash(&paths);
+        self.enqueue_remote_clipboard(PreparedRemoteClipboard::Files { hash, paths });
+    }
 }
 
 #[cfg(windows)]
@@ -381,11 +594,14 @@ pub fn run_viewer_window(
 #[cfg(windows)]
 mod win_impl {
     use std::cell::RefCell;
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
+    use tokio::sync::mpsc::UnboundedSender;
     use velox_core::abr::QualityProfile;
     use velox_core::protocol::{
         CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind, ResolutionRequestMode,
@@ -403,6 +619,9 @@ mod win_impl {
         UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP,
         HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
     };
+    use windows::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_END, VK_ESCAPE,
@@ -414,6 +633,7 @@ mod win_impl {
         RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT,
         RIM_TYPEMOUSE,
     };
+    use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW,
         DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW,
@@ -424,19 +644,23 @@ mod win_impl {
         GWLP_USERDATA, GWL_STYLE, HC_ACTION, HHOOK, HMENU, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
         LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
-        WH_KEYBOARD_LL,
-        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_DPICHANGED, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_MOVE,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE, XBUTTON1, XBUTTON2,
+        WH_KEYBOARD_LL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR,
+        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE, XBUTTON1, XBUTTON2,
     };
 
-    use super::{SharedWindowState, ViewerWindowConfig, WindowError, WindowHandle};
+    use super::{
+        default_client_receive_dir, open_folder_in_explorer, FileSyncCommand,
+        LocalClipboardChange, OverlayView, SharedWindowState, ViewerWindowConfig, WindowError,
+        WindowHandle, REMOTE_LIST_VISIBLE_ROWS,
+    };
     use crate::clipboard::ClipboardSync;
     use crate::decode::mf_hw::DecodedFrame;
+    use crate::file_dialog::{pick_files_to_send, pick_folder_to_send};
     use crate::input_map::{
         codec_hud_label, compute_initial_window_size, compute_letterbox_rect,
         format_hud_title_with_grab, modifier_bit_for_vk, pack_hook_key_wparam,
@@ -445,8 +669,8 @@ mod win_impl {
         translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
         RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
         MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
-        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_D_CODE, VK_END_CODE, VK_G_CODE, VK_I_CODE, VK_M_CODE,
-        VK_Q_CODE, VK_R_CODE,
+        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_D_CODE, VK_END_CODE, VK_F_CODE, VK_G_CODE, VK_I_CODE,
+        VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
     };
     use crate::overlay_d2d::{
         decode_overlay_action, NativeOverlay, OverlayAction, OverlayRenderVm,
@@ -466,6 +690,8 @@ mod win_impl {
     const WM_APP_TOGGLE_RELATIVE_MOUSE: u32 = WM_USER + 10;
     const WM_APP_OVERLAY_ACTION: u32 = WM_USER + 11;
     pub const WM_APP_SYNC_OVERLAY: u32 = WM_USER + 12;
+    const WM_APP_TOGGLE_FILES_OVERLAY: u32 = WM_USER + 13;
+    pub const WM_APP_APPLY_CLIPBOARD: u32 = WM_USER + 14;
 
     const SHORTCUT_BIT_CAD: u16 = 1 << 0;
     const SHORTCUT_BIT_CLOSE: u16 = 1 << 1;
@@ -477,12 +703,28 @@ mod win_impl {
     const SHORTCUT_BIT_CYCLE_DISPLAY: u16 = 1 << 7;
     const SHORTCUT_BIT_REL_MOUSE: u16 = 1 << 8;
     const SHORTCUT_BIT_IMMERSIVE_I: u16 = 1 << 9;
+    const SHORTCUT_BIT_FILES_OVERLAY: u16 = 1 << 10;
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 
     const TIMER_CLIPBOARD_ID: usize = 1;
-    const TIMER_CLIPBOARD_MS: u32 = 350;
+    /// Safety-net polling fallback (primary sync is kernel-instant via `WM_CLIPBOARDUPDATE`,
+    /// focus-gain, connect, and pre-paste `Ctrl+V` flush).
+    const TIMER_CLIPBOARD_MS: u32 = 1_000;
+    /// Short deterministic pacing barrier applied ONLY when a brand-new local clipboard text/image
+    /// was just queued during `Ctrl+V` pre-paste flush so QUIC stream `0x03` + Host
+    /// `apply_remote_sync` complete before `0x02` `SendInput(Ctrl+V)` runs. When clipboard was
+    /// already synced on `WM_CLIPBOARDUPDATE`/`WM_SETFOCUS`, returns `NoChange` with 0 ms delay.
+    const PRE_PASTE_BARRIER_MS: u64 = 40;
+    const MAX_DROP_ITEMS: usize = 4_096;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ClipboardFlushOutcome {
+        NoChange,
+        SentTextOrImage,
+        QueuedFilePush,
+    }
 
     /// Dark Velox slate background `#0B111E` encoded as Win32 `COLORREF` (`0x00BBGGRR`).
     const BG_COLORREF: COLORREF = COLORREF(0x001E_110B);
@@ -704,6 +946,7 @@ mod win_impl {
                 VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
                 VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
                 VK_M_CODE => SHORTCUT_BIT_OVERLAY,
+                VK_F_CODE => SHORTCUT_BIT_FILES_OVERLAY,
                 VK_D_CODE => SHORTCUT_BIT_CYCLE_DISPLAY,
                 VK_R_CODE => SHORTCUT_BIT_REL_MOUSE,
                 _ => 0,
@@ -787,6 +1030,23 @@ mod win_impl {
                 {
                     let _ = unsafe {
                         PostMessageW(target_hwnd, WM_APP_TOGGLE_OVERLAY, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalToggleFilesOverlay => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_FILES_OVERLAY, Ordering::AcqRel)
+                        & SHORTCUT_BIT_FILES_OVERLAY)
+                        == 0
+                {
+                    let _ = unsafe {
+                        PostMessageW(
+                            target_hwnd,
+                            WM_APP_TOGGLE_FILES_OVERLAY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
                     };
                 }
                 LRESULT(1)
@@ -1025,7 +1285,11 @@ mod win_impl {
         host_platform: PlatformKind,
         capabilities: DeviceCapabilities,
         session: Arc<QuicClientSession>,
-        clipboard: Arc<Mutex<ClipboardSync>>,
+        clipboard: Option<ClipboardSync>,
+        clipboard_listener_registered: bool,
+        file_sync_tx: UnboundedSender<FileSyncCommand>,
+        smart_exclude: Arc<AtomicBool>,
+        dialog_open: Arc<AtomicBool>,
         shared: Arc<SharedWindowState>,
         audio_mute_flag: Option<Arc<AtomicBool>>,
         hinstance: HINSTANCE,
@@ -1046,6 +1310,7 @@ mod win_impl {
         vsync_enabled: bool,
         show_overlay_button: bool,
         overlay_menu_open: bool,
+        overlay_view: OverlayView,
         relative_mouse_requested: bool,
         relative_mouse_captured: bool,
         cursor_hidden: bool,
@@ -1070,6 +1335,7 @@ mod win_impl {
         CloseViewer,
         ToggleSystemKeyGrab,
         ToggleOverlay,
+        ToggleFilesOverlay,
         CloseOverlay,
         CycleDisplay,
         ToggleRelativeMouse,
@@ -1329,13 +1595,26 @@ mod win_impl {
             .map(|g| g.clone())
             .unwrap_or_default();
         let active_display = state.shared.active_display.load(Ordering::Acquire);
+        let transfer = state
+            .shared
+            .transfer_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let remote_dir = state
+            .shared
+            .remote_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         OverlayRenderVm {
             host_platform: state.host_platform,
             // Hide the clickable floating badge while Relative Mouse is captured inside
             // `ClipCursor` so 3D/FPS mouse clicks never accidentally trigger the Overlay menu.
-            // `Ctrl+Shift+M` remains active at all times.
+            // `Ctrl+Shift+M` / `Ctrl+Shift+F` remain active at all times.
             show_button: state.show_overlay_button && !state.relative_mouse_captured,
             menu_open: state.overlay_menu_open,
+            view: state.overlay_view,
             profile,
             displays,
             active_display,
@@ -1345,6 +1624,9 @@ mod win_impl {
             immersive_keys_enabled: state.system_key_grab_enabled,
             audio_muted: state.audio_muted,
             is_fullscreen: state.is_fullscreen,
+            smart_exclude: state.smart_exclude.load(Ordering::Acquire),
+            transfer,
+            remote_dir,
             stats,
             telemetry: state.shared.telemetry_snapshot(),
         }
@@ -1436,17 +1718,25 @@ mod win_impl {
         }
     }
 
-    fn set_overlay_menu_open(hwnd: HWND, open: bool) {
-        let changed = with_state_mut(hwnd, |state| {
+    fn set_overlay_menu_open(hwnd: HWND, open: bool, view: Option<OverlayView>) {
+        let (changed, should_preload_roots, file_tx) = with_state_mut(hwnd, |state| {
             let _ = release_remote_modifiers_only(state);
-            if state.overlay_menu_open == open {
-                return false;
-            }
+            let next_view = view.unwrap_or(state.overlay_view);
+            let changed = state.overlay_menu_open != open || state.overlay_view != next_view;
             state.overlay_menu_open = open;
-            true
+            state.overlay_view = next_view;
+            let preload = open
+                && next_view == OverlayView::Files
+                && !state.shared.remote_dir_loaded_once.load(Ordering::Acquire);
+            (changed, preload, state.file_sync_tx.clone())
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false, tokio::sync::mpsc::unbounded_channel().0));
 
+        if should_preload_roots {
+            let _ = file_tx.send(FileSyncCommand::ListRemoteDir {
+                path: String::new(),
+            });
+        }
         if changed {
             // Opening overlay immediately releases ClipCursor + restores cursor; closing re-engages
             // relative mouse if it was active and viewer has focus.
@@ -1457,7 +1747,276 @@ mod win_impl {
 
     fn toggle_overlay_menu(hwnd: HWND) {
         let next = with_state(hwnd, |state| !state.overlay_menu_open).unwrap_or(false);
-        set_overlay_menu_open(hwnd, next);
+        let view = if next { Some(OverlayView::Main) } else { None };
+        set_overlay_menu_open(hwnd, next, view);
+    }
+
+    fn toggle_files_overlay(hwnd: HWND) {
+        let should_open = with_state(hwnd, |state| {
+            !(state.overlay_menu_open && state.overlay_view == OverlayView::Files)
+        })
+        .unwrap_or(true);
+        set_overlay_menu_open(hwnd, should_open, Some(OverlayView::Files));
+    }
+
+    /// Dispatches a detected local clipboard change (`Text`, `ImagePng`, `RawDib`, or `CF_HDROP`)
+    /// without holding any `RefCell<WindowState>` borrow.
+    fn dispatch_local_clipboard_change(
+        hwnd: HWND,
+        change: LocalClipboardChange,
+        session: &QuicClientSession,
+        file_tx: &UnboundedSender<FileSyncCommand>,
+        shared: &SharedWindowState,
+    ) -> ClipboardFlushOutcome {
+        match change {
+            LocalClipboardChange::Text(payload) | LocalClipboardChange::Image(payload) => {
+                if let Err(err) = session.send_clipboard(payload) {
+                    tracing::debug!(error = %err, "failed to send local clipboard to host");
+                    ClipboardFlushOutcome::NoChange
+                } else {
+                    ClipboardFlushOutcome::SentTextOrImage
+                }
+            }
+            LocalClipboardChange::RawDib { dib_bytes, .. } => {
+                if file_tx
+                    .send(FileSyncCommand::EncodeAndSendDib { dib_bytes })
+                    .is_ok()
+                {
+                    ClipboardFlushOutcome::SentTextOrImage
+                } else {
+                    ClipboardFlushOutcome::NoChange
+                }
+            }
+            LocalClipboardChange::Files { paths, .. } => {
+                if let Ok(mut slot) = shared.transfer_status.lock() {
+                    if !slot.active {
+                        slot.toast_text =
+                            Some(format!("Invio {} file appunti verso Host...", paths.len()));
+                    }
+                }
+                let _ = file_tx.send(FileSyncCommand::PushPaths {
+                    paths,
+                    smart_exclude: true,
+                    place_in_clipboard: true,
+                    clipboard_limits: true,
+                });
+                sync_overlay(hwnd);
+                ClipboardFlushOutcome::QueuedFilePush
+            }
+        }
+    }
+
+    /// Reads any local clipboard change immediately and flushes it to the remote Host.
+    /// Fast-path returns `NoChange` in microseconds when `GetClipboardSequenceNumber()` is
+    /// unchanged. When `force_files == false`, `CF_HDROP` file auto-push is only allowed if the
+    /// viewer currently has focus so background Explorer copies never waste bandwidth.
+    fn flush_local_clipboard_now(hwnd: HWND, force_files: bool) -> ClipboardFlushOutcome {
+        let ctx = with_state_mut(hwnd, |state| {
+            if !state.capabilities.supports_clipboard {
+                return None;
+            }
+            let clipboard = state.clipboard.take()?;
+            let allow_files = force_files || state.has_focus;
+            Some((
+                clipboard,
+                allow_files,
+                Arc::clone(&state.session),
+                state.file_sync_tx.clone(),
+                Arc::clone(&state.shared),
+            ))
+        })
+        .flatten();
+        let Some((mut clipboard, allow_files, session, file_tx, shared)) = ctx else {
+            return ClipboardFlushOutcome::NoChange;
+        };
+        let outbound = clipboard.poll_local_change(allow_files);
+        let _ = with_state_mut(hwnd, |state| {
+            if state.clipboard.is_none() {
+                state.clipboard = Some(clipboard);
+            }
+        });
+        if let Some(change) = outbound {
+            dispatch_local_clipboard_change(hwnd, change, &session, &file_tx, &shared)
+        } else {
+            ClipboardFlushOutcome::NoChange
+        }
+    }
+
+    /// Sync-on-Connect: sends any pre-existing local Text/Image clipboard immediately after
+    /// establishing the viewer window while avoiding surprise uploads of stale `CF_HDROP` files.
+    fn sync_local_clipboard_on_connect(hwnd: HWND) {
+        let ctx = with_state_mut(hwnd, |state| {
+            if !state.capabilities.supports_clipboard {
+                return None;
+            }
+            let clipboard = state.clipboard.take()?;
+            Some((
+                clipboard,
+                Arc::clone(&state.session),
+                state.file_sync_tx.clone(),
+                Arc::clone(&state.shared),
+            ))
+        })
+        .flatten();
+        let Some((mut clipboard, session, file_tx, shared)) = ctx else {
+            return;
+        };
+        let initial = clipboard.sync_initial_on_connect();
+        let _ = with_state_mut(hwnd, |state| {
+            if state.clipboard.is_none() {
+                state.clipboard = Some(clipboard);
+            }
+        });
+        if let Some(change) = initial {
+            let _ = dispatch_local_clipboard_change(hwnd, change, &session, &file_tx, &shared);
+        }
+    }
+
+    /// Applies queued remote clipboard updates (`Text`, `Image` PNG+DIB, or `CF_HDROP` `Files`)
+    /// directly on the UI thread with the viewer's real owner `HWND`.
+    fn drain_remote_clipboard_queue(hwnd: HWND) {
+        let ctx = with_state_mut(hwnd, |state| {
+            let items: Vec<_> = state
+                .shared
+                .pending_clipboard
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            if items.is_empty() {
+                return None;
+            }
+            let clipboard = state.clipboard.take()?;
+            let last_async_hash = state
+                .shared
+                .last_async_sent_clip_hash
+                .load(Ordering::Acquire);
+            Some((clipboard, items, last_async_hash))
+        })
+        .flatten();
+        let Some((mut clipboard, items, last_async_hash)) = ctx else {
+            return;
+        };
+        for item in items {
+            if last_async_hash != 0 && item.hash() == last_async_hash {
+                continue;
+            }
+            if let Err(err) = clipboard.apply_prepared_remote(&item) {
+                tracing::debug!(error = %err, "failed to apply remote clipboard on UI thread");
+            }
+        }
+        let _ = with_state_mut(hwnd, |state| {
+            if state.clipboard.is_none() {
+                state.clipboard = Some(clipboard);
+            }
+        });
+    }
+
+    /// RAII guard guaranteeing `DragFinish(hdrop)` always runs for `WM_DROPFILES`.
+    struct DropHandleGuard(HDROP);
+
+    impl Drop for DropHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Matches Windows `WM_DROPFILES` ownership transfer.
+                unsafe { DragFinish(self.0) };
+            }
+        }
+    }
+
+    fn handle_drop_files(hwnd: HWND, wparam: WPARAM) {
+        let hdrop = HDROP(wparam.0 as *mut c_void);
+        if hdrop.is_invalid() {
+            return;
+        }
+        let _drop_guard = DropHandleGuard(hdrop);
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) } as usize;
+        if count == 0 {
+            return;
+        }
+        let capped = count.min(MAX_DROP_ITEMS);
+        let mut paths = Vec::with_capacity(capped);
+        for idx in 0..capped {
+            let needed = unsafe { DragQueryFileW(hdrop, idx as u32, None) } as usize;
+            if needed == 0 || needed > 32_768 {
+                continue;
+            }
+            let mut buf = vec![0u16; needed + 1];
+            let written = unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize;
+            if written > 0 && written <= buf.len() {
+                let path = PathBuf::from(OsString::from_wide(&buf[..written]));
+                if !path.as_os_str().is_empty() {
+                    paths.push(path);
+                }
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+
+        let dispatch = with_state(hwnd, |state| {
+            (
+                state.file_sync_tx.clone(),
+                state.smart_exclude.load(Ordering::Acquire),
+            )
+        });
+        if let Some((file_tx, smart_exclude)) = dispatch {
+            tracing::info!(
+                dropped_items = paths.len(),
+                smart_exclude,
+                "starting Ag-Sync upload from Drag & Drop"
+            );
+            set_overlay_menu_open(hwnd, true, Some(OverlayView::Files));
+            let _ = file_tx.send(FileSyncCommand::PushPaths {
+                paths,
+                smart_exclude,
+                place_in_clipboard: false,
+                clipboard_limits: false,
+            });
+        }
+    }
+
+    fn spawn_file_or_folder_picker(hwnd: HWND, pick_folder: bool) {
+        let ctx = with_state(hwnd, |state| {
+            if state
+                .dialog_open
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return None;
+            }
+            Some((
+                state.file_sync_tx.clone(),
+                Arc::clone(&state.smart_exclude),
+                Arc::clone(&state.dialog_open),
+            ))
+        })
+        .flatten();
+
+        let Some((file_tx, smart_exclude_flag, dialog_open_flag)) = ctx else {
+            return;
+        };
+
+        let _ = std::thread::Builder::new()
+            .name("velox-picker-dispatch".to_owned())
+            .spawn(move || {
+                let paths = if pick_folder {
+                    pick_folder_to_send(HWND::default())
+                        .map(|p| vec![p])
+                        .unwrap_or_default()
+                } else {
+                    pick_files_to_send(HWND::default())
+                };
+                dialog_open_flag.store(false, Ordering::Release);
+                if !paths.is_empty() {
+                    let smart_exclude = smart_exclude_flag.load(Ordering::Acquire);
+                    let _ = file_tx.send(FileSyncCommand::PushPaths {
+                        paths,
+                        smart_exclude,
+                        place_in_clipboard: false,
+                        clipboard_limits: false,
+                    });
+                }
+            });
     }
 
     fn toggle_relative_mouse(hwnd: HWND) {
@@ -1663,7 +2222,7 @@ mod win_impl {
     fn handle_overlay_action(hwnd: HWND, action: OverlayAction) {
         match action {
             OverlayAction::ToggleMenu => toggle_overlay_menu(hwnd),
-            OverlayAction::CloseMenu => set_overlay_menu_open(hwnd, false),
+            OverlayAction::CloseMenu => set_overlay_menu_open(hwnd, false, None),
             OverlayAction::SetProfile(profile) => apply_quality_profile(hwnd, profile),
             OverlayAction::SwitchDisplay(idx) => switch_to_display(hwnd, idx),
             OverlayAction::SetResolution(choice) => apply_resolution_choice(hwnd, choice),
@@ -1679,6 +2238,129 @@ mod win_impl {
             }
             OverlayAction::Disconnect => {
                 let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            OverlayAction::OpenFilesView => {
+                set_overlay_menu_open(hwnd, true, Some(OverlayView::Files));
+            }
+            OverlayAction::BackToMainView => {
+                set_overlay_menu_open(hwnd, true, Some(OverlayView::Main));
+            }
+            OverlayAction::SendFiles => spawn_file_or_folder_picker(hwnd, false),
+            OverlayAction::SendFolder => spawn_file_or_folder_picker(hwnd, true),
+            OverlayAction::ToggleSmartExclude => {
+                let _ = with_state(hwnd, |state| {
+                    let prev = state.smart_exclude.load(Ordering::Acquire);
+                    state.smart_exclude.store(!prev, Ordering::Release);
+                });
+                sync_overlay(hwnd);
+            }
+            OverlayAction::CancelTransfer => {
+                let _ = with_state(hwnd, |state| {
+                    let _ = state
+                        .file_sync_tx
+                        .send(FileSyncCommand::CancelActiveTransfer);
+                });
+            }
+            OverlayAction::OpenReceivedFolder => {
+                let dir = default_client_receive_dir();
+                let _ = std::thread::Builder::new()
+                    .name("velox-open-received".to_owned())
+                    .spawn(move || open_folder_in_explorer(&dir));
+            }
+            OverlayAction::BrowseRemoteRoot => {
+                let _ = with_state(hwnd, |state| {
+                    if let Ok(mut listing) = state.shared.remote_dir.lock() {
+                        listing.scroll_offset = 0;
+                    }
+                    let _ = state.file_sync_tx.send(FileSyncCommand::ListRemoteDir {
+                        path: String::new(),
+                    });
+                });
+            }
+            OverlayAction::BrowseRemoteParent => {
+                let _ = with_state(hwnd, |state| {
+                    let next_path = state.shared.remote_dir.lock().ok().and_then(|listing| {
+                        if let Some(ref parent) = listing.parent_path {
+                            Some(parent.clone())
+                        } else if !listing.current_path.is_empty() {
+                            Some(String::new())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(path) = next_path {
+                        let _ = state
+                            .file_sync_tx
+                            .send(FileSyncCommand::ListRemoteDir { path });
+                    }
+                });
+            }
+            OverlayAction::BrowseScrollUp => {
+                let changed = with_state(hwnd, |state| {
+                    if let Ok(mut listing) = state.shared.remote_dir.lock() {
+                        let prev = listing.scroll_offset;
+                        listing.scroll_offset = prev.saturating_sub(1);
+                        listing.scroll_offset != prev
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if changed {
+                    sync_overlay(hwnd);
+                }
+            }
+            OverlayAction::BrowseScrollDown => {
+                let changed = with_state(hwnd, |state| {
+                    if let Ok(mut listing) = state.shared.remote_dir.lock() {
+                        let max_scroll = listing
+                            .entries
+                            .len()
+                            .saturating_sub(REMOTE_LIST_VISIBLE_ROWS);
+                        let prev = listing.scroll_offset;
+                        listing.scroll_offset = (prev + 1).min(max_scroll);
+                        listing.scroll_offset != prev
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if changed {
+                    sync_overlay(hwnd);
+                }
+            }
+            OverlayAction::BrowseOpenEntry(idx) => {
+                let _ = with_state(hwnd, |state| {
+                    let target = state.shared.remote_dir.lock().ok().and_then(|listing| {
+                        listing
+                            .entries
+                            .get(usize::from(idx))
+                            .filter(|e| e.is_dir)
+                            .map(|e| e.full_path.clone())
+                    });
+                    if let Some(path) = target {
+                        let _ = state
+                            .file_sync_tx
+                            .send(FileSyncCommand::ListRemoteDir { path });
+                    }
+                });
+            }
+            OverlayAction::PullRemoteEntry(idx) => {
+                let _ = with_state(hwnd, |state| {
+                    let target = state.shared.remote_dir.lock().ok().and_then(|listing| {
+                        listing
+                            .entries
+                            .get(usize::from(idx))
+                            .map(|e| e.full_path.clone())
+                    });
+                    if let Some(remote_path) = target {
+                        let smart_exclude = state.smart_exclude.load(Ordering::Acquire);
+                        let _ = state.file_sync_tx.send(FileSyncCommand::PullRemotePath {
+                            remote_path,
+                            smart_exclude,
+                        });
+                    }
+                });
             }
         }
     }
@@ -2128,6 +2810,13 @@ mod win_impl {
                             KeyAction::Handled
                         };
                     }
+                    VK_F_CODE => {
+                        return if pressed && !is_repeat {
+                            KeyAction::ToggleFilesOverlay
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
                     VK_D_CODE => {
                         return if pressed && !is_repeat {
                             KeyAction::CycleDisplay
@@ -2386,6 +3075,16 @@ mod win_impl {
             }
             WM_APP_HOOK_KEY => {
                 let (scan_code, extended, pressed) = unpack_hook_key_wparam(wparam.0);
+                let vk = (lparam.0 & 0xFFFF) as u16;
+                if pressed
+                    && vk == VK_V_CODE
+                    && ((GRAB_MODIFIERS.load(Ordering::Acquire) & MOD_CTRL_MASK) != 0
+                        || key_down(VK_CONTROL.0))
+                    && flush_local_clipboard_now(hwnd, true)
+                        == ClipboardFlushOutcome::SentTextOrImage
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(PRE_PASTE_BARRIER_MS));
+                }
                 let _ = with_state_mut(hwnd, |state| {
                     if state.host_platform != PlatformKind::Windows || scan_code == 0 {
                         return;
@@ -2397,6 +3096,22 @@ mod win_impl {
                         pressed,
                     });
                 });
+                LRESULT(0)
+            }
+            WM_APP_TOGGLE_FILES_OVERLAY => {
+                toggle_files_overlay(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_APPLY_CLIPBOARD => {
+                drain_remote_clipboard_queue(hwnd);
+                LRESULT(0)
+            }
+            WM_CLIPBOARDUPDATE => {
+                let _ = flush_local_clipboard_now(hwnd, false);
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                handle_drop_files(hwnd, wparam);
                 LRESULT(0)
             }
             WM_APP_SEND_CTRL_ALT_DEL => {
@@ -2645,6 +3360,27 @@ mod win_impl {
             }
             WM_MOUSEWHEEL => {
                 let dy = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                let (sx, sy) = extract_lparam_point(lparam);
+                let over_files_overlay = with_state(hwnd, |state| {
+                    state.overlay_menu_open
+                        && state.overlay_view == OverlayView::Files
+                        && state
+                            .overlay
+                            .as_ref()
+                            .is_some_and(|ov| ov.contains_screen_point(sx, sy))
+                })
+                .unwrap_or(false);
+                if over_files_overlay {
+                    if dy != 0 {
+                        let action = if dy > 0 {
+                            OverlayAction::BrowseScrollUp
+                        } else {
+                            OverlayAction::BrowseScrollDown
+                        };
+                        handle_overlay_action(hwnd, action);
+                    }
+                    return LRESULT(0);
+                }
                 let _ = with_state(hwnd, |state| {
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
@@ -2673,12 +3409,29 @@ mod win_impl {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                let is_repeat = ((lparam.0 >> 30) & 1) != 0;
                 let mods = KeyModifiers {
                     ctrl: key_down(VK_CONTROL.0),
                     alt: key_down(VK_MENU.0),
                     right_alt: key_down(VK_RMENU.0),
                     shift: key_down(VK_SHIFT.0),
                 };
+                // Deterministic pre-paste flush + barrier: if a brand-new local text/image was
+                // just pushed onto QUIC stream `0x03`, pace `V` keydown by 40 ms (preserving exact
+                // keydown/keyup order) so Host `apply_remote_sync` finishes before `SendInput(Ctrl+V)`.
+                // When clipboard was already synced (`NoChange`), latency is 0 ms.
+                const VK_INSERT_CODE: u16 = 0x2D;
+                let is_paste_chord = (mods.ctrl && !mods.alt && vk == VK_V_CODE)
+                    || (mods.shift && !mods.ctrl && !mods.alt && vk == VK_INSERT_CODE);
+                if pressed
+                    && !is_repeat
+                    && is_paste_chord
+                    && flush_local_clipboard_now(hwnd, true)
+                        == ClipboardFlushOutcome::SentTextOrImage
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(PRE_PASTE_BARRIER_MS));
+                }
                 let action = with_state_mut(hwnd, |state| {
                     state.handle_key(wparam, lparam, pressed, mods)
                 })
@@ -2708,8 +3461,12 @@ mod win_impl {
                         toggle_overlay_menu(hwnd);
                         LRESULT(0)
                     }
+                    KeyAction::ToggleFilesOverlay => {
+                        toggle_files_overlay(hwnd);
+                        LRESULT(0)
+                    }
                     KeyAction::CloseOverlay => {
-                        set_overlay_menu_open(hwnd, false);
+                        set_overlay_menu_open(hwnd, false, None);
                         LRESULT(0)
                     }
                     KeyAction::CycleDisplay => {
@@ -2753,6 +3510,9 @@ mod win_impl {
                 sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 reposition_overlay_only(hwnd);
+                if is_active {
+                    let _ = flush_local_clipboard_now(hwnd, true);
+                }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_SETFOCUS => {
@@ -2761,6 +3521,7 @@ mod win_impl {
                 });
                 sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
+                let _ = flush_local_clipboard_now(hwnd, true);
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
@@ -2800,23 +3561,7 @@ mod win_impl {
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_CLIPBOARD_ID {
-                    let clip_ctx = with_state(hwnd, |state| {
-                        if state.capabilities.supports_clipboard {
-                            Some((Arc::clone(&state.clipboard), Arc::clone(&state.session)))
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten();
-                    if let Some((clipboard, session)) = clip_ctx {
-                        let outbound = clipboard
-                            .lock()
-                            .ok()
-                            .and_then(|mut c| c.poll_local_change());
-                        if let Some(payload) = outbound {
-                            let _ = session.send_clipboard(payload);
-                        }
-                    }
+                    let _ = flush_local_clipboard_now(hwnd, false);
                 }
                 LRESULT(0)
             }
@@ -2849,6 +3594,7 @@ mod win_impl {
                     }
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
+                unsafe { DragAcceptFiles(hwnd, false) };
                 if !owned_ptr.is_null() {
                     let resources = unsafe { &*owned_ptr }
                         .try_borrow_mut()
@@ -2858,10 +3604,13 @@ mod win_impl {
                             state.cursor_hidden = false;
                             let raw_reg = state.raw_mouse_registered;
                             state.raw_mouse_registered = false;
+                            let clip_reg = state.clipboard_listener_registered;
+                            state.clipboard_listener_registered = false;
                             state.relative_mouse_captured = false;
                             (
                                 hidden,
                                 raw_reg,
+                                clip_reg,
                                 state.overlay.take(),
                                 state.keyboard_hook.take(),
                                 state.current_frame.take(),
@@ -2869,7 +3618,12 @@ mod win_impl {
                                 state.backbuffer.take(),
                             )
                         });
-                    if let Some((hidden, raw_reg, overlay, hook, frame, d3d11, bb)) = resources {
+                    if let Some((hidden, raw_reg, clip_reg, overlay, hook, frame, d3d11, bb)) =
+                        resources
+                    {
+                        if clip_reg {
+                            let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
+                        }
                         if hidden {
                             unsafe {
                                 ShowCursor(true);
@@ -3071,6 +3825,7 @@ mod win_impl {
             host_platform: config.host_platform,
             show_button: config.show_overlay_button,
             menu_open: false,
+            view: OverlayView::Main,
             profile: config.initial_profile,
             displays: handle
                 .shared
@@ -3085,6 +3840,19 @@ mod win_impl {
             immersive_keys_enabled: config.initial_immersive,
             audio_muted: false,
             is_fullscreen: false,
+            smart_exclude: true,
+            transfer: handle
+                .shared
+                .transfer_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            remote_dir: handle
+                .shared
+                .remote_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
             stats: None,
             telemetry: handle.shared.telemetry_snapshot(),
         };
@@ -3101,12 +3869,35 @@ mod win_impl {
             }
         };
 
+        // Construct ClipboardSync directly bound to the real viewer HWND (never NULL!).
+        let clipboard = ClipboardSync::with_owner_hwnd(hwnd);
+        let clipboard_listener_registered = if config.capabilities.supports_clipboard {
+            match unsafe { AddClipboardFormatListener(hwnd) } {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "AddClipboardFormatListener failed; relying on focus/Ctrl+V/timer clipboard sync"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        // Accept Drag & Drop of files and project folders directly onto the viewer window.
+        unsafe { DragAcceptFiles(hwnd, true) };
+
         let start_fullscreen = config.start_fullscreen;
         let state_ptr = Box::into_raw(Box::new(RefCell::new(WindowState {
             host_platform: config.host_platform,
             capabilities: config.capabilities,
             session: config.session,
-            clipboard: config.clipboard,
+            clipboard: Some(clipboard),
+            clipboard_listener_registered,
+            file_sync_tx: config.file_sync_tx,
+            smart_exclude: Arc::new(AtomicBool::new(true)),
+            dialog_open: Arc::new(AtomicBool::new(false)),
             shared: Arc::clone(&handle.shared),
             audio_mute_flag: config.audio_mute_flag,
             hinstance,
@@ -3127,6 +3918,7 @@ mod win_impl {
             vsync_enabled: config.initial_vsync,
             show_overlay_button: config.show_overlay_button,
             overlay_menu_open: false,
+            overlay_view: OverlayView::Main,
             relative_mouse_requested: config.initial_relative_mouse,
             relative_mouse_captured: false,
             cursor_hidden: false,
@@ -3170,11 +3962,23 @@ mod win_impl {
             sync_keyboard_hook(hwnd);
         }
 
-        // Catch up on any frames, stats, or shutdown events that arrived before HWND attachment.
+        // Catch up on any frames, stats, remote clipboard items, or shutdown events that arrived
+        // before HWND attachment, and perform initial Sync-on-Connect clipboard push.
         let live_hwnd = handle.shared.hwnd_raw.load(Ordering::SeqCst);
         if handle.shared.close_requested.load(Ordering::SeqCst) {
             post_to_hwnd(live_hwnd, WM_APP_SHUTDOWN);
         } else {
+            if handle
+                .shared
+                .pending_clipboard
+                .lock()
+                .ok()
+                .is_some_and(|g| !g.is_empty())
+            {
+                drain_remote_clipboard_queue(hwnd);
+            } else {
+                sync_local_clipboard_on_connect(hwnd);
+            }
             if handle
                 .shared
                 .latest_frame
@@ -3211,6 +4015,7 @@ mod win_impl {
             clear_grab_globals_if_owner(hwnd.0 as isize);
             let _ = unsafe { ClipCursor(None) };
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
+            unsafe { DragAcceptFiles(hwnd, false) };
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
             if !leftover_ptr.is_null() {
@@ -3222,9 +4027,12 @@ mod win_impl {
                         state.cursor_hidden = false;
                         let raw_reg = state.raw_mouse_registered;
                         state.raw_mouse_registered = false;
+                        let clip_reg = state.clipboard_listener_registered;
+                        state.clipboard_listener_registered = false;
                         (
                             hidden,
                             raw_reg,
+                            clip_reg,
                             state.overlay.take(),
                             state.keyboard_hook.take(),
                             state.current_frame.take(),
@@ -3232,7 +4040,12 @@ mod win_impl {
                             state.backbuffer.take(),
                         )
                     });
-                if let Some((hidden, raw_reg, overlay, hook, frame, d3d11, bb)) = resources {
+                if let Some((hidden, raw_reg, clip_reg, overlay, hook, frame, d3d11, bb)) =
+                    resources
+                {
+                    if clip_reg {
+                        let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
+                    }
                     if hidden {
                         unsafe {
                             ShowCursor(true);

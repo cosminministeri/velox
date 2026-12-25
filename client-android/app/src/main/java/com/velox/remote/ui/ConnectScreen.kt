@@ -840,6 +840,7 @@ fun ConnectScreen(
                             clientName = clientName,
                             preferredCodec = codecSnapshot,
                             profile = profileSnapshot,
+                            context = context,
                         )
                         pendingSession.set(connected)
                         if (!isActive) throw CancellationException("Cancelled")
@@ -943,6 +944,7 @@ fun ConnectScreen(
                                     maxWidth = target.maxWidth,
                                     maxHeight = target.maxHeight,
                                     maxFps = target.maxFps,
+                                    context = context,
                                 )
                                 pendingSession.set(connected)
                                 if (!isActive) throw CancellationException("Cancelled")

@@ -1,22 +1,45 @@
 package com.velox.remote.bridge
 
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.ffi.ClientSessionCallback
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiFileTransferStatus
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiQualityProfile
+import com.velox.remote.ffi.FfiRemoteDirListing
 import com.velox.remote.ffi.FfiSessionStats
+import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
 import com.velox.remote.ffi.VeloxClientHandle
+import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.video.HardwareDecoder
+import java.io.File
+import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,8 +52,355 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
+ * Shared storage, SAF sanitization, and MediaStore publication helpers for Ag-Sync transfers
+ * across both Client (`ActiveClientSession`) and Phone Host (`VeloxScreenHostService`).
+ */
+internal object FileSyncStorage {
+    private const val VELOX_DIR_NAME = "Velox"
+    private const val UPLOAD_STAGE_PREFIX = "upload_stage_"
+    private const val STALE_STAGE_MAX_AGE_MS = 60L * 60L * 1_000L
+    private const val MAX_SCAN_FILES_IN_DIR = 64
+    private const val MAX_SEGMENT_UTF8_BYTES = 200
+
+    private val WINDOWS_RESERVED_NAMES = setOf(
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+    )
+
+    /**
+     * Resolves a guaranteed-writable receive directory for incoming files & projects.
+     *
+     * Prefers public `Download/Velox` when writable, and cleanly falls back to app-scoped
+     * external `Download/Velox` on Scoped Storage devices (Android 10–15) where direct POSIX
+     * writes to shared storage are restricted.
+     */
+    fun resolveReceiveDir(context: Context): File {
+        val appCtx = context.applicationContext ?: context
+        val publicVelox = resolvePublicDownloadsVeloxDir()
+        if (publicVelox != null && isDirectoryWritable(publicVelox)) {
+            return publicVelox
+        }
+
+        val appDownloads = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (appDownloads != null) {
+            val fallback = File(appDownloads, VELOX_DIR_NAME)
+            if (isDirectoryWritable(fallback)) {
+                return fallback
+            }
+        }
+
+        return File(appCtx.filesDir, "VeloxDownloads").apply { mkdirs() }
+    }
+
+    /**
+     * Exposes newly received files in Android's Files / Downloads / Gallery apps.
+     *
+     * On API 29+ (Scoped Storage), copies individual received files from app-private storage into
+     * `MediaStore.Downloads` under `Download/Velox` so they appear immediately in the system
+     * Downloads and Gallery apps. Also invokes [MediaScannerConnection.scanFile].
+     */
+    fun publishReceivedOutput(context: Context, savedPath: String, filesCount: Int) {
+        val appCtx = context.applicationContext ?: context
+        val target = File(savedPath)
+        if (!target.exists()) return
+
+        if (target.isFile) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isInsidePublicDownloadsVelox(target)) {
+                exportFileToMediaStoreDownloads(appCtx, target)
+            }
+            try {
+                MediaScannerConnection.scanFile(
+                    appCtx,
+                    arrayOf(target.absolutePath),
+                    null,
+                    null,
+                )
+            } catch (_: RuntimeException) {
+                // Best-effort media indexing.
+            }
+            return
+        }
+
+        if (target.isDirectory && filesCount > 0) {
+            val paths = ArrayList<String>(minOf(filesCount, MAX_SCAN_FILES_IN_DIR))
+            try {
+                target.walkTopDown()
+                    .filter { it.isFile }
+                    .take(MAX_SCAN_FILES_IN_DIR)
+                    .forEach { paths.add(it.absolutePath) }
+                if (paths.isNotEmpty()) {
+                    MediaScannerConnection.scanFile(
+                        appCtx,
+                        paths.toTypedArray(),
+                        null,
+                        null,
+                    )
+                }
+            } catch (_: RuntimeException) {
+                // Best-effort media scan.
+            }
+        }
+    }
+
+    /**
+     * Opens a received file (via `FileProvider`) or the system Downloads viewer safely.
+     */
+    fun openReceivedLocation(context: Context, savedPath: String?): Boolean {
+        val appCtx = context.applicationContext ?: context
+        if (!savedPath.isNullOrBlank()) {
+            val target = File(savedPath)
+            if (target.isFile) {
+                val opened = try {
+                    val uri = FileProvider.getUriForFile(
+                        appCtx,
+                        "${appCtx.packageName}.fileprovider",
+                        target,
+                    )
+                    val mime = guessMimeType(target.name)
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(viewIntent)
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    false
+                } catch (_: IllegalArgumentException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (opened) return true
+            }
+        }
+
+        return try {
+            val downloadsIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(downloadsIntent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun cleanupStaleUploadStages(cacheDir: File) {
+        val cutoff = System.currentTimeMillis() - STALE_STAGE_MAX_AGE_MS
+        val stale = cacheDir.listFiles { file ->
+            file.isDirectory &&
+                file.name.startsWith(UPLOAD_STAGE_PREFIX) &&
+                file.lastModified() < cutoff
+        } ?: return
+        for (dir in stale) {
+            dir.deleteRecursively()
+        }
+    }
+
+    fun createUploadStageDir(cacheDir: File): File =
+        File(cacheDir, "${UPLOAD_STAGE_PREFIX}${System.nanoTime()}").apply { mkdirs() }
+
+    /**
+     * Sanitizes a single path segment so it always satisfies `velox_core::file_sync::validate_single_name`.
+     */
+    fun sanitizeSegmentName(raw: String?, fallback: String): String {
+        val cleaned = buildString {
+            raw.orEmpty().forEach { ch ->
+                val forbidden = ch.code <= 0x1F ||
+                    ch.code == 0x7F ||
+                    ch == '/' ||
+                    ch == '\\' ||
+                    ch == ':' ||
+                    ch == '*' ||
+                    ch == '?' ||
+                    ch == '"' ||
+                    ch == '<' ||
+                    ch == '>' ||
+                    ch == '|'
+                if (!forbidden) {
+                    append(ch)
+                } else {
+                    append('_')
+                }
+            }
+        }.trim().trimEnd('.', ' ')
+
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            return fallback
+        }
+
+        val trimmedBytes = truncateUtf8(cleaned, MAX_SEGMENT_UTF8_BYTES).trimEnd('.', ' ')
+        if (trimmedBytes.isEmpty() || trimmedBytes == "." || trimmedBytes == "..") {
+            return fallback
+        }
+
+        val baseUpper = trimmedBytes.substringBefore('.').uppercase(Locale.ROOT)
+        return if (baseUpper in WINDOWS_RESERVED_NAMES) {
+            "_$trimmedBytes"
+        } else {
+            trimmedBytes
+        }
+    }
+
+    fun disambiguateRelPath(relPath: String, usedLower: MutableSet<String>): String {
+        val initialKey = relPath.lowercase(Locale.ROOT)
+        if (usedLower.add(initialKey)) return relPath
+
+        val slashIdx = relPath.lastIndexOf('/')
+        val dirPrefix = if (slashIdx >= 0) relPath.substring(0, slashIdx + 1) else ""
+        val leaf = if (slashIdx >= 0) relPath.substring(slashIdx + 1) else relPath
+        val dotIdx = leaf.lastIndexOf('.')
+        val stem = if (dotIdx > 0) leaf.substring(0, dotIdx) else leaf
+        val ext = if (dotIdx > 0) leaf.substring(dotIdx) else ""
+
+        for (index in 2..9_999) {
+            val candidateLeaf = sanitizeSegmentName("$stem ($index)$ext", "file_$index$ext")
+            val candidate = "$dirPrefix$candidateLeaf"
+            if (usedLower.add(candidate.lowercase(Locale.ROOT))) {
+                return candidate
+            }
+        }
+        val fallback = "${dirPrefix}file_${System.nanoTime()}$ext"
+        usedLower.add(fallback.lowercase(Locale.ROOT))
+        return fallback
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolvePublicDownloadsVeloxDir(): File? {
+        val publicDownloads = try {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        } catch (_: RuntimeException) {
+            null
+        } ?: return null
+        return File(publicDownloads, VELOX_DIR_NAME)
+    }
+
+    private fun isInsidePublicDownloadsVelox(file: File): Boolean {
+        val publicDir = resolvePublicDownloadsVeloxDir() ?: return false
+        return try {
+            val publicPath = publicDir.canonicalPath
+            val filePath = file.canonicalPath
+            filePath == publicPath || filePath.startsWith(publicPath + File.separator)
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private fun isDirectoryWritable(dir: File): Boolean = try {
+        if (!dir.exists() && !dir.mkdirs()) {
+            false
+        } else if (!dir.isDirectory) {
+            false
+        } else {
+            val probe = File(dir, ".velox_probe_${System.nanoTime()}")
+            probe.outputStream().use { it.write(0) }
+            probe.delete()
+            true
+        }
+    } catch (_: SecurityException) {
+        false
+    } catch (_: IOException) {
+        false
+    }
+
+    private fun exportFileToMediaStoreDownloads(context: Context, sourceFile: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(sourceFile.name))
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                "${Environment.DIRECTORY_DOWNLOADS}/$VELOX_DIR_NAME",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val insertedUri = try {
+            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        } catch (_: SecurityException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } ?: return
+
+        try {
+            val out = resolver.openOutputStream(insertedUri)
+            if (out == null) {
+                resolver.delete(insertedUri, null, null)
+                return
+            }
+            out.use { output ->
+                sourceFile.inputStream().use { input ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, doneValues, null, null)
+        } catch (_: IOException) {
+            try {
+                resolver.delete(insertedUri, null, null)
+            } catch (_: RuntimeException) {
+                // Best-effort cleanup.
+            }
+        } catch (_: SecurityException) {
+            try {
+                resolver.delete(insertedUri, null, null)
+            } catch (_: RuntimeException) {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isEmpty()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        if (text.toByteArray(Charsets.UTF_8).size <= maxBytes) return text
+        val sb = StringBuilder()
+        var bytes = 0
+        for (ch in text) {
+            val charBytes = ch.toString().toByteArray(Charsets.UTF_8).size
+            if (bytes + charBytes > maxBytes) break
+            sb.append(ch)
+            bytes += charBytes
+        }
+        return sb.toString()
+    }
+}
+
+/**
  * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
- * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]).
+ * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]) plus Ag-Sync
+ * bidirectional file/project transfer and remote PC browsing.
  *
  * Ensures zero race conditions between handshake completion and `TextureView` creation,
  * and guarantees idempotent resource release on disconnect or Activity disposal.
@@ -42,13 +412,26 @@ class ActiveClientSession private constructor(
     private val closed = AtomicBoolean(false)
     private val lastKeyframeRequestMs = AtomicLong(0L)
     private val lastDisplaySwitchMs = AtomicLong(0L)
+    private val transferOpActive = AtomicBoolean(false)
+    private val stagingCancelled = AtomicBoolean(false)
+    private val listDirRequestSeq = AtomicLong(0L)
     private val sinkLock = Any()
     private val ptsLock = Any()
     private val muteLock = Any()
+    private val stageLock = Any()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlMutex = Mutex()
     private var ptsEpochUs: Long = 0L
     private var lastRawPtsUs: Long = -1L
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var receiveDir: File? = null
+
+    @Volatile
+    private var activeStageDir: File? = null
 
     @Volatile
     private var decoder: HardwareDecoder? = null
@@ -58,6 +441,15 @@ class ActiveClientSession private constructor(
 
     @Volatile
     private var clipboardSync: ClipboardSync? = null
+
+    @Volatile
+    private var listDirJob: Job? = null
+
+    @Volatile
+    private var inboundPollJob: Job? = null
+
+    @Volatile
+    private var noticeDismissJob: Job? = null
 
     lateinit var handle: VeloxClientHandle
         private set
@@ -96,6 +488,18 @@ class ActiveClientSession private constructor(
 
     private val _decodeMs = MutableStateFlow(0f)
     val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
+
+    private val _fileTransferStatus = MutableStateFlow(idleTransferStatus())
+    val fileTransferStatus: StateFlow<FfiFileTransferStatus> = _fileTransferStatus.asStateFlow()
+
+    private val _remoteDirListing = MutableStateFlow<FfiRemoteDirListing?>(null)
+    val remoteDirListing: StateFlow<FfiRemoteDirListing?> = _remoteDirListing.asStateFlow()
+
+    private val _remoteDirLoading = MutableStateFlow(false)
+    val remoteDirLoading: StateFlow<Boolean> = _remoteDirLoading.asStateFlow()
+
+    private val _transferNotice = MutableStateFlow<String?>(null)
+    val transferNotice: StateFlow<String?> = _transferNotice.asStateFlow()
 
     val isClosed: Boolean
         get() = closed.get()
@@ -146,6 +550,31 @@ class ActiveClientSession private constructor(
             clipboardSync?.applyRemoteClipboard(text)
         }
 
+        override fun onClipboardImage(width: UInt, height: UInt, pngBytes: ByteArray) {
+            if (closed.get()) return
+            clipboardSync?.applyRemoteClipboardImage(
+                width = width.toInt(),
+                height = height.toInt(),
+                pngBytes = pngBytes,
+            )
+            postTransferNotice("Immagine copiata negli appunti")
+        }
+
+        override fun onFileReceived(rootName: String, savedPath: String, filesCount: UInt) {
+            if (closed.get()) return
+            val count = filesCount.toInt().coerceAtLeast(1)
+            val label = rootName.ifBlank { "file" }
+            val countLabel = if (count == 1) "1 file" else "$count file"
+            postTransferNotice("Ricevuto $label ($countLabel)")
+            refreshTransferStatusSnapshot()
+            val ctx = appContext
+            if (ctx != null && savedPath.isNotBlank()) {
+                sessionScope.launch {
+                    FileSyncStorage.publishReceivedOutput(ctx, savedPath, count)
+                }
+            }
+        }
+
         override fun onStats(stats: FfiSessionStats) {
             if (closed.get()) return
             _stats.value = stats
@@ -154,6 +583,35 @@ class ActiveClientSession private constructor(
         override fun onDisconnected(reason: String) {
             val cleaned = reason.trim().ifEmpty { "Connection closed by host" }
             _disconnectReason.value = cleaned
+        }
+    }
+
+    private sealed class CopyOutcome {
+        data class Ok(val bytes: Long) : CopyOutcome()
+        data object Cancelled : CopyOutcome()
+        data class Error(val detail: String) : CopyOutcome()
+    }
+
+    /**
+     * Binds Android application context to configure the Ag-Sync receive folder if not already
+     * set synchronously during connection, and cleans stale upload staging caches. Idempotent.
+     */
+    fun initializeContext(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        appContext = appCtx
+        defaultAppContext = appCtx
+        if (closed.get()) return
+        sessionScope.launch {
+            FileSyncStorage.cleanupStaleUploadStages(appCtx.cacheDir)
+            val alreadyConfigured = receiveDir?.isDirectory == true
+            val dir = ensureReceiveDirLocked(appCtx)
+            if (!alreadyConfigured && !closed.get() && ::handle.isInitialized) {
+                try {
+                    handle.setFileReceiveDir(dir.absolutePath)
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
         }
     }
 
@@ -287,6 +745,457 @@ class ActiveClientSession private constructor(
         }
     }
 
+    fun sendClipboardImageSafe(width: Int, height: Int, pngBytes: ByteArray) {
+        if (closed.get() || !welcome.supportsClipboard) return
+        if (width <= 0 || height <= 0 || pngBytes.isEmpty()) return
+        sessionScope.launch {
+            if (closed.get() || !::handle.isInitialized) return@launch
+            try {
+                handle.sendClipboardImage(width.toUInt(), height.toUInt(), pngBytes)
+            } catch (_: FfiException) {
+                // Best-effort clipboard image upload.
+            } catch (_: IllegalStateException) {
+                // Handle already destroyed.
+            }
+        }
+    }
+
+    /**
+     * Triggers Android 10–15 focus-regained clipboard synchronization.
+     */
+    fun syncClipboardOnFocus() {
+        if (closed.get()) return
+        clipboardSync?.syncOnWindowFocus()
+    }
+
+    /**
+     * Immediately pushes Android's current clipboard (text or image) to the remote PC.
+     */
+    fun sendClipboardNow(): Boolean {
+        if (closed.get() || !welcome.supportsClipboard) {
+            postTransferNotice("Appunti non supportati dall'host")
+            return false
+        }
+        val sent = clipboardSync?.forceSendLocalClipboard() == true
+        postTransferNotice(if (sent) "Appunti inviati al PC" else "Appunti vuoti")
+        return sent
+    }
+
+    fun showNotice(message: String) {
+        postTransferNotice(message)
+    }
+
+    fun dismissTransferNotice() {
+        noticeDismissJob?.cancel()
+        noticeDismissJob = null
+        _transferNotice.value = null
+    }
+
+    fun dismissTransferStatus() {
+        if (!_fileTransferStatus.value.active) {
+            _fileTransferStatus.value = idleTransferStatus()
+        }
+    }
+
+    /**
+     * Stages one or more SAF document URIs into a temporary cache directory on `Dispatchers.IO`,
+     * streams them via `sendStagedEntries`, tracks progress every 200ms, and cleans up staging.
+     */
+    fun sendFilesFromUris(uris: List<Uri>, smartExclude: Boolean = true) {
+        if (closed.get() || uris.isEmpty() || !::handle.isInitialized) return
+        val ctx = appContext ?: return
+        if (!transferOpActive.compareAndSet(false, true)) {
+            postTransferNotice("Trasferimento già in corso")
+            return
+        }
+        stagingCancelled.set(false)
+
+        sessionScope.launch {
+            var stageDir: File? = null
+            try {
+                stageDir = FileSyncStorage.createUploadStageDir(ctx.cacheDir)
+                setActiveStageDir(stageDir)
+                val initialLabel = if (uris.size == 1) "Invio file…" else "Invio ${uris.size} file…"
+                _fileTransferStatus.value = stagingStatus(
+                    rootName = initialLabel,
+                    currentFile = "Preparazione file…",
+                    totalFiles = uris.size,
+                    excludedDirs = 0,
+                )
+
+                val resolver = ctx.contentResolver
+                val entries = ArrayList<FfiUploadEntry>(uris.size)
+                val usedLower = HashSet<String>(uris.size)
+                var totalBytes = 0L
+
+                for ((index, uri) in uris.withIndex()) {
+                    if (closed.get() || stagingCancelled.get()) {
+                        emitCancelledStatus(initialLabel)
+                        return@launch
+                    }
+                    val rawName = queryDisplayName(ctx, uri)
+                    val safeName = FileSyncStorage.sanitizeSegmentName(rawName, "file_${index + 1}")
+                    val uniqueName = FileSyncStorage.disambiguateRelPath(safeName, usedLower)
+                    val stagedFile = File(stageDir, "f_$index.bin")
+
+                    val copied = when (val outcome = copyUriToFile(resolver, uri, stagedFile, uniqueName)) {
+                        CopyOutcome.Cancelled -> {
+                            emitCancelledStatus(initialLabel)
+                            return@launch
+                        }
+                        is CopyOutcome.Error -> {
+                            emitErrorStatus(initialLabel, outcome.detail, isUpload = true)
+                            return@launch
+                        }
+                        is CopyOutcome.Ok -> outcome.bytes
+                    }
+                    totalBytes += copied
+                    if (totalBytes > MAX_STAGED_TOTAL_BYTES) {
+                        emitErrorStatus(initialLabel, "Dimensione massima superata (16 GiB)", isUpload = true)
+                        return@launch
+                    }
+                    entries.add(
+                        FfiUploadEntry(
+                            localPath = stagedFile.absolutePath,
+                            relPath = uniqueName,
+                        ),
+                    )
+                    _fileTransferStatus.value = stagingStatus(
+                        rootName = if (entries.size == 1) entries[0].relPath else initialLabel,
+                        currentFile = uniqueName,
+                        filesDone = index + 1,
+                        totalFiles = uris.size,
+                        bytesDone = totalBytes,
+                        totalBytes = totalBytes,
+                        excludedDirs = 0,
+                    )
+                }
+
+                if (closed.get() || stagingCancelled.get()) {
+                    emitCancelledStatus(initialLabel)
+                    return@launch
+                }
+
+                if (entries.isEmpty()) {
+                    emitErrorStatus(initialLabel, "Impossibile leggere i file selezionati", isUpload = true)
+                    return@launch
+                }
+
+                val rootName = if (entries.size == 1) {
+                    entries[0].relPath
+                } else {
+                    "Velox_${entries.size}_file"
+                }
+
+                val transferId = handle.sendStagedEntries(
+                    rootName = rootName,
+                    isProject = false,
+                    smartExclude = smartExclude,
+                    excludedDirsCount = 0u,
+                    entries = entries,
+                )
+                pollTransferUntilDone(transferId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                emitErrorStatus("Invio file", formatFfiError(e), isUpload = true)
+            } catch (e: RuntimeException) {
+                emitErrorStatus("Invio file", e.message ?: "Errore durante l'invio", isUpload = true)
+            } finally {
+                clearAndDeleteStageDir(stageDir)
+                transferOpActive.set(false)
+            }
+        }
+    }
+
+    /**
+     * Traverses a SAF directory tree via [DocumentsContract] (without extra libraries), skips
+     * build/dependency directories when `smartExclude == true`, stages files preserving `relPath`,
+     * streams them via `sendStagedEntries`, and cleans up staging upon completion/cancellation.
+     */
+    fun sendProjectFolderFromTreeUri(treeUri: Uri, smartExclude: Boolean) {
+        if (closed.get() || !::handle.isInitialized) return
+        val ctx = appContext ?: return
+        if (!transferOpActive.compareAndSet(false, true)) {
+            postTransferNotice("Trasferimento già in corso")
+            return
+        }
+        stagingCancelled.set(false)
+
+        sessionScope.launch {
+            var stageDir: File? = null
+            var rootName = "Progetto"
+            try {
+                stageDir = FileSyncStorage.createUploadStageDir(ctx.cacheDir)
+                setActiveStageDir(stageDir)
+
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                val rawRootName = queryDocumentDisplayName(ctx, rootDocUri)
+                    ?: rootDocId.substringAfterLast('/').substringAfterLast(':')
+                rootName = FileSyncStorage.sanitizeSegmentName(rawRootName, "Progetto")
+
+                _fileTransferStatus.value = stagingStatus(
+                    rootName = rootName,
+                    currentFile = "Scansione cartella…",
+                    totalFiles = 0,
+                    excludedDirs = 0,
+                )
+
+                val resolver = ctx.contentResolver
+                val entries = ArrayList<FfiUploadEntry>()
+                val usedLower = HashSet<String>()
+                var excludedDirsCount = 0
+                var totalBytes = 0L
+
+                val stack = ArrayDeque<Pair<String, String>>()
+                stack.addLast(rootDocId to "")
+
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                )
+
+                while (stack.isNotEmpty()) {
+                    if (closed.get() || stagingCancelled.get()) {
+                        emitCancelledStatus(rootName)
+                        return@launch
+                    }
+                    val (dirDocId, relPrefix) = stack.removeLast()
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+
+                    val childDirs = ArrayList<Pair<String, String>>()
+                    val childFiles = ArrayList<Pair<String, String>>()
+
+                    val queryOk = try {
+                        val cursor = resolver.query(childrenUri, projection, null, null, null)
+                        if (cursor == null) {
+                            false
+                        } else {
+                            cursor.use { c ->
+                                val idCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                val mimeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                if (idCol < 0 || nameCol < 0 || mimeCol < 0) return@use
+
+                                while (c.moveToNext()) {
+                                    val childId = c.getString(idCol) ?: continue
+                                    val rawName = c.getString(nameCol) ?: continue
+                                    val mime = c.getString(mimeCol) ?: ""
+                                    if (rawName.isEmpty() || rawName == "." || rawName == "..") continue
+                                    val safeSeg = FileSyncStorage.sanitizeSegmentName(rawName, "")
+                                    if (safeSeg.isEmpty()) continue
+
+                                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                        if (smartExclude && isExcludedProjectDirFfi(safeSeg)) {
+                                            excludedDirsCount += 1
+                                            continue
+                                        }
+                                        val nextPrefix = if (relPrefix.isEmpty()) safeSeg else "$relPrefix/$safeSeg"
+                                        childDirs.add(childId to nextPrefix)
+                                    } else {
+                                        val relPath = if (relPrefix.isEmpty()) safeSeg else "$relPrefix/$safeSeg"
+                                        childFiles.add(childId to relPath)
+                                    }
+                                }
+                            }
+                            true
+                        }
+                    } catch (_: SecurityException) {
+                        false
+                    } catch (_: IllegalArgumentException) {
+                        false
+                    }
+
+                    if (!queryOk) {
+                        val dirLabel = relPrefix.ifEmpty { rootName }
+                        emitErrorStatus(
+                            rootName,
+                            "Impossibile leggere la cartella '$dirLabel'",
+                            isUpload = true,
+                        )
+                        return@launch
+                    }
+
+                    for (idx in childDirs.indices.reversed()) {
+                        stack.addLast(childDirs[idx])
+                    }
+
+                    for ((fileDocId, rawRelPath) in childFiles) {
+                        if (closed.get() || stagingCancelled.get()) {
+                            emitCancelledStatus(rootName)
+                            return@launch
+                        }
+                        if (entries.size >= MAX_STAGED_FILES) {
+                            emitErrorStatus(
+                                rootName,
+                                "Limite massimo di $MAX_STAGED_FILES file superato",
+                                isUpload = true,
+                            )
+                            return@launch
+                        }
+                        val uniqueRel = FileSyncStorage.disambiguateRelPath(rawRelPath, usedLower)
+                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, fileDocId)
+                        val stagedFile = File(stageDir, "p_${entries.size}.bin")
+                        val copied = when (val outcome = copyUriToFile(resolver, fileUri, stagedFile, uniqueRel)) {
+                            CopyOutcome.Cancelled -> {
+                                emitCancelledStatus(rootName)
+                                return@launch
+                            }
+                            is CopyOutcome.Error -> {
+                                emitErrorStatus(rootName, outcome.detail, isUpload = true)
+                                return@launch
+                            }
+                            is CopyOutcome.Ok -> outcome.bytes
+                        }
+                        totalBytes += copied
+                        if (totalBytes > MAX_STAGED_TOTAL_BYTES) {
+                            emitErrorStatus(
+                                rootName,
+                                "Dimensione massima superata (16 GiB)",
+                                isUpload = true,
+                            )
+                            return@launch
+                        }
+                        entries.add(
+                            FfiUploadEntry(
+                                localPath = stagedFile.absolutePath,
+                                relPath = uniqueRel,
+                            ),
+                        )
+                        if (entries.size == 1 || entries.size % 8 == 0) {
+                            _fileTransferStatus.value = stagingStatus(
+                                rootName = rootName,
+                                currentFile = uniqueRel,
+                                filesDone = entries.size,
+                                totalFiles = entries.size,
+                                bytesDone = totalBytes,
+                                totalBytes = totalBytes,
+                                excludedDirs = excludedDirsCount,
+                            )
+                        }
+                    }
+                }
+
+                if (closed.get() || stagingCancelled.get()) {
+                    emitCancelledStatus(rootName)
+                    return@launch
+                }
+
+                val transferId = handle.sendStagedEntries(
+                    rootName = rootName,
+                    isProject = true,
+                    smartExclude = smartExclude,
+                    excludedDirsCount = excludedDirsCount.toUInt(),
+                    entries = entries,
+                )
+                pollTransferUntilDone(transferId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                emitErrorStatus(rootName, formatFfiError(e), isUpload = true)
+            } catch (e: RuntimeException) {
+                emitErrorStatus(rootName, e.message ?: "Errore durante l'invio cartella", isUpload = true)
+            } finally {
+                clearAndDeleteStageDir(stageDir)
+                transferOpActive.set(false)
+            }
+        }
+    }
+
+    /**
+     * Queries a directory on the remote PC off the main thread (`""` lists root bookmarks & drives).
+     */
+    fun listRemoteDir(path: String) {
+        if (closed.get() || !::handle.isInitialized) return
+        val reqSeq = listDirRequestSeq.incrementAndGet()
+        listDirJob?.cancel()
+        _remoteDirLoading.value = true
+
+        listDirJob = sessionScope.launch {
+            try {
+                val listing = handle.listRemoteDir(path)
+                if (!closed.get() && listDirRequestSeq.get() == reqSeq) {
+                    _remoteDirListing.value = listing
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                if (!closed.get() && listDirRequestSeq.get() == reqSeq) {
+                    _remoteDirListing.value = FfiRemoteDirListing(
+                        currentPath = path,
+                        parentPath = null,
+                        entries = emptyList(),
+                        error = formatFfiError(e),
+                    )
+                }
+            } catch (e: IllegalStateException) {
+                if (!closed.get() && listDirRequestSeq.get() == reqSeq) {
+                    _remoteDirListing.value = FfiRemoteDirListing(
+                        currentPath = path,
+                        parentPath = null,
+                        entries = emptyList(),
+                        error = e.message ?: "Sessione non attiva",
+                    )
+                }
+            } finally {
+                if (listDirRequestSeq.get() == reqSeq) {
+                    _remoteDirLoading.value = false
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloads a remote file or project folder from the PC into the resolved Android receive
+     * folder, polling transfer progress every 200ms until completion.
+     */
+    fun pullRemotePath(remotePath: String, smartExclude: Boolean) {
+        val cleanRemote = remotePath.trim()
+        if (closed.get() || cleanRemote.isEmpty() || !::handle.isInitialized) return
+        val ctx = appContext ?: return
+        if (!transferOpActive.compareAndSet(false, true)) {
+            postTransferNotice("Trasferimento già in corso")
+            return
+        }
+        stagingCancelled.set(false)
+
+        sessionScope.launch {
+            val fallbackName = cleanRemote.trimEnd('/', '\\')
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .ifBlank { "Download" }
+            try {
+                val destDir = ensureReceiveDirLocked(ctx)
+                val transferId = handle.pullRemotePath(
+                    remotePath = cleanRemote,
+                    destDir = destDir.absolutePath,
+                    smartExclude = smartExclude,
+                )
+                pollTransferUntilDone(transferId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                emitErrorStatus(fallbackName, formatFfiError(e), isUpload = false)
+            } catch (e: IllegalStateException) {
+                emitErrorStatus(fallbackName, e.message ?: "Sessione chiusa", isUpload = false)
+            } finally {
+                transferOpActive.set(false)
+            }
+        }
+    }
+
+    fun cancelFileTransfer() {
+        stagingCancelled.set(true)
+        if (closed.get() || !::handle.isInitialized) return
+        try {
+            handle.cancelFileTransfer()
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
     fun setQualityProfileSafe(profile: FfiQualityProfile) {
         if (closed.get()) return
         _qualityProfile.value = profile
@@ -393,6 +1302,18 @@ class ActiveClientSession private constructor(
             if (hasTelemetry) {
                 _hostTelemetry.value = telemetry
             }
+            if (!transferOpActive.get()) {
+                val transferStatus = handle.getFileTransferStatus()
+                if (transferStatus.active) {
+                    _fileTransferStatus.value = transferStatus
+                    ensureInboundTransferPolling(transferStatus.transferId)
+                } else if (transferStatus.finished &&
+                    transferStatus.transferId != 0uL &&
+                    transferStatus.transferId != _fileTransferStatus.value.transferId
+                ) {
+                    _fileTransferStatus.value = transferStatus
+                }
+            }
         } catch (_: IllegalStateException) {
             // Handle already destroyed.
         } catch (_: FfiException) {
@@ -404,8 +1325,283 @@ class ActiveClientSession private constructor(
         }
     }
 
+    private fun ensureInboundTransferPolling(transferId: ULong) {
+        if (inboundPollJob?.isActive == true) return
+        inboundPollJob = sessionScope.launch {
+            while (isActive && !closed.get() && !transferOpActive.get()) {
+                val st = readNativeTransferStatus() ?: break
+                _fileTransferStatus.value = st
+                if (!st.active || st.finished || (transferId != 0uL && st.transferId != transferId)) {
+                    break
+                }
+                delay(TRANSFER_POLL_INTERVAL_MS)
+            }
+            readNativeTransferStatus()?.let { finalStatus ->
+                if (!transferOpActive.get()) {
+                    _fileTransferStatus.value = finalStatus
+                }
+            }
+        }
+    }
+
+    private suspend fun pollTransferUntilDone(transferId: ULong) {
+        var latest: FfiFileTransferStatus? = null
+        while (!closed.get()) {
+            val st = readNativeTransferStatus() ?: break
+            latest = st
+            _fileTransferStatus.value = st
+            val matched = st.transferId == transferId
+            if (matched && (st.finished || !st.active)) {
+                break
+            }
+            if (!matched && st.transferId != 0uL && !st.active && st.finished) {
+                break
+            }
+            delay(TRANSFER_POLL_INTERVAL_MS)
+        }
+        // Final snapshot after loop termination to guarantee terminal state is published.
+        val finalSnapshot = readNativeTransferStatus() ?: latest
+        if (finalSnapshot != null) {
+            _fileTransferStatus.value = finalSnapshot
+            if (finalSnapshot.finished && finalSnapshot.success && finalSnapshot.isUpload) {
+                val count = finalSnapshot.filesDone.toInt().coerceAtLeast(0)
+                val suffix = if (count == 1) "1 file" else "$count file"
+                postTransferNotice("Inviato ${finalSnapshot.rootName} ($suffix)")
+            } else if (finalSnapshot.finished && !finalSnapshot.success) {
+                val err = finalSnapshot.error?.trim().orEmpty()
+                if (err.isNotEmpty()) {
+                    postTransferNotice("Trasferimento fallito: $err")
+                }
+            }
+        }
+    }
+
+    private fun refreshTransferStatusSnapshot() {
+        if (closed.get() || !::handle.isInitialized) return
+        sessionScope.launch {
+            readNativeTransferStatus()?.let { st ->
+                if (st.transferId != 0uL || !transferOpActive.get()) {
+                    _fileTransferStatus.value = st
+                }
+            }
+        }
+    }
+
+    private fun readNativeTransferStatus(): FfiFileTransferStatus? {
+        if (closed.get() || !::handle.isInitialized) return null
+        return try {
+            handle.getFileTransferStatus()
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
+    private fun ensureReceiveDirLocked(ctx: Context): File {
+        receiveDir?.let { existing ->
+            if (existing.isDirectory) return existing
+        }
+        val resolved = FileSyncStorage.resolveReceiveDir(ctx)
+        receiveDir = resolved
+        return resolved
+    }
+
+    private fun setActiveStageDir(dir: File?) {
+        synchronized(stageLock) {
+            activeStageDir = dir
+        }
+    }
+
+    private fun clearAndDeleteStageDir(dir: File?) {
+        synchronized(stageLock) {
+            if (activeStageDir === dir) {
+                activeStageDir = null
+            }
+        }
+        dir?.deleteRecursively()
+    }
+
+    private fun postTransferNotice(message: String) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        _transferNotice.value = clean
+        noticeDismissJob?.cancel()
+        noticeDismissJob = sessionScope.launch {
+            delay(NOTICE_AUTO_DISMISS_MS)
+            if (_transferNotice.value == clean) {
+                _transferNotice.value = null
+            }
+        }
+    }
+
+    private fun emitCancelledStatus(rootName: String) {
+        _fileTransferStatus.value = FfiFileTransferStatus(
+            active = false,
+            transferId = 0uL,
+            isUpload = true,
+            rootName = rootName,
+            currentFile = "",
+            filesDone = 0u,
+            totalFiles = 0u,
+            bytesDone = 0uL,
+            totalBytes = 0uL,
+            bytesPerSec = 0uL,
+            excludedDirs = 0u,
+            finished = true,
+            success = false,
+            savedPath = null,
+            error = "Trasferimento annullato",
+        )
+        postTransferNotice("Trasferimento annullato")
+    }
+
+    private fun emitErrorStatus(rootName: String, message: String, isUpload: Boolean = true) {
+        val clean = message.trim().ifEmpty { "Errore trasferimento" }
+        _fileTransferStatus.value = FfiFileTransferStatus(
+            active = false,
+            transferId = 0uL,
+            isUpload = isUpload,
+            rootName = rootName,
+            currentFile = "",
+            filesDone = 0u,
+            totalFiles = 0u,
+            bytesDone = 0uL,
+            totalBytes = 0uL,
+            bytesPerSec = 0uL,
+            excludedDirs = 0u,
+            finished = true,
+            success = false,
+            savedPath = null,
+            error = clean,
+        )
+        postTransferNotice(clean)
+    }
+
+    private fun stagingStatus(
+        rootName: String,
+        currentFile: String,
+        filesDone: Int = 0,
+        totalFiles: Int = 0,
+        bytesDone: Long = 0L,
+        totalBytes: Long = 0L,
+        excludedDirs: Int = 0,
+    ): FfiFileTransferStatus = FfiFileTransferStatus(
+        active = true,
+        transferId = 0uL,
+        isUpload = true,
+        rootName = rootName,
+        currentFile = currentFile,
+        filesDone = filesDone.coerceAtLeast(0).toUInt(),
+        totalFiles = totalFiles.coerceAtLeast(0).toUInt(),
+        bytesDone = bytesDone.coerceAtLeast(0L).toULong(),
+        totalBytes = totalBytes.coerceAtLeast(0L).toULong(),
+        bytesPerSec = 0uL,
+        excludedDirs = excludedDirs.coerceAtLeast(0).toUInt(),
+        finished = false,
+        success = false,
+        savedPath = null,
+        error = null,
+    )
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? = try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    } catch (_: SecurityException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    private fun queryDocumentDisplayName(context: Context, documentUri: Uri): String? = try {
+        context.contentResolver.query(
+            documentUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    } catch (_: SecurityException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+    private fun copyUriToFile(
+        resolver: android.content.ContentResolver,
+        uri: Uri,
+        destFile: File,
+        label: String,
+    ): CopyOutcome {
+        if (closed.get() || stagingCancelled.get()) {
+            return CopyOutcome.Cancelled
+        }
+        return try {
+            val input = resolver.openInputStream(uri)
+                ?: return CopyOutcome.Error("Impossibile aprire '$label'")
+            input.use { src ->
+                destFile.outputStream().use { dst ->
+                    val buf = ByteArray(COPY_BUFFER_BYTES)
+                    var total = 0L
+                    while (true) {
+                        if (closed.get() || stagingCancelled.get()) {
+                            destFile.delete()
+                            return CopyOutcome.Cancelled
+                        }
+                        val read = src.read(buf)
+                        if (read < 0) break
+                        if (read > 0) {
+                            dst.write(buf, 0, read)
+                            total += read
+                        }
+                    }
+                    CopyOutcome.Ok(total)
+                }
+            }
+        } catch (_: SecurityException) {
+            destFile.delete()
+            CopyOutcome.Error("Permesso negato durante la lettura di '$label'")
+        } catch (e: IOException) {
+            destFile.delete()
+            val detail = e.message?.trim().orEmpty()
+            CopyOutcome.Error(
+                if (detail.isNotEmpty()) {
+                    "Errore I/O su '$label': $detail"
+                } else {
+                    "Errore I/O durante la lettura di '$label'"
+                },
+            )
+        } catch (_: IllegalArgumentException) {
+            destFile.delete()
+            CopyOutcome.Error("Percorso non valido per '$label'")
+        }
+    }
+
+    private fun formatFfiError(e: FfiException): String {
+        val raw = (e as Throwable).message?.trim().orEmpty()
+        return raw.removePrefix("detail=").removePrefix("message=").ifBlank { "Errore trasferimento FFI" }
+    }
+
     /**
-     * Releases media sinks and closes the native QUIC session cleanly. Idempotent.
+     * Releases media sinks, cancels active file transfers, cleans temporary staging folders,
+     * and closes the native QUIC session cleanly. Idempotent.
      */
     fun closeSession() {
         val firstClose: Boolean
@@ -421,12 +1617,24 @@ class ActiveClientSession private constructor(
             audioPlayer = null
             clipboardSync = null
         }
+        stagingCancelled.set(true)
         sessionScope.cancel()
+        val stageToDelete = synchronized(stageLock) {
+            val captured = activeStageDir
+            activeStageDir = null
+            captured
+        }
+        stageToDelete?.deleteRecursively()
         decoderToRelease?.release()
         audioToRelease?.release()
         clipToStop?.stop()
         if (!firstClose) return
         if (::handle.isInitialized) {
+            try {
+                handle.cancelFileTransfer()
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            }
             try {
                 handle.disconnect()
             } catch (_: IllegalStateException) {
@@ -465,9 +1673,43 @@ class ActiveClientSession private constructor(
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
         private const val INITIAL_TELEMETRY_POLL_DELAY_MS = 250L
         private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L
+        private const val TRANSFER_POLL_INTERVAL_MS = 200L
         private const val DISPLAY_SWITCH_SETTLE_MS = 1_500L
+        private const val NOTICE_AUTO_DISMISS_MS = 3_600L
+        private const val COPY_BUFFER_BYTES = 64 * 1024
+        private const val MAX_STAGED_FILES = 100_000
+        private const val MAX_STAGED_TOTAL_BYTES = 16L * 1024L * 1024L * 1024L
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31
+
+        @Volatile
+        private var defaultAppContext: Context? = null
+
+        /**
+         * Stores application context once on startup so `connect` / `connectViaSignaling` can
+         * resolve and configure `setFileReceiveDir` synchronously without any fail-closed window.
+         */
+        fun configureAppContext(context: Context) {
+            defaultAppContext = context.applicationContext ?: context
+        }
+
+        fun idleTransferStatus(): FfiFileTransferStatus = FfiFileTransferStatus(
+            active = false,
+            transferId = 0uL,
+            isUpload = false,
+            rootName = "",
+            currentFile = "",
+            filesDone = 0u,
+            totalFiles = 0u,
+            bytesDone = 0uL,
+            totalBytes = 0uL,
+            bytesPerSec = 0uL,
+            excludedDirs = 0u,
+            finished = false,
+            success = false,
+            savedPath = null,
+            error = null,
+        )
 
         /**
          * Returns the expected negotiation cap (`maxWidth x maxHeight @ maxFps`) for [profile],
@@ -508,7 +1750,10 @@ class ActiveClientSession private constructor(
             clientName: String,
             preferredCodec: FfiCodec,
             profile: FfiQualityProfile,
+            context: Context? = null,
         ): ActiveClientSession {
+            val resolvedAppCtx = (context ?: defaultAppContext)?.applicationContext
+            val preResolvedReceiveDir = resolvedAppCtx?.let { FileSyncStorage.resolveReceiveDir(it) }
             val hostLabel = if (host.contains(':') && !host.startsWith('[')) {
                 "[$host]:$port"
             } else {
@@ -528,7 +1773,13 @@ class ActiveClientSession private constructor(
                 profile = profile,
                 callback = session.callback,
             )
-            return finalizeConnectedSession(session, clientHandle, profileTarget(profile))
+            return finalizeConnectedSession(
+                session = session,
+                clientHandle = clientHandle,
+                target = profileTarget(profile),
+                appCtx = resolvedAppCtx,
+                preResolvedReceiveDir = preResolvedReceiveDir,
+            )
         }
 
         /**
@@ -549,7 +1800,10 @@ class ActiveClientSession private constructor(
             maxWidth: Int = profileTarget(profile).maxWidth,
             maxHeight: Int = profileTarget(profile).maxHeight,
             maxFps: Int = profileTarget(profile).maxFps,
+            context: Context? = null,
         ): ActiveClientSession {
+            val resolvedAppCtx = (context ?: defaultAppContext)?.applicationContext
+            val preResolvedReceiveDir = resolvedAppCtx?.let { FileSyncStorage.resolveReceiveDir(it) }
             val cleanTargetId = targetPeerId.trim()
             val cleanSignalingAddr = signalingAddr.trim()
             val session = ActiveClientSession(
@@ -570,14 +1824,34 @@ class ActiveClientSession private constructor(
                 maxFps = maxFps.coerceIn(1, 255).toUByte(),
                 callback = session.callback,
             )
-            return finalizeConnectedSession(session, clientHandle, profileTarget(profile))
+            return finalizeConnectedSession(
+                session = session,
+                clientHandle = clientHandle,
+                target = profileTarget(profile),
+                appCtx = resolvedAppCtx,
+                preResolvedReceiveDir = preResolvedReceiveDir,
+            )
         }
 
         private fun finalizeConnectedSession(
             session: ActiveClientSession,
             clientHandle: VeloxClientHandle,
             target: VideoProfileTarget,
+            appCtx: Context?,
+            preResolvedReceiveDir: File?,
         ): ActiveClientSession {
+            if (appCtx != null) {
+                session.appContext = appCtx
+                defaultAppContext = appCtx
+            }
+            if (preResolvedReceiveDir != null) {
+                session.receiveDir = preResolvedReceiveDir
+                try {
+                    clientHandle.setFileReceiveDir(preResolvedReceiveDir.absolutePath)
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
             val welcomeInfo = try {
                 clientHandle.welcome()
             } catch (e: RuntimeException) {
@@ -601,6 +1875,11 @@ class ActiveClientSession private constructor(
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)
+            if (appCtx != null) {
+                session.sessionScope.launch {
+                    FileSyncStorage.cleanupStaleUploadStages(appCtx.cacheDir)
+                }
+            }
             session.startTelemetryPolling()
             return session
         }

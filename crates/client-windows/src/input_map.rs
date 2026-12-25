@@ -14,6 +14,7 @@ pub const VK_1_CODE: u16 = 0x31;
 pub const VK_2_CODE: u16 = 0x32;
 pub const VK_3_CODE: u16 = 0x33;
 pub const VK_D_CODE: u16 = 0x44;
+pub const VK_F_CODE: u16 = 0x46;
 pub const VK_G_CODE: u16 = 0x47;
 pub const VK_H_CODE: u16 = 0x48;
 pub const VK_I_CODE: u16 = 0x49;
@@ -22,6 +23,7 @@ pub const VK_M_CODE: u16 = 0x4D;
 pub const VK_N_CODE: u16 = 0x4E;
 pub const VK_Q_CODE: u16 = 0x51;
 pub const VK_R_CODE: u16 = 0x52;
+pub const VK_V_CODE: u16 = 0x56;
 pub const VK_LWIN_CODE: u16 = 0x5B;
 pub const VK_RWIN_CODE: u16 = 0x5C;
 pub const VK_F4_CODE: u16 = 0x73;
@@ -153,6 +155,8 @@ pub enum SystemKeyDecision {
     LocalToggleSystemKeyGrab,
     /// Local viewer hotkey (`Ctrl+Shift+M`): toggle the in-session Overlay Menu.
     LocalToggleOverlay,
+    /// Local viewer hotkey (`Ctrl+Shift+F`): open/close the Overlay directly on `File & Progetti (Ag-Sync)`.
+    LocalToggleFilesOverlay,
     /// Local viewer hotkey (`Ctrl+Shift+D`): cycle active remote monitor.
     LocalCycleDisplay,
     /// Local viewer hotkey (`Ctrl+Shift+R`): toggle Relative Mouse (3D/FPS Raw Input) ON/OFF.
@@ -201,6 +205,7 @@ pub const fn should_intercept_system_key(
     if ctrl_down && shift_down && !alt_down {
         match vk {
             VK_M_CODE => return SystemKeyDecision::LocalToggleOverlay,
+            VK_F_CODE => return SystemKeyDecision::LocalToggleFilesOverlay,
             VK_D_CODE => return SystemKeyDecision::LocalCycleDisplay,
             VK_R_CODE => return SystemKeyDecision::LocalToggleRelativeMouse,
             VK_I_CODE => return SystemKeyDecision::LocalToggleSystemKeyGrab,
@@ -1280,6 +1285,10 @@ mod tests {
             SystemKeyDecision::LocalToggleOverlay
         );
         assert_eq!(
+            should_intercept_system_key(VK_F_CODE, true, false, false, true),
+            SystemKeyDecision::LocalToggleFilesOverlay
+        );
+        assert_eq!(
             should_intercept_system_key(VK_D_CODE, true, false, false, true),
             SystemKeyDecision::LocalCycleDisplay
         );
@@ -1291,8 +1300,8 @@ mod tests {
             should_intercept_system_key(VK_I_CODE, true, false, false, true),
             SystemKeyDecision::LocalToggleSystemKeyGrab
         );
-        // Ctrl+Alt+Shift+M/D/R/I should NOT match the Ctrl+Shift-only shortcuts.
-        for vk in [VK_M_CODE, VK_D_CODE, VK_R_CODE, VK_I_CODE] {
+        // Ctrl+Alt+Shift+M/F/D/R/I should NOT match the Ctrl+Shift-only shortcuts.
+        for vk in [VK_M_CODE, VK_F_CODE, VK_D_CODE, VK_R_CODE, VK_I_CODE] {
             assert_eq!(
                 should_intercept_system_key(vk, true, true, false, true),
                 SystemKeyDecision::PassThrough

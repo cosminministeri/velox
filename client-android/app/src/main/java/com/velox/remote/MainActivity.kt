@@ -11,6 +11,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.ui.ConnectScreen
 import com.velox.remote.ui.StreamScreen
 import com.velox.remote.ui.theme.VeloxTheme
@@ -26,10 +27,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ActiveClientSession.configureAppContext(applicationContext)
         if (activeSession == null && retainedSession != null) {
             activeSession = retainedSession
             retainedSession = null
         }
+        activeSession?.initializeContext(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -40,6 +43,7 @@ class MainActivity : ComponentActivity() {
                 if (currentSession == null) {
                     ConnectScreen(
                         onSessionConnected = { newSession ->
+                            newSession.initializeContext(applicationContext)
                             val previous = activeSession
                             activeSession = newSession
                             if (previous != null && previous !== newSession) {
@@ -61,6 +65,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            (activeSession ?: retainedSession)?.syncClipboardOnFocus()
+            VeloxScreenHostService.syncClipboardOnFocus()
         }
     }
 
