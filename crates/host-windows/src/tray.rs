@@ -428,11 +428,12 @@ mod platform {
     use crate::clipboard::{read_clipboard_text, write_clipboard_text};
     use crate::ui_d2d::{
         compute_grid_max_scroll, hit_test, BadgeTone, CardChip, D2dUiRenderer, DashboardHit,
-        DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, HitRegion, HostStatusTone,
-        ModalHit, ModalRenderVm, ModalVmKind, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W,
-        MODAL_INVITE_H, MODAL_INVITE_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_EDIT_ACCESS_KEY,
-        RECT_EDIT_PIN, RECT_EDIT_TARGET, RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG,
-        RECT_MODAL_INVITE_NAME, RECT_MODAL_USERNAME_INPUT,
+        DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion,
+        HostStatusTone, ModalHit, ModalRenderVm, ModalVmKind, NavTab, DASHBOARD_H, DASHBOARD_W,
+        MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W, MODAL_USERNAME_H,
+        MODAL_USERNAME_W, RECT_EDIT_ACCESS_KEY, RECT_EDIT_PIN, RECT_EDIT_TARGET,
+        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME,
+        RECT_MODAL_USERNAME_INPUT,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -445,8 +446,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.15.2";
-    const WINDOW_TITLE: &str = "Velox v0.15.2";
+    const APP_VERSION_TAG: &str = "v0.16.0";
+    const WINDOW_TITLE: &str = "Velox v0.16.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -785,33 +786,6 @@ mod platform {
             items.push(ComboEntry::TailscalePeer(format_tailscale_peer_entry(peer)));
         }
         items
-    }
-
-    fn summarize_friend_routes(
-        entry: &FriendEntry,
-        fallback_signaling: Option<&str>,
-    ) -> String {
-        let mut labels: Vec<String> = ordered_connect_candidates(entry)
-            .into_iter()
-            .map(|(lbl, _)| lbl)
-            .collect();
-        if entry
-            .signaling_server
-            .as_deref()
-            .or(fallback_signaling)
-            .is_some()
-        {
-            if let Some(pos) = labels.iter().position(|l| l == "LAN") {
-                labels.insert(pos + 1, "Signaling P2P".to_owned());
-            } else {
-                labels.insert(0, "Signaling P2P".to_owned());
-            }
-        }
-        if labels.is_empty() {
-            String::new()
-        } else {
-            format!("Percorsi auto: {}", labels.join(" → "))
-        }
     }
 
     const fn codec_arg_from_combo_index(idx: i32) -> &'static str {
@@ -1733,7 +1707,6 @@ mod platform {
         online_friend_ids: HashSet<String>,
         selected_friend_id: Option<String>,
         selected_card_idx: Option<usize>,
-        selected_route_hint: String,
         selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
         selected_codec: usize,   // 0 = H.264, 1 = HEVC
         scroll_y: f32,
@@ -1749,7 +1722,8 @@ mod platform {
         access_key_weak: bool,
         host_feedback: String,
         host_feedback_is_err: bool,
-        show_settings_view: bool,
+        active_nav: NavTab,
+        show_manual_connect: bool,
         settings_tab: usize, // 0 = Host, 1 = Client
         settings: VeloxSettings,
         settings_feedback: String,
@@ -1925,7 +1899,11 @@ mod platform {
                 ComboEntry::TailscalePeer(_) => false,
             })
         });
-        let max_scroll = compute_grid_max_scroll(items.len());
+        let connectable_cnt = items
+            .iter()
+            .filter(|e| !matches!(e, ComboEntry::LocalInvite { .. }))
+            .count();
+        let max_scroll = compute_grid_max_scroll(connectable_cnt, st.show_manual_connect);
         st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
         st.combo_items = items;
     }
@@ -2214,6 +2192,23 @@ mod platform {
         }
     }
 
+    fn set_rail_feedback(ctx: &DashboardContext, msg: String, is_err: bool) {
+        let active_nav = ctx.state.borrow().active_nav;
+        match active_nav {
+            NavTab::Devices => set_client_feedback(ctx, msg, is_err),
+            NavTab::Share => {
+                let mut st = ctx.state.borrow_mut();
+                st.host_feedback = msg;
+                st.host_feedback_is_err = is_err;
+            }
+            NavTab::Settings => {
+                let mut st = ctx.state.borrow_mut();
+                st.settings_feedback = msg;
+                st.settings_feedback_is_err = is_err;
+            }
+        }
+    }
+
     unsafe fn sync_update_button_ui(hwnd: HWND, ctx: &DashboardContext) {
         let (pending_feedback, should_shutdown) = {
             let Ok(mut guard) = ctx.update_ui.lock() else {
@@ -2226,9 +2221,7 @@ mod platform {
         };
 
         if let Some((msg, is_err)) = pending_feedback {
-            let mut st = ctx.state.borrow_mut();
-            st.host_feedback = msg;
-            st.host_feedback_is_err = is_err;
+            set_rail_feedback(ctx, msg, is_err);
         }
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -2420,11 +2413,7 @@ mod platform {
             guard.show_check_result_feedback = true;
             drop(guard);
 
-            {
-                let mut st = ctx.state.borrow_mut();
-                st.host_feedback = "Controllo aggiornamenti...".to_owned();
-                st.host_feedback_is_err = false;
-            }
+            set_rail_feedback(ctx, "Controllo aggiornamenti...".to_owned(), false);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -2565,11 +2554,11 @@ mod platform {
         }
 
         let clean_ver = update.version.trim_start_matches(['v', 'V']).to_owned();
-        {
-            let mut st = ctx.state.borrow_mut();
-            st.host_feedback = format!("Download v{clean_ver} ({})...", update.source_label);
-            st.host_feedback_is_err = false;
-        }
+        set_rail_feedback(
+            ctx,
+            format!("Download v{clean_ver} ({})...", update.source_label),
+            false,
+        );
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -3772,6 +3761,12 @@ mod platform {
                 limit: 128,
             },
         );
+        // Start on the clean `Dispositivi` tab with all 3 Win32 EDITs hidden (zero Home clutter).
+        unsafe {
+            let _ = ShowWindow(edit_access_key, SW_HIDE);
+            let _ = ShowWindow(edit_target, SW_HIDE);
+            let _ = ShowWindow(edit_pin, SW_HIDE);
+        }
 
         let initial_friends = config
             .friends_store
@@ -3783,13 +3778,13 @@ mod platform {
 
         let show_on_start = config.show_on_start;
         let initial_feedback = if config.companion_service_mode {
-            "Servizio SYSTEM+UAC attivo · UAC e Ctrl+Alt+Canc abilitati".to_owned()
+            "Pronto · Admin + UAC e Ctrl+Alt+Canc attivi".to_owned()
         } else if !config.elevated {
-            "Clicca 'Attiva Admin + UAC' sopra per controllo totale (1-click)".to_owned()
+            "Clicca 'Attiva Admin + UAC' a sinistra per controllo completo".to_owned()
         } else if config.initial_access_key.is_some() {
-            "Chiave fissa attiva · clicca sopra per abilitare anche UAC/Lock".to_owned()
+            "Chiave personale attiva · accesso rapido su LAN/Tailscale".to_owned()
         } else {
-            "Usa '+ Invita Amico' o clicca sopra per attivare SYSTEM+UAC".to_owned()
+            "Imposta una chiave fissa o usa '+ Invito Ospite'".to_owned()
         };
         let initial_feedback_err = !config.elevated && !config.companion_service_mode;
 
@@ -3854,7 +3849,6 @@ mod platform {
                 online_friend_ids: HashSet::new(),
                 selected_friend_id: None,
                 selected_card_idx: None,
-                selected_route_hint: String::new(),
                 selected_quality: 1, // Auto 1080p default
                 selected_codec: 0,   // H.264 default
                 scroll_y: 0.0,
@@ -3870,7 +3864,8 @@ mod platform {
                 access_key_weak: initial_access_key_weak,
                 host_feedback: initial_feedback,
                 host_feedback_is_err: initial_feedback_err,
-                show_settings_view: false,
+                active_nav: NavTab::Devices,
+                show_manual_connect: false,
                 settings_tab: 0,
                 settings: initial_settings,
                 settings_feedback: String::new(),
@@ -3939,33 +3934,46 @@ mod platform {
             while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
                 if msg.message == WM_KEYDOWN {
                     let vk = msg.wParam.0 as u16;
-                    let in_settings = ctx_box.state.borrow().show_settings_view;
-                    if vk == VK_ESCAPE.0 && in_settings && !ctx_box.modal_open.get() {
-                        unsafe { set_settings_view_visible(hwnd, &ctx_box, false) };
-                        continue;
+                    let (active_nav, manual_open) = {
+                        let st = ctx_box.state.borrow();
+                        (st.active_nav, st.show_manual_connect)
+                    };
+                    if vk == VK_ESCAPE.0 && !ctx_box.modal_open.get() {
+                        if active_nav != NavTab::Devices {
+                            unsafe { set_active_nav(hwnd, &ctx_box, NavTab::Devices) };
+                            continue;
+                        } else if manual_open {
+                            unsafe { set_manual_connect_visible(hwnd, &ctx_box, false) };
+                            continue;
+                        }
                     } else if vk == VK_RETURN.0 {
-                        if msg.hwnd == edit_access_key {
+                        if active_nav == NavTab::Share && msg.hwnd == edit_access_key {
                             unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::SaveAccessKey) };
                             continue;
                         }
-                        if !in_settings && (msg.hwnd == edit_target || msg.hwnd == edit_pin) {
+                        if active_nav == NavTab::Devices
+                            && manual_open
+                            && (msg.hwnd == edit_target || msg.hwnd == edit_pin)
+                        {
                             unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::QuickConnect) };
                             continue;
                         }
                     } else if vk == VK_TAB.0 {
-                        let next = if in_settings {
-                            edit_access_key
-                        } else if msg.hwnd == edit_access_key {
-                            edit_target
-                        } else if msg.hwnd == edit_target {
-                            edit_pin
-                        } else {
-                            edit_access_key
+                        let next = match active_nav {
+                            NavTab::Share => Some(edit_access_key),
+                            NavTab::Devices if manual_open => Some(if msg.hwnd == edit_target {
+                                edit_pin
+                            } else {
+                                edit_target
+                            }),
+                            _ => None,
                         };
-                        unsafe {
-                            let _ = SetFocus(next);
+                        if let Some(target_edit) = next {
+                            unsafe {
+                                let _ = SetFocus(target_edit);
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 unsafe {
@@ -3988,13 +3996,14 @@ mod platform {
         drop(ctx_box);
     }
 
-    fn build_device_cards_vm(
+    fn build_device_cards_and_guests_vm(
         items: &[ComboEntry],
         ts_peers: &[TailscalePeer],
         selected_idx: Option<usize>,
-        fallback_sig: Option<&str>,
-    ) -> Vec<DeviceCardVm> {
+    ) -> (Vec<DeviceCardVm>, Vec<GuestInviteVm>) {
         let mut cards = Vec::with_capacity(items.len());
+        let mut guests = Vec::new();
+
         for (idx, item) in items.iter().enumerate() {
             let selected = selected_idx == Some(idx);
             match item {
@@ -4004,68 +4013,34 @@ mod platform {
                     } else {
                         DeviceIconKind::WindowsPc
                     };
-                    let mut chips = Vec::with_capacity(4);
-                    if entry.lan_ip.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    // Clean, human-readable status (MAX 2 pills: Online/Offline + Amico)
+                    let mut chips = Vec::with_capacity(2);
+                    if *online {
                         chips.push(CardChip {
-                            label: "LAN".to_owned(),
+                            label: "Online".to_owned(),
                             tone: BadgeTone::Emerald,
                         });
-                    }
-                    if entry
-                        .signaling_server
-                        .as_deref()
-                        .or(fallback_sig)
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        chips.push(CardChip {
-                            label: "P2P".to_owned(),
-                            tone: BadgeTone::Cyan,
-                        });
-                    }
-                    if entry
-                        .public_endpoint
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        chips.push(CardChip {
-                            label: "Pub".to_owned(),
-                            tone: BadgeTone::Cyan,
-                        });
-                    }
-                    if entry
-                        .tailscale_ip
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        chips.push(CardChip {
-                            label: "TS".to_owned(),
-                            tone: BadgeTone::Indigo,
-                        });
-                    }
-                    let (acc_lbl, acc_tone) = match entry.access {
-                        FriendAccess::Unattended => ("Libero", BadgeTone::Emerald),
-                        FriendAccess::AskApproval => ("Conferma", BadgeTone::Cyan),
-                        FriendAccess::ViewOnly => ("Vista", BadgeTone::Amber),
-                    };
-                    chips.push(CardChip {
-                        label: acc_lbl.to_owned(),
-                        tone: acc_tone,
-                    });
-                    let subtitle = if let Some(ref tag) = entry.user_tag {
-                        let ip_hint = entry
-                            .tailscale_ip
-                            .as_deref()
-                            .or(entry.lan_ip.as_deref())
-                            .or(entry.public_endpoint.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        match ip_hint {
-                            Some(ip) => format!("{tag} · {ip}"),
-                            None => tag.clone(),
-                        }
                     } else {
-                        entry.velox_id.clone()
-                    };
+                        chips.push(CardChip {
+                            label: "Offline".to_owned(),
+                            tone: BadgeTone::Muted,
+                        });
+                    }
+                    chips.push(CardChip {
+                        label: "Amico".to_owned(),
+                        tone: BadgeTone::Cyan,
+                    });
+                    let subtitle = entry
+                        .user_tag
+                        .clone()
+                        .or_else(|| {
+                            entry
+                                .tailscale_ip
+                                .clone()
+                                .or_else(|| entry.lan_ip.clone())
+                                .or_else(|| entry.public_endpoint.clone())
+                        })
+                        .unwrap_or_else(|| entry.velox_id.clone());
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: entry.name.clone(),
@@ -4079,30 +4054,17 @@ mod platform {
                     });
                 }
                 ComboEntry::LocalInvite { entry, .. } => {
+                    // Guest keys belong in the `Condividi` tab — never clutter `Dispositivi`!
                     let (acc_lbl, acc_tone) = match entry.access {
-                        FriendAccess::Unattended => ("Libero", BadgeTone::Emerald),
-                        FriendAccess::AskApproval => ("Conferma", BadgeTone::Cyan),
+                        FriendAccess::Unattended => ("Accesso libero", BadgeTone::Emerald),
+                        FriendAccess::AskApproval => ("Chiedi conferma", BadgeTone::Cyan),
                         FriendAccess::ViewOnly => ("Solo vista", BadgeTone::Amber),
                     };
-                    cards.push(DeviceCardVm {
-                        index: idx,
-                        title: entry.name.clone(),
-                        subtitle: "Chiave ospite attiva".to_owned(),
-                        icon: DeviceIconKind::GuestKey,
-                        online: false,
-                        selected,
-                        connectable: false,
-                        removable: true,
-                        chips: vec![
-                            CardChip {
-                                label: "Ospite".to_owned(),
-                                tone: BadgeTone::Amber,
-                            },
-                            CardChip {
-                                label: acc_lbl.to_owned(),
-                                tone: acc_tone,
-                            },
-                        ],
+                    guests.push(GuestInviteVm {
+                        combo_index: idx,
+                        name: entry.name.clone(),
+                        access_label: acc_lbl.to_owned(),
+                        access_tone: acc_tone,
                     });
                 }
                 ComboEntry::TailscalePeer(peer) => {
@@ -4116,16 +4078,23 @@ mod platform {
                     let title = ts_meta
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| peer.ip.clone());
-                    let mut chips = vec![CardChip {
-                        label: "Tailscale".to_owned(),
-                        tone: BadgeTone::Indigo,
-                    }];
-                    if online {
-                        chips.push(CardChip {
-                            label: "Online".to_owned(),
-                            tone: BadgeTone::Emerald,
-                        });
-                    }
+                    let chips = vec![
+                        if online {
+                            CardChip {
+                                label: "Online".to_owned(),
+                                tone: BadgeTone::Emerald,
+                            }
+                        } else {
+                            CardChip {
+                                label: "Offline".to_owned(),
+                                tone: BadgeTone::Muted,
+                            }
+                        },
+                        CardChip {
+                            label: "Tailscale".to_owned(),
+                            tone: BadgeTone::Indigo,
+                        },
+                    ];
                     cards.push(DeviceCardVm {
                         index: idx,
                         title,
@@ -4144,7 +4113,10 @@ mod platform {
                 }
             }
         }
-        cards
+
+        // Always surface Online devices first, then saved Friends before unadded Tailscale peers.
+        cards.sort_by_key(|c| (!c.online, !c.removable, c.index));
+        (cards, guests)
     }
 
     unsafe fn paint_dashboard(hwnd: HWND, ctx: &DashboardContext) {
@@ -4266,28 +4238,19 @@ mod platform {
                 format!("LAN: {}:{}", live.lan_ip, live.port)
             };
 
-            let (signaling_badge, signaling_tone) = if live.signaling_status.starts_with("Online") {
-                ("● Signaling P2P".to_owned(), BadgeTone::Emerald)
-            } else if live.signaling_server.is_some() {
-                ("Signaling...".to_owned(), BadgeTone::Amber)
-            } else if live.upnp_active {
-                ("● UPnP Diretto".to_owned(), BadgeTone::Emerald)
-            } else {
-                ("LAN · UPnP · TS".to_owned(), BadgeTone::Muted)
-            };
-
-            let cards = build_device_cards_vm(
+            let (cards, guest_invites) = build_device_cards_and_guests_vm(
                 &st.combo_items,
                 &st.tailscale_peers,
                 st.selected_card_idx,
-                live.signaling_server.as_deref(),
             );
             let online_cnt = cards.iter().filter(|c| c.online).count();
             let total_cnt = cards.len();
             let devices_subtitle = if total_cnt == 0 {
-                "Aggiungi un amico o usa Connessione Rapida".to_owned()
+                "Clicca '+ Aggiungi' per aggiungere un PC o telefono con il suo Tag".to_owned()
+            } else if online_cnt > 0 {
+                format!("{online_cnt} online · {total_cnt} dispositivi pronti")
             } else {
-                format!("{total_cnt} dispositivi · {online_cnt} online")
+                format!("{total_cnt} dispositivi salvati · nessuno online ora")
             };
 
             let hero_identity_label = live
@@ -4297,6 +4260,8 @@ mod platform {
                 .unwrap_or_else(|| live.velox_id.clone());
 
             DashboardRenderVm {
+                active_nav: st.active_nav,
+                show_manual_connect: st.show_manual_connect,
                 version_tag: APP_VERSION_TAG.to_owned(),
                 host_status_label,
                 host_status_tone,
@@ -4324,19 +4289,17 @@ mod platform {
                     "Esci".to_owned()
                 },
                 devices_subtitle,
-                signaling_badge,
-                signaling_tone,
+                online_count: online_cnt,
                 cards,
+                guest_invites,
                 scroll_y: st.scroll_y,
                 selected_quality: st.selected_quality,
                 selected_codec: st.selected_codec,
-                route_hint: st.selected_route_hint.clone(),
                 client_feedback: client_fb,
                 client_feedback_is_err: client_fb_err,
                 focused_edit: st.focused_edit,
                 hovered: st.hovered,
                 pressed: st.pressed,
-                show_settings_view: st.show_settings_view,
                 settings_tab: st.settings_tab,
                 settings: st.settings.clone(),
                 settings_feedback: st.settings_feedback.clone(),
@@ -4348,7 +4311,7 @@ mod platform {
             if let Some(ref mut d2d) = *d2d_opt {
                 d2d.paint_dashboard(hdc, client_rect, &vm)
             } else {
-                let exit_rc = DipRect::new(186.0, 494.0, 120.0, 34.0);
+                let exit_rc = DipRect::new((DASHBOARD_W as f32 - 120.0) * 0.5, 494.0, 120.0, 34.0);
                 paint_gdi_fallback(
                     hdc,
                     client_rect,
@@ -4375,13 +4338,9 @@ mod platform {
     }
 
     unsafe fn select_card_by_index(hwnd: HWND, ctx: &DashboardContext, idx: usize) -> bool {
-        let (selected_item, prev_friend_id, fallback_sig) = {
+        let (selected_item, prev_friend_id) = {
             let st = ctx.state.borrow();
-            (
-                st.combo_items.get(idx).cloned(),
-                st.selected_friend_id.clone(),
-                st.live.signaling_server.clone(),
-            )
+            (st.combo_items.get(idx).cloned(), st.selected_friend_id.clone())
         };
         match selected_item {
             Some(ComboEntry::RemoteFriend { entry, .. }) => {
@@ -4390,13 +4349,11 @@ mod platform {
                     .next()
                     .map(|(_, ep)| ep)
                     .unwrap_or_else(|| entry.velox_id.clone());
-                let route_hint = summarize_friend_routes(&entry, fallback_sig.as_deref());
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.suppress_target_change = true;
                     st.selected_card_idx = Some(idx);
                     st.selected_friend_id = Some(entry.velox_id.clone());
-                    st.selected_route_hint = route_hint;
                 }
                 set_window_text(ctx.edit_target, &primary_disp);
                 set_window_text(ctx.edit_pin, &entry.friend_secret);
@@ -4415,13 +4372,10 @@ mod platform {
                     let mut st = ctx.state.borrow_mut();
                     st.selected_card_idx = Some(idx);
                     st.selected_friend_id = Some(entry.velox_id.clone());
-                    st.selected_route_hint =
-                        "Chiave ospite per QUESTO PC · clicca × sulla card per revocare"
-                            .to_owned();
                 }
-                set_client_feedback(
+                set_rail_feedback(
                     ctx,
-                    format!("Ospite '{}': clicca × sulla card per revocare.", entry.name),
+                    format!("Ospite '{}': clicca × per revocare.", entry.name),
                     false,
                 );
                 let _ = InvalidateRect(hwnd, None, false);
@@ -4434,7 +4388,6 @@ mod platform {
                     st.suppress_target_change = true;
                     st.selected_card_idx = Some(idx);
                     st.selected_friend_id = None;
-                    st.selected_route_hint = "Percorso: Tailscale diretto".to_owned();
                 }
                 set_window_text(ctx.edit_target, &peer.ip);
                 ctx.state.borrow_mut().suppress_target_change = false;
@@ -4446,37 +4399,60 @@ mod platform {
         }
     }
 
-    unsafe fn set_settings_view_visible(hwnd: HWND, ctx: &DashboardContext, visible: bool) {
-        if visible {
+    unsafe fn sync_dashboard_edit_visibility(hwnd: HWND, ctx: &DashboardContext) {
+        let (active_nav, manual_open, focused) = {
+            let st = ctx.state.borrow();
+            (st.active_nav, st.show_manual_connect, st.focused_edit)
+        };
+        let show_key = active_nav == NavTab::Share;
+        let show_manual = active_nav == NavTab::Devices && manual_open;
+        let _ = ShowWindow(ctx.edit_access_key, if show_key { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(ctx.edit_target, if show_manual { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(ctx.edit_pin, if show_manual { SW_SHOW } else { SW_HIDE });
+
+        let focus_invalid =
+            (focused == 1 && !show_key) || ((focused == 2 || focused == 3) && !show_manual);
+        if focus_invalid {
+            ctx.state.borrow_mut().focused_edit = 0;
+            let _ = SetFocus(hwnd);
+        }
+    }
+
+    unsafe fn set_active_nav(hwnd: HWND, ctx: &DashboardContext, tab: NavTab) {
+        if tab == NavTab::Settings {
             let fresh_settings = load_effective_settings(
                 &ctx.config.config_dir,
                 user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
             );
-            let _ = ShowWindow(ctx.edit_target, SW_HIDE);
-            let _ = ShowWindow(ctx.edit_pin, SW_HIDE);
-            let need_blur = {
-                let mut st = ctx.state.borrow_mut();
-                st.settings = fresh_settings;
-                st.show_settings_view = true;
-                st.hovered = None;
-                st.pressed = None;
-                if st.focused_edit == 2 || st.focused_edit == 3 {
-                    st.focused_edit = 0;
-                    true
-                } else {
-                    false
-                }
-            };
-            if need_blur {
-                let _ = SetFocus(hwnd);
-            }
-        } else {
-            let _ = ShowWindow(ctx.edit_target, SW_SHOW);
-            let _ = ShowWindow(ctx.edit_pin, SW_SHOW);
+            ctx.state.borrow_mut().settings = fresh_settings;
+        }
+        {
             let mut st = ctx.state.borrow_mut();
-            st.show_settings_view = false;
+            st.active_nav = tab;
             st.hovered = None;
             st.pressed = None;
+        }
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn set_manual_connect_visible(hwnd: HWND, ctx: &DashboardContext, visible: bool) {
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.show_manual_connect = visible;
+            st.hovered = None;
+            st.pressed = None;
+            let connectable_cnt = st
+                .combo_items
+                .iter()
+                .filter(|e| !matches!(e, ComboEntry::LocalInvite { .. }))
+                .count();
+            let max_scroll = compute_grid_max_scroll(connectable_cnt, visible);
+            st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+        }
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        if visible {
+            let _ = SetFocus(ctx.edit_target);
         }
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -5051,12 +5027,11 @@ mod platform {
                     &safe_args,
                 ) {
                     Ok(()) => {
-                        {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback =
-                                "Installazione servizio SYSTEM+UAC in corso...".to_owned();
-                            st.host_feedback_is_err = false;
-                        }
+                        set_rail_feedback(
+                            ctx,
+                            "Installazione servizio Admin + UAC in corso...".to_owned(),
+                            false,
+                        );
                         let _ = InvalidateRect(hwnd, None, false);
                         ctx.hwnd_slot.store(0, Ordering::SeqCst);
                         ctx.config.shutdown.store(true, Ordering::SeqCst);
@@ -5068,11 +5043,7 @@ mod platform {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(now_ms);
                         LAST_ELEVATE_MS.store(done_ms, Ordering::Relaxed);
-                        {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = err;
-                            st.host_feedback_is_err = true;
-                        }
+                        set_rail_feedback(ctx, err, true);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -5096,15 +5067,15 @@ mod platform {
                     None => (fallback_id.clone(), format!("Velox ID {fallback_id} copiato!")),
                 };
                 let ok = write_clipboard_text(&to_copy);
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    st.host_feedback = if ok {
+                set_rail_feedback(
+                    ctx,
+                    if ok {
                         ok_msg
                     } else {
                         "Errore copia negli appunti.".to_owned()
-                    };
-                    st.host_feedback_is_err = !ok;
-                }
+                    },
+                    !ok,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::EditUsername => {
@@ -5172,31 +5143,31 @@ mod platform {
                                     if let Ok(mut slot) = ctx.config.active_user_tag.write() {
                                         *slot = Some(new_tag.clone());
                                     }
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.settings = candidate;
-                                    st.last_settings_stamp = file_mtime_stamp(
-                                        &ctx.config.config_dir.join(SETTINGS_FILENAME),
+                                    {
+                                        let mut st = ctx.state.borrow_mut();
+                                        st.settings = candidate;
+                                        st.last_settings_stamp = file_mtime_stamp(
+                                            &ctx.config.config_dir.join(SETTINGS_FILENAME),
+                                        );
+                                        st.live.user_tag = Some(new_tag.clone());
+                                        st.edited_tag_guard = Some((
+                                            new_tag.clone(),
+                                            std::time::Instant::now() + Duration::from_secs(3),
+                                        ));
+                                    }
+                                    set_rail_feedback(
+                                        ctx,
+                                        format!("Username aggiornato: {new_tag}!"),
+                                        false,
                                     );
-                                    st.live.user_tag = Some(new_tag.clone());
-                                    st.edited_tag_guard = Some((
-                                        new_tag.clone(),
-                                        std::time::Instant::now() + Duration::from_secs(3),
-                                    ));
-                                    st.host_feedback =
-                                        format!("Username aggiornato: {new_tag}!");
-                                    st.host_feedback_is_err = false;
                                 }
                                 Err(err) => {
-                                    let mut st = ctx.state.borrow_mut();
-                                    st.host_feedback = err;
-                                    st.host_feedback_is_err = true;
+                                    set_rail_feedback(ctx, err, true);
                                 }
                             }
                         }
                         Err(err) => {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = format!("Username non valido: {err}");
-                            st.host_feedback_is_err = true;
+                            set_rail_feedback(ctx, format!("Username non valido: {err}"), true);
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -5206,15 +5177,15 @@ mod platform {
                 sync_live_status_from_sources(ctx);
                 let pin = ctx.state.borrow().live.pairing_code.clone();
                 let ok = write_clipboard_text(&pin);
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    st.host_feedback = if ok {
+                set_rail_feedback(
+                    ctx,
+                    if ok {
                         format!("PIN {pin} copiato negli appunti!")
                     } else {
                         "Errore copia negli appunti.".to_owned()
-                    };
-                    st.host_feedback_is_err = !ok;
-                }
+                    },
+                    !ok,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::CopyPrimaryLink => {
@@ -5227,15 +5198,15 @@ mod platform {
                         .unwrap_or_else(|| st.live.pairing_uri.clone())
                 };
                 let ok = write_clipboard_text(&uri);
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    st.host_feedback = if ok {
+                set_rail_feedback(
+                    ctx,
+                    if ok {
                         "Link rapido copiato negli appunti!".to_owned()
                     } else {
                         "Errore copia negli appunti.".to_owned()
-                    };
-                    st.host_feedback_is_err = !ok;
-                }
+                    },
+                    !ok,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::InviteFriend => {
@@ -5289,22 +5260,23 @@ mod platform {
                         Ok((uri, guest)) => {
                             let copied = write_clipboard_text(&uri);
                             rebuild_combo_from_store(ctx, None);
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = if copied {
-                                format!("Invito per '{}' copiato! Invialo all'amico.", guest.name)
-                            } else {
-                                format!("Invito per '{}' salvato (errore copia).", guest.name)
-                            };
-                            st.host_feedback_is_err = !copied;
+                            set_rail_feedback(
+                                ctx,
+                                if copied {
+                                    format!("Invito per '{}' copiato! Invialo all'amico.", guest.name)
+                                } else {
+                                    format!("Invito per '{}' salvato (errore copia).", guest.name)
+                                },
+                                !copied,
+                            );
                         }
                         Err(err) => {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = if err.starts_with("Servizio protetto:") {
+                            let msg = if err.starts_with("Servizio protetto:") {
                                 err
                             } else {
                                 format!("Errore invito: {err}")
                             };
-                            st.host_feedback_is_err = true;
+                            set_rail_feedback(ctx, msg, true);
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -5364,19 +5336,15 @@ mod platform {
                         match save_res {
                             Ok(()) => {
                                 rebuild_combo_from_store(ctx, Some(&entry.velox_id));
-                                let fallback_sig = ctx.state.borrow().live.signaling_server.clone();
                                 let primary_disp = ordered_connect_candidates(&entry)
                                     .into_iter()
                                     .next()
                                     .map(|(_, ep)| ep)
                                     .unwrap_or_else(|| entry.velox_id.clone());
-                                let hint =
-                                    summarize_friend_routes(&entry, fallback_sig.as_deref());
                                 {
                                     let mut st = ctx.state.borrow_mut();
                                     st.suppress_target_change = true;
                                     st.selected_friend_id = Some(entry.velox_id.clone());
-                                    st.selected_route_hint = hint;
                                 }
                                 set_window_text(ctx.edit_target, &primary_disp);
                                 set_window_text(ctx.edit_pin, &entry.friend_secret);
@@ -5401,14 +5369,11 @@ mod platform {
                     }
                     Some(ModalOutcome::SignalingUpdated(saved)) => {
                         sync_live_status_from_sources(ctx);
-                        {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = match saved {
-                                Some(s) => format!("Server Signaling attivo: {s}"),
-                                None => "Server Signaling disattivato.".to_owned(),
-                            };
-                            st.host_feedback_is_err = false;
-                        }
+                        let msg = match saved {
+                            Some(s) => format!("Server Signaling attivo: {s}"),
+                            None => "Server Signaling disattivato.".to_owned(),
+                        };
+                        set_rail_feedback(ctx, msg, false);
                         spawn_background_peer_refresh(hwnd, ctx, false);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -5546,11 +5511,7 @@ mod platform {
                         spawn_background_update_check(hwnd, ctx, true, Duration::ZERO);
                     }
                     UpdateClickAction::AttachToRunningCheck => {
-                        {
-                            let mut st = ctx.state.borrow_mut();
-                            st.host_feedback = "Controllo aggiornamenti...".to_owned();
-                            st.host_feedback_is_err = false;
-                        }
+                        set_rail_feedback(ctx, "Controllo aggiornamenti...".to_owned(), false);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     UpdateClickAction::Ignore => {}
@@ -5560,11 +5521,7 @@ mod platform {
                 if let Some(ref cb) = ctx.config.on_disconnect_client {
                     cb(crate::session_badge::BadgeKickMode::KickNow);
                 }
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    st.host_feedback = "Ospite espulso.".to_owned();
-                    st.host_feedback_is_err = false;
-                }
+                set_rail_feedback(ctx, "Ospite disconnesso.".to_owned(), false);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::HideToTray => {
@@ -5580,9 +5537,12 @@ mod platform {
                 sync_live_status_from_sources(ctx);
                 spawn_background_peer_refresh(hwnd, ctx, true);
             }
-            DashboardHit::ToggleSettingsView => {
-                let next_visible = !ctx.state.borrow().show_settings_view;
-                set_settings_view_visible(hwnd, ctx, next_visible);
+            DashboardHit::NavSelect(tab) => {
+                set_active_nav(hwnd, ctx, tab);
+            }
+            DashboardHit::ToggleManualConnect => {
+                let next_visible = !ctx.state.borrow().show_manual_connect;
+                set_manual_connect_visible(hwnd, ctx, next_visible);
             }
             DashboardHit::SettingsTab(tab) => {
                 {
@@ -5783,6 +5743,7 @@ mod platform {
                         with_locked_friends_store(&ctx.config.friends_store, |store| {
                             remove_and_save_friend(store, &entry.velox_id, &friends_path)
                         });
+                    let is_guest = is_local_invite_entry(&entry);
                     match removed {
                         Ok(true) => {
                             if removing_selected {
@@ -5795,17 +5756,17 @@ mod platform {
                                 let mut st = ctx.state.borrow_mut();
                                 st.selected_friend_id = None;
                                 st.selected_card_idx = None;
-                                st.selected_route_hint.clear();
                             }
                             rebuild_combo_from_store(ctx, None);
-                            set_client_feedback(
-                                ctx,
-                                format!("'{}' rimosso dalla lista amici.", entry.name),
-                                false,
-                            );
+                            let msg = if is_guest {
+                                format!("Chiave ospite '{}' revocata.", entry.name)
+                            } else {
+                                format!("'{}' rimosso dalla lista amici.", entry.name)
+                            };
+                            set_rail_feedback(ctx, msg, false);
                         }
                         Ok(false) => {
-                            set_client_feedback(ctx, "Voce già rimossa.".to_owned(), false);
+                            set_rail_feedback(ctx, "Voce già rimossa.".to_owned(), false);
                         }
                         Err(err) => {
                             let msg = if err.starts_with("Servizio protetto:") {
@@ -5813,7 +5774,7 @@ mod platform {
                             } else {
                                 format!("Errore rimozione: {err}")
                             };
-                            set_client_feedback(ctx, msg, true);
+                            set_rail_feedback(ctx, msg, true);
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -6132,12 +6093,23 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi);
-                    let in_settings = ctx.state.borrow().show_settings_view;
-                    let focus_target = if dip_box_contains(RECT_EDIT_ACCESS_KEY, dx, dy) {
+                    let (active_nav, manual_open) = {
+                        let st = ctx.state.borrow();
+                        (st.active_nav, st.show_manual_connect)
+                    };
+                    let focus_target = if active_nav == NavTab::Share
+                        && dip_box_contains(RECT_EDIT_ACCESS_KEY, dx, dy)
+                    {
                         Some(ctx.edit_access_key)
-                    } else if !in_settings && dip_box_contains(RECT_EDIT_TARGET, dx, dy) {
+                    } else if active_nav == NavTab::Devices
+                        && manual_open
+                        && dip_box_contains(RECT_EDIT_TARGET, dx, dy)
+                    {
                         Some(ctx.edit_target)
-                    } else if !in_settings && dip_box_contains(RECT_EDIT_PIN, dx, dy) {
+                    } else if active_nav == NavTab::Devices
+                        && manual_open
+                        && dip_box_contains(RECT_EDIT_PIN, dx, dy)
+                    {
                         Some(ctx.edit_pin)
                     } else {
                         None
@@ -6178,10 +6150,16 @@ mod platform {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
-                        if st.show_settings_view {
+                        if st.active_nav != NavTab::Devices {
                             false
                         } else {
-                            let max_scroll = compute_grid_max_scroll(st.combo_items.len());
+                            let connectable_cnt = st
+                                .combo_items
+                                .iter()
+                                .filter(|e| !matches!(e, ComboEntry::LocalInvite { .. }))
+                                .count();
+                            let max_scroll =
+                                compute_grid_max_scroll(connectable_cnt, st.show_manual_connect);
                             if max_scroll > 0.0 {
                                 let next = (st.scroll_y - (delta as f32 / 120.0) * 44.0)
                                     .clamp(0.0, max_scroll);
@@ -6228,7 +6206,6 @@ mod platform {
                             {
                                 st.selected_friend_id = None;
                                 st.selected_card_idx = None;
-                                st.selected_route_hint.clear();
                                 true
                             } else {
                                 false
@@ -6251,15 +6228,15 @@ mod platform {
                             sync_live_status_from_sources(ctx);
                             let uri = ctx.state.borrow().live.pairing_uri.clone();
                             let ok = write_clipboard_text(&uri);
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                st.host_feedback = if ok {
+                            set_rail_feedback(
+                                ctx,
+                                if ok {
                                     "Link LAN copiato!".to_owned()
                                 } else {
                                     "Errore copia negli appunti.".to_owned()
-                                };
-                                st.host_feedback_is_err = !ok;
-                            }
+                                },
+                                !ok,
+                            );
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         CMD_COPY_PIN => handle_dashboard_hit(hwnd, ctx, DashboardHit::CopyPin),
@@ -6308,7 +6285,7 @@ mod platform {
         use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 
         use super::{
-            build_client_launch_args, build_device_cards_vm, build_friend_launch_args,
+            build_client_launch_args, build_device_cards_and_guests_vm, build_friend_launch_args,
             build_unified_combo_entries, codec_arg_from_combo_index,
             create_and_store_friend_invite, extract_host_ip_from_target, finalize_settings_save,
             format_update_pill_label, is_permission_denied_error_msg, load_effective_settings,
@@ -7013,14 +6990,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.14.1"), (0, 14, 1));
             assert_eq!(parse_velox_window_version("Velox v0.15.0"), (0, 15, 0));
             assert_eq!(parse_velox_window_version("Velox v0.15.1"), (0, 15, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 15, 2));
+            assert_eq!(parse_velox_window_version("Velox v0.15.2"), (0, 15, 2));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 16, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.15.2")
-                    > parse_velox_window_version("Velox v0.15.1")
+                parse_velox_window_version("Velox v0.16.0")
+                    > parse_velox_window_version("Velox v0.15.2")
             );
             assert!(
-                parse_velox_window_version("Velox v0.15.3")
+                parse_velox_window_version("Velox v0.16.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
@@ -7115,13 +7093,15 @@ mod platform {
                 .expect("save mutual pair");
             assert_eq!(store.entries.len(), 2);
 
-            // Even with AskApproval, mutual pair MUST show ONLY ONE clean card!
+            // Even with AskApproval, mutual pair MUST show ONLY ONE clean card in `Dispositivi`
+            // and zero stray guest key cards!
             let combo = build_unified_combo_entries(&store.entries, &HashSet::new(), &[]);
             assert_eq!(combo.len(), 1);
-            let cards = build_device_cards_vm(&combo, &[], None, None);
+            let (cards, guests) = build_device_cards_and_guests_vm(&combo, &[], None);
             assert_eq!(cards.len(), 1);
+            assert!(guests.is_empty());
             assert_eq!(cards[0].title, "COSMIN-LAPTOP");
-            assert_eq!(cards[0].subtitle, "CosminLaptop#73910 · 100.70.188.79");
+            assert_eq!(cards[0].subtitle, "CosminLaptop#73910");
 
             // Removing the RemoteFriend MUST ALSO revoke its paired INV- inbound secret!
             assert!(remove_and_save_friend(&mut store, "VLX-7391-ABCD", &friends_path)

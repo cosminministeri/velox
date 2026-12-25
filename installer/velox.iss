@@ -8,7 +8,7 @@
 ;   5. Avvia Velox automaticamente al termine (sia in modalità wizard sia in aggiornamento silenzioso)
 
 #ifndef VeloxVersion
-  #define VeloxVersion "0.15.2"
+  #define VeloxVersion "0.16.0"
 #endif
 
 [Setup]
