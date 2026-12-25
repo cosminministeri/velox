@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,7 +73,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardSync
+import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.input.InputMode
@@ -108,6 +111,11 @@ fun StreamScreen(
     val qualityProfile by session.qualityProfile.collectAsState()
     val videoSize by session.videoSize.collectAsState()
     val activeCodec by session.activeCodec.collectAsState()
+    val displays by session.displays.collectAsState()
+    val activeDisplayIndex by session.activeDisplayIndex.collectAsState()
+    val hostTelemetry by session.hostTelemetry.collectAsState()
+    val audioMuted by session.audioMuted.collectAsState()
+    val decodeMs by session.decodeMs.collectAsState()
 
     val defaultMode = remember(welcome.hostPlatform) {
         if (welcome.hostPlatform == FfiPlatform.ANDROID) {
@@ -118,7 +126,7 @@ fun StreamScreen(
     }
     val touchState = remember(session) { TouchControllerState(initialInputMode = defaultMode) }
 
-    var showStatsHud by remember { mutableStateOf(true) }
+    var showStatsHud by remember(context) { mutableStateOf(VeloxPrefs.isStatsHudEnabled(context)) }
     var showImeBar by remember { mutableStateOf(false) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
@@ -488,9 +496,18 @@ fun StreamScreen(
                 onClearCtrlSticky = { ctrlSticky = false },
                 onClearAltSticky = { altSticky = false },
                 onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
-                onToggleStatsHud = { showStatsHud = !showStatsHud },
+                onToggleStatsHud = {
+                    val next = !showStatsHud
+                    showStatsHud = next
+                    VeloxPrefs.setStatsHudEnabled(context, next)
+                },
                 onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
                 onSendCtrlAltDel = { session.sendCtrlAltDel() },
+                displays = displays,
+                activeDisplayIndex = activeDisplayIndex,
+                audioMuted = audioMuted,
+                onSwitchDisplay = { displayIndex -> session.switchDisplay(displayIndex) },
+                onToggleAudioMute = { session.toggleAudioMute() },
                 onDisconnectClick = {
                     showImeBar = false
                     showDisconnectConfirm = true
@@ -501,10 +518,12 @@ fun StreamScreen(
             if (showStatsHud) {
                 StatsHudBadge(
                     stats = stats,
+                    hostTelemetry = hostTelemetry,
+                    decodeMs = decodeMs,
                     codec = activeCodec,
                     videoWidth = videoSize.first,
                     videoHeight = videoSize.second,
-                    modifier = Modifier.padding(horizontal = 12.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp),
                 )
             }
         }
@@ -610,6 +629,8 @@ private fun VirtualCursorOverlay(
 @Composable
 private fun StatsHudBadge(
     stats: FfiSessionStats?,
+    hostTelemetry: FfiHostTelemetry?,
+    decodeMs: Float,
     codec: FfiCodec,
     videoWidth: Int,
     videoHeight: Int,
@@ -623,12 +644,20 @@ private fun StatsHudBadge(
     val shortSide = minOf(videoWidth, videoHeight)
     val resLabel = if (shortSide > 0) "${shortSide}p" else "--"
 
+    val encMs = hostTelemetry?.let { t ->
+        when {
+            t.encodeUs > 0u -> t.encodeUs.toFloat() / 1000f
+            t.captureUs > 0u -> t.captureUs.toFloat() / 1000f
+            else -> null
+        }
+    }?.takeIf { it.isFinite() && it >= 0f }
+
+    val safeDecMs = decodeMs.takeIf { it.isFinite() && it > 0f }
     val safeRtt = stats?.rttMs?.takeIf { it.isFinite() && it >= 0f }
     val rttColor = when {
         safeRtt == null -> VeloxColors.Cyan
-        safeRtt < 50f -> VeloxColors.Emerald
-        safeRtt < 90f -> VeloxColors.Cyan
-        safeRtt < 140f -> VeloxColors.Amber
+        safeRtt < 45f -> VeloxColors.Emerald
+        safeRtt < 100f -> VeloxColors.Amber
         else -> VeloxColors.Rose
     }
     val borderColor = if (stats != null) {
@@ -637,84 +666,234 @@ private fun StatsHudBadge(
         VeloxColors.SlateBorder
     }
 
-    val hudText = buildAnnotatedString {
-        if (stats != null) {
-            val safeFps = stats.fps.takeIf { it.isFinite() && it >= 0f } ?: 0f
-            val safeMbps = (stats.bitrateKbps.toFloat() / 1000f).takeIf { it.isFinite() && it >= 0f } ?: 0f
-            val rttVal = safeRtt ?: 0f
-            val safeLoss = stats.packetLossPct.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    val zeroCopy = hostTelemetry?.zeroCopy == true
+    val fecActive = hostTelemetry?.fecActive == true
+    val safeFps = stats?.fps?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    val safeMbps = stats?.let { (it.bitrateKbps.toFloat() / 1000f).takeIf { v -> v.isFinite() && v >= 0f } } ?: 0f
+    val safeLoss = stats?.packetLossPct?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    val hudTextStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        letterSpacing = 0.1.sp,
+    )
 
-            withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
-                append(
-                    String.format(
-                        Locale.US,
-                        "%s · %.0ffps · %.1fMb",
-                        resLabel,
-                        safeFps,
-                        safeMbps,
-                    ),
-                )
-            }
-            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
-                append(" · ")
-            }
-            withStyle(SpanStyle(color = rttColor, fontWeight = FontWeight.Bold)) {
-                append(String.format(Locale.US, "%.0fms", rttVal))
-            }
-            if (safeLoss >= 0.05f) {
-                val lossColor = if (safeLoss >= 1.5f) VeloxColors.Rose else VeloxColors.Amber
-                withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
-                    append(" · ")
+    BoxWithConstraints(
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
+    ) {
+        val compactTwoLine = maxWidth < 460.dp && stats != null
+
+        Surface(
+            shape = RoundedCornerShape(if (compactTwoLine) 12.dp else 999.dp),
+            color = VeloxColors.Obsidian.copy(alpha = 0.86f),
+            border = BorderStroke(1.dp, borderColor),
+        ) {
+            if (compactTwoLine) {
+                val rttVal = safeRtt ?: 0f
+                val latencyLine = buildAnnotatedString {
+                    if (encMs != null) {
+                        withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Enc ") }
+                        withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)) {
+                            append(String.format(Locale.US, "%.1fms", encMs))
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                    }
+                    withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Dec ") }
+                    withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)) {
+                        append(
+                            if (safeDecMs != null) {
+                                String.format(Locale.US, "%.1fms", safeDecMs)
+                            } else {
+                                "--"
+                            },
+                        )
+                    }
+                    withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                    withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Net ") }
+                    withStyle(SpanStyle(color = rttColor, fontWeight = FontWeight.Bold)) {
+                        append(String.format(Locale.US, "%.0fms", rttVal))
+                    }
                 }
-                withStyle(SpanStyle(color = lossColor, fontWeight = FontWeight.SemiBold)) {
-                    append(String.format(Locale.US, "%.1f%%", safeLoss))
+                val streamLine = buildAnnotatedString {
+                    withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
+                        append(String.format(Locale.US, "%.0ffps · %.1fM", safeFps, safeMbps))
+                    }
+                    if (safeLoss >= 0.05f) {
+                        val lossColor = if (safeLoss >= 1.5f) VeloxColors.Rose else VeloxColors.Amber
+                        withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                        withStyle(SpanStyle(color = lossColor, fontWeight = FontWeight.SemiBold)) {
+                            append(String.format(Locale.US, "%.1f%%", safeLoss))
+                        }
+                    }
+                    withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                    withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
+                        append(codecLabel)
+                    }
                 }
-            }
-            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
-                append(" · ")
-            }
-            withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
-                append(codecLabel)
-            }
-        } else {
-            withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
-                append(resLabel)
-            }
-            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
-                append(" · ")
-            }
-            withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
-                append(codecLabel)
-            }
-            withStyle(SpanStyle(color = VeloxColors.TextSecondary)) {
-                append(" · Sync…")
+
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(rttColor, CircleShape),
+                        )
+                        Text(
+                            text = latencyLine,
+                            style = hudTextStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = streamLine,
+                            style = hudTextStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (zeroCopy) {
+                            HudFlagBadge(
+                                label = "ZC",
+                                containerColor = VeloxColors.EmeraldContainer,
+                                borderColor = VeloxColors.EmeraldBorder,
+                                textColor = VeloxColors.Emerald,
+                            )
+                        }
+                        if (fecActive) {
+                            HudFlagBadge(
+                                label = "FEC",
+                                containerColor = VeloxColors.CyanContainer,
+                                borderColor = VeloxColors.CyanBorder,
+                                textColor = VeloxColors.Cyan,
+                            )
+                        }
+                    }
+                }
+            } else {
+                val singleLine = buildAnnotatedString {
+                    if (stats != null) {
+                        val rttVal = safeRtt ?: 0f
+                        if (encMs != null) {
+                            withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Enc ") }
+                            withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)) {
+                                append(String.format(Locale.US, "%.1fms", encMs))
+                            }
+                            withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Dec ") }
+                        withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)) {
+                            append(
+                                if (safeDecMs != null) {
+                                    String.format(Locale.US, "%.1fms", safeDecMs)
+                                } else {
+                                    "--"
+                                },
+                            )
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                        withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append("Net ") }
+                        withStyle(SpanStyle(color = rttColor, fontWeight = FontWeight.Bold)) {
+                            append(String.format(Locale.US, "%.0fms", rttVal))
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                        withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
+                            append(String.format(Locale.US, "%.0ffps · %.1fM", safeFps, safeMbps))
+                        }
+                        if (safeLoss >= 0.05f) {
+                            val lossColor = if (safeLoss >= 1.5f) VeloxColors.Rose else VeloxColors.Amber
+                            withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                            withStyle(SpanStyle(color = lossColor, fontWeight = FontWeight.SemiBold)) {
+                                append(String.format(Locale.US, "%.1f%%", safeLoss))
+                            }
+                        }
+                    } else {
+                        withStyle(SpanStyle(color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)) {
+                            append(resLabel)
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextMuted)) { append(" · ") }
+                        withStyle(SpanStyle(color = codecColor, fontWeight = FontWeight.SemiBold)) {
+                            append(codecLabel)
+                        }
+                        withStyle(SpanStyle(color = VeloxColors.TextSecondary)) { append(" · Sync…") }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(rttColor, CircleShape),
+                    )
+                    Text(
+                        text = singleLine,
+                        style = hudTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (zeroCopy) {
+                        HudFlagBadge(
+                            label = "ZC",
+                            containerColor = VeloxColors.EmeraldContainer,
+                            borderColor = VeloxColors.EmeraldBorder,
+                            textColor = VeloxColors.Emerald,
+                        )
+                    }
+                    if (fecActive) {
+                        HudFlagBadge(
+                            label = "FEC",
+                            containerColor = VeloxColors.CyanContainer,
+                            borderColor = VeloxColors.CyanBorder,
+                            textColor = VeloxColors.Cyan,
+                        )
+                    }
+                }
             }
         }
     }
+}
 
+@Composable
+private fun HudFlagBadge(
+    label: String,
+    containerColor: Color,
+    borderColor: Color,
+    textColor: Color,
+) {
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = VeloxColors.Obsidian.copy(alpha = 0.84f),
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
         border = BorderStroke(1.dp, borderColor),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .background(rttColor, CircleShape),
-            )
-            Text(
-                text = hudText,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.5.sp,
+                lineHeight = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.3.sp,
+            ),
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+        )
     }
 }
 

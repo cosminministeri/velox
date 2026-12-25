@@ -13,11 +13,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::abr::{AbrController, QualityProfile};
+use crate::fec::{
+    encode_fec_video_frame_with_mtu, FecError, FecVideoDecoder, FEC_DATAGRAM_MAGIC,
+    FEC_HEADER_LEN, FEC_MAX_FRAME_BYTES,
+};
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
     decode_message, encode_message, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities,
-    InputEvent, MediaKind, PairingPayload, PlatformKind, ProtocolError, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_DISCONNECT_REASON_BYTES,
+    DisplayInfo, InputEvent, MediaKind, PairingPayload, PlatformKind, ProtocolError,
+    ResolutionRequestMode, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -36,6 +40,12 @@ const VIDEO_FRAME_RECORD_HEADER_LEN: usize = 14;
 const VIDEO_FRAME_FLAG_KEYFRAME: u8 = 0x01;
 const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(200);
 const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(280);
+const FEC_DEFAULT_PARITY_PERCENT: u8 = 15;
+const FEC_MIN_DATAGRAM_BYTES: usize = FEC_HEADER_LEN + 256;
+const VIDEO_REORDER_MAX_BUFFERED: usize = 4;
+const VIDEO_REORDER_MAX_HOLD: Duration = Duration::from_millis(15);
+const VIDEO_REORDER_STREAM_MAX_HOLD: Duration = Duration::from_millis(250);
+const VIDEO_REORDER_STREAM_POLL: Duration = Duration::from_millis(5);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -300,6 +310,241 @@ fn request_keyframe_throttled(
     }
 }
 
+fn request_keyframe_throttled_unconditional(
+    last_idr: &Mutex<Option<Instant>>,
+    ctrl: &mpsc::Sender<ControlMessage>,
+) {
+    let should_req = last_idr.lock().ok().is_some_and(|mut guard| {
+        let allow = guard.is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQ_COOLDOWN);
+        if allow {
+            *guard = Some(Instant::now());
+        }
+        allow
+    });
+    if should_req {
+        let _ = ctrl.try_send(ControlMessage::RequestKeyframe);
+    }
+}
+
+#[derive(Debug)]
+struct ReorderOutcome {
+    ready: Vec<AssembledFrame>,
+    dropped: u32,
+    request_keyframe: bool,
+}
+
+struct InFlightStreamFrameGuard {
+    slot: Arc<Mutex<Option<(u32, u32)>>>,
+    gop_id: u32,
+    frame_id: u32,
+}
+
+impl InFlightStreamFrameGuard {
+    fn enter(slot: Arc<Mutex<Option<(u32, u32)>>>, gop_id: u32, frame_id: u32) -> Self {
+        if let Ok(mut guard) = slot.lock() {
+            if guard.is_none_or(|(cur_gop, _)| gop_id >= cur_gop) {
+                *guard = Some((gop_id, frame_id));
+            }
+        }
+        Self {
+            slot,
+            gop_id,
+            frame_id,
+        }
+    }
+}
+
+impl Drop for InFlightStreamFrameGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if *guard == Some((self.gop_id, self.frame_id)) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Anti-artifact micro-reorder buffer unifying MoQ Uni-Stream IDR/large frames with
+/// zero-RTT FEC Datagram P-frames so frames always reach the decoder in monotonic `frame_id` order.
+#[derive(Default)]
+struct VideoReorderBuffer {
+    last_delivered_frame_id: Option<u32>,
+    buffered: HashMap<u32, (AssembledFrame, Instant)>,
+    defer_until: Option<Instant>,
+}
+
+impl VideoReorderBuffer {
+    fn drain_consecutive(&mut self, ready: &mut Vec<AssembledFrame>) {
+        while let Some(last) = self.last_delivered_frame_id {
+            let next_id = last.wrapping_add(1);
+            if let Some((next_frame, _)) = self.buffered.remove(&next_id) {
+                self.last_delivered_frame_id = Some(next_frame.frame_id);
+                ready.push(next_frame);
+            } else {
+                break;
+            }
+        }
+        if self.buffered.is_empty() {
+            self.defer_until = None;
+        }
+    }
+
+    fn push(&mut self, frame: AssembledFrame, now: Instant) -> ReorderOutcome {
+        let mut outcome = ReorderOutcome {
+            ready: Vec::new(),
+            dropped: 0,
+            request_keyframe: false,
+        };
+
+        let Some(last) = self.last_delivered_frame_id else {
+            if frame.is_keyframe {
+                let idr_id = frame.frame_id;
+                // Drop any obsolete P-frames buffered before or at the initial IDR.
+                self.buffered
+                    .retain(|&id, _| (id.wrapping_sub(idr_id) as i32) > 0);
+                self.last_delivered_frame_id = Some(idr_id);
+                self.defer_until = None;
+                outcome.ready.push(frame);
+                self.drain_consecutive(&mut outcome.ready);
+            } else {
+                self.buffered.entry(frame.frame_id).or_insert((frame, now));
+                if self.buffered.len() > VIDEO_REORDER_MAX_BUFFERED {
+                    outcome.dropped = outcome.dropped.saturating_add(self.buffered.len() as u32);
+                    self.buffered.clear();
+                    self.defer_until = None;
+                    outcome.request_keyframe = true;
+                }
+            }
+            return outcome;
+        };
+
+        let diff = frame.frame_id.wrapping_sub(last) as i32;
+        if diff <= 0 {
+            // Allow stream counter reset on a fresh keyframe; ignore late duplicates otherwise.
+            if frame.is_keyframe && diff <= -1000 {
+                self.buffered.clear();
+                self.defer_until = None;
+                self.last_delivered_frame_id = Some(frame.frame_id);
+                outcome.ready.push(frame);
+            }
+            return outcome;
+        }
+
+        if diff == 1 {
+            self.last_delivered_frame_id = Some(frame.frame_id);
+            self.defer_until = None;
+            outcome.ready.push(frame);
+            self.drain_consecutive(&mut outcome.ready);
+            return outcome;
+        }
+
+        if frame.is_keyframe {
+            // A newer IDR cleanly supersedes any older missing/buffered P-frames from the prior GOP.
+            let idr_id = frame.frame_id;
+            let mut obsolete = 0u32;
+            self.buffered.retain(|&id, _| {
+                let keep = (id.wrapping_sub(idr_id) as i32) > 0;
+                if !keep {
+                    obsolete = obsolete.saturating_add(1);
+                }
+                keep
+            });
+            outcome.dropped = outcome.dropped.saturating_add(obsolete);
+            self.last_delivered_frame_id = Some(idr_id);
+            self.defer_until = None;
+            outcome.ready.push(frame);
+            self.drain_consecutive(&mut outcome.ready);
+            return outcome;
+        }
+
+        if diff > 1000 {
+            outcome.dropped = outcome
+                .dropped
+                .saturating_add(self.buffered.len() as u32 + 1);
+            self.buffered.clear();
+            self.defer_until = None;
+            outcome.request_keyframe = true;
+            return outcome;
+        }
+
+        self.buffered.entry(frame.frame_id).or_insert((frame, now));
+        if self.buffered.len() > VIDEO_REORDER_MAX_BUFFERED {
+            outcome.dropped = outcome.dropped.saturating_add(self.buffered.len() as u32);
+            self.buffered.clear();
+            self.defer_until = None;
+            outcome.request_keyframe = true;
+        }
+        outcome
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let base = self
+            .buffered
+            .values()
+            .map(|(_, arrived)| *arrived + VIDEO_REORDER_MAX_HOLD)
+            .min()?;
+        Some(match self.defer_until {
+            Some(defer) if defer > base => defer,
+            _ => base,
+        })
+    }
+
+    fn flush_expired(
+        &mut self,
+        now: Instant,
+        in_flight_stream_frame: Option<u32>,
+    ) -> ReorderOutcome {
+        let Some(oldest_arrived) = self.buffered.values().map(|(_, arrived)| *arrived).min() else {
+            self.defer_until = None;
+            return ReorderOutcome {
+                ready: Vec::new(),
+                dropped: 0,
+                request_keyframe: false,
+            };
+        };
+        let age = now.saturating_duration_since(oldest_arrived);
+        if age < VIDEO_REORDER_MAX_HOLD {
+            return ReorderOutcome {
+                ready: Vec::new(),
+                dropped: 0,
+                request_keyframe: false,
+            };
+        }
+
+        // If the exact expected preceding frame (e.g. a large IDR or >48 KiB P-frame) is
+        // actively streaming in over a reliable MoQ Uni-Stream, avoid prematurely dropping
+        // out-of-order FEC P-frames up to `VIDEO_REORDER_STREAM_MAX_HOLD`.
+        if age < VIDEO_REORDER_STREAM_MAX_HOLD {
+            if let Some(stream_id) = in_flight_stream_frame {
+                let blocking_in_flight = match self.last_delivered_frame_id {
+                    Some(last) => stream_id == last.wrapping_add(1),
+                    None => self
+                        .buffered
+                        .keys()
+                        .any(|&id| (id.wrapping_sub(stream_id) as i32) > 0),
+                };
+                if blocking_in_flight {
+                    self.defer_until = Some(now + VIDEO_REORDER_STREAM_POLL);
+                    return ReorderOutcome {
+                        ready: Vec::new(),
+                        dropped: 0,
+                        request_keyframe: false,
+                    };
+                }
+            }
+        }
+
+        let dropped = self.buffered.len() as u32;
+        self.buffered.clear();
+        self.defer_until = None;
+        ReorderOutcome {
+            ready: Vec::new(),
+            dropped,
+            request_keyframe: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PairingFailureState {
     consecutive_failures: u32,
@@ -381,9 +626,12 @@ struct ActiveVideoStream {
 #[derive(Clone)]
 struct ActiveClient {
     conn: quinn::Connection,
+    control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     video_stream: Arc<tokio::sync::Mutex<Option<ActiveVideoStream>>>,
     next_gop_id: Arc<AtomicU32>,
+    has_active_gop: Arc<AtomicBool>,
+    supports_fec: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +677,7 @@ struct HostSharedState {
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
     reject_loopback_clients: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
+    active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
 }
@@ -464,6 +713,9 @@ pub enum HostEvent {
     BitrateHint { target_kbps: u32 },
     ClipboardReceived(ClipboardPayload),
     ClientDisconnected { reason: String },
+    SwitchDisplayRequested(u8),
+    ResolutionModeRequested(ResolutionRequestMode),
+    AudioMuteChanged(bool),
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -481,7 +733,9 @@ pub struct QuicHostServer {
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
     reject_loopback_clients: Arc<AtomicBool>,
+    fec_enabled: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
+    active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     shutdown_tx: watch::Sender<bool>,
     runtime_handle: tokio::runtime::Handle,
 }
@@ -564,9 +818,11 @@ impl QuicHostServer {
         let runtime_handle = tokio::runtime::Handle::current();
 
         let active_client: Arc<RwLock<Option<ActiveClient>>> = Arc::new(RwLock::new(None));
+        let active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
+        let fec_enabled = Arc::new(AtomicBool::new(true));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
@@ -580,6 +836,7 @@ impl QuicHostServer {
             auth_hook: Arc::clone(&auth_hook),
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             active_client: Arc::clone(&active_client),
+            active_client_fec: Arc::clone(&active_client_fec),
             pairing_limiter,
             event_tx,
         };
@@ -655,7 +912,9 @@ impl QuicHostServer {
                 persistent_access_key,
                 auth_hook,
                 reject_loopback_clients,
+                fec_enabled,
                 active_client,
+                active_client_fec,
                 shutdown_tx,
                 runtime_handle,
             },
@@ -716,6 +975,77 @@ impl QuicHostServer {
     pub fn set_reject_loopback_clients(&self, reject: bool) {
         self.reject_loopback_clients
             .store(reject, Ordering::Relaxed);
+    }
+
+    /// Enables or disables host-side Reed-Solomon FEC video datagram streaming (enabled by default).
+    pub fn set_fec_enabled(&self, enabled: bool) {
+        self.fec_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` iff host FEC is enabled AND the currently connected client advertised
+    /// `ControlMessage::ClientCapabilities { supports_fec: true, .. }`.
+    pub fn is_fec_active_for_client(&self) -> bool {
+        if !self.fec_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.active_client_fec
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|flag| flag.load(Ordering::Acquire)))
+            .unwrap_or(false)
+    }
+
+    /// Pushes the host's current display inventory and active display index to the connected client.
+    pub async fn send_display_list(
+        &self,
+        displays: Vec<DisplayInfo>,
+        active_index: u8,
+    ) -> Result<(), TransportError> {
+        let msg = ControlMessage::DisplayList {
+            displays,
+            active_index,
+        };
+        msg.validate()?;
+        let tx = {
+            let guard = self.active_client.read().await;
+            guard.as_ref().map(|active| active.control_tx.clone())
+        };
+        let Some(tx) = tx else {
+            return Err(TransportError::NotConnected);
+        };
+        tx.send(msg).await.map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Pushes a host pipeline telemetry sample to the connected client (non-blocking if queue full).
+    pub async fn send_host_telemetry(
+        &self,
+        capture_us: u32,
+        encode_us: u32,
+        active_display: u8,
+        display_count: u8,
+        zero_copy: bool,
+        fec_active: bool,
+    ) -> Result<(), TransportError> {
+        let msg = ControlMessage::HostTelemetry {
+            capture_us,
+            encode_us,
+            active_display,
+            display_count,
+            zero_copy,
+            fec_active,
+        };
+        msg.validate()?;
+        let tx = {
+            let guard = self.active_client.read().await;
+            guard.as_ref().map(|active| active.control_tx.clone())
+        };
+        let Some(tx) = tx else {
+            return Err(TransportError::NotConnected);
+        };
+        match tx.try_send(msg) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TransportError::ChannelClosed),
+        }
     }
 
     /// Sets or clears a permanent personal access key accepted alongside the one-time pairing PIN
@@ -830,6 +1160,55 @@ impl QuicHostServer {
                         payload.len()
                     )));
                 }
+
+                // Hybrid fast-path: non-keyframe P-frames <= 48 KiB go over zero-RTT Reed-Solomon
+                // FEC QUIC Datagrams when both host and client support FEC and a GOP is active.
+                if !is_keyframe
+                    && payload.len() <= FEC_MAX_FRAME_BYTES
+                    && self.fec_enabled.load(Ordering::Relaxed)
+                    && active.supports_fec.load(Ordering::Acquire)
+                    && active.has_active_gop.load(Ordering::Acquire)
+                {
+                    let max_dgram = active.conn.max_datagram_size().unwrap_or(0);
+                    if max_dgram >= FEC_MIN_DATAGRAM_BYTES {
+                        match encode_fec_video_frame_with_mtu(
+                            frame_id,
+                            timestamp_us,
+                            codec,
+                            false,
+                            payload,
+                            FEC_DEFAULT_PARITY_PERCENT,
+                            max_dgram,
+                        ) {
+                            Ok(datagrams) => {
+                                let count = datagrams.len();
+                                let mut fallback_to_stream = false;
+                                for (idx, dgram) in datagrams.into_iter().enumerate() {
+                                    match active.conn.send_datagram(Bytes::from(dgram)) {
+                                        Ok(()) => {}
+                                        Err(quinn::SendDatagramError::TooLarge) if idx == 0 => {
+                                            fallback_to_stream = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            return Err(TransportError::Stream(e.to_string()));
+                                        }
+                                    }
+                                }
+                                if !fallback_to_stream {
+                                    return Ok(count);
+                                }
+                            }
+                            Err(FecError::TooManyDataShards { .. }) => {
+                                // Seamlessly fall back to MoQ Per-GOP Uni-Stream on constrained MTU.
+                            }
+                            Err(err) => {
+                                return Err(TransportError::Stream(err.to_string()));
+                            }
+                        }
+                    }
+                }
+
                 let payload_len = u32::try_from(payload.len()).map_err(|_| {
                     TransportError::Stream("video frame exceeds u32 length".to_owned())
                 })?;
@@ -897,14 +1276,21 @@ impl QuicHostServer {
                 };
 
                 match write_res {
-                    Ok(Ok(())) => Ok(payload.len().div_ceil(MAX_DATAGRAM_PAYLOAD).max(1)),
+                    Ok(Ok(())) => {
+                        if is_keyframe {
+                            active.has_active_gop.store(true, Ordering::Release);
+                        }
+                        Ok(payload.len().div_ceil(MAX_DATAGRAM_PAYLOAD).max(1))
+                    }
                     Ok(Err(e)) => {
+                        active.has_active_gop.store(false, Ordering::Release);
                         if let Some(mut stale) = stream_guard.take() {
                             let _ = stale.send.reset(0u32.into());
                         }
                         Err(TransportError::StreamWrite(e))
                     }
                     Err(_) => {
+                        active.has_active_gop.store(false, Ordering::Release);
                         if let Some(mut stale) = stream_guard.take() {
                             tracing::warn!(
                                 gop_id = stale.gop_id,
@@ -1188,15 +1574,23 @@ async fn handle_host_connection(
     // Release handshake concurrency slot immediately once handshake + auth completes.
     drop(handshake_permit);
 
-    // Replace any previous active client atomically (connection + outbound clipboard sender together).
+    // Replace any previous active client atomically (connection + outbound channels together).
+    let (host_ctrl_tx, mut host_ctrl_rx) = mpsc::channel::<ControlMessage>(64);
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardPayload>(32);
+    let client_supports_fec = Arc::new(AtomicBool::new(false));
     {
         let mut guard = shared.active_client.write().await;
+        if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
+            *fec_guard = Some(Arc::clone(&client_supports_fec));
+        }
         if let Some(prev) = guard.replace(ActiveClient {
             conn: conn.clone(),
+            control_tx: host_ctrl_tx.clone(),
             clipboard_tx: clip_tx,
             video_stream: Arc::new(tokio::sync::Mutex::new(None)),
             next_gop_id: Arc::new(AtomicU32::new(1)),
+            has_active_gop: Arc::new(AtomicBool::new(false)),
+            supports_fec: Arc::clone(&client_supports_fec),
         }) {
             prev.conn.close(0u32.into(), b"replaced by new session");
         }
@@ -1206,9 +1600,37 @@ async fn handle_host_connection(
         .send(HostEvent::ClientConnected(peer_info))
         .await;
 
-    // Control stream loop (handles Ping -> Pong, RequestKeyframe, BitrateHint, Disconnect).
+    // Outbound host control writer (Pong, DisplayList, HostTelemetry).
+    let mut sd_ctrl_out = shutdown_rx.clone();
+    let ctrl_out_task = tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                _ = wait_for_shutdown(&mut sd_ctrl_out) => break,
+                maybe = host_ctrl_rx.recv() => {
+                    let Some(msg) = maybe else { break; };
+                    msg
+                }
+            };
+            if msg.validate().is_err() {
+                continue;
+            }
+            if let Ok(wire) = encode_message(&msg) {
+                let write_res = tokio::select! {
+                    _ = wait_for_shutdown(&mut sd_ctrl_out) => break,
+                    res = write_framed(&mut ctrl_send, &wire) => res,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Inbound control stream loop (Ping -> Pong, RequestKeyframe, BitrateHint, Capabilities, Display/Res/Audio, Disconnect).
     let evt_ctrl = shared.event_tx.clone();
     let conn_ctrl = conn.clone();
+    let fec_flag_ctrl = Arc::clone(&client_supports_fec);
+    let allow_host_control = input_allowed;
     let mut sd_ctrl = shutdown_rx.clone();
     let ctrl_task = tokio::spawn(async move {
         loop {
@@ -1227,21 +1649,29 @@ async fn handle_host_connection(
             }
             match msg {
                 ControlMessage::Ping { nonce, sent_us } => {
-                    if let Ok(wire) = encode_message(&ControlMessage::Pong { nonce, sent_us }) {
-                        let write_res = tokio::select! {
-                            _ = wait_for_shutdown(&mut sd_ctrl) => break,
-                            res = write_framed(&mut ctrl_send, &wire) => res,
-                        };
-                        if write_res.is_err() {
-                            break;
-                        }
-                    }
+                    let _ = host_ctrl_tx.try_send(ControlMessage::Pong { nonce, sent_us });
                 }
                 ControlMessage::RequestKeyframe => {
                     let _ = evt_ctrl.try_send(HostEvent::KeyframeRequested);
                 }
                 ControlMessage::BitrateHint { target_kbps } => {
                     let _ = evt_ctrl.try_send(HostEvent::BitrateHint { target_kbps });
+                }
+                ControlMessage::ClientCapabilities { supports_fec, .. } => {
+                    fec_flag_ctrl.store(supports_fec, Ordering::Release);
+                }
+                ControlMessage::SwitchDisplay { display_index } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::SwitchDisplayRequested(display_index));
+                    }
+                }
+                ControlMessage::RequestResolutionMode { mode } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::ResolutionModeRequested(mode));
+                    }
+                }
+                ControlMessage::SetAudioMute { muted } => {
+                    let _ = evt_ctrl.try_send(HostEvent::AudioMuteChanged(muted));
                 }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
@@ -1369,6 +1799,7 @@ async fn handle_host_connection(
     }
 
     ctrl_task.abort();
+    ctrl_out_task.abort();
     clip_out_task.abort();
 
     let was_active = {
@@ -1378,6 +1809,9 @@ async fn handle_host_connection(
             .is_some_and(|active| active.conn.stable_id() == conn.stable_id())
         {
             *guard = None;
+            if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
+                *fec_guard = None;
+            }
             true
         } else {
             false
@@ -1405,6 +1839,21 @@ pub struct WelcomeInfo {
     pub peer_cert_sha256: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientConnectOptions {
+    pub open_timeout: Duration,
+    pub fec_enabled: bool,
+}
+
+impl Default for ClientConnectOptions {
+    fn default() -> Self {
+        Self {
+            open_timeout: HANDSHAKE_TIMEOUT,
+            fec_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ClientEvent {
     VideoFrame(AssembledFrame),
@@ -1412,6 +1861,18 @@ pub enum ClientEvent {
     ClipboardReceived(ClipboardPayload),
     Stats(SessionStats),
     Disconnected { reason: String },
+    DisplayListUpdated {
+        displays: Vec<DisplayInfo>,
+        active_index: u8,
+    },
+    HostTelemetryUpdated {
+        capture_us: u32,
+        encode_us: u32,
+        active_display: u8,
+        display_count: u8,
+        zero_copy: bool,
+        fec_active: bool,
+    },
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -1477,12 +1938,35 @@ impl QuicClientSession {
         profile: QualityProfile,
         open_timeout: Duration,
     ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        Self::connect_with_config(
+            socket,
+            server_addr,
+            expected_cert_sha256,
+            hello,
+            profile,
+            ClientConnectOptions {
+                open_timeout,
+                fec_enabled: true,
+            },
+        )
+        .await
+    }
+
+    /// Connects a QUIC client session with explicit [`ClientConnectOptions`] (timeout + FEC toggle).
+    pub async fn connect_with_config(
+        socket: Option<std::net::UdpSocket>,
+        server_addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        hello: ControlMessage,
+        profile: QualityProfile,
+        options: ClientConnectOptions,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
         hello.validate()?;
         let (client_cfg, observed_fp) = build_client_config(expected_cert_sha256)?;
-        let effective_open_timeout = if open_timeout.is_zero() {
+        let effective_open_timeout = if options.open_timeout.is_zero() {
             HANDSHAKE_TIMEOUT
         } else {
-            open_timeout
+            options.open_timeout
         };
 
         let mut endpoint = match socket {
@@ -1516,7 +2000,10 @@ impl QuicClientSession {
             server_addr,
             hello,
             profile,
-            effective_open_timeout,
+            ClientConnectOptions {
+                open_timeout: effective_open_timeout,
+                fec_enabled: options.fec_enabled,
+            },
         )
         .await
     }
@@ -1527,9 +2014,9 @@ impl QuicClientSession {
         server_addr: SocketAddr,
         hello: ControlMessage,
         profile: QualityProfile,
-        open_timeout: Duration,
+        options: ClientConnectOptions,
     ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
-        let open_result = tokio::time::timeout(open_timeout, async {
+        let open_result = tokio::time::timeout(options.open_timeout, async {
             let connecting = endpoint
                 .connect(server_addr, "velox.local")
                 .map_err(|e| TransportError::Connection(e.to_string()))?;
@@ -1657,8 +2144,12 @@ impl QuicClientSession {
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<ClipboardPayload>(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // Immediately inform the host of the client's chosen profile bitrate so streaming
-        // begins at the right target (e.g. 2.5 Mbps on 4G, 8 Mbps on Auto) from frame 1.
+        // Advertise v0.8 capabilities immediately after Welcome (100% ignored by legacy hosts)
+        // and send the initial profile bitrate hint so streaming starts at target from frame 1.
+        let _ = control_tx.try_send(ControlMessage::ClientCapabilities {
+            supports_fec: options.fec_enabled,
+            supports_multi_display: true,
+        });
         let _ = control_tx.try_send(ControlMessage::BitrateHint {
             target_kbps: profile.params().initial_kbps,
         });
@@ -1734,6 +2225,39 @@ impl QuicClientSession {
                                 .min(u128::from(u64::MAX)) as u64;
                             rtt_ctrl.store(rtt, Ordering::Relaxed);
                         }
+                    }
+                    ControlMessage::DisplayList {
+                        displays,
+                        active_index,
+                    } => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = evt_ctrl.send(ClientEvent::DisplayListUpdated {
+                                displays,
+                                active_index,
+                            }) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::HostTelemetry {
+                        capture_us,
+                        encode_us,
+                        active_display,
+                        display_count,
+                        zero_copy,
+                        fec_active,
+                    } => {
+                        let _ = evt_ctrl.try_send(ClientEvent::HostTelemetryUpdated {
+                            capture_us,
+                            encode_us,
+                            active_display,
+                            display_count,
+                            zero_copy,
+                            fec_active,
+                        });
                     }
                     ControlMessage::Disconnect { reason } => {
                         if !closed_ctrl.swap(true, Ordering::SeqCst) {
@@ -1872,19 +2396,86 @@ impl QuicClientSession {
             }
         });
 
-        // 6. Datagram media receiver + FrameReassembler + automatic PLI/IDR request on frame gap.
+        // 6a. Unified Video Micro-Reorder Task (orders MoQ Uni-Stream + FEC Datagram frames by
+        // `frame_id`, holding out-of-order P-frames up to 15ms / max 4 frames before requesting IDR).
+        let (video_reorder_tx, mut video_reorder_rx) = mpsc::channel::<AssembledFrame>(64);
+        let last_idr_shared: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let in_flight_stream_frame: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+        {
+            let evt_reorder = event_tx.clone();
+            let ctrl_reorder = control_tx.clone();
+            let frames_reorder = Arc::clone(&frames_window);
+            let dropped_reorder = Arc::clone(&dropped_window);
+            let last_idr_reorder = Arc::clone(&last_idr_shared);
+            let in_flight_reorder = Arc::clone(&in_flight_stream_frame);
+            let mut sd_reorder = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut reorder = VideoReorderBuffer::default();
+                loop {
+                    let next_deadline = reorder.next_deadline();
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut sd_reorder) => break,
+                        maybe = video_reorder_rx.recv() => {
+                            let Some(frame) = maybe else { break; };
+                            let outcome = reorder.push(frame, Instant::now());
+                            if outcome.dropped > 0 {
+                                dropped_reorder.fetch_add(outcome.dropped, Ordering::Relaxed);
+                            }
+                            if outcome.request_keyframe {
+                                request_keyframe_throttled_unconditional(
+                                    &last_idr_reorder,
+                                    &ctrl_reorder,
+                                );
+                            }
+                            for ready_frame in outcome.ready {
+                                frames_reorder.fetch_add(1, Ordering::Relaxed);
+                                if evt_reorder.try_send(ClientEvent::VideoFrame(ready_frame)).is_err() {
+                                    dropped_reorder.fetch_add(1, Ordering::Relaxed);
+                                    request_keyframe_throttled_unconditional(
+                                        &last_idr_reorder,
+                                        &ctrl_reorder,
+                                    );
+                                }
+                            }
+                        }
+                        _ = async {
+                            match next_deadline {
+                                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            let active_stream_id = in_flight_reorder
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.map(|(_, frame_id)| frame_id));
+                            let outcome = reorder.flush_expired(Instant::now(), active_stream_id);
+                            if outcome.dropped > 0 {
+                                dropped_reorder.fetch_add(outcome.dropped, Ordering::Relaxed);
+                            }
+                            if outcome.request_keyframe {
+                                request_keyframe_throttled_unconditional(
+                                    &last_idr_reorder,
+                                    &ctrl_reorder,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 6b. Datagram media receiver (FEC video datagrams + Opus audio / legacy video reassembler).
         let conn_dgram = conn.clone();
         let evt_media = event_tx.clone();
-        let ctrl_media = control_tx.clone();
-        let frames_cnt = Arc::clone(&frames_window);
+        let video_tx_dgram = video_reorder_tx.clone();
         let bytes_cnt = Arc::clone(&bytes_window);
         let dropped_cnt = Arc::clone(&dropped_window);
         let closed_dgram = Arc::clone(&closed);
         let mut sd_dgram = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut reassembler = FrameReassembler::default();
-            let mut last_video_frame_id: Option<u32> = None;
-            let mut last_idr_request: Option<Instant> = None;
+            let mut fec_decoder = FecVideoDecoder::default();
 
             loop {
                 let dgram_res = tokio::select! {
@@ -1894,27 +2485,26 @@ impl QuicClientSession {
                 match dgram_res {
                     Ok(datagram) => {
                         bytes_cnt.fetch_add(datagram.len() as u64, Ordering::Relaxed);
+                        if datagram.first() == Some(&FEC_DATAGRAM_MAGIC) {
+                            match fec_decoder.push_datagram(&datagram) {
+                                Ok(Some(frame)) => {
+                                    if video_tx_dgram.try_send(frame).is_err() {
+                                        dropped_cnt.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    dropped_cnt.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            continue;
+                        }
                         match reassembler.push_datagram(&datagram) {
                             Ok(Some(frame)) => match frame.media {
                                 MediaKind::Video => {
-                                    frames_cnt.fetch_add(1, Ordering::Relaxed);
-                                    if let Some(prev) = last_video_frame_id {
-                                        let gap = frame.frame_id.wrapping_sub(prev);
-                                        if gap > 1 && gap < 1000 {
-                                            dropped_cnt.fetch_add(gap - 1, Ordering::Relaxed);
-                                            if !frame.is_keyframe
-                                                && last_idr_request.is_none_or(|last| {
-                                                    last.elapsed() >= KEYFRAME_REQ_COOLDOWN
-                                                })
-                                            {
-                                                last_idr_request = Some(Instant::now());
-                                                let _ = ctrl_media
-                                                    .try_send(ControlMessage::RequestKeyframe);
-                                            }
-                                        }
+                                    if video_tx_dgram.try_send(frame).is_err() {
+                                        dropped_cnt.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    last_video_frame_id = Some(frame.frame_id);
-                                    let _ = evt_media.try_send(ClientEvent::VideoFrame(frame));
                                 }
                                 MediaKind::Audio => {
                                     let _ = evt_media.try_send(ClientEvent::AudioFrame(frame));
@@ -2031,12 +2621,13 @@ impl QuicClientSession {
 
         // 8. Inbound Media-over-QUIC per-GOP Video Uni-Stream Reader.
         let conn_uni = conn.clone();
-        let evt_uni = event_tx;
+        let video_tx_uni = video_reorder_tx;
         let ctrl_uni = control_tx.clone();
         let active_gop_id = Arc::new(AtomicU32::new(0));
         let (active_gop_tx, _active_gop_rx) = watch::channel(0u32);
         let active_gop_tx = Arc::new(active_gop_tx);
-        let last_uni_idr: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let last_uni_idr = last_idr_shared;
+        let in_flight_uni = in_flight_stream_frame;
         let delivery_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let mut sd_uni = shutdown_rx;
         tokio::spawn(async move {
@@ -2048,14 +2639,14 @@ impl QuicClientSession {
                         stream
                     }
                 };
-                let evt = evt_uni.clone();
+                let video_tx = video_tx_uni.clone();
                 let ctrl = ctrl_uni.clone();
-                let frames = Arc::clone(&frames_window);
                 let bytes = Arc::clone(&bytes_window);
                 let dropped = Arc::clone(&dropped_window);
                 let gop_atomic = Arc::clone(&active_gop_id);
                 let gop_tx = Arc::clone(&active_gop_tx);
                 let last_idr = Arc::clone(&last_uni_idr);
+                let in_flight = Arc::clone(&in_flight_uni);
                 let gate = Arc::clone(&delivery_gate);
                 let mut sd_gop = sd_uni.clone();
                 tokio::spawn(async move {
@@ -2190,6 +2781,16 @@ impl QuicClientSession {
                             break;
                         }
 
+                        let _in_flight_guard = if gop_atomic.load(Ordering::Acquire) == gop_id {
+                            Some(InFlightStreamFrameGuard::enter(
+                                Arc::clone(&in_flight),
+                                gop_id,
+                                frame_id,
+                            ))
+                        } else {
+                            None
+                        };
+
                         let mut payload = vec![0u8; payload_len];
                         let body_res = tokio::select! {
                             biased;
@@ -2226,19 +2827,18 @@ impl QuicClientSession {
                             is_keyframe,
                             payload,
                         };
-                        // Serialize GOP freshness check + channel enqueue so an older GOP task can
+                        // Serialize GOP freshness check + reorder enqueue so an older GOP task can
                         // never push a stale P-frame after a newer GOP's IDR has been enqueued.
                         let stale_gop = {
                             let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
                             if gop_atomic.load(Ordering::Acquire) > gop_id {
                                 true
                             } else {
-                                frames.fetch_add(1, Ordering::Relaxed);
                                 bytes.fetch_add(
                                     (VIDEO_FRAME_RECORD_HEADER_LEN + payload_len) as u64,
                                     Ordering::Relaxed,
                                 );
-                                if evt.try_send(ClientEvent::VideoFrame(frame)).is_err() {
+                                if video_tx.try_send(frame).is_err() {
                                     dropped.fetch_add(1, Ordering::Relaxed);
                                     request_keyframe_throttled(&gop_atomic, gop_id, &last_idr, &ctrl);
                                 }
@@ -2304,6 +2904,33 @@ impl QuicClientSession {
             .control_tx
             .try_send(ControlMessage::BitrateHint { target_kbps });
         Ok(target_kbps)
+    }
+
+    pub fn switch_display(&self, display_index: u8) -> Result<(), TransportError> {
+        let msg = ControlMessage::SwitchDisplay { display_index };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn request_resolution_mode(
+        &self,
+        mode: ResolutionRequestMode,
+    ) -> Result<(), TransportError> {
+        let msg = ControlMessage::RequestResolutionMode { mode };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn set_audio_mute(&self, muted: bool) -> Result<(), TransportError> {
+        let msg = ControlMessage::SetAudioMute { muted };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
     }
 
     pub fn disconnect(&self, reason: &str) {
@@ -2965,6 +3592,15 @@ mod tests {
                 content: "client-clip-blocked".to_owned(),
             })
             .expect("send clipboard on view-only");
+        view_client
+            .switch_display(1)
+            .expect("send switch_display on view-only");
+        view_client
+            .request_resolution_mode(ResolutionRequestMode::Fixed {
+                width: 1280,
+                height: 720,
+            })
+            .expect("send resolution mode on view-only");
         server
             .send_clipboard(ClipboardPayload::Text {
                 hash: 2,
@@ -2981,6 +3617,12 @@ mod tests {
                 HostEvent::Input(_) => panic!("view-only session must discard remote input"),
                 HostEvent::ClipboardReceived(_) => {
                     panic!("view-only session must discard remote clipboard")
+                }
+                HostEvent::SwitchDisplayRequested(_) => {
+                    panic!("view-only session must discard display switch")
+                }
+                HostEvent::ResolutionModeRequested(_) => {
+                    panic!("view-only session must discard resolution mode change")
                 }
                 HostEvent::KeyframeRequested => got_idr = true,
                 _ => {}
@@ -3206,6 +3848,269 @@ mod tests {
         assert!(matches!(ev, HostEvent::ClientConnected(ref p) if p.client_name == "Mux-Client"));
 
         client.disconnect("done");
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn video_reorder_buffer_orders_out_of_order_and_expires_gaps() {
+        let make_frame = |id: u32, key: bool| AssembledFrame {
+            frame_id: id,
+            timestamp_us: id * 16_666,
+            media: MediaKind::Video,
+            codec: CodecId::H264,
+            is_keyframe: key,
+            payload: vec![id as u8; 64],
+        };
+
+        let mut buf = VideoReorderBuffer::default();
+        let t0 = Instant::now();
+
+        // P-frame 2 arriving before initial IDR 1 is held, then drained immediately when IDR 1 arrives.
+        let r2 = buf.push(make_frame(2, false), t0);
+        assert!(r2.ready.is_empty());
+        assert!(!r2.request_keyframe);
+        let r1 = buf.push(make_frame(1, true), t0 + Duration::from_millis(1));
+        assert_eq!(
+            r1.ready.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(buf.next_deadline().is_none());
+
+        // Out-of-order P-frames 4 then 3 deliver [3, 4] in monotonic order.
+        let r4 = buf.push(make_frame(4, false), t0 + Duration::from_millis(2));
+        assert!(r4.ready.is_empty());
+        assert!(buf.next_deadline().is_some());
+        let r3 = buf.push(make_frame(3, false), t0 + Duration::from_millis(4));
+        assert_eq!(
+            r3.ready.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(buf.next_deadline().is_none());
+
+        // Missing frame 5 causes frame 6 to expire after 15ms and request a keyframe.
+        let r6 = buf.push(make_frame(6, false), t0 + Duration::from_millis(10));
+        assert!(r6.ready.is_empty());
+        let not_yet = buf.flush_expired(t0 + Duration::from_millis(20), None);
+        assert!(!not_yet.request_keyframe);
+        // If frame 5 is actively streaming over a reliable MoQ uni-stream, frame 6 is deferred.
+        let deferred = buf.flush_expired(t0 + Duration::from_millis(26), Some(5));
+        assert!(!deferred.request_keyframe);
+        assert_eq!(deferred.dropped, 0);
+        // Once frame 5 is no longer in flight (lost datagram), frame 6 expires immediately.
+        let expired = buf.flush_expired(t0 + Duration::from_millis(26), None);
+        assert_eq!(expired.dropped, 1);
+        assert!(expired.request_keyframe);
+        assert!(buf.next_deadline().is_none());
+
+        // Recovery IDR frame 8 supersedes the gap immediately without waiting.
+        let r8 = buf.push(make_frame(8, true), t0 + Duration::from_millis(30));
+        assert_eq!(
+            r8.ready.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            vec![8]
+        );
+        assert!(!r8.request_keyframe);
+    }
+
+    #[tokio::test]
+    async fn hybrid_fec_datagram_video_and_v08_controls_end_to_end() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind host");
+        let addr = server.local_addr();
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "FEC-Client".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 60,
+            pairing_code: None,
+        };
+
+        let (client, mut client_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            hello.clone(),
+            QualityProfile::LanUltra,
+        )
+        .await
+        .expect("connect fec client");
+
+        // Wait until host receives ClientCapabilities { supports_fec: true }.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server.is_fec_active_for_client() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("host activates FEC for capable client");
+
+        // Host sends IDR over MoQ uni-stream + P-frame <= 48 KiB over FEC datagrams + large P-frame > 48 KiB over MoQ.
+        let idr: Vec<u8> = (0..64_000usize).map(|i| ((i * 7) % 251) as u8).collect();
+        let fec_p: Vec<u8> = (0..12_000usize).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+        let big_p: Vec<u8> = (0..60_000usize).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+
+        server
+            .send_media_frame(1, 16_666, MediaKind::Video, CodecId::H264, true, &idr)
+            .await
+            .expect("send IDR");
+        let fec_dgrams = server
+            .send_media_frame(2, 33_333, MediaKind::Video, CodecId::H264, false, &fec_p)
+            .await
+            .expect("send FEC P-frame");
+        // 12000B -> 11 data shards + 2 parity shards = 13 FEC datagrams.
+        assert_eq!(fec_dgrams, 13);
+        server
+            .send_media_frame(3, 50_000, MediaKind::Video, CodecId::H264, false, &big_p)
+            .await
+            .expect("send large P-frame");
+
+        // Send host display list & telemetry to client.
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                name: "Primary".to_owned(),
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "Side".to_owned(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+        ];
+        server
+            .send_display_list(displays.clone(), 0)
+            .await
+            .expect("send display list");
+        server
+            .send_host_telemetry(1_100, 3_800, 0, 2, true, true)
+            .await
+            .expect("send telemetry");
+
+        let mut received_videos = Vec::new();
+        let mut got_displays = None;
+        let mut got_telemetry = false;
+        let recv_res = tokio::time::timeout(Duration::from_secs(3), async {
+            while received_videos.len() < 3 || got_displays.is_none() || !got_telemetry {
+                match client_events.recv().await {
+                    Some(ClientEvent::VideoFrame(f)) => received_videos.push(f),
+                    Some(ClientEvent::DisplayListUpdated {
+                        displays: d,
+                        active_index,
+                    }) => got_displays = Some((d, active_index)),
+                    Some(ClientEvent::HostTelemetryUpdated {
+                        capture_us: 1_100,
+                        encode_us: 3_800,
+                        active_display: 0,
+                        display_count: 2,
+                        zero_copy: true,
+                        fec_active: true,
+                    }) => got_telemetry = true,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            recv_res.is_ok(),
+            "receive hybrid video + displays + telemetry timed out: videos={:?}, displays={}, telemetry={}",
+            received_videos.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            got_displays.is_some(),
+            got_telemetry,
+        );
+
+        // Verify strict monotonic delivery [1, 2, 3] with exact payloads.
+        assert_eq!(
+            received_videos.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(received_videos[0].payload, idr);
+        assert_eq!(received_videos[1].payload, fec_p);
+        assert_eq!(received_videos[2].payload, big_p);
+        assert_eq!(got_displays, Some((displays, 0)));
+        assert!(got_telemetry);
+
+        // Client -> Host v0.8 controls: switch_display, request_resolution_mode, set_audio_mute.
+        client.switch_display(1).expect("switch_display");
+        client
+            .request_resolution_mode(ResolutionRequestMode::Fixed {
+                width: 1920,
+                height: 1080,
+            })
+            .expect("request_resolution_mode");
+        client.set_audio_mute(true).expect("set_audio_mute");
+
+        let mut got_switch = false;
+        let mut got_res = false;
+        let mut got_mute = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(got_switch && got_res && got_mute) {
+                match host_events.recv().await {
+                    Some(HostEvent::SwitchDisplayRequested(1)) => got_switch = true,
+                    Some(HostEvent::ResolutionModeRequested(ResolutionRequestMode::Fixed {
+                        width: 1920,
+                        height: 1080,
+                    })) => got_res = true,
+                    Some(HostEvent::AudioMuteChanged(true)) => got_mute = true,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("host receives v0.8 controls");
+        assert!(got_switch && got_res && got_mute);
+
+        // Toggling host FEC off disables active FEC immediately.
+        server.set_fec_enabled(false);
+        assert!(!server.is_fec_active_for_client());
+        server.set_fec_enabled(true);
+        assert!(server.is_fec_active_for_client());
+
+        // Client connecting with fec_enabled = false disables FEC negotiation.
+        client.disconnect("switch to non-fec client");
+        let (no_fec_client, _evts2) = QuicClientSession::connect_with_config(
+            None,
+            addr,
+            Some(&valid_fp),
+            hello,
+            QualityProfile::Auto,
+            ClientConnectOptions {
+                open_timeout: Duration::from_secs(2),
+                fec_enabled: false,
+            },
+        )
+        .await
+        .expect("connect non-fec client");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!server.is_fec_active_for_client());
+
+        no_fec_client.disconnect("done");
         server.shutdown().await;
     }
 }

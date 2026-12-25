@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use velox_core::audio::AUDIO_CHANNELS;
@@ -118,6 +120,7 @@ pub fn convert_stereo_i16_to_mix_bytes(
 pub struct AudioPlayer {
     tx: Option<SyncSender<Vec<u8>>>,
     thread: Option<JoinHandle<()>>,
+    muted: Arc<AtomicBool>,
 }
 
 impl AudioPlayer {
@@ -127,14 +130,16 @@ impl AudioPlayer {
     /// and exits gracefully without interrupting the viewer session.
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAPACITY);
+        let muted = Arc::new(AtomicBool::new(false));
+        let muted_flag = Arc::clone(&muted);
         let handle = thread::Builder::new()
             .name("velox-wasapi-audio".to_owned())
             .spawn(move || {
                 #[cfg(windows)]
-                win_impl::run_wasapi_loop(rx);
+                win_impl::run_wasapi_loop(rx, muted_flag);
                 #[cfg(not(windows))]
                 {
-                    let _ = rx;
+                    let _ = (rx, muted_flag);
                 }
             });
 
@@ -142,20 +147,31 @@ impl AudioPlayer {
             Ok(thread) => Self {
                 tx: Some(tx),
                 thread: Some(thread),
+                muted,
             },
             Err(err) => {
                 tracing::warn!(error = %err, "failed to spawn audio playback thread");
                 Self {
                     tx: None,
                     thread: None,
+                    muted,
                 }
             }
         }
     }
 
-    /// Enqueues an incoming Opus packet without blocking; drops if the playback queue is full
-    /// to preserve low latency.
+    /// Returns a shared mute toggle handle so UI components can mute/unmute local WASAPI output
+    /// atomically without locking.
+    pub fn mute_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.muted)
+    }
+
+    /// Enqueues an incoming Opus packet without blocking; drops if muted or if the playback queue
+    /// is full to preserve low latency.
     pub fn push_opus_packet(&self, packet: Vec<u8>) {
+        if self.muted.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(ref tx) = self.tx {
             let _ = tx.try_send(packet);
         }
@@ -174,7 +190,9 @@ impl Drop for AudioPlayer {
 #[cfg(windows)]
 mod win_impl {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use velox_core::audio::{OpusAudioDecoder, AUDIO_SAMPLE_RATE};
@@ -367,7 +385,7 @@ mod win_impl {
         Ok((sample_rate, channels, format))
     }
 
-    pub fn run_wasapi_loop(rx: Receiver<Vec<u8>>) {
+    pub fn run_wasapi_loop(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) {
         let _com = match ComGuard::init() {
             Ok(guard) => guard,
             Err(err) => {
@@ -390,7 +408,7 @@ mod win_impl {
 
         loop {
             let session_start = Instant::now();
-            match run_wasapi_session(&rx, &mut decoder, &mut has_started_once) {
+            match run_wasapi_session(&rx, &mut decoder, &mut has_started_once, &muted) {
                 SessionOutcome::ChannelClosed => break,
                 SessionOutcome::DeviceInvalidated => {
                     consecutive_reinit_failures = 0;
@@ -450,6 +468,7 @@ mod win_impl {
         rx: &Receiver<Vec<u8>>,
         decoder: &mut OpusAudioDecoder,
         has_started_once: &mut bool,
+        muted: &AtomicBool,
     ) -> SessionOutcome {
         // SAFETY: COM is initialized via `ComGuard` for the entire lifetime of this function.
         let enumerator: IMMDeviceEnumerator = match unsafe {
@@ -573,13 +592,32 @@ mod win_impl {
         loop {
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(pkt) => {
+                    if muted.load(Ordering::Relaxed) {
+                        pending.clear();
+                        while rx.try_recv().is_ok() {}
+                        continue;
+                    }
                     enqueue_opus(&pkt, &mut pending, &mut scratch);
                     while let Ok(more) = rx.try_recv() {
+                        if muted.load(Ordering::Relaxed) {
+                            pending.clear();
+                            break;
+                        }
                         enqueue_opus(&more, &mut pending, &mut scratch);
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if muted.load(Ordering::Relaxed) {
+                        pending.clear();
+                        continue;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => break SessionOutcome::ChannelClosed,
+            }
+
+            if muted.load(Ordering::Relaxed) {
+                pending.clear();
+                continue;
             }
 
             let queued_frames = pending.len() / frame_bytes;

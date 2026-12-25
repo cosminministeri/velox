@@ -51,11 +51,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.velox.remote.ffi.FfiAndroidAction
+import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.VeloxClientHandleInterface
@@ -101,6 +104,11 @@ fun QuickKeyBar(
     onDisconnectClick: () -> Unit,
     modifier: Modifier = Modifier,
     onSendCtrlAltDel: () -> Unit = {},
+    displays: List<FfiDisplayInfo> = emptyList(),
+    activeDisplayIndex: Int = 0,
+    audioMuted: Boolean = false,
+    onSwitchDisplay: (Int) -> Unit = {},
+    onToggleAudioMute: () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -146,6 +154,7 @@ fun QuickKeyBar(
                     val modifierBadge = buildString {
                         if (ctrlSticky) append(" · Ctrl")
                         if (altSticky) append(" · Alt")
+                        if (audioMuted) append(" · Muto")
                     }
                     Text(
                         text = if (expanded) {
@@ -186,6 +195,46 @@ fun QuickKeyBar(
                             text = "Tastiera",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (showImeBar) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (displays.size > 1) {
+                val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
+                val displayNumber = if (currentPos >= 0) {
+                    currentPos + 1
+                } else {
+                    (activeDisplayIndex + 1).coerceIn(1, displays.size)
+                }
+                val nextDisplay = if (currentPos >= 0) {
+                    displays[(currentPos + 1) % displays.size]
+                } else {
+                    displays.first()
+                }
+                val monitorLabel = "M$displayNumber/${displays.size}"
+                Surface(
+                    onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = "Cambia monitor $displayNumber di ${displays.size}"
+                        },
+                    shape = RoundedCornerShape(24.dp),
+                    color = VeloxColors.CyanContainer.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = monitorLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.CyanOnContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -265,6 +314,13 @@ fun QuickKeyBar(
                             label = if (showStatsHud) "HUD: On" else "HUD: Off",
                             active = showStatsHud,
                             onClick = onToggleStatsHud,
+                        )
+
+                        QuickGlassPill(
+                            label = if (audioMuted) "Muto" else "Audio",
+                            active = !audioMuted,
+                            isWarning = audioMuted,
+                            onClick = onToggleAudioMute,
                         )
 
                         QuickGlassPill(
@@ -1382,6 +1438,7 @@ private fun QuickGlassPill(
     label: String,
     active: Boolean,
     isDanger: Boolean = false,
+    isWarning: Boolean = false,
     onClick: () -> Unit,
 ) {
     val containerColor: Color
@@ -1392,6 +1449,12 @@ private fun QuickGlassPill(
             containerColor = VeloxColors.RoseContainer
             borderColor = VeloxColors.RoseBorder
             textColor = VeloxColors.RoseOnContainer
+        }
+
+        isWarning -> {
+            containerColor = VeloxColors.AmberContainer
+            borderColor = VeloxColors.AmberBorder
+            textColor = VeloxColors.Amber
         }
 
         active -> {

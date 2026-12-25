@@ -65,6 +65,7 @@ object VeloxPrefs {
     private const val KEY_CLIENT_PEER_ID = "client_peer_id"
     private const val KEY_TAILSCALE_API_KEY = "tailscale_api_key"
     private const val KEY_GITHUB_TOKEN = "github_token"
+    private const val KEY_STATS_HUD_ENABLED = "stats_hud_enabled"
     private const val MAX_SAVED_PEERS = 32
     private const val MAX_SAVED_FRIENDS = 64
     private const val DEFAULT_PORT = 47984
@@ -90,6 +91,18 @@ object VeloxPrefs {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_PREFERRED_CODEC, normalized).apply()
         return normalized
+    }
+
+    fun isStatsHudEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_STATS_HUD_ENABLED, true)
+    }
+
+    fun setStatsHudEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_STATS_HUD_ENABLED, enabled).apply()
     }
 
     fun normalizeAccessKey(raw: String?): String? {

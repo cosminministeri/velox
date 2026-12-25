@@ -1,9 +1,12 @@
 package com.velox.remote.bridge
 
+import android.os.SystemClock
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.ffi.ClientSessionCallback
 import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.FfiVideoFrame
@@ -12,10 +15,18 @@ import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.video.HardwareDecoder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
@@ -30,8 +41,12 @@ class ActiveClientSession private constructor(
 ) {
     private val closed = AtomicBoolean(false)
     private val lastKeyframeRequestMs = AtomicLong(0L)
+    private val lastDisplaySwitchMs = AtomicLong(0L)
     private val sinkLock = Any()
     private val ptsLock = Any()
+    private val muteLock = Any()
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val controlMutex = Mutex()
     private var ptsEpochUs: Long = 0L
     private var lastRawPtsUs: Long = -1L
 
@@ -66,6 +81,21 @@ class ActiveClientSession private constructor(
 
     private val _activeCodec = MutableStateFlow(FfiCodec.H264)
     val activeCodec: StateFlow<FfiCodec> = _activeCodec.asStateFlow()
+
+    private val _displays = MutableStateFlow<List<FfiDisplayInfo>>(emptyList())
+    val displays: StateFlow<List<FfiDisplayInfo>> = _displays.asStateFlow()
+
+    private val _activeDisplayIndex = MutableStateFlow(0)
+    val activeDisplayIndex: StateFlow<Int> = _activeDisplayIndex.asStateFlow()
+
+    private val _hostTelemetry = MutableStateFlow<FfiHostTelemetry?>(null)
+    val hostTelemetry: StateFlow<FfiHostTelemetry?> = _hostTelemetry.asStateFlow()
+
+    private val _audioMuted = MutableStateFlow(false)
+    val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
+
+    private val _decodeMs = MutableStateFlow(0f)
+    val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
 
     val isClosed: Boolean
         get() = closed.get()
@@ -103,7 +133,7 @@ class ActiveClientSession private constructor(
         }
 
         override fun onAudioPcm(pcmLeBytes: ByteArray, sampleRate: UInt, channels: UByte) {
-            if (closed.get()) return
+            if (closed.get() || _audioMuted.value) return
             audioPlayer?.writePcm(
                 pcmLeBytes = pcmLeBytes,
                 sampleRate = sampleRate.toInt(),
@@ -172,6 +202,7 @@ class ActiveClientSession private constructor(
                 audioPlayer = null
                 rejectNew = true
             } else {
+                player?.setMuted(_audioMuted.value)
                 audioPlayer = player
                 rejectNew = false
             }
@@ -278,6 +309,102 @@ class ActiveClientSession private constructor(
     }
 
     /**
+     * Requests the host to switch active capture monitor. Non-blocking; dispatches FFI call on
+     * [Dispatchers.IO] with serialized ordering so rapid taps always converge to the latest choice.
+     */
+    fun switchDisplay(index: Int) {
+        if (closed.get() || !::handle.isInitialized) return
+        val targetIndex = index.coerceIn(0, UByte.MAX_VALUE.toInt())
+        lastDisplaySwitchMs.set(SystemClock.elapsedRealtime())
+        _activeDisplayIndex.value = targetIndex
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get()) return@withLock
+                val latestTarget = _activeDisplayIndex.value.coerceIn(0, UByte.MAX_VALUE.toInt())
+                try {
+                    handle.switchDisplay(latestTarget.toUByte())
+                } catch (_: FfiException) {
+                    // Best-effort: host may reject or session closing; 1Hz poll reconciles.
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+    }
+
+    /**
+     * Toggles audio mute immediately on the local [AudioPlayer] and notifies the host off the
+     * main thread (`Dispatchers.IO`) so the host can pause audio transmission as well.
+     */
+    fun toggleAudioMute() {
+        if (closed.get() || !::handle.isInitialized) return
+        synchronized(muteLock) {
+            _audioMuted.value = !_audioMuted.value
+        }
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get()) return@withLock
+                val latestMuted = _audioMuted.value
+                val currentPlayer = synchronized(sinkLock) { audioPlayer }
+                currentPlayer?.setMuted(latestMuted)
+                try {
+                    handle.setAudioMute(latestMuted)
+                } catch (_: FfiException) {
+                    // Local AudioPlayer stays synced with user's mute toggle.
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+    }
+
+    private fun startTelemetryPolling() {
+        sessionScope.launch {
+            // Quick initial fetch so multi-monitor list & telemetry appear promptly on join.
+            pollHostStateOnce()
+            delay(INITIAL_TELEMETRY_POLL_DELAY_MS)
+            while (isActive && !closed.get()) {
+                pollHostStateOnce()
+                delay(TELEMETRY_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun pollHostStateOnce() {
+        if (closed.get() || !::handle.isInitialized) return
+        try {
+            val currentDisplays = handle.getDisplays()
+            if (currentDisplays != _displays.value) {
+                _displays.value = currentDisplays
+            }
+            val hostActive = handle.getActiveDisplay().toInt()
+            val elapsedSinceSwitch = SystemClock.elapsedRealtime() - lastDisplaySwitchMs.get()
+            if (hostActive == _activeDisplayIndex.value || elapsedSinceSwitch >= DISPLAY_SWITCH_SETTLE_MS) {
+                if (hostActive != _activeDisplayIndex.value) {
+                    _activeDisplayIndex.value = hostActive
+                }
+            }
+            val telemetry = handle.getHostTelemetry()
+            val hasTelemetry = telemetry.captureUs > 0u ||
+                telemetry.encodeUs > 0u ||
+                telemetry.displayCount > 0u ||
+                telemetry.zeroCopy ||
+                telemetry.fecActive
+            if (hasTelemetry) {
+                _hostTelemetry.value = telemetry
+            }
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: FfiException) {
+            // Best-effort telemetry poll.
+        }
+        val decMs = decoder?.decodeMs ?: 0f
+        if (decMs.isFinite() && decMs >= 0f) {
+            _decodeMs.value = decMs
+        }
+    }
+
+    /**
      * Releases media sinks and closes the native QUIC session cleanly. Idempotent.
      */
     fun closeSession() {
@@ -294,6 +421,7 @@ class ActiveClientSession private constructor(
             audioPlayer = null
             clipboardSync = null
         }
+        sessionScope.cancel()
         decoderToRelease?.release()
         audioToRelease?.release()
         clipToStop?.stop()
@@ -335,6 +463,9 @@ class ActiveClientSession private constructor(
 
     companion object {
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
+        private const val INITIAL_TELEMETRY_POLL_DELAY_MS = 250L
+        private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L
+        private const val DISPLAY_SWITCH_SETTLE_MS = 1_500L
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31
 
@@ -451,6 +582,7 @@ class ActiveClientSession private constructor(
                 clientHandle.welcome()
             } catch (e: RuntimeException) {
                 session.closed.set(true)
+                session.sessionScope.cancel()
                 try {
                     clientHandle.disconnect()
                 } catch (_: IllegalStateException) {
@@ -469,6 +601,7 @@ class ActiveClientSession private constructor(
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)
+            session.startTelemetryPolling()
             return session
         }
     }

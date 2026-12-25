@@ -7,8 +7,8 @@
 [![Release](https://img.shields.io/github/v/release/cosminministeri/velox?style=for-the-badge&color=22D3EE&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
-[![Transport](https://img.shields.io/badge/Transport-Media--over--QUIC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
-[![GPU](https://img.shields.io/badge/GPU-DXGI_%2B_NVENC_%2B_D3D11-38BDF8?style=for-the-badge&labelColor=0F172A)](#benchmark-reali-misurati)
+[![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
+[![GPU](https://img.shields.io/badge/GPU-Zero--Copy_VRAM_DXGI_%2B_NVENC_%2B_D3D11-38BDF8?style=for-the-badge&labelColor=0F172A)](#benchmark-reali-misurati)
 [![Zero Electron](https://img.shields.io/badge/Zero_Electron-Zero_WebView-10B981?style=for-the-badge&labelColor=0F172A)](#perché-velox)
 [![License: MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=for-the-badge&labelColor=0F172A)](Cargo.toml)
 
@@ -27,17 +27,17 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.7.2** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.8.0** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **Runtime** | **100% nativo** (`Velox.exe` singolo ~9.5 MB GPU Direct2D+DirectWrite, zero DLL esterne) | 150–400 MB RAM + browser Chromium |
+| **Runtime & UX Finestra** | **100% nativo** (`Velox.exe` singolo ~10.2 MB GPU Direct2D+DirectWrite, zero DLL esterne), **si apre sempre in finestra di default** (non invasivo!) + **pannello `⚙ Impostazioni`** + **Overlay `Ctrl+Shift+M`** | 150–400 MB RAM + browser Chromium, spesso invasivo a schermo intero |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
-| **Controllo Admin & UAC** | **1-Click Zero PowerShell (`Attiva Admin + UAC`)** → Servizio Windows `SYSTEM` (`VeloxService`): clicca finestre Admin, popup UAC, Lock Screen + `Ctrl+Alt+Del` (`SendSAS`) + hook `Win`/`Alt+Tab` | Spesso bloccato su UAC o richiede versioni a pagamento |
+| **Controllo Admin & UAC** | **1-Click Zero PowerShell (`Attiva Admin + UAC`)** → Servizio Windows `SYSTEM` (`VeloxService`): clicca finestre Admin, popup UAC, Lock Screen + `Ctrl+Alt+Del` (`SendSAS`) + hook `Win`/`Alt+Tab` + **Relative Mouse `WM_INPUT`** (`Ctrl+Shift+R`) | Spesso bloccato su UAC o richiede versioni a pagamento |
+| **Pipeline Host PC** | **100% Zero-Copy VRAM**: DXGI `DuplicateOutput1` → `ID3D11VideoProcessor` (8-slot NV12 ring) → **NVENC MFT (`IMFDXGIDeviceManager`)** (**`3.23 ms`** encode · **`5.75 ms`** totali su RTX 3090 HDR) + **Multi-Monitor** + **`MatchClient`** risoluzione RAII | Cattura CPU / copie PCIe pesanti |
+| **Pipeline Client PC** | **Zero-Copy VRAM D3D11 MF Decoder → `ID3D11VideoProcessor` → `IDXGISwapChain1`** (`< 1 ms`, VSync ON/OFF, **Ultra `2560×1440`** nativo, guardia TDR) + HUD `Enc · Dec · Net ms · ZC · FEC` | GDI / WebGL / compositing browser |
+| **Trasporto Video & Audio** | **Hybrid MoQ Per-GOP Uni-Streams + Reed-Solomon GF(256) FEC Datagrams (0-RTT recovery)** + BBR + ABR Queuing-Delay + **WASAPI Echo Cancellation** (esclude Discord/Teams) | TCP HoL-blocking o UDP raw senza FEC |
 | **Aggiornamenti** | **Auto-Updater In-App 1-Tap (Windows + Android)**: pulsante **`↻ Aggiorna`** sempre visibile in cima su entrambi i sistemi, pull P2P Tailscale/LAN (`:47987`) + GitHub Releases, preserva sempre `SYSTEM+UAC` | Download manuali o updater Electron pesanti |
-| **Trasporto Video** | **Media-over-QUIC Per-GOP Uni-Streams + BBR + ABR Queuing-Delay** (finestre QUIC `2–4 MiB`, zero spirale keyframe su WAN/4G) | TCP HoL-blocking o UDP raw vulnerabile al packet loss |
-| **Pipeline Host PC** | **DXGI `DuplicateOutput1` + `ID3D11VideoProcessor` GPU NV12 + NVENC H.264 High / HEVC** (`3.8–4.4 ms` encode) | Cattura CPU / conversioni software pesanti |
-| **Pipeline Client PC** | **Direct3D 11 `IDXGISwapChain1` (`FLIP_DISCARD`) + `ID3D11VideoProcessor`** (`< 1 ms`, **Ultra `2560×1440`** nativo) | GDI / WebGL / compositing browser |
 | **Bidirezionalità** | **PC → PC**, **Android → PC** e **PC → Android** (rootless `MediaProjection` + `Accessibility`) | Spesso solo monodirezionale |
-| **UX Smartphone** | Design Midnight Obsidian + Aurora, card dispositivi stile Parsec 1-tap `▶`, **Qualità + Codec H.264/HEVC**, Trackpad 1/2/3 dita, Touch diretto, **Pinch-to-Zoom 1x–5x**, pill 1-tap **Tastiera** Gboard + **`Win+X`** & **`Ctrl+Alt+Del`** | Cursore scomodo su schermi piccoli |
+| **UX Smartphone** | Design Midnight Obsidian + Aurora, card dispositivi 1-tap `▶`, **Stats HUD stile Parsec** (`Enc/Dec/Net/ZC/FEC`), **Multi-Monitor `M1/2`** & **Audio Mute** in `QuickKeyBar`, **Qualità 1440p + H.264/HEVC**, Trackpad 1/2/3 dita, Touch diretto, **Pinch-to-Zoom 1x–5x**, `Tastiera` Gboard + `Win+X` & `Ctrl+Alt+Del` | Cursore scomodo su schermi piccoli |
 | **Accesso Unattended** | **Chiave Personale fissa** + Inviti Amico (`Libero` / `Chiedi conferma` / `Solo vista`) + PIN monouso + TLS 1.3 SHA-256 Pinning | Richiede login/approvazione continua |
 
 ---
@@ -76,25 +76,25 @@ Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un 
 ```mermaid
 flowchart LR
     subgraph HOST["Host Windows / Android Phone Host"]
-        CAP["DXGI DuplicateOutput1<br/>+ ID3D11VideoProcessor<br/>(Resize + BT.709 BGRA→NV12 GPU)"]
-        ENC["Hardware NVENC MFT<br/>H.264 High / HEVC CBR<br/>VBV 500ms · QvS 50 · 0 B-frames"]
-        AUD_IN["WASAPI Loopback<br/>→ Pure-Rust Opus 48kHz"]
-        INP_IN["Win32 SendInput (UIPI-safe)<br/>/ Android AccessibilityService"]
+        CAP["DXGI DuplicateOutput1 (Multi-Monitor)<br/>+ ID3D11VideoProcessor 8-Slot VRAM Ring<br/>(Zero-Copy Resize + BT.709 NV12)"]
+        ENC["Hardware NVENC MFT (IMFDXGIDeviceManager)<br/>Zero-Copy VRAM · H.264 High / HEVC<br/>3.23 ms encode · 0 PCIe readback"]
+        AUD_IN["WASAPI Loopback + Echo Cancel<br/>(Exclude Discord/Teams) → Opus 48kHz"]
+        INP_IN["Win32 SendInput (Multi-Monitor + Rel)<br/>/ Android AccessibilityService"]
         CAP --> ENC
     end
 
     subgraph QUIC["velox-core · QUIC / TLS 1.3 + BBR (UDP 47984)"]
-        MOQ["Video: Per-GOP QUIC Uni-Streams<br/>(priorità crescente · reset su congestione)"]
+        MOQ["Video: Hybrid MoQ Per-GOP Uni-Streams<br/>+ Reed-Solomon GF(256) FEC Datagrams (0xFE)"]
         DG["Audio: QUIC Datagrams<br/>(1 pacchetto Opus · 128 KB cap)"]
-        BI["Input & Clipboard: Bi-Streams<br/>(affidabili · anti-loop hash)"]
+        BI["Input, Display, Telemetry & Clipboard<br/>(Bi-Streams affidabili · anti-loop hash)"]
         SEC["ECDSA P-256 · Cert Pinning SHA-256<br/>Chiave Personale / PIN + Rate Limiter"]
     end
 
-    subgraph CLIENT["Client Windows (Velox.exe --viewer) / Client Android"]
-        DEC["MF H.264/HEVC → Raw NV12<br/>/ Android MediaCodec Low-Latency"]
-        REN["D3D11 IDXGISwapChain1 (FLIP_DISCARD)<br/>+ ID3D11VideoProcessor (&lt; 1 ms)<br/>/ TextureView Zoom 1x–5x"]
-        AUD_OUT["WASAPI Render / AudioTrack"]
-        UI_IN["Mouse/Tastiera / Trackpad 1-2-3 dita<br/>+ QuickKeyBar Dev"]
+    subgraph CLIENT["Client Windows (In finestra · Overlay D2D) / Android"]
+        DEC["Zero-Copy D3D11 MF H.264/HEVC Decoder<br/>/ Android MediaCodec Low-Latency"]
+        REN["D3D11 IDXGISwapChain1 + VideoProcessor (&lt; 1 ms)<br/>+ Native D2D Overlay (Ctrl+Shift+M)<br/>/ TextureView Zoom 1x–5x + Stats HUD"]
+        AUD_OUT["WASAPI Render / AudioTrack (Mute 1-tap)"]
+        UI_IN["Raw Mouse (Ctrl+Shift+R) + WH_KEYBOARD_LL<br/>/ Trackpad 1-2-3 dita + QuickKeyBar"]
         DEC --> REN
     end
 
@@ -103,30 +103,30 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.7.2)
-- **Self-Installer Nativo 1-Click Zero-PowerShell (`Velox.exe --install-service`):** un solo click sul badge **`Attiva Admin + UAC (1-click) →`** (con prompt UAC nativo di Windows) installa `Velox.exe` in `C:\Program Files\Velox\Velox.exe`, blinda Owner + ACL (`SYSTEM`/`Administrators`) su `Program Files\Velox` e `C:\ProgramData\Velox`, imposta `SoftwareSASGeneration = 3`, apre il Firewall (`UDP 47984/47986`, `TCP 47987`), registra/avvia **`VeloxService`** (`NT AUTHORITY\SYSTEM`) e crea `Desktop\Velox.lnk`. Ogni aggiornamento in-app successivo aggiorna atomicamente `C:\Program Files\Velox\Velox.exe` preservando sempre `● SYSTEM+UAC · Controllo totale`.
-- **Auto-Updater In-App 1-Tap su Windows & Android (`v0.7.2`):** sia su Windows che su Android (pillola **`↻ Aggiorna`** / **`⬆ vX.Y.Z`** sempre visibile nell'header principale) l'app interroga in parallelo i PC Velox raggiungibili su Tailscale/LAN (`TCP 47987`, inclusi gli IP degli **Amici salvati**) e GitHub Releases, verifica **SHA-256 + firma certificato** e applica l'aggiornamento con 1 tap.
-- **Interfaccia GPU Direct2D + DirectWrite (`Velox.exe`) & Flagship Compose Android:** dashboard widescreen `860×550` DIPs stile Parsec renderizzata via **Direct2D + DirectWrite ClearType** (zero Electron, zero WebView, zero dropdown bianchi Win32) con sidebar host (`Velox ID`, stato `● SYSTEM+UAC`, PIN 1-click), **griglia 2 colonne scrollabile di card dispositivi** con icone vettoriali PC/Android/Ospite e tasto diretto **`Avvia ▶`**, pillole segmentate `Qualità`/`Codec` e UI Android coordinata Midnight Obsidian + Aurora con 1-tap quick-connect.
-- **ABR Queuing-Delay + Finestre QUIC WAN `2 MiB` + H.264 High / HEVC:** l'ABR usa la variazione di queuing delay (`rtt_ms - min_rtt_ms` su finestra scorrevole BBR 20 tick con isteresi 2 tick) invece di soglie RTT fisse, mantenendo 1440p60 / 1080p60 cristallini anche su link WAN/Tailscale da `70–100 ms`; finestre QUIC alzate a `2 MiB` (`4 MiB` conn), NVENC in **H.264 High Profile** (8×8 DCT) o **HEVC** selezionabile 1-tap con `QualityVsSpeed=50` e VBV `500 ms`.
-- **Servizio Windows `SYSTEM` + Secure Desktop UAC + `WH_KEYBOARD_LL`:** `VeloxService` avvia `--system-host` nella sessione console attiva con switch dinamico `OpenInputDesktop`/`SetThreadDesktop` (`Default` ↔ `Winlogon` UAC & Lock Screen) e `sas.dll!SendSAS` per `Ctrl+Alt+Del`. Lato viewer Windows, un hook `WH_KEYBOARD_LL` lock-free inoltra `Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc` e `Alt+F4` al PC remoto.
-- **Lista Amici stile Parsec & P2P senza Tailscale:** ogni dispositivo genera un `Velox ID` permanente (`VLX-XXXX-XXXX`) derivato dal certificato ECDSA P-256. Con **Invita Amico** (`velox://friend?...`) imposti permessi per amico (**Libero**, **Chiedi conferma** con popup nativo stile Parsec 25s, o **Solo vista** con blocco input e clipboard). La connessione sceglie automaticamente **LAN → Signaling P2P hole-punching (`VeloxMuxUdpSocket` sulla stessa porta `47984`) → Pubblico (STUN RFC 5389 + UPnP IGD) → Tailscale (fallback opzionale)**.
-- **Media-over-QUIC Per-GOP Uni-Streams (`STREAM_TAG_VIDEO = 0x04`):** ogni GOP viaggia su uno stream QUIC unidirezionale dedicato con priorità crescente (`set_priority`) + BBR + GPU `ID3D11VideoProcessor` su host e client (`< 1 ms`).
-- **Tastiera Smartphone Nativa (`RemoteImeEditText`):** pulsante `Tastiera` 1-tap con autocorrezione/swipe Gboard, `BreakIterator` grapheme per accenti italiani ed emoji, scancode hardware Win32 + tasti Admin **`Win+X`** e **`Ctrl+Alt+Del`**.
+### Scelte tecniche chiave (Velox v0.8.0 — Parsec Killer Edition)
+- **Zero-Copy VRAM End-to-End (Host & Client):** lato Host, `DxgiCapturer` (`DuplicateOutput1` con skip automatico del 1° frame warmup FP16 su Windows 11 HDR) scrive direttamente in un **ring pool VRAM a 8 slot NV12** tramite `ID3D11VideoProcessor` e consegna la texture GPU a **NVENC MFT** via `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` (**zero copie PCIe**, **`3.23 ms`** encode e **`5.75 ms`** totali su RTX 3090 HDR). Lato Client Windows, il decoder Media Foundation decodifica direttamente in VRAM D3D11 con guardia `device_generation` anti-TDR e consegna la texture a `IDXGISwapChain1` (`< 1 ms`, VSync ON/OFF).
+- **Sempre in Finestra di Default + Pannello `⚙ Impostazioni` + Overlay Nativo Direct2D (`Ctrl+Shift+M`):** sia la Dashboard che il Viewer continuano ad aprirsi **in finestra di default** (non invasivo rispetto a Parsec; `F11` o impostazione per schermo intero). La Dashboard integra una vista nativa Direct2D **`⚙ Impostazioni`** (`Host` + `Client`, salvataggio atomico `settings.json` con hot-reload 2s nel servizio `SYSTEM`) e il Viewer offre un **Overlay Direct2D layered** (`Ctrl+Shift+M` + badge discreto `V` `28×28` DIP) per cambiare monitor, profilo, risoluzione, VSync, Immersive, Relative Mouse, Audio Mute o inviare `Ctrl+Alt+Del` al volo.
+- **Multi-Monitor, Risoluzione `MatchClient` (RAII), Relative Mouse & WASAPI Echo Cancel:** enumerazione di tutti i monitor dell'host con switch live (`Ctrl+Shift+D`, Overlay Windows o pill `M1/2` su Android) e `SendInput` `MOUSEEVENTF_VIRTUALDESK`; cambio risoluzione host sicuro con ripristino garantito alla disconnessione (`DisplayResolutionGuard`); **Relative Mouse** hardware (`WM_INPUT` + `ClipCursor`, `Ctrl+Shift+R`) per giochi FPS/3D e CAD; **WASAPI Process Loopback Exclude** per escludere automaticamente Discord o Microsoft Teams dallo stream audio.
+- **Hybrid MoQ + Reed-Solomon GF(256) FEC (`crates/core/src/fec.rs`):** i frame video ≤ 48 KiB viaggiano su QUIC Datagrams protetti da shard di parità **Reed-Solomon GF(256)** (matrice di Cauchy, recovery 0-RTT senza ritrasmissioni su Wi-Fi/4G con packet loss), mentre i keyframe/frame grandi usano **Media-over-QUIC Per-GOP Uni-Streams** con `VideoReorderBuffer` (100% retrocompatibile con `v0.7.x`).
+- **Telemetria Parsec-Style Live (`Enc · Dec · Net ms · ZC · FEC`):** sia il Viewer Windows (titlebar + Overlay) sia Android (`StatsHudBadge` + toggle *Mostra Stats HUD*) mostrano in tempo reale millisecondi di encoding host, decoding client, RTT rete, stato Zero-Copy (`ZC`) e stato `FEC`.
+- **Self-Installer Nativo 1-Click Zero-PowerShell (`Velox.exe --install-service`) & Auto-Updater In-App 1-Tap:** un solo click sul badge **`Attiva Admin + UAC (1-click) →`** installa `VeloxService` (`NT AUTHORITY\SYSTEM`) in `C:\Program Files\Velox\Velox.exe` con UAC/Lock Screen/`SendSAS` permanenti; su Windows e Android il pulsante **`↻ Aggiorna`** aggiorna 1-tap via P2P Tailscale/LAN (`TCP 47987`) o GitHub preservando sempre `● SYSTEM+UAC`.
+- **Lista Amici stile Parsec & P2P senza Tailscale:** `Velox ID` permanente (`VLX-XXXX-XXXX`), permessi granulari (**Libero**, **Chiedi conferma** 25s, **Solo vista** con blocco input/clipboard/display/risoluzione/audio), routing automatico **LAN → Signaling P2P hole-punching (`47984`) → Pubblico (STUN/UPnP) → Tailscale**.
 
 ---
 
 ## Benchmark Reali Misurati
 
-Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **2560×1440 HDR**, Windows 11):
+Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **2560×1440 HDR**, Windows 11, release `velox-host.exe --encode-test`):
 
 | Metrica | Risultato misurato | Note |
 |---|---|---|
-| **Cattura DXGI + GPU Resize (1440p→1080p) + GPU BT.709 NV12** | **`4.49 ms`** | `ID3D11VideoProcessor` su GPU (zero conversione CPU) |
-| **Encoding Hardware NVENC H.264 High (1080p60 CBR)** | **`3.76–4.37 ms`** | Media Foundation Async MFT, High Profile 8×8 DCT, `QvS=50`, 0 B-frames, VBV `500 ms` |
-| **Rendering Client Windows (NV12 → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`, `Present(0, 0)`) |
-| **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~9.5 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS), zero PowerShell |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.6 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~14.6 MB` |
-| **Qualità & Verifica automatica** | **`161/161` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` |
+| **Cattura DXGI + GPU Resize (1440p→1080p) + BT.709 NV12 Zero-Copy** | **`2.52 ms`** *(media)* | `ID3D11VideoProcessor` su ring pool VRAM 8-slot (`zero_copy=true`, 0 copie PCIe) |
+| **Encoding Hardware NVENC H.264 High Zero-Copy (1080p60 CBR)** | **`3.23 ms`** *(3.10–3.49 ms steady)* | Media Foundation Async MFT via `IMFDXGIDeviceManager`, High Profile, `QvS=50`, 0 B-frames |
+| **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
+| **Rendering Client Windows (D3D11 Zero-Copy → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`), VSync configurabile ON/OFF |
+| **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Updater)** | **`~10.16 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS), zero PowerShell |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~5.78 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~15.20 MB` (`v0.8.0` / `versionCode 10`) |
+| **Qualità & Verifica automatica** | **`191/191` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -148,7 +148,7 @@ Il client negozia automaticamente risoluzione, FPS, codec (`H.264`/`HEVC`) e bit
 Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cosminministeri/velox/releases/latest)**:
 
 ### 1. Windows — PC da controllare (Zero PowerShell · 1-Click Nativo!)
-1. Scarica direttamente il singolo file **`Velox.exe`** (`~9.5 MB`, zero installazione, zero PowerShell) e aprilo con doppio click.
+1. Scarica direttamente il singolo file **`Velox.exe`** (`~10.2 MB`, zero installazione, zero PowerShell) e aprilo con doppio click.
 2. Clicca il badge **`Attiva Admin + UAC (1-click) →`** in alto a sinistra e premi **Sì** sul prompt UAC nativo di Windows:
    - `Velox.exe` installa e avvia automaticamente **`VeloxService`** (`NT AUTHORITY\SYSTEM`) in `C:\Program Files\Velox\Velox.exe`, abilita UAC / Lock Screen / `Ctrl+Alt+Del` (`SoftwareSASGeneration`), apre il Firewall (`UDP 47984/47986`, `TCP 47987`), crea il collegamento sul Desktop e si riapre subito in **`● SYSTEM+UAC · Controllo totale`** — **permanente** anche dopo riavvii e futuri aggiornamenti in-app!
 3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**).
@@ -158,7 +158,7 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 2. Clicca **`Avvia ▶`** direttamente sulla card del tuo PC nella griglia dispositivi (o inserisci IP + **Chiave Personale** in *Connessione Rapida*).
 
 ### 3. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.7.2`, `versionCode 9`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.8.0`, `versionCode 10`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -178,17 +178,20 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 | **Modalità Trackpad** *(default)* | 1 dito muove il cursore · Tap 1 dito = Click sinistro · Tap 2 dita = Click destro · Scroll 2 dita = Rotella · Doppio tap + trascina = Drag |
 | **Modalità Touch Diretto** | Tocco diretto sulle coordinate esatte dello schermo del PC |
 | **Pinch-to-Zoom & Pan** | Zoom fluido **1× – 5×** con due dita per leggere codice, terminali e UI piccole |
-| **Tastiera & Tasti Admin** | Pill **`Tastiera`** 1-tap (Gboard, accenti, emoji, Bluetooth/USB) · **`Win+X`** (menu Admin) · **`Ctrl+Alt+Del`** (`SendSAS`) · `Esc`, `Tab`, `Ctrl`/`Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C`/`Ctrl+V` |
+| **Tastiera, Monitor, Audio & Tasti Admin** | Pill **`Tastiera`** 1-tap (Gboard, accenti, emoji) · **Switch Multi-Monitor `M1/2`** · **Audio/Muto** 1-tap · **Stats HUD** (`Enc/Dec/Net/ZC/FEC`) · **`Win+X`** · **`Ctrl+Alt+Del`** (`SendSAS`) · `Esc`, `Tab`, `Ctrl`/`Alt` (sticky), `Win`, `Alt+Tab`, frecce, `Ctrl+C`/`Ctrl+V` |
 
-### Viewer Windows (`Velox.exe --viewer` / `velox-client.exe`)
+### Viewer Windows (`Velox.exe --viewer` / `velox-client.exe` — in finestra di default)
 | Scorciatoia | Azione |
 |---|---|
+| **`Ctrl + Shift + M`** *(o badge `V`)* | Apre/chiude l'**Overlay Menu nativo Direct2D** (Monitor, Qualità, Risoluzione, Audio Mute, VSync, Immersive, Relative Mouse, `Ctrl+Alt+Del`) |
+| **`Ctrl + Shift + D`** | Cambia monitor remoto (**Multi-Monitor** live) |
+| **`Ctrl + Shift + R`** | Attiva/disattiva **Relative Mouse** hardware (`WM_INPUT` + `ClipCursor`, per giochi FPS/3D e CAD) |
+| **`Ctrl + Shift + I`** *(o `Ctrl+Alt+Shift+G`)* | Attiva/disattiva **Immersive Keys** (`[Keys: Remote]` / `[Keys: Local]`) |
 | **`Win`, `Alt+Tab`, `Win+X`, `Ctrl+Shift+Esc`, `Alt+F4`** | Inoltrati direttamente al **PC remoto** mentre il viewer è in primo piano (`WH_KEYBOARD_LL`) |
 | **`Ctrl + Alt + End`** | Invia **`Ctrl + Alt + Del`** (`SendSAS`) al PC remoto |
 | **`Ctrl + Alt + 1 / 2 / 3`** | Cambia live il target bitrate ABR (`1` = 4G, `2` = Auto, `3` = Ultra; `AltGr` escluso) |
-| **`Ctrl + Alt + Shift + G`** | Attiva/disattiva la cattura tasti sistema (`[Keys: Remote]` / `[Keys: Local]`) |
 | **`Ctrl + Alt + Shift + Q`** | Chiude la finestra viewer rilasciando tutti i modificatori |
-| **`F11`** | Attiva/disattiva schermo intero borderless |
+| **`F11`** | Attiva/disattiva schermo intero borderless (default: **in finestra**) |
 | **`Ctrl + Alt + K`** | Forza un keyframe IDR istantaneo |
 | **PC → Android** | Click/drag tradotti in gesture touch reali (`dispatchGesture`), tasto destro = *Indietro*, tasto centrale / shortcut = *Home / Recenti*, digitazione diretta via `TextInput` |
 
@@ -235,7 +238,7 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (161 test)
+# 1. Lint rigoroso & suite completa test Rust (191 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

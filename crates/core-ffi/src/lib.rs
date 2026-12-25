@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, TrySendError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -319,6 +319,25 @@ pub struct FfiSessionStats {
     pub packet_loss_pct: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDisplayInfo {
+    pub index: u8,
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiHostTelemetry {
+    pub capture_us: u32,
+    pub encode_us: u32,
+    pub active_display: u8,
+    pub display_count: u8,
+    pub zero_copy: bool,
+    pub fec_active: bool,
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiRemoteInput {
     Touch {
@@ -370,6 +389,8 @@ pub trait PhoneHostCallback: Send + Sync {
 pub struct VeloxClientHandle {
     session: Arc<QuicClientSession>,
     welcome: FfiWelcomeInfo,
+    displays: Arc<RwLock<(Vec<FfiDisplayInfo>, u8)>>,
+    host_telemetry: Arc<RwLock<FfiHostTelemetry>>,
 }
 
 fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, FfiError> {
@@ -448,6 +469,11 @@ fn finish_client_session(
     };
 
     let session = Arc::new(session);
+    let displays: Arc<RwLock<(Vec<FfiDisplayInfo>, u8)>> = Arc::new(RwLock::new((Vec::new(), 0)));
+    let host_telemetry: Arc<RwLock<FfiHostTelemetry>> =
+        Arc::new(RwLock::new(FfiHostTelemetry::default()));
+    let displays_rx = Arc::clone(&displays);
+    let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
     let (cb_tx, cb_rx) = sync_channel::<ClientCallbackMsg>(CALLBACK_CHANNEL_CAP);
 
@@ -511,6 +537,43 @@ fn finish_client_session(
                         packet_loss_pct: s.packet_loss_pct,
                     }));
                 }
+                ClientEvent::DisplayListUpdated {
+                    displays: list,
+                    active_index,
+                } => {
+                    let mapped: Vec<FfiDisplayInfo> = list
+                        .into_iter()
+                        .map(|d| FfiDisplayInfo {
+                            index: d.index,
+                            name: d.name,
+                            width: d.width,
+                            height: d.height,
+                            is_primary: d.is_primary,
+                        })
+                        .collect();
+                    if let Ok(mut guard) = displays_rx.write() {
+                        *guard = (mapped, active_index);
+                    }
+                }
+                ClientEvent::HostTelemetryUpdated {
+                    capture_us,
+                    encode_us,
+                    active_display,
+                    display_count,
+                    zero_copy,
+                    fec_active,
+                } => {
+                    if let Ok(mut guard) = telemetry_rx.write() {
+                        *guard = FfiHostTelemetry {
+                            capture_us,
+                            encode_us,
+                            active_display,
+                            display_count,
+                            zero_copy,
+                            fec_active,
+                        };
+                    }
+                }
                 ClientEvent::Disconnected { reason } => {
                     let msg = ClientCallbackMsg::Disconnected(reason);
                     if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
@@ -525,7 +588,12 @@ fn finish_client_session(
         }
     });
 
-    Ok(Arc::new(VeloxClientHandle { session, welcome }))
+    Ok(Arc::new(VeloxClientHandle {
+        session,
+        welcome,
+        displays,
+        host_telemetry,
+    }))
 }
 
 #[uniffi::export]
@@ -807,6 +875,40 @@ impl VeloxClientHandle {
             .unwrap_or(0)
     }
 
+    pub fn switch_display(&self, display_index: u8) -> Result<(), FfiError> {
+        self.session
+            .switch_display(display_index)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn set_audio_mute(&self, muted: bool) -> Result<(), FfiError> {
+        self.session
+            .set_audio_mute(muted)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn get_displays(&self) -> Vec<FfiDisplayInfo> {
+        self.displays
+            .read()
+            .map(|g| g.0.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn get_active_display(&self) -> u8 {
+        self.displays.read().map(|g| g.1).unwrap_or(0)
+    }
+
+    pub fn get_host_telemetry(&self) -> FfiHostTelemetry {
+        self.host_telemetry
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
     pub fn disconnect(&self) {
         self.session.disconnect("client disconnected");
     }
@@ -1027,6 +1129,9 @@ impl VeloxPhoneHostHandle {
                             });
                         }
                     }
+                    HostEvent::SwitchDisplayRequested(_)
+                    | HostEvent::ResolutionModeRequested(_)
+                    | HostEvent::AudioMuteChanged(_) => {}
                 }
             }
         });
@@ -1597,25 +1702,70 @@ mod tests {
 
         assert_eq!(client.welcome().width, 1920);
         client.send_ctrl_alt_del().expect("send ctrl-alt-del");
+        client.switch_display(1).expect("switch_display");
 
         rt.block_on(async {
+            host_server
+                .send_display_list(
+                    vec![
+                        velox_core::protocol::DisplayInfo {
+                            index: 0,
+                            name: "Main".to_owned(),
+                            width: 1920,
+                            height: 1080,
+                            is_primary: true,
+                        },
+                        velox_core::protocol::DisplayInfo {
+                            index: 1,
+                            name: "Second".to_owned(),
+                            width: 2560,
+                            height: 1440,
+                            is_primary: false,
+                        },
+                    ],
+                    1,
+                )
+                .await
+                .expect("send display list");
+            host_server
+                .send_host_telemetry(900, 3100, 1, 2, true, true)
+                .await
+                .expect("send host telemetry");
+
             let mut got_cad = false;
+            let mut got_switch = false;
             tokio::time::timeout(Duration::from_secs(2), async {
-                while let Some(ev) = host_events.recv().await {
-                    if matches!(
-                        ev,
-                        HostEvent::Input(InputEvent::SystemCommand {
-                            command: SystemCommand::SendCtrlAltDel
-                        })
-                    ) {
-                        got_cad = true;
-                        break;
+                while !(got_cad && got_switch) {
+                    match host_events.recv().await {
+                        Some(HostEvent::Input(InputEvent::SystemCommand {
+                            command: SystemCommand::SendCtrlAltDel,
+                        })) => got_cad = true,
+                        Some(HostEvent::SwitchDisplayRequested(1)) => got_switch = true,
+                        Some(_) => {}
+                        None => break,
                     }
                 }
             })
             .await
-            .expect("host receives ctrl-alt-del");
-            assert!(got_cad);
+            .expect("host receives ctrl-alt-del and switch_display");
+            assert!(got_cad && got_switch);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.get_displays().len() != 2
+                    || client.get_host_telemetry().encode_us != 3100
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("ffi client caches displays and telemetry");
+            assert_eq!(client.get_active_display(), 1);
+            let tele = client.get_host_telemetry();
+            assert_eq!(tele.capture_us, 900);
+            assert_eq!(tele.encode_us, 3100);
+            assert_eq!(tele.display_count, 2);
+            assert!(tele.zero_copy && tele.fec_active);
+
             host_server.shutdown().await;
         });
 

@@ -53,6 +53,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -182,6 +184,7 @@ private data class LoadedConnectPrefs(
     val savedPhoneCertSha256: String?,
     val savedTsKey: String?,
     val savedGitHubToken: String?,
+    val statsHudEnabled: Boolean,
 )
 
 @Composable
@@ -235,6 +238,7 @@ fun ConnectScreen(
     var certPin by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedCodecName by rememberSaveable { mutableStateOf(FfiCodec.H264.name) }
     var selectedProfileName by rememberSaveable { mutableStateOf(FfiQualityProfile.AUTO.name) }
+    var statsHudEnabled by rememberSaveable { mutableStateOf(true) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
 
     var isConnecting by remember { mutableStateOf(false) }
@@ -553,6 +557,7 @@ fun ConnectScreen(
                 savedPhoneCertSha256 = VeloxPrefs.getPhoneHostCertSha256(context),
                 savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
                 savedGitHubToken = VeloxPrefs.getGitHubToken(context),
+                statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
             )
         }
         val savedKey = loaded.savedKey
@@ -570,6 +575,7 @@ fun ConnectScreen(
         signalingServerSaved = savedSignaling
         tailscaleApiKeySaved = savedTsKey
         githubTokenSaved = savedGhToken
+        statsHudEnabled = loaded.statsHudEnabled
         if (savedPhoneCert != null && phoneCertSha256 == null) {
             phoneCertSha256 = savedPhoneCert
         }
@@ -1529,6 +1535,11 @@ fun ConnectScreen(
                             },
                             selectedProfile = selectedProfile,
                             onSelectProfile = { selectedProfileName = it.name },
+                            showStatsHud = statsHudEnabled,
+                            onToggleStatsHud = { enabled ->
+                                statsHudEnabled = enabled
+                                VeloxPrefs.setStatsHudEnabled(context, enabled)
+                            },
                             signalingServerInput = signalingServerInput,
                             signalingServerSaved = signalingServerSaved.isNotEmpty(),
                             signalingNotice = signalingNotice,
@@ -2179,6 +2190,8 @@ private fun ConnectCard(
     onSelectCodec: (FfiCodec) -> Unit,
     selectedProfile: FfiQualityProfile,
     onSelectProfile: (FfiQualityProfile) -> Unit,
+    showStatsHud: Boolean,
+    onToggleStatsHud: (Boolean) -> Unit,
     signalingServerInput: String,
     signalingServerSaved: Boolean,
     signalingNotice: String?,
@@ -2483,6 +2496,8 @@ private fun ConnectCard(
                 onSelectProfile = onSelectProfile,
                 selectedCodec = selectedCodec,
                 onSelectCodec = onSelectCodec,
+                showStatsHud = showStatsHud,
+                onToggleStatsHud = onToggleStatsHud,
             )
 
             if (certPin != null) {
@@ -3354,6 +3369,8 @@ private fun QualityAndCodecPanel(
     onSelectProfile: (FfiQualityProfile) -> Unit,
     selectedCodec: FfiCodec,
     onSelectCodec: (FfiCodec) -> Unit,
+    showStatsHud: Boolean,
+    onToggleStatsHud: (Boolean) -> Unit,
 ) {
     val target = remember(selectedProfile) { negotiatedProfileTarget(selectedProfile) }
     val codecLabel = if (selectedCodec == FfiCodec.HEVC) "HEVC" else "H.264"
@@ -3510,6 +3527,38 @@ private fun QualityAndCodecPanel(
                     color = VeloxColors.CyanOnContainer,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Mostra Stats HUD (Enc/Dec/Net)",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = VeloxColors.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = showStatsHud,
+                    onCheckedChange = onToggleStatsHud,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = VeloxColors.CyanDeep,
+                        checkedTrackColor = VeloxColors.Cyan,
+                        checkedBorderColor = VeloxColors.Cyan,
+                        uncheckedThumbColor = VeloxColors.TextSecondary,
+                        uncheckedTrackColor = VeloxColors.Obsidian,
+                        uncheckedBorderColor = VeloxColors.SlateBorder,
+                    ),
                 )
             }
         }
@@ -4630,7 +4679,7 @@ private fun friendlyConnectError(raw: String): String {
 private fun ConnectMinimalPreview() {
     VeloxTheme {
         ConnectScreen(
-            initialDiagnostics = CoreDiagnostics(true, "0.7.0", 1, 1120, 47984, null),
+            initialDiagnostics = CoreDiagnostics(true, "0.8.0", 1, 1120, 47984, null),
             initialLocalIps = listOf("100.123.217.67"),
             initialAccessibilityEnabled = true,
             initialFriends = listOf(

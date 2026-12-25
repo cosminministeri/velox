@@ -1,0 +1,740 @@
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+pub const SETTINGS_FILENAME: &str = "settings.json";
+pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
+pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
+
+const MAX_JSON_DEPTH: usize = 16;
+const MIN_HOST_FPS: u8 = 15;
+const MAX_HOST_FPS: u8 = 240;
+const MIN_HOST_BITRATE_KBPS: u32 = 1_000;
+const MAX_HOST_BITRATE_KBPS: u32 = 100_000;
+const MAX_DISPLAY_INDEX: u8 = 15;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ResolutionMode {
+    #[default]
+    KeepHost,
+    MatchClient,
+    Fixed1080p,
+    Fixed1440p,
+}
+
+impl ResolutionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::KeepHost => "keep_host",
+            Self::MatchClient => "match_client",
+            Self::Fixed1080p => "fixed_1080p",
+            Self::Fixed1440p => "fixed_1440p",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep_host" | "keephost" => Some(Self::KeepHost),
+            "match_client" | "matchclient" => Some(Self::MatchClient),
+            "fixed_1080p" | "fixed1080p" | "1080p" => Some(Self::Fixed1080p),
+            "fixed_1440p" | "fixed1440p" | "1440p" => Some(Self::Fixed1440p),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent shared Host + Client settings stored atomically as JSON (`settings.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VeloxSettings {
+    // Host settings
+    pub host_fps: u8,
+    pub host_max_bitrate_kbps: u32,
+    pub host_resolution_mode: ResolutionMode,
+    pub host_display_index: u8,
+    pub host_audio_enabled: bool,
+    pub host_audio_exclude_process: Option<String>,
+    pub host_fec_enabled: bool,
+    pub start_minimized: bool,
+
+    // Client settings
+    pub client_windowed_default: bool,
+    pub client_vsync: bool,
+    pub client_immersive_default: bool,
+    pub client_show_overlay_button: bool,
+    pub client_show_stats_hud: bool,
+    pub client_relative_mouse_default: bool,
+    pub client_fec_enabled: bool,
+}
+
+impl Default for VeloxSettings {
+    fn default() -> Self {
+        Self {
+            host_fps: 60,
+            host_max_bitrate_kbps: 25_000,
+            host_resolution_mode: ResolutionMode::KeepHost,
+            host_display_index: 0,
+            host_audio_enabled: true,
+            host_audio_exclude_process: None,
+            host_fec_enabled: true,
+            start_minimized: false,
+            client_windowed_default: true,
+            client_vsync: false,
+            client_immersive_default: true,
+            client_show_overlay_button: true,
+            client_show_stats_hud: true,
+            client_relative_mouse_default: false,
+            client_fec_enabled: true,
+        }
+    }
+}
+
+/// Validates and sanitizes an optional process name excluded from host loopback audio
+/// (max 64 printable ASCII characters; rejects `/`, `\`, `..`, and control characters).
+pub fn sanitize_audio_exclude_process(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AUDIO_EXCLUDE_PROCESS_BYTES {
+        return None;
+    }
+    if trimmed.contains("..") {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && b != b'/' && b != b'\\')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+impl VeloxSettings {
+    /// Clamps numeric fields to safe bounds and sanitizes optional string fields in place.
+    pub fn sanitize(&mut self) {
+        self.host_fps = self.host_fps.clamp(MIN_HOST_FPS, MAX_HOST_FPS);
+        self.host_max_bitrate_kbps = self
+            .host_max_bitrate_kbps
+            .clamp(MIN_HOST_BITRATE_KBPS, MAX_HOST_BITRATE_KBPS);
+        self.host_display_index = self.host_display_index.min(MAX_DISPLAY_INDEX);
+        self.host_audio_exclude_process =
+            sanitize_audio_exclude_process(self.host_audio_exclude_process.as_deref());
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+
+    /// Loads settings from JSON, falling back to `VeloxSettings::default()` if the file is
+    /// missing, exceeds 32 KiB, or contains invalid JSON. Unknown fields are ignored.
+    pub fn load(path: &Path) -> Self {
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::default();
+        };
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_SETTINGS_FILE_BYTES as u64)
+        {
+            tracing::warn!(path = %path.display(), "ignoring oversized settings.json");
+            return Self::default();
+        }
+        let mut raw = Vec::new();
+        let mut limited = file.take((MAX_SETTINGS_FILE_BYTES + 1) as u64);
+        if limited.read_to_end(&mut raw).is_err() || raw.len() > MAX_SETTINGS_FILE_BYTES {
+            tracing::warn!(path = %path.display(), "failed to read settings.json within cap");
+            return Self::default();
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            tracing::warn!(path = %path.display(), "settings.json contains invalid UTF-8");
+            return Self::default();
+        };
+        match parse_settings_json(text) {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "ignoring corrupt settings.json"
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Atomically writes sanitized settings JSON using a temp file + `sync_all` + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let clean = self.clone().sanitized();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create settings directory: {e}"))?;
+        }
+        let json = serialize_settings_json(&clean);
+        write_file_atomic(path, json.as_bytes())
+            .map_err(|e| format!("failed to save settings atomically: {e}"))
+    }
+}
+
+fn write_and_sync_tmp(tmp_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut file = opts.open(tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let pid = std::process::id();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.{pid}.{seq}.tmp"),
+        None => format!("velox_settings.{pid}.{seq}.tmp"),
+    };
+    let tmp_path = path.with_file_name(tmp_name);
+
+    if let Err(err) = write_and_sync_tmp(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+// --- Zero-dependency safe JSON serializer & RFC 8259 parser ---
+
+fn push_json_escaped(out: &mut String, input: &str) {
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn serialize_settings_json(s: &VeloxSettings) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\n");
+    let _ = writeln!(&mut out, "  \"version\": 1,");
+    let _ = writeln!(&mut out, "  \"host_fps\": {},", s.host_fps);
+    let _ = writeln!(
+        &mut out,
+        "  \"host_max_bitrate_kbps\": {},",
+        s.host_max_bitrate_kbps
+    );
+    out.push_str("  \"host_resolution_mode\": ");
+    push_json_escaped(&mut out, s.host_resolution_mode.as_str());
+    out.push_str(",\n");
+    let _ = writeln!(
+        &mut out,
+        "  \"host_display_index\": {},",
+        s.host_display_index
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"host_audio_enabled\": {},",
+        s.host_audio_enabled
+    );
+    out.push_str("  \"host_audio_exclude_process\": ");
+    match s.host_audio_exclude_process.as_deref() {
+        Some(proc_name) => push_json_escaped(&mut out, proc_name),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n");
+    let _ = writeln!(&mut out, "  \"host_fec_enabled\": {},", s.host_fec_enabled);
+    let _ = writeln!(&mut out, "  \"start_minimized\": {},", s.start_minimized);
+    let _ = writeln!(
+        &mut out,
+        "  \"client_windowed_default\": {},",
+        s.client_windowed_default
+    );
+    let _ = writeln!(&mut out, "  \"client_vsync\": {},", s.client_vsync);
+    let _ = writeln!(
+        &mut out,
+        "  \"client_immersive_default\": {},",
+        s.client_immersive_default
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"client_show_overlay_button\": {},",
+        s.client_show_overlay_button
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"client_show_stats_hud\": {},",
+        s.client_show_stats_hud
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"client_relative_mouse_default\": {},",
+        s.client_relative_mouse_default
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"client_fec_enabled\": {}",
+        s.client_fec_enabled
+    );
+    out.push_str("}\n");
+    out
+}
+
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Array,
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            if matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::Str),
+            Some(b't') => self.expect_literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.expect_literal(b"false", JsonValue::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(other) => Err(format!("unexpected JSON token byte 0x{other:02x}")),
+            None => Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err("invalid JSON literal".to_owned())
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected string key in JSON object".to_owned());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after JSON object key".to_owned());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            fields.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(fields));
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array);
+        }
+        loop {
+            let _ = self.parse_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array);
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_owned()),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\uXXXX escape".to_owned())?;
+        let s = std::str::from_utf8(slice).map_err(|_| "invalid \\uXXXX escape".to_owned())?;
+        let val =
+            u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\uXXXX escape".to_owned())?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated JSON escape".to_owned())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired high surrogate in JSON string".to_owned());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in JSON string".to_owned());
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode scalar value".to_owned())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate in JSON string".to_owned());
+                        } else {
+                            let ch = char::from_u32(u32::from(code))
+                                .ok_or_else(|| "invalid Unicode code point".to_owned())?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("unsupported JSON escape sequence".to_owned()),
+                }
+            } else if b < 0x20 {
+                return Err("unescaped control character in JSON string".to_owned());
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                let ch = self.input[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected EOF in JSON string".to_owned())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err("invalid JSON number".to_owned());
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if self.peek().is_some_and(|b| b == b'e' || b == b'E') {
+            is_float = true;
+            self.pos += 1;
+            if self.peek().is_some_and(|b| b == b'+' || b == b'-') {
+                self.pos += 1;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid JSON number utf8".to_owned())?;
+        if is_float {
+            let f = raw
+                .parse::<f64>()
+                .map_err(|_| "invalid JSON float".to_owned())?;
+            if !f.is_finite() {
+                return Err("non-finite JSON float".to_owned());
+            }
+            Ok(JsonValue::Int(f as i64))
+        } else {
+            let n = raw
+                .parse::<i64>()
+                .map_err(|_| "JSON integer out of range".to_owned())?;
+            Ok(JsonValue::Int(n))
+        }
+    }
+}
+
+fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
+    let mut parser = JsonParser::new(input);
+    let root = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters after JSON root".to_owned());
+    }
+    let JsonValue::Object(fields) = root else {
+        return Err("settings root must be a JSON object".to_owned());
+    };
+
+    let mut out = VeloxSettings::default();
+    for (key, val) in fields {
+        match (key.as_str(), val) {
+            ("host_fps", JsonValue::Int(n)) => {
+                out.host_fps = n.clamp(i64::from(MIN_HOST_FPS), i64::from(MAX_HOST_FPS)) as u8;
+            }
+            ("host_max_bitrate_kbps", JsonValue::Int(n)) => {
+                out.host_max_bitrate_kbps = n.clamp(
+                    i64::from(MIN_HOST_BITRATE_KBPS),
+                    i64::from(MAX_HOST_BITRATE_KBPS),
+                ) as u32;
+            }
+            ("host_resolution_mode", JsonValue::Str(s)) => {
+                if let Some(mode) = ResolutionMode::parse_str(&s) {
+                    out.host_resolution_mode = mode;
+                }
+            }
+            ("host_display_index", JsonValue::Int(n)) => {
+                out.host_display_index = n.clamp(0, i64::from(MAX_DISPLAY_INDEX)) as u8;
+            }
+            ("host_audio_enabled", JsonValue::Bool(b)) => out.host_audio_enabled = b,
+            ("host_audio_exclude_process", JsonValue::Str(s)) => {
+                out.host_audio_exclude_process = Some(s);
+            }
+            ("host_audio_exclude_process", JsonValue::Null) => {
+                out.host_audio_exclude_process = None;
+            }
+            ("host_fec_enabled", JsonValue::Bool(b)) => out.host_fec_enabled = b,
+            ("start_minimized", JsonValue::Bool(b)) => out.start_minimized = b,
+            ("client_windowed_default", JsonValue::Bool(b)) => out.client_windowed_default = b,
+            ("client_vsync", JsonValue::Bool(b)) => out.client_vsync = b,
+            ("client_immersive_default", JsonValue::Bool(b)) => out.client_immersive_default = b,
+            ("client_show_overlay_button", JsonValue::Bool(b)) => {
+                out.client_show_overlay_button = b;
+            }
+            ("client_show_stats_hud", JsonValue::Bool(b)) => out.client_show_stats_hud = b,
+            ("client_relative_mouse_default", JsonValue::Bool(b)) => {
+                out.client_relative_mouse_default = b;
+            }
+            ("client_fec_enabled", JsonValue::Bool(b)) => out.client_fec_enabled = b,
+            // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
+            _ => {}
+        }
+    }
+
+    Ok(out.sanitized())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_settings_path(tag: &str) -> std::path::PathBuf {
+        let pid = std::process::id();
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("velox_settings_test_{tag}_{pid}_{seq}.json"))
+    }
+
+    #[test]
+    fn defaults_enforce_windowed_client_and_expected_values() {
+        let def = VeloxSettings::default();
+        assert!(def.client_windowed_default);
+        assert!(!def.client_vsync);
+        assert!(def.client_immersive_default);
+        assert!(def.client_show_overlay_button);
+        assert!(def.client_show_stats_hud);
+        assert!(!def.client_relative_mouse_default);
+        assert!(def.client_fec_enabled);
+        assert_eq!(def.host_fps, 60);
+        assert_eq!(def.host_max_bitrate_kbps, 25_000);
+        assert_eq!(def.host_resolution_mode, ResolutionMode::KeepHost);
+        assert_eq!(def.host_display_index, 0);
+        assert!(def.host_audio_enabled);
+        assert_eq!(def.host_audio_exclude_process, None);
+        assert!(def.host_fec_enabled);
+        assert!(!def.start_minimized);
+    }
+
+    #[test]
+    fn save_atomic_and_load_full_roundtrip() {
+        let path = temp_settings_path("roundtrip");
+        let custom = VeloxSettings {
+            host_fps: 144,
+            host_max_bitrate_kbps: 50_000,
+            host_resolution_mode: ResolutionMode::MatchClient,
+            host_display_index: 2,
+            host_audio_enabled: false,
+            host_audio_exclude_process: Some("discord.exe".to_owned()),
+            host_fec_enabled: false,
+            start_minimized: true,
+            client_windowed_default: false,
+            client_vsync: true,
+            client_immersive_default: false,
+            client_show_overlay_button: false,
+            client_show_stats_hud: false,
+            client_relative_mouse_default: true,
+            client_fec_enabled: false,
+        };
+        custom.save_atomic(&path).expect("save_atomic");
+        let loaded = VeloxSettings::load(&path);
+        assert_eq!(loaded, custom);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ignores_unknown_fields_and_clamps_out_of_range_values() {
+        let path = temp_settings_path("unknown_fields");
+        let json = r#"{
+            "version": 99,
+            "future_feature_flag": true,
+            "future_nested": { "a": [1, 2, "three"], "b": null },
+            "host_fps": 999,
+            "host_max_bitrate_kbps": 500,
+            "host_resolution_mode": "fixed_1440p",
+            "host_display_index": 42,
+            "host_audio_exclude_process": "  TeamSpeak.exe  ",
+            "client_vsync": true
+        }"#;
+        std::fs::write(&path, json).expect("write json");
+        let loaded = VeloxSettings::load(&path);
+        assert_eq!(loaded.host_fps, 240);
+        assert_eq!(loaded.host_max_bitrate_kbps, 1_000);
+        assert_eq!(loaded.host_resolution_mode, ResolutionMode::Fixed1440p);
+        assert_eq!(loaded.host_display_index, 15);
+        assert_eq!(
+            loaded.host_audio_exclude_process.as_deref(),
+            Some("TeamSpeak.exe")
+        );
+        assert!(loaded.client_vsync);
+        // Unspecified fields keep their defaults (notably client_windowed_default == true).
+        assert!(loaded.client_windowed_default);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audio_exclude_process_sanitization_rejects_unsafe_inputs() {
+        assert_eq!(
+            sanitize_audio_exclude_process(Some("discord.exe")).as_deref(),
+            Some("discord.exe")
+        );
+        assert_eq!(
+            sanitize_audio_exclude_process(Some("  Voice Chat.exe  ")).as_deref(),
+            Some("Voice Chat.exe")
+        );
+        for bad in [
+            "",
+            "   ",
+            "../discord.exe",
+            "foo/bar.exe",
+            "C:\\Windows\\discord.exe",
+            "disc..exe",
+            "disc\0ord.exe",
+            "disc\nord.exe",
+            "café.exe",
+            &"a".repeat(MAX_AUDIO_EXCLUDE_PROCESS_BYTES + 1),
+        ] {
+            assert_eq!(
+                sanitize_audio_exclude_process(Some(bad)),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_missing_or_oversized_file_falls_back_to_default() {
+        let missing = temp_settings_path("missing");
+        assert_eq!(VeloxSettings::load(&missing), VeloxSettings::default());
+
+        let corrupt = temp_settings_path("corrupt");
+        std::fs::write(&corrupt, "{ invalid json").expect("write corrupt");
+        assert_eq!(VeloxSettings::load(&corrupt), VeloxSettings::default());
+        let _ = std::fs::remove_file(&corrupt);
+
+        let oversized = temp_settings_path("oversized");
+        let huge = format!("{{\"host_fps\": 120, \"pad\": \"{}\"}}", "x".repeat(MAX_SETTINGS_FILE_BYTES + 64));
+        std::fs::write(&oversized, huge).expect("write oversized");
+        assert_eq!(VeloxSettings::load(&oversized), VeloxSettings::default());
+        let _ = std::fs::remove_file(&oversized);
+    }
+}

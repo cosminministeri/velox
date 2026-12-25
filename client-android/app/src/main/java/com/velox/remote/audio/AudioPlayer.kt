@@ -17,6 +17,37 @@ class AudioPlayer {
     private var configuredChannels: Int = 0
     private var released: Boolean = false
 
+    @Volatile
+    private var muted: Boolean = false
+
+    /**
+     * Immediately mutes or unmutes local playback, flushing queued audio on mute so silence
+     * takes effect without buffered latency.
+     */
+    fun setMuted(muted: Boolean) {
+        this.muted = muted
+        synchronized(lock) {
+            val track = audioTrack ?: return
+            if (released || track.state != AudioTrack.STATE_INITIALIZED) return
+            try {
+                if (muted) {
+                    track.setVolume(0f)
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                    }
+                } else {
+                    track.setVolume(AudioTrack.getMaxVolume())
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play()
+                    }
+                }
+            } catch (_: IllegalStateException) {
+                releaseTrackLocked()
+            }
+        }
+    }
+
     /**
      * Writes little-endian 16-bit PCM samples in non-blocking mode.
      *
@@ -27,13 +58,13 @@ class AudioPlayer {
         sampleRate: Int = DEFAULT_SAMPLE_RATE_HZ,
         channels: Int = DEFAULT_CHANNELS,
     ) {
-        if (pcmLeBytes.isEmpty()) return
+        if (muted || pcmLeBytes.isEmpty()) return
         val safeRate = sampleRate.takeIf { it in MIN_SAMPLE_RATE_HZ..MAX_SAMPLE_RATE_HZ }
             ?: DEFAULT_SAMPLE_RATE_HZ
         val safeChannels = channels.coerceIn(1, 2)
 
         synchronized(lock) {
-            if (released) return
+            if (released || muted) return
             val track = ensureTrackLocked(safeRate, safeChannels) ?: return
             try {
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {

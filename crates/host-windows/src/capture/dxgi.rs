@@ -26,6 +26,20 @@ pub enum Nv12CaptureOutcome {
     Timeout,
 }
 
+/// Result of a Zero-Copy GPU-only DXGI -> D3D11 VideoProcessor NV12 capture attempt.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum D3d11Nv12CaptureOutcome {
+    /// GPU-resident BT.709 limited-range NV12 texture owned by the capturer's 8-slot ring pool
+    /// (zero CPU staging copy, zero `Map`).
+    Frame {
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    },
+    Timeout,
+}
+
 /// Computes an aspect-preserving, even-aligned (>= 16) stream resolution that fits within
 /// `(max_w, max_h)` without ever upscaling above `(src_w, src_h)`.
 ///
@@ -80,10 +94,15 @@ pub enum CaptureError {
     StagingTexture(String),
     #[error("D3D11 staging map failed: {0}")]
     MapFailed(String),
+    #[error("D3D11 VideoProcessor zero-copy path unavailable: {0}")]
+    VideoProcessorUnavailable(String),
     #[cfg(not(windows))]
     #[error("DXGI desktop duplication is only supported on Windows")]
     UnsupportedPlatform,
 }
+
+/// Alias matching callers referring to DXGI capture errors as `DxgiError`.
+pub type DxgiError = CaptureError;
 
 #[cfg(windows)]
 mod platform {
@@ -98,14 +117,15 @@ mod platform {
     };
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HMODULE, RECT};
     use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
-        ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-        ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+        ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+        ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
+        ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
         D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -117,18 +137,25 @@ mod platform {
         D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        DXGI_FORMAT_NV12, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+        IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+        IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO,
     };
 
-    use super::{compute_target_stream_dims, CaptureError, CaptureOutcome, Nv12CaptureOutcome};
+    use super::{
+        compute_target_stream_dims, CaptureError, CaptureOutcome, D3d11Nv12CaptureOutcome,
+        DxgiError, Nv12CaptureOutcome,
+    };
+
+    /// 8-slot GPU-only NV12 ring pool so async hardware encoders (NVENC/QSV/AMF) that buffer
+    /// 2-3 frames internally never race with `VideoProcessorBlt` overwriting an in-flight surface.
+    const ZERO_COPY_POOL_SIZE: usize = 8;
 
     /// Queries the primary Windows HDR display's SDR white level in scRGB units (`1.0` = 80 nits,
     /// `3.0` = 240 nits). Falls back to `1.0` (standard Windows HDR default) on error.
@@ -203,7 +230,7 @@ mod platform {
     fn create_duplication(
         output1: &IDXGIOutput1,
         device: &ID3D11Device,
-    ) -> Result<IDXGIOutputDuplication, CaptureError> {
+    ) -> Result<(IDXGIOutputDuplication, bool), CaptureError> {
         // Prefer DXGI 1.5 `DuplicateOutput1` locked to 8-bit SDR `B8G8R8A8_UNORM`: on Windows HDR
         // displays this forces DWM to perform consistent GPU HDR->SDR tone-mapping on every frame
         // (eliminating MPO format/brightness flashes when moving the mouse or clicking) and halves
@@ -214,7 +241,7 @@ mod platform {
             match unsafe { output5.DuplicateOutput1(device, 0, &preferred_formats) } {
                 Ok(dup) => {
                     tracing::debug!("DXGI DuplicateOutput1 initialized (locked B8G8R8A8_UNORM)");
-                    return Ok(dup);
+                    return Ok((dup, true));
                 }
                 Err(err) => {
                     tracing::debug!(
@@ -225,8 +252,9 @@ mod platform {
             }
         }
         // SAFETY: `device` is a valid D3D11 device on the same adapter as `output1`.
-        unsafe { output1.DuplicateOutput(device) }
-            .map_err(|e| CaptureError::DuplicationInit(e.to_string()))
+        let dup = unsafe { output1.DuplicateOutput(device) }
+            .map_err(|e| CaptureError::DuplicationInit(e.to_string()))?;
+        Ok((dup, false))
     }
 
     /// RAII guard guaranteeing `IDXGIOutputDuplication::ReleaseFrame` on every exit path.
@@ -257,20 +285,63 @@ mod platform {
     type GpuVpKey = (u32, u32, i32, u32, u32);
 
     /// Cached D3D11 VideoProcessor pipeline performing simultaneous GPU downscale +
-    /// BT.709 limited-range BGRA -> NV12 conversion directly into an NV12 staging surface.
+    /// BT.709 limited-range BGRA/HDR10 -> NV12 conversion into an 8-slot VRAM ring pool
+    /// (zero staging readback on the Zero-Copy path, with lazy staging creation for CPU fallback).
     struct GpuNv12Pipeline {
         key: GpuVpKey,
+        dst_w: u32,
+        dst_h: u32,
         video_context: ID3D11VideoContext,
         _enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
         input_tex: ID3D11Texture2D,
         input_view: ID3D11VideoProcessorInputView,
-        nv12_gpu_tex: ID3D11Texture2D,
-        output_view: ID3D11VideoProcessorOutputView,
-        nv12_staging: ID3D11Texture2D,
+        nv12_ring_tex: [ID3D11Texture2D; ZERO_COPY_POOL_SIZE],
+        nv12_ring_views: [ID3D11VideoProcessorOutputView; ZERO_COPY_POOL_SIZE],
+        ring_cursor: usize,
+        nv12_staging: Option<ID3D11Texture2D>,
     }
 
     impl GpuNv12Pipeline {
+        fn create_nv12_gpu_texture(
+            device: &ID3D11Device,
+            dst_w: u32,
+            dst_h: u32,
+        ) -> Result<ID3D11Texture2D, String> {
+            let desc_rt_srv = D3D11_TEXTURE2D_DESC {
+                Width: dst_w,
+                Height: dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid GPU-only NV12 texture descriptor (`D3D11_USAGE_DEFAULT`, zero CPU flags).
+            if unsafe { device.CreateTexture2D(&desc_rt_srv, None, Some(&mut tex_opt)) }.is_ok() {
+                if let Some(tex) = tex_opt {
+                    return Ok(tex);
+                }
+            }
+
+            // Fallback for drivers that only permit RENDER_TARGET bind on NV12 output surfaces.
+            let desc_rt = D3D11_TEXTURE2D_DESC {
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..desc_rt_srv
+            };
+            tex_opt = None;
+            unsafe { device.CreateTexture2D(&desc_rt, None, Some(&mut tex_opt)) }
+                .map_err(|e| format!("CreateTexture2D(NV12 GPU) failed: {e}"))?;
+            tex_opt.ok_or_else(|| "CreateTexture2D(NV12 GPU) returned null".to_owned())
+        }
+
         fn new(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
@@ -286,6 +357,12 @@ mod platform {
             let video_context: ID3D11VideoContext = context
                 .cast()
                 .map_err(|e| format!("ID3D11VideoContext cast failed: {e}"))?;
+
+            if src_fmt == DXGI_FORMAT_R10G10B10A2_UNORM
+                && video_context.cast::<ID3D11VideoContext1>().is_err()
+            {
+                return Err("ID3D11VideoContext1 required for HDR10 R10G10B10A2 GPU VP".to_owned());
+            }
 
             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -307,10 +384,38 @@ mod platform {
             // SAFETY: Valid content descriptor for progressive desktop scaling + color conversion.
             let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
                 .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {e}"))?;
+            let is_hdr10 = src_fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+            let in_cs1 = if is_hdr10 {
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            };
+            let out_cs1 = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+            if is_hdr10 {
+                let enum1: ID3D11VideoProcessorEnumerator1 = enumerator.cast().map_err(|e| {
+                    format!("ID3D11VideoProcessorEnumerator1 unavailable for HDR10: {e}")
+                })?;
+                // SAFETY: Valid DXGI formats and color spaces queried against `enum1`.
+                let supported = unsafe {
+                    enum1.CheckVideoProcessorFormatConversion(
+                        src_fmt,
+                        in_cs1,
+                        DXGI_FORMAT_NV12,
+                        out_cs1,
+                    )
+                }
+                .map_err(|e| format!("CheckVideoProcessorFormatConversion(HDR10) failed: {e}"))?;
+                if !supported.as_bool() {
+                    return Err(
+                        "GPU VideoProcessor does not support HDR10 PQ -> BT.709 NV12 conversion"
+                            .to_owned(),
+                    );
+                }
+            }
             let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
                 .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
 
-            // Persistent GPU BGRA texture copied from acquired DXGI frames so the InputView is
+            // Persistent GPU input texture copied from acquired DXGI frames so the InputView is
             // created once and bind flags are always compatible across drivers.
             let input_desc = D3D11_TEXTURE2D_DESC {
                 Width: src_w,
@@ -359,70 +464,43 @@ mod platform {
             let input_view = input_view_opt
                 .ok_or_else(|| "CreateVideoProcessorInputView returned null".to_owned())?;
 
-            // GPU render-target NV12 output texture (even dimensions guaranteed by caller).
-            let nv12_desc = D3D11_TEXTURE2D_DESC {
-                Width: dst_w,
-                Height: dst_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut nv12_gpu_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_gpu_opt)) }
-                .map_err(|e| format!("CreateTexture2D(NV12 GPU) failed: {e}"))?;
-            let nv12_gpu_tex = nv12_gpu_opt
-                .ok_or_else(|| "CreateTexture2D(NV12 GPU) returned null".to_owned())?;
-
-            let output_res: ID3D11Resource = nv12_gpu_tex
-                .cast()
-                .map_err(|e| format!("nv12_gpu_tex cast failed: {e}"))?;
+            // Ring pool of `ZERO_COPY_POOL_SIZE` (8) GPU-only NV12 surfaces so async NVENC MFT
+            // can read frames N-1..N-3 while VideoProcessorBlt writes frame N without stalls.
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
             };
-            let mut output_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
-            unsafe {
-                video_device.CreateVideoProcessorOutputView(
-                    &output_res,
-                    &enumerator,
-                    &ov_desc,
-                    Some(&mut output_view_opt),
-                )
+            let mut ring_tex_vec = Vec::with_capacity(ZERO_COPY_POOL_SIZE);
+            let mut ring_view_vec = Vec::with_capacity(ZERO_COPY_POOL_SIZE);
+            for _ in 0..ZERO_COPY_POOL_SIZE {
+                let tex = Self::create_nv12_gpu_texture(device, dst_w, dst_h)?;
+                let output_res: ID3D11Resource = tex
+                    .cast()
+                    .map_err(|e| format!("nv12_ring_tex cast failed: {e}"))?;
+                let mut output_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+                unsafe {
+                    video_device.CreateVideoProcessorOutputView(
+                        &output_res,
+                        &enumerator,
+                        &ov_desc,
+                        Some(&mut output_view_opt),
+                    )
+                }
+                .map_err(|e| format!("CreateVideoProcessorOutputView failed: {e}"))?;
+                let output_view = output_view_opt
+                    .ok_or_else(|| "CreateVideoProcessorOutputView returned null".to_owned())?;
+                ring_tex_vec.push(tex);
+                ring_view_vec.push(output_view);
             }
-            .map_err(|e| format!("CreateVideoProcessorOutputView failed: {e}"))?;
-            let output_view = output_view_opt
-                .ok_or_else(|| "CreateVideoProcessorOutputView returned null".to_owned())?;
-
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: dst_w,
-                Height: dst_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut nv12_staging_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging_opt)) }
-                .map_err(|e| format!("CreateTexture2D(NV12 staging) failed: {e}"))?;
-            let nv12_staging = nv12_staging_opt
-                .ok_or_else(|| "CreateTexture2D(NV12 staging) returned null".to_owned())?;
+            let nv12_ring_tex: [ID3D11Texture2D; ZERO_COPY_POOL_SIZE] = ring_tex_vec
+                .try_into()
+                .map_err(|_| "internal ring pool texture size mismatch".to_owned())?;
+            let nv12_ring_views: [ID3D11VideoProcessorOutputView; ZERO_COPY_POOL_SIZE] =
+                ring_view_vec
+                    .try_into()
+                    .map_err(|_| "internal ring pool view size mismatch".to_owned())?;
 
             let src_rect = RECT {
                 left: 0,
@@ -437,7 +515,7 @@ mod platform {
                 bottom: dst_h as i32,
             };
 
-            // SAFETY: Configures crisp desktop scaling and exact RGB full -> BT.709 limited NV12.
+            // SAFETY: Configures crisp desktop scaling and exact RGB/HDR10 -> BT.709 limited NV12.
             unsafe {
                 video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
                 video_context.VideoProcessorSetStreamFrameFormat(
@@ -464,16 +542,17 @@ mod platform {
                 );
 
                 if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
-                    vc1.VideoProcessorSetStreamColorSpace1(
-                        &processor,
-                        0,
-                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                    );
-                    vc1.VideoProcessorSetOutputColorSpace1(
-                        &processor,
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                    );
+                    vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, in_cs1);
+                    vc1.VideoProcessorSetOutputColorSpace1(&processor, out_cs1);
                 } else {
+                    if src_fmt != DXGI_FORMAT_B8G8R8A8_UNORM
+                        && src_fmt != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                    {
+                        return Err(format!(
+                            "ID3D11VideoContext1 required for non-BGRA8 format {}",
+                            src_fmt.0
+                        ));
+                    }
                     // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
                     // bit 0: Usage (0=playback), bit 1: RGB_Range (0=full 0..255),
                     // bit 2: YCbCr_Matrix (1=BT.709), bit 3: YCbCr_xvYCC (0),
@@ -493,40 +572,64 @@ mod platform {
 
             Ok(Self {
                 key: (src_w, src_h, src_fmt.0, dst_w, dst_h),
+                dst_w,
+                dst_h,
                 video_context,
                 _enumerator: enumerator,
                 processor,
                 input_tex,
                 input_view,
-                nv12_gpu_tex,
-                output_view,
-                nv12_staging,
+                nv12_ring_tex,
+                nv12_ring_views,
+                ring_cursor: 0,
+                nv12_staging: None,
             })
         }
 
-        fn blt_from_desktop(
-            &self,
+        fn ensure_staging(&mut self, device: &ID3D11Device) -> Result<ID3D11Texture2D, String> {
+            if let Some(ref stg) = self.nv12_staging {
+                return Ok(stg.clone());
+            }
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: self.dst_w,
+                Height: self.dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut nv12_staging_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging_opt)) }
+                .map_err(|e| format!("CreateTexture2D(NV12 staging) failed: {e}"))?;
+            let staging = nv12_staging_opt
+                .ok_or_else(|| "CreateTexture2D(NV12 staging) returned null".to_owned())?;
+            self.nv12_staging = Some(staging.clone());
+            Ok(staging)
+        }
+
+        fn blt_from_desktop_to_gpu_ring(
+            &mut self,
             context: &ID3D11DeviceContext,
             src_res: &ID3D11Resource,
-        ) -> Result<(), String> {
+        ) -> Result<ID3D11Texture2D, String> {
             let input_res: ID3D11Resource = self
                 .input_tex
                 .cast()
                 .map_err(|e| format!("input_tex cast failed: {e}"))?;
-            let nv12_gpu_res: ID3D11Resource = self
-                .nv12_gpu_tex
-                .cast()
-                .map_err(|e| format!("nv12_gpu_tex cast failed: {e}"))?;
-            let nv12_staging_res: ID3D11Resource = self
-                .nv12_staging
-                .cast()
-                .map_err(|e| format!("nv12_staging cast failed: {e}"))?;
 
-            // SAFETY: GPU->GPU copy into cached BGRA input surface matching source format & size.
+            // SAFETY: GPU->GPU copy into cached input surface matching source format & size.
             unsafe {
                 context.CopyResource(&input_res, src_res);
             }
 
+            let slot = self.ring_cursor;
             let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -541,10 +644,14 @@ mod platform {
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             }];
 
-            // SAFETY: Single progressive BGRA stream -> BT.709 limited-range NV12 output view.
+            // SAFETY: Single progressive desktop stream -> BT.709 limited-range NV12 ring surface.
             let blt_res = unsafe {
-                self.video_context
-                    .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
+                self.video_context.VideoProcessorBlt(
+                    &self.processor,
+                    &self.nv12_ring_views[slot],
+                    0,
+                    &streams,
+                )
             };
 
             // Always reclaim ManuallyDrop COM interfaces so refcounts never leak on error.
@@ -554,17 +661,114 @@ mod platform {
 
             blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
 
+            // Flush command buffer immediately (non-blocking) so NVENC MFT sees the completed
+            // GPU blit with minimum scheduling latency.
+            // SAFETY: Standard D3D11 immediate-context command-buffer submission.
+            unsafe {
+                context.Flush();
+            }
+
+            self.ring_cursor = (slot + 1) % ZERO_COPY_POOL_SIZE;
+            Ok(self.nv12_ring_tex[slot].clone())
+        }
+
+        fn blt_from_desktop_to_staging(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_res: &ID3D11Resource,
+        ) -> Result<ID3D11Texture2D, String> {
+            let gpu_tex = self.blt_from_desktop_to_gpu_ring(context, src_res)?;
+            let staging = self.ensure_staging(device)?;
+            let nv12_gpu_res: ID3D11Resource = gpu_tex
+                .cast()
+                .map_err(|e| format!("nv12_gpu_tex cast failed: {e}"))?;
+            let nv12_staging_res: ID3D11Resource = staging
+                .cast()
+                .map_err(|e| format!("nv12_staging cast failed: {e}"))?;
+
             // SAFETY: Copy GPU NV12 output surface to CPU-readable NV12 staging texture.
             unsafe {
                 context.CopyResource(&nv12_staging_res, &nv12_gpu_res);
             }
-            Ok(())
+            Ok(staging)
         }
     }
 
-    /// Hardware DXGI Desktop Duplication capturer with reusable GPU VideoProcessor NV12 pipeline
-    /// and CPU-readable staging fallback.
+    fn create_d3d11_device_on_adapter(
+        adapter: Option<&IDXGIAdapter>,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), CaptureError> {
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+
+        // Prefer `VIDEO_SUPPORT` so `ID3D11VideoDevice` / `VideoProcessorBlt` is guaranteed
+        // available; fall back to plain `BGRA_SUPPORT` on drivers that reject the video flag.
+        // SAFETY: Valid pointers and standard D3D11 hardware device creation flags.
+        let create_res = unsafe {
+            D3D11CreateDevice(
+                adapter,
+                driver_type,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+        };
+        if let Err(video_err) = create_res {
+            tracing::debug!(
+                error = %video_err,
+                "D3D11CreateDevice with VIDEO_SUPPORT failed; retrying with BGRA_SUPPORT only"
+            );
+            device_opt = None;
+            context_opt = None;
+            unsafe {
+                D3D11CreateDevice(
+                    adapter,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+            }
+            .map_err(|e| CaptureError::DeviceCreation(e.to_string()))?;
+        }
+
+        let device = device_opt.ok_or_else(|| {
+            CaptureError::DeviceCreation("D3D11CreateDevice returned null device".to_owned())
+        })?;
+        let context = context_opt.ok_or_else(|| {
+            CaptureError::DeviceCreation("D3D11CreateDevice returned null context".to_owned())
+        })?;
+
+        // Enable D3D11 multithread protection so the shared `ID3D11Device` can safely feed
+        // Media Foundation's `IMFDXGIDeviceManager` / NVENC MFT concurrently.
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: Valid COM call on newly created `ID3D11Device`.
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+
+        Ok((device, context))
+    }
+
+    /// Hardware DXGI Desktop Duplication capturer with Zero-Copy 3-slot GPU NV12 ring pool
+    /// (`capture_frame_d3d11_nv12`) and CPU-readable staging fallback (`capture_frame_nv12`).
     pub struct DxgiCapturer {
+        display_index: u8,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
@@ -576,82 +780,58 @@ mod platform {
         fallback_bgra: Vec<u8>,
         fallback_scaled_bgra: Vec<u8>,
         has_presented_frame: bool,
+        duplicate_output1_active: bool,
+        consecutive_unsupported_zc_fmt: u8,
         hdr_lut: Box<[u8; 65_536]>,
     }
 
     impl DxgiCapturer {
         pub fn new() -> Result<Self, CaptureError> {
+            Self::new_for_display(0)
+        }
+
+        pub fn new_for_display(display_index: u8) -> Result<Self, CaptureError> {
             sync_capture_desktop_if_system();
 
-            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut device_opt: Option<ID3D11Device> = None;
-            let mut context_opt: Option<ID3D11DeviceContext> = None;
+            let (device, context, output1) =
+                if let Some((adapter1, output, _rect)) =
+                    crate::display_mgr::resolve_dxgi_output(display_index)
+                {
+                    let adapter: IDXGIAdapter = adapter1
+                        .cast()
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    let (dev, ctx) = create_d3d11_device_on_adapter(Some(&adapter))?;
+                    let out1: IDXGIOutput1 = output
+                        .cast()
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    (dev, ctx, out1)
+                } else if display_index == 0 {
+                    let (dev, ctx) = create_d3d11_device_on_adapter(None)?;
+                    let dxgi_device: IDXGIDevice = dev
+                        .cast()
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    // SAFETY: `dxgi_device` is a live COM interface backed by `dev`.
+                    let adapter = unsafe { dxgi_device.GetAdapter() }
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    // SAFETY: Index 0 selects the primary desktop output on the adapter.
+                    let output = unsafe { adapter.EnumOutputs(0) }
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    let out1: IDXGIOutput1 = output
+                        .cast()
+                        .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
+                    (dev, ctx, out1)
+                } else {
+                    return Err(CaptureError::OutputDiscovery(format!(
+                        "display index {display_index} not found"
+                    )));
+                };
 
-            // Prefer `VIDEO_SUPPORT` so `ID3D11VideoDevice` / `VideoProcessorBlt` is guaranteed
-            // available; fall back to plain `BGRA_SUPPORT` on drivers that reject the video flag.
-            // SAFETY: Valid pointers and standard D3D11 hardware device creation flags.
-            let create_res = unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-            };
-            if let Err(video_err) = create_res {
-                tracing::debug!(
-                    error = %video_err,
-                    "D3D11CreateDevice with VIDEO_SUPPORT failed; retrying with BGRA_SUPPORT only"
-                );
-                device_opt = None;
-                context_opt = None;
-                unsafe {
-                    D3D11CreateDevice(
-                        None,
-                        D3D_DRIVER_TYPE_HARDWARE,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&feature_levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device_opt),
-                        None,
-                        Some(&mut context_opt),
-                    )
-                }
-                .map_err(|e| CaptureError::DeviceCreation(e.to_string()))?;
-            }
-
-            let device = device_opt.ok_or_else(|| {
-                CaptureError::DeviceCreation("D3D11CreateDevice returned null device".to_owned())
-            })?;
-            let context = context_opt.ok_or_else(|| {
-                CaptureError::DeviceCreation("D3D11CreateDevice returned null context".to_owned())
-            })?;
-
-            let dxgi_device: IDXGIDevice = device
-                .cast()
-                .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
-
-            // SAFETY: `dxgi_device` is a live COM interface backed by `device`.
-            let adapter = unsafe { dxgi_device.GetAdapter() }
-                .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
-            // SAFETY: Index 0 selects the primary desktop output on the adapter.
-            let output = unsafe { adapter.EnumOutputs(0) }
-                .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
-            let output1: IDXGIOutput1 = output
-                .cast()
-                .map_err(|e| CaptureError::OutputDiscovery(e.to_string()))?;
-
-            let duplication = create_duplication(&output1, &device)?;
+            let (duplication, duplicate_output1_active) = create_duplication(&output1, &device)?;
             let sdr_white = query_primary_sdr_white_scrgb();
             let hdr_lut = super::build_f16_scrgb_to_srgb_lut(sdr_white);
 
             Ok(Self {
+                display_index,
                 device,
                 context,
                 output1,
@@ -663,8 +843,18 @@ mod platform {
                 fallback_bgra: Vec::new(),
                 fallback_scaled_bgra: Vec::new(),
                 has_presented_frame: false,
+                duplicate_output1_active,
+                consecutive_unsupported_zc_fmt: 0,
                 hdr_lut,
             })
+        }
+
+        pub const fn display_index(&self) -> u8 {
+            self.display_index
+        }
+
+        pub fn d3d11_device(&self) -> Option<&ID3D11Device> {
+            Some(&self.device)
         }
 
         fn recreate_duplication(&mut self) -> Result<(), CaptureError> {
@@ -676,32 +866,34 @@ mod platform {
             self.gpu_vp = None;
             self.vp_failed_key = None;
             self.has_presented_frame = false;
+            self.consecutive_unsupported_zc_fmt = 0;
 
             // Attach capture thread to the currently active Windows input desktop (e.g. Winlogon
             // during UAC / Lock Screen, or back to Default) before recreating OutputDuplication.
             sync_capture_desktop_if_system();
 
-            let dup = create_duplication(&self.output1, &self.device)?;
+            let (dup, dup1_active) = create_duplication(&self.output1, &self.device)?;
             let sdr_white = query_primary_sdr_white_scrgb();
             self.hdr_lut = super::build_f16_scrgb_to_srgb_lut(sdr_white);
+            self.duplicate_output1_active = dup1_active;
             self.duplication = Some(dup);
             Ok(())
         }
 
-        fn ensure_gpu_vp(
+        fn ensure_gpu_vp_mut(
             &mut self,
             src_w: u32,
             src_h: u32,
             src_fmt: DXGI_FORMAT,
             dst_w: u32,
             dst_h: u32,
-        ) -> Option<&GpuNv12Pipeline> {
+        ) -> Option<&mut GpuNv12Pipeline> {
             let key: GpuVpKey = (src_w, src_h, src_fmt.0, dst_w, dst_h);
             if self.vp_failed_key == Some(key) {
                 return None;
             }
             if self.gpu_vp.as_ref().is_some_and(|vp| vp.key == key) {
-                return self.gpu_vp.as_ref();
+                return self.gpu_vp.as_mut();
             }
 
             self.gpu_vp = None;
@@ -719,10 +911,11 @@ mod platform {
                         src = %format!("{src_w}x{src_h}"),
                         dst = %format!("{dst_w}x{dst_h}"),
                         dxgi_fmt = src_fmt.0,
+                        pool_size = ZERO_COPY_POOL_SIZE,
                         "D3D11 VideoProcessor GPU NV12+resize pipeline active"
                     );
                     self.gpu_vp = Some(vp);
-                    self.gpu_vp.as_ref()
+                    self.gpu_vp.as_mut()
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -845,6 +1038,197 @@ mod platform {
             Ok(staging)
         }
 
+        /// Reads a GPU-resident `DXGI_FORMAT_NV12` texture back into `out_nv12` via a reusable
+        /// staging texture (used only if Zero-Copy NVENC degrades to CPU buffer mode on frame 0
+        /// while the desktop is idle, preventing a black screen before the next desktop paint).
+        pub fn readback_d3d11_nv12(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            width: u32,
+            height: u32,
+            out_nv12: &mut Vec<u8>,
+        ) -> Result<(), DxgiError> {
+            let staging = self.ensure_staging_texture(width, height, DXGI_FORMAT_NV12)?;
+            let src_res: ID3D11Resource = texture
+                .cast()
+                .map_err(|e| CaptureError::StagingTexture(e.to_string()))?;
+            let dst_res: ID3D11Resource = staging
+                .cast()
+                .map_err(|e| CaptureError::StagingTexture(e.to_string()))?;
+            // SAFETY: Both textures are `DXGI_FORMAT_NV12` with matching `(width, height)`.
+            unsafe {
+                self.context.CopyResource(&dst_res, &src_res);
+            }
+            self.read_nv12_staging(&staging, width, height, out_nv12)
+        }
+
+        /// Captures the next desktop frame directly into a GPU-only BT.709 NV12 texture in the
+        /// 8-slot VRAM ring pool (ZERO staging copy, ZERO CPU `Map`) for Zero-Copy NVENC input.
+        ///
+        /// Returns `Err(CaptureError::VideoProcessorUnavailable(_))` when the surface format or
+        /// GPU driver cannot run `ID3D11VideoProcessor`, allowing callers to fall back seamlessly
+        /// to `capture_frame_nv12`.
+        pub fn capture_frame_d3d11_nv12(
+            &mut self,
+            timeout_ms: u32,
+            max_w: u32,
+            max_h: u32,
+        ) -> Result<D3d11Nv12CaptureOutcome, DxgiError> {
+            for attempt in 0..3 {
+                let dup = match self.duplication.clone() {
+                    Some(d) => d,
+                    None => match self.recreate_duplication() {
+                        Ok(()) => match self.duplication.clone() {
+                            Some(d) => d,
+                            None => return Ok(D3d11Nv12CaptureOutcome::Timeout),
+                        },
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "DXGI duplication recreation deferred (secure desktop or mode switch)"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            return Ok(D3d11Nv12CaptureOutcome::Timeout);
+                        }
+                    },
+                };
+
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut desktop_resource: Option<IDXGIResource> = None;
+
+                // SAFETY: `frame_info` and `desktop_resource` are valid writable out-parameters.
+                let acquire_res = unsafe {
+                    dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
+                };
+
+                match acquire_res {
+                    Ok(()) => {
+                        let _release_guard = FrameReleaseGuard(&dup);
+                        if self.has_presented_frame
+                            && frame_info.LastPresentTime == 0
+                            && frame_info.AccumulatedFrames == 0
+                        {
+                            return Ok(D3d11Nv12CaptureOutcome::Timeout);
+                        }
+                        let resource = desktop_resource.ok_or_else(|| {
+                            CaptureError::AcquireFailed(
+                                "AcquireNextFrame succeeded with null desktop resource".to_owned(),
+                            )
+                        })?;
+
+                        let src_tex: ID3D11Texture2D = resource
+                            .cast()
+                            .map_err(|e| CaptureError::AcquireFailed(e.to_string()))?;
+
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        // SAFETY: `desc` is a valid mutable `D3D11_TEXTURE2D_DESC`.
+                        unsafe { src_tex.GetDesc(&mut desc) };
+
+                        if desc.Width == 0 || desc.Height == 0 {
+                            return Err(CaptureError::AcquireFailed(
+                                "acquired texture reported zero dimensions".to_owned(),
+                            ));
+                        }
+
+                        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                            && desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM
+                        {
+                            self.consecutive_unsupported_zc_fmt =
+                                self.consecutive_unsupported_zc_fmt.saturating_add(1);
+                            if self.duplicate_output1_active
+                                && self.consecutive_unsupported_zc_fmt <= 2
+                            {
+                                tracing::debug!(
+                                    format = desc.Format.0,
+                                    consecutive = self.consecutive_unsupported_zc_fmt,
+                                    "skipping transient non-BGRA8 DWM warmup frame on DuplicateOutput1"
+                                );
+                                drop(src_tex);
+                                drop(resource);
+                                drop(_release_guard);
+                                continue;
+                            }
+                            return Err(CaptureError::VideoProcessorUnavailable(format!(
+                                "DXGI format {} requires SDR-white tone-mapped CPU fallback",
+                                desc.Format.0
+                            )));
+                        }
+                        self.consecutive_unsupported_zc_fmt = 0;
+
+                        let src_w = desc.Width;
+                        let src_h = desc.Height;
+                        let (dst_w, dst_h) = compute_target_stream_dims(src_w, src_h, max_w, max_h);
+                        let src_res: ID3D11Resource = src_tex
+                            .cast()
+                            .map_err(|e| CaptureError::AcquireFailed(e.to_string()))?;
+
+                        let vp_key: GpuVpKey = (src_w, src_h, desc.Format.0, dst_w, dst_h);
+                        let d3d_ctx = self.context.clone();
+                        let blt_result = {
+                            if let Some(vp) =
+                                self.ensure_gpu_vp_mut(src_w, src_h, desc.Format, dst_w, dst_h)
+                            {
+                                vp.blt_from_desktop_to_gpu_ring(&d3d_ctx, &src_res)
+                            } else {
+                                Err("D3D11 VideoProcessor pipeline unavailable".to_owned())
+                            }
+                        };
+
+                        // Release DXGI desktop frame immediately before handing NV12 VRAM texture
+                        // to the encoder.
+                        drop(src_res);
+                        drop(src_tex);
+                        drop(resource);
+                        drop(_release_guard);
+
+                        match blt_result {
+                            Ok(texture) => {
+                                self.has_presented_frame = true;
+                                return Ok(D3d11Nv12CaptureOutcome::Frame {
+                                    texture,
+                                    width: dst_w,
+                                    height: dst_h,
+                                });
+                            }
+                            Err(err) => {
+                                self.gpu_vp = None;
+                                self.vp_failed_key = Some(vp_key);
+                                return Err(CaptureError::VideoProcessorUnavailable(err));
+                            }
+                        }
+                    }
+                    Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return Ok(D3d11Nv12CaptureOutcome::Timeout);
+                    }
+                    Err(err)
+                        if err.code() == DXGI_ERROR_ACCESS_LOST
+                            || err.code() == DXGI_ERROR_INVALID_CALL
+                            || err.code() == ERROR_ACCESS_DENIED.to_hresult() =>
+                    {
+                        tracing::warn!(
+                            code = ?err.code(),
+                            attempt,
+                            "DXGI duplication lost access (desktop switch / UAC); recreating output duplication"
+                        );
+                        drop(dup);
+                        if let Err(recreate_err) = self.recreate_duplication() {
+                            tracing::debug!(
+                                error = %recreate_err,
+                                "DXGI duplication recreate failed transiently"
+                            );
+                            return Ok(D3d11Nv12CaptureOutcome::Timeout);
+                        }
+                    }
+                    Err(err) => {
+                        return Err(CaptureError::AcquireFailed(err.to_string()));
+                    }
+                }
+            }
+
+            Ok(D3d11Nv12CaptureOutcome::Timeout)
+        }
+
         /// Captures the next desktop frame as tightly-packed BT.709 limited-range NV12 bytes
         /// written into `out_nv12`, scaled on GPU via D3D11 VideoProcessor to fit within
         /// `(max_w, max_h)` while preserving aspect ratio (with automatic CPU fallback for HDR
@@ -926,13 +1310,15 @@ mod platform {
                             || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                         {
                             let vp_key: GpuVpKey = (src_w, src_h, desc.Format.0, dst_w, dst_h);
+                            let d3d_dev = self.device.clone();
                             let d3d_ctx = self.context.clone();
                             let blt_staging = {
                                 if let Some(vp) =
-                                    self.ensure_gpu_vp(src_w, src_h, desc.Format, dst_w, dst_h)
+                                    self.ensure_gpu_vp_mut(src_w, src_h, desc.Format, dst_w, dst_h)
                                 {
-                                    match vp.blt_from_desktop(&d3d_ctx, &src_res) {
-                                        Ok(()) => Some(vp.nv12_staging.clone()),
+                                    match vp.blt_from_desktop_to_staging(&d3d_dev, &d3d_ctx, &src_res)
+                                    {
+                                        Ok(stg) => Some(stg),
                                         Err(err) => {
                                             tracing::warn!(
                                                 error = %err,
@@ -1379,6 +1765,14 @@ mod platform {
     impl DxgiCapturer {
         pub fn new() -> Result<Self, CaptureError> {
             Err(CaptureError::UnsupportedPlatform)
+        }
+
+        pub fn new_for_display(_display_index: u8) -> Result<Self, CaptureError> {
+            Err(CaptureError::UnsupportedPlatform)
+        }
+
+        pub const fn display_index(&self) -> u8 {
+            0
         }
 
         pub fn capture_frame_nv12(

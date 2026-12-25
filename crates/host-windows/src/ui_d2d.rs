@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 
+use velox_core::settings::{ResolutionMode, VeloxSettings};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -72,6 +73,22 @@ pub const MODAL_ADD_W: i32 = 480;
 pub const MODAL_ADD_H: i32 = 324;
 pub const RECT_MODAL_ADD_CODE: (i32, i32, i32, i32) = (24, 62, 432, 34);
 pub const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (24, 188, 308, 34);
+
+/// Top-right action buttons and Settings panel geometry (single source of truth in DIPs).
+pub const RECT_BTN_ADD_FRIEND: DipRect = DipRect::new(550.0, 14.0, 126.0, 32.0);
+pub const RECT_BTN_SETTINGS_OPEN: DipRect = DipRect::new(682.0, 14.0, 116.0, 32.0);
+pub const RECT_BTN_REFRESH: DipRect = DipRect::new(804.0, 14.0, 34.0, 32.0);
+pub const RECT_BTN_SETTINGS_BACK: DipRect = DipRect::new(712.0, 14.0, 126.0, 32.0);
+
+pub const SETTINGS_TAB_TRACK: DipRect = DipRect::new(294.0, 66.0, 544.0, 36.0);
+pub const SETTINGS_TAB_HOST: DipRect = DipRect::new(298.0, 70.0, 266.0, 28.0);
+pub const SETTINGS_TAB_CLIENT: DipRect = DipRect::new(568.0, 70.0, 266.0, 28.0);
+pub const SETTINGS_CARD_RECT: DipRect = DipRect::new(294.0, 112.0, 544.0, 374.0);
+pub const SETTINGS_ROW_START_Y: f32 = 122.0;
+pub const SETTINGS_ROW_H: f32 = 50.0;
+pub const SETTINGS_TRACK_X: f32 = 506.0;
+pub const SETTINGS_TRACK_W: f32 = 316.0;
+pub const SETTINGS_RESET_RECT: DipRect = DipRect::new(668.0, 494.0, 170.0, 34.0);
 
 // ── Palette ("Midnight Obsidian + Electric Cyan + Aurora") ────────────────────────────────────
 
@@ -155,12 +172,29 @@ pub enum DashboardHit {
     ExitApp,
     AddFriend,
     RefreshPeers,
+    ToggleSettingsView,
     CardSelect(usize),
     CardConnect(usize),
     CardRemove(usize),
     QualityProfile(usize), // 0 = 4G, 1 = Auto, 2 = Ultra
     CodecSelect(usize),    // 0 = H.264, 1 = HEVC
     QuickConnect,
+    SettingsTab(usize), // 0 = Host, 1 = Client
+    SettingHostFps(u8),
+    SettingHostBitrate(u32),
+    SettingHostResolution(ResolutionMode),
+    SettingHostAudio(bool),
+    SettingHostAudioExclude(u8), // 0 = None, 1 = discord.exe, 2 = ms-teams.exe
+    SettingHostFec(bool),
+    SettingStartMinimized(bool),
+    SettingClientWindowed(bool),
+    SettingClientVsync(bool),
+    SettingClientImmersive(bool),
+    SettingClientOverlay(bool),
+    SettingClientHud(bool),
+    SettingClientRelativeMouse(bool),
+    SettingClientFec(bool),
+    SettingsResetDefaults,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +330,11 @@ pub struct DashboardRenderVm {
     pub focused_edit: usize, // 0 = none, 1 = access_key, 2 = target, 3 = pin
     pub hovered: Option<DashboardHit>,
     pub pressed: Option<DashboardHit>,
+    pub show_settings_view: bool,
+    pub settings_tab: usize, // 0 = Host (Questo PC), 1 = Client (Viewer)
+    pub settings: VeloxSettings,
+    pub settings_feedback: String,
+    pub settings_feedback_is_err: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,7 +374,9 @@ struct TextFormats {
     velox_id: IDWriteTextFormat,
     section: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
+    setting_label: IDWriteTextFormat,
     body_center_bold: IDWriteTextFormat,
+    pill_small: IDWriteTextFormat,
     small: IDWriteTextFormat,
     small_right: IDWriteTextFormat,
     small_wrap: IDWriteTextFormat,
@@ -343,6 +384,424 @@ struct TextFormats {
     chip_bold: IDWriteTextFormat,
     chip_left_bold: IDWriteTextFormat,
     micro_center: IDWriteTextFormat,
+}
+
+struct SettingOptionSpec {
+    label: &'static str,
+    weight: f32,
+    hit: DashboardHit,
+    active: bool,
+}
+
+struct SettingRowSpec {
+    title: &'static str,
+    subtitle: String,
+    options: Vec<SettingOptionSpec>,
+}
+
+fn split_pill_rects(track: DipRect, weights: &[f32]) -> Vec<DipRect> {
+    let pad = 3.0;
+    let gap = 2.0;
+    let count = weights.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let total_weight: f32 = weights.iter().sum::<f32>().max(0.001);
+    let avail_w = (track.w - 2.0 * pad - gap * ((count.saturating_sub(1)) as f32)).max(1.0);
+    let mut out = Vec::with_capacity(count);
+    let mut x = track.x + pad;
+    for (i, &w) in weights.iter().enumerate() {
+        let seg_w = if i + 1 == count {
+            (track.x + track.w - pad - x).max(1.0)
+        } else {
+            (avail_w * (w / total_weight)).floor().max(1.0)
+        };
+        out.push(DipRect::new(x, track.y + pad, seg_w, track.h - 2.0 * pad));
+        x += seg_w + gap;
+    }
+    out
+}
+
+fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpec> {
+    if tab == 0 {
+        let fps_sub = if matches!(settings.host_fps, 30 | 60 | 120 | 144) {
+            "Frequenza fotogrammi cattura".to_owned()
+        } else {
+            format!("Attuale: {} fps · cattura DXGI", settings.host_fps)
+        };
+        let bitrate_sub = if matches!(
+            settings.host_max_bitrate_kbps,
+            10_000 | 20_000 | 35_000 | 50_000 | 80_000
+        ) {
+            "Limite banda codifica video".to_owned()
+        } else {
+            format!(
+                "Attuale: {} Mbps (predefinito)",
+                settings.host_max_bitrate_kbps / 1000
+            )
+        };
+        let exclude_sub = match settings.host_audio_exclude_process.as_deref() {
+            None => "Escludi app vocale dal loopback".to_owned(),
+            Some(p) if p.eq_ignore_ascii_case("discord.exe") => {
+                "Esclude discord.exe dal loopback".to_owned()
+            }
+            Some(p) if p.eq_ignore_ascii_case("ms-teams.exe") => {
+                "Esclude ms-teams.exe dal loopback".to_owned()
+            }
+            Some(other) => format!("Esclusa: {other}"),
+        };
+
+        vec![
+            SettingRowSpec {
+                title: "FPS Target",
+                subtitle: fps_sub,
+                options: vec![
+                    SettingOptionSpec {
+                        label: "30",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostFps(30),
+                        active: settings.host_fps == 30,
+                    },
+                    SettingOptionSpec {
+                        label: "60",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostFps(60),
+                        active: settings.host_fps == 60,
+                    },
+                    SettingOptionSpec {
+                        label: "120",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostFps(120),
+                        active: settings.host_fps == 120,
+                    },
+                    SettingOptionSpec {
+                        label: "144",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostFps(144),
+                        active: settings.host_fps == 144,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Bitrate Max",
+                subtitle: bitrate_sub,
+                options: vec![
+                    SettingOptionSpec {
+                        label: "10M",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostBitrate(10_000),
+                        active: settings.host_max_bitrate_kbps == 10_000,
+                    },
+                    SettingOptionSpec {
+                        label: "20M",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostBitrate(20_000),
+                        active: settings.host_max_bitrate_kbps == 20_000,
+                    },
+                    SettingOptionSpec {
+                        label: "35M",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostBitrate(35_000),
+                        active: settings.host_max_bitrate_kbps == 35_000,
+                    },
+                    SettingOptionSpec {
+                        label: "50M",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostBitrate(50_000),
+                        active: settings.host_max_bitrate_kbps == 50_000,
+                    },
+                    SettingOptionSpec {
+                        label: "80M",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostBitrate(80_000),
+                        active: settings.host_max_bitrate_kbps == 80_000,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Risoluzione Host",
+                subtitle: "Adattamento display in sessione".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Mantieni Host",
+                        weight: 0.32,
+                        hit: DashboardHit::SettingHostResolution(ResolutionMode::KeepHost),
+                        active: settings.host_resolution_mode == ResolutionMode::KeepHost,
+                    },
+                    SettingOptionSpec {
+                        label: "Adatta al Client",
+                        weight: 0.32,
+                        hit: DashboardHit::SettingHostResolution(ResolutionMode::MatchClient),
+                        active: settings.host_resolution_mode == ResolutionMode::MatchClient,
+                    },
+                    SettingOptionSpec {
+                        label: "1080p",
+                        weight: 0.18,
+                        hit: DashboardHit::SettingHostResolution(ResolutionMode::Fixed1080p),
+                        active: settings.host_resolution_mode == ResolutionMode::Fixed1080p,
+                    },
+                    SettingOptionSpec {
+                        label: "1440p",
+                        weight: 0.18,
+                        hit: DashboardHit::SettingHostResolution(ResolutionMode::Fixed1440p),
+                        active: settings.host_resolution_mode == ResolutionMode::Fixed1440p,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Audio di sistema",
+                subtitle: "Cattura audio desktop WASAPI".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Attivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostAudio(true),
+                        active: settings.host_audio_enabled,
+                    },
+                    SettingOptionSpec {
+                        label: "Disattivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostAudio(false),
+                        active: !settings.host_audio_enabled,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Echo Cancel",
+                subtitle: exclude_sub,
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Nessuna",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostAudioExclude(0),
+                        active: settings.host_audio_exclude_process.is_none(),
+                    },
+                    SettingOptionSpec {
+                        label: "Discord",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostAudioExclude(1),
+                        active: settings
+                            .host_audio_exclude_process
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("discord.exe")),
+                    },
+                    SettingOptionSpec {
+                        label: "Teams",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingHostAudioExclude(2),
+                        active: settings
+                            .host_audio_exclude_process
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("ms-teams.exe")),
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "FEC Anti-Packet-Loss",
+                subtitle: "Protezione Wi-Fi / 4G Reed-Solomon".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Attivo (RS-GF256)",
+                        weight: 0.58,
+                        hit: DashboardHit::SettingHostFec(true),
+                        active: settings.host_fec_enabled,
+                    },
+                    SettingOptionSpec {
+                        label: "Disattivo",
+                        weight: 0.42,
+                        hit: DashboardHit::SettingHostFec(false),
+                        active: !settings.host_fec_enabled,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Avvio applicazione",
+                subtitle: "Comportamento all'apertura di Velox".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Finestra visibile",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingStartMinimized(false),
+                        active: !settings.start_minimized,
+                    },
+                    SettingOptionSpec {
+                        label: "Minimizzato nel Tray",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingStartMinimized(true),
+                        active: settings.start_minimized,
+                    },
+                ],
+            },
+        ]
+    } else {
+        vec![
+            SettingRowSpec {
+                title: "Apertura Viewer",
+                subtitle: "Modalità finestra alla connessione".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "In finestra (consigliato)",
+                        weight: 0.58,
+                        hit: DashboardHit::SettingClientWindowed(true),
+                        active: settings.client_windowed_default,
+                    },
+                    SettingOptionSpec {
+                        label: "Schermo intero",
+                        weight: 0.42,
+                        hit: DashboardHit::SettingClientWindowed(false),
+                        active: !settings.client_windowed_default,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "VSync",
+                subtitle: "Sincronizzazione verticale DX11".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "OFF (Bassa latenza)",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientVsync(false),
+                        active: !settings.client_vsync,
+                    },
+                    SettingOptionSpec {
+                        label: "ON (Zero tearing)",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientVsync(true),
+                        active: settings.client_vsync,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Immersive Keys",
+                subtitle: "Inoltra tasto Win e Alt+Tab all'host".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Attivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientImmersive(true),
+                        active: settings.client_immersive_default,
+                    },
+                    SettingOptionSpec {
+                        label: "Disattivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientImmersive(false),
+                        active: !settings.client_immersive_default,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Bottone Overlay",
+                subtitle: "Menu flottante rapido Ctrl+Shift+M".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Visibile",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientOverlay(true),
+                        active: settings.client_show_overlay_button,
+                    },
+                    SettingOptionSpec {
+                        label: "Nascosto",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientOverlay(false),
+                        active: !settings.client_show_overlay_button,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Stats HUD",
+                subtitle: "Telemetria Enc / Dec / Net ms".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Visibile",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientHud(true),
+                        active: settings.client_show_stats_hud,
+                    },
+                    SettingOptionSpec {
+                        label: "Nascosto",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientHud(false),
+                        active: !settings.client_show_stats_hud,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "Relative Mouse",
+                subtitle: "Cursore bloccato FPS / 3D di default".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Disattivo (Desktop)",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientRelativeMouse(false),
+                        active: !settings.client_relative_mouse_default,
+                    },
+                    SettingOptionSpec {
+                        label: "Attivo (FPS/3D)",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientRelativeMouse(true),
+                        active: settings.client_relative_mouse_default,
+                    },
+                ],
+            },
+            SettingRowSpec {
+                title: "FEC Video Client",
+                subtitle: "Ricostruzione pacchetti persi".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Attivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientFec(true),
+                        active: settings.client_fec_enabled,
+                    },
+                    SettingOptionSpec {
+                        label: "Disattivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientFec(false),
+                        active: !settings.client_fec_enabled,
+                    },
+                ],
+            },
+        ]
+    }
+}
+
+/// Pure single-source-of-truth hit regions for the right-side Settings view (`tab = 0` Host, `1` Client).
+#[cfg(test)]
+pub fn compute_settings_hit_regions(
+    tab: usize,
+    settings: &VeloxSettings,
+) -> Vec<HitRegion<DashboardHit>> {
+    let mut hits = Vec::with_capacity(28);
+    hits.push(HitRegion {
+        rect: RECT_BTN_SETTINGS_BACK,
+        hit: DashboardHit::ToggleSettingsView,
+    });
+    hits.push(HitRegion {
+        rect: SETTINGS_TAB_HOST,
+        hit: DashboardHit::SettingsTab(0),
+    });
+    hits.push(HitRegion {
+        rect: SETTINGS_TAB_CLIENT,
+        hit: DashboardHit::SettingsTab(1),
+    });
+    let rows = settings_rows_spec(tab, settings);
+    for (row_idx, row) in rows.iter().enumerate() {
+        let ry = SETTINGS_ROW_START_Y + (row_idx as f32) * SETTINGS_ROW_H;
+        let track = DipRect::new(SETTINGS_TRACK_X, ry + 9.0, SETTINGS_TRACK_W, 32.0);
+        let weights: Vec<f32> = row.options.iter().map(|o| o.weight).collect();
+        let rects = split_pill_rects(track, &weights);
+        for (opt, rect) in row.options.iter().zip(rects) {
+            hits.push(HitRegion {
+                rect,
+                hit: opt.hit,
+            });
+        }
+    }
+    hits.push(HitRegion {
+        rect: SETTINGS_RESET_RECT,
+        hit: DashboardHit::SettingsResetDefaults,
+    });
+    hits
 }
 
 struct DibDoubleBuffer {
@@ -900,29 +1359,34 @@ impl D2dUiRenderer {
         });
 
         // ── RIGHT MAIN CANVAS ─────────────────────────────────────────────────────────────────
+        if vm.show_settings_view {
+            self.draw_settings_view(vm, hits);
+            return;
+        }
+
         self.draw_text(
             "I tuoi dispositivi",
             &self.formats.h1,
-            DipRect::new(294.0, 16.0, 260.0, 26.0),
+            DipRect::new(294.0, 14.0, 248.0, 26.0),
             C_TEXT_PRIMARY,
         );
         self.draw_text(
             &vm.devices_subtitle,
             &self.formats.small,
-            DipRect::new(294.0, 44.0, 250.0, 18.0),
+            DipRect::new(294.0, 48.0, 410.0, 18.0),
             C_TEXT_SECONDARY,
         );
 
-        // Signaling / NAT status chip right next to subtitle (max x = 548 + 116 = 664 < 672)
-        let sig_w = estimate_chip_width(&vm.signaling_badge).clamp(76.0, 116.0);
+        // Signaling / NAT status chip right-aligned beneath top action bar (y = 49..67 < GRID_Y 74)
+        let sig_w = estimate_chip_width(&vm.signaling_badge).clamp(76.0, 124.0);
         self.draw_chip(
-            DipRect::new(548.0, 43.0, sig_w, 20.0),
+            DipRect::new(838.0 - sig_w, 49.0, sig_w, 18.0),
             &vm.signaling_badge,
             vm.signaling_tone,
         );
 
-        // Top-right actions: `+ Aggiungi Amico` + circular Refresh `↻`
-        let add_rc = DipRect::new(672.0, 20.0, 126.0, 34.0);
+        // Top-right actions: `+ Aggiungi Amico` + `⚙ Impostazioni` + circular Refresh `↻`
+        let add_rc = RECT_BTN_ADD_FRIEND;
         self.draw_accent_outline_button(
             add_rc,
             "+ Aggiungi Amico",
@@ -934,7 +1398,43 @@ impl D2dUiRenderer {
             hit: DashboardHit::AddFriend,
         });
 
-        let ref_rc = DipRect::new(804.0, 20.0, 34.0, 34.0);
+        let set_rc = RECT_BTN_SETTINGS_OPEN;
+        let set_hov = vm.hovered == Some(DashboardHit::ToggleSettingsView);
+        let set_prs = vm.pressed == Some(DashboardHit::ToggleSettingsView);
+        self.fill_and_stroke_rrect(
+            set_rc,
+            10.0,
+            if set_prs {
+                C_BTN_SEC_PRESS
+            } else if set_hov {
+                C_BTN_SEC_HOVER
+            } else {
+                C_BTN_SEC
+            },
+            if set_hov {
+                C_CYAN_BORDER
+            } else {
+                C_CARD_BORDER
+            },
+            1.0,
+        );
+        self.draw_icon_gear(
+            set_rc.x + 15.0,
+            set_rc.y + set_rc.h * 0.5,
+            if set_hov { C_CYAN } else { C_TEXT_SECONDARY },
+        );
+        self.draw_text(
+            "Impostazioni",
+            &self.formats.body_center_bold,
+            DipRect::new(set_rc.x + 24.0, set_rc.y, set_rc.w - 30.0, set_rc.h),
+            if set_hov { C_CYAN_BRIGHT } else { C_TEXT_PRIMARY },
+        );
+        hits.push(HitRegion {
+            rect: set_rc,
+            hit: DashboardHit::ToggleSettingsView,
+        });
+
+        let ref_rc = RECT_BTN_REFRESH;
         let ref_hov = vm.hovered == Some(DashboardHit::RefreshPeers);
         let ref_prs = vm.pressed == Some(DashboardHit::RefreshPeers);
         self.fill_and_stroke_rrect(
@@ -955,8 +1455,8 @@ impl D2dUiRenderer {
             1.0,
         );
         self.draw_icon_refresh(
-            821.0,
-            37.0,
+            ref_rc.x + ref_rc.w * 0.5,
+            ref_rc.y + ref_rc.h * 0.5,
             if ref_hov { C_CYAN } else { C_TEXT_PRIMARY },
         );
         hits.push(HitRegion {
@@ -1136,6 +1636,153 @@ impl D2dUiRenderer {
             DipRect::new(294.0, 514.0, 544.0, 20.0),
             C_TEXT_MUTED,
         );
+    }
+
+    unsafe fn draw_settings_view(
+        &self,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        // Header
+        self.draw_text(
+            "Impostazioni",
+            &self.formats.h1,
+            DipRect::new(294.0, 14.0, 260.0, 26.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            "Configurazione Host e Client · salvataggio immediato",
+            &self.formats.small,
+            DipRect::new(294.0, 42.0, 404.0, 18.0),
+            C_TEXT_SECONDARY,
+        );
+
+        let back_rc = RECT_BTN_SETTINGS_BACK;
+        let back_hov = vm.hovered == Some(DashboardHit::ToggleSettingsView);
+        let back_prs = vm.pressed == Some(DashboardHit::ToggleSettingsView);
+        self.fill_and_stroke_rrect(
+            back_rc,
+            10.0,
+            if back_hov && !back_prs {
+                C_CYAN_BG_HOVER
+            } else {
+                C_CYAN_BG
+            },
+            if back_hov { C_CYAN } else { C_CYAN_BORDER },
+            1.1,
+        );
+        self.draw_icon_back_arrow(
+            back_rc.x + 17.0,
+            back_rc.y + back_rc.h * 0.5,
+            C_CYAN_BRIGHT,
+        );
+        self.draw_text(
+            "Dispositivi",
+            &self.formats.body_center_bold,
+            DipRect::new(back_rc.x + 26.0, back_rc.y, back_rc.w - 32.0, back_rc.h),
+            C_CYAN_BRIGHT,
+        );
+        hits.push(HitRegion {
+            rect: back_rc,
+            hit: DashboardHit::ToggleSettingsView,
+        });
+
+        // 2-Tab Switcher: [ Host (Questo PC) ] · [ Client (Viewer) ]
+        self.fill_and_stroke_rrect(SETTINGS_TAB_TRACK, 11.0, C_TRACK_BG, C_CARD_BORDER, 1.0);
+        self.draw_segmented_pill(
+            SETTINGS_TAB_HOST,
+            "Host (Questo PC)",
+            vm.settings_tab == 0,
+            vm.hovered == Some(DashboardHit::SettingsTab(0)),
+        );
+        hits.push(HitRegion {
+            rect: SETTINGS_TAB_HOST,
+            hit: DashboardHit::SettingsTab(0),
+        });
+        self.draw_segmented_pill(
+            SETTINGS_TAB_CLIENT,
+            "Client (Viewer)",
+            vm.settings_tab != 0,
+            vm.hovered == Some(DashboardHit::SettingsTab(1)),
+        );
+        hits.push(HitRegion {
+            rect: SETTINGS_TAB_CLIENT,
+            hit: DashboardHit::SettingsTab(1),
+        });
+
+        // Settings Glass Card with 7 cleanly aligned rows
+        self.draw_glass_card(SETTINGS_CARD_RECT, 14.0, false, false);
+        let rows = settings_rows_spec(vm.settings_tab, &vm.settings);
+        let div_brush = solid(&self.rt, rgba(0x1E, 0x2D, 0x47, 0.55)).ok();
+        for (row_idx, row) in rows.iter().enumerate() {
+            let ry = SETTINGS_ROW_START_Y + (row_idx as f32) * SETTINGS_ROW_H;
+            if row_idx > 0 {
+                if let Some(ref db) = div_brush {
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: 310.0, y: ry },
+                        D2D_POINT_2F { x: 822.0, y: ry },
+                        db,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+            self.draw_text(
+                row.title,
+                &self.formats.setting_label,
+                DipRect::new(310.0, ry + 7.0, 188.0, 18.0),
+                C_TEXT_PRIMARY,
+            );
+            self.draw_text(
+                &row.subtitle,
+                &self.formats.small,
+                DipRect::new(310.0, ry + 26.0, 188.0, 16.0),
+                C_TEXT_MUTED,
+            );
+
+            let track = DipRect::new(SETTINGS_TRACK_X, ry + 9.0, SETTINGS_TRACK_W, 32.0);
+            self.fill_and_stroke_rrect(track, 9.0, C_TRACK_BG, C_CARD_BORDER, 1.0);
+            let weights: Vec<f32> = row.options.iter().map(|o| o.weight).collect();
+            let rects = split_pill_rects(track, &weights);
+            for (opt, rect) in row.options.iter().zip(rects) {
+                let hov = vm.hovered == Some(opt.hit);
+                self.draw_settings_pill(rect, opt.label, opt.active, hov);
+                hits.push(HitRegion {
+                    rect,
+                    hit: opt.hit,
+                });
+            }
+        }
+
+        // Bottom Footer: Live feedback + [Ripristina predefiniti]
+        let (fb_text, fb_color) = if vm.settings_feedback.is_empty() {
+            (
+                "Ogni modifica viene salvata subito in settings.json",
+                C_TEXT_MUTED,
+            )
+        } else if vm.settings_feedback_is_err {
+            (vm.settings_feedback.as_str(), C_AMBER)
+        } else {
+            (vm.settings_feedback.as_str(), C_EMERALD)
+        };
+        self.draw_text(
+            fb_text,
+            &self.formats.small_wrap,
+            DipRect::new(294.0, 496.0, 366.0, 34.0),
+            fb_color,
+        );
+
+        self.draw_secondary_button(
+            SETTINGS_RESET_RECT,
+            "Ripristina predefiniti",
+            vm.hovered == Some(DashboardHit::SettingsResetDefaults),
+            vm.pressed == Some(DashboardHit::SettingsResetDefaults),
+            false,
+        );
+        hits.push(HitRegion {
+            rect: SETTINGS_RESET_RECT,
+            hit: DashboardHit::SettingsResetDefaults,
+        });
     }
 
     unsafe fn draw_device_card(
@@ -1663,6 +2310,27 @@ impl D2dUiRenderer {
         }
     }
 
+    unsafe fn draw_settings_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
+        if active {
+            self.fill_and_stroke_rrect(rc, 6.5, C_CYAN_BG, C_CYAN, 1.15);
+            self.draw_text(label, &self.formats.pill_small, rc, C_CYAN_BRIGHT);
+        } else {
+            if hovered {
+                self.fill_rrect(rc, 6.5, rgba(0x94, 0xA3, 0xB8, 0.10));
+            }
+            self.draw_text(
+                label,
+                &self.formats.pill_small,
+                rc,
+                if hovered {
+                    C_TEXT_PRIMARY
+                } else {
+                    C_TEXT_SECONDARY
+                },
+            );
+        }
+    }
+
     unsafe fn draw_primary_gradient_button(
         &self,
         rc: DipRect,
@@ -2013,6 +2681,82 @@ impl D2dUiRenderer {
         );
     }
 
+    unsafe fn draw_icon_gear(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        for i in 0..8 {
+            let rad = ((i as f32) * 45.0).to_radians();
+            let (s, c) = rad.sin_cos();
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 4.3 * c,
+                    y: cy + 4.3 * s,
+                },
+                D2D_POINT_2F {
+                    x: cx + 6.5 * c,
+                    y: cy + 6.5 * s,
+                },
+                &b,
+                1.6,
+                None,
+            );
+        }
+        self.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 4.3,
+                radiusY: 4.3,
+            },
+            &b,
+            1.5,
+            None,
+        );
+        self.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 1.7,
+                radiusY: 1.7,
+            },
+            &b,
+            1.3,
+            None,
+        );
+    }
+
+    unsafe fn draw_icon_back_arrow(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        self.rt.DrawLine(
+            D2D_POINT_2F { x: cx - 5.0, y: cy },
+            D2D_POINT_2F { x: cx + 5.0, y: cy },
+            &b,
+            1.6,
+            None,
+        );
+        self.rt.DrawLine(
+            D2D_POINT_2F { x: cx - 5.0, y: cy },
+            D2D_POINT_2F {
+                x: cx - 0.8,
+                y: cy - 3.8,
+            },
+            &b,
+            1.6,
+            None,
+        );
+        self.rt.DrawLine(
+            D2D_POINT_2F { x: cx - 5.0, y: cy },
+            D2D_POINT_2F {
+                x: cx - 0.8,
+                y: cy + 3.8,
+            },
+            &b,
+            1.6,
+            None,
+        );
+    }
+
     // ── Low-level Direct2D Helpers ────────────────────────────────────────────────────────────
 
     unsafe fn fill_rrect(&self, rc: DipRect, radius: f32, color: D2D1_COLOR_F) {
@@ -2294,10 +3038,28 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?,
+        setting_label: make_text_format(
+            dw,
+            ui,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
         body_center_bold: make_text_format(
             dw,
             ui,
             12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
+        pill_small: make_text_format(
+            dw,
+            ui,
+            11.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2427,5 +3189,104 @@ mod tests {
         let outer_w_150 = ((DASHBOARD_W + 16) as f32) * 1.5;
         assert!(outer_h_150 < 950.0);
         assert!(outer_w_150 < 1400.0);
+    }
+
+    #[test]
+    fn settings_host_and_client_hit_regions_are_non_overlapping_and_clickable() {
+        let defaults = VeloxSettings::default();
+        for tab in [0usize, 1usize] {
+            let regions = compute_settings_hit_regions(tab, &defaults);
+            // Header back button + 2 tabs + reset button + all row pills
+            assert!(regions.len() >= 18);
+
+            // Every region stays cleanly inside the right canvas (294..=838, 14..=534)
+            for r in &regions {
+                assert!(r.rect.x >= 294.0, "left out of bounds: {:?}", r.hit);
+                assert!(r.rect.x + r.rect.w <= 838.5, "right out of bounds: {:?}", r.hit);
+                assert!(r.rect.y >= 14.0, "top out of bounds: {:?}", r.hit);
+                assert!(r.rect.y + r.rect.h <= 534.0, "bottom out of bounds: {:?}", r.hit);
+                assert!(r.rect.w >= 40.0, "pill too narrow: {:?}", r.hit);
+                assert!(r.rect.h >= 24.0, "pill too short: {:?}", r.hit);
+
+                // Clicking center of every region must resolve back to the exact hit target.
+                let cx = r.rect.x + r.rect.w * 0.5;
+                let cy = r.rect.y + r.rect.h * 0.5;
+                assert_eq!(hit_test(&regions, cx, cy), Some(r.hit));
+            }
+
+            // No two regions overlap in the settings panel.
+            for i in 0..regions.len() {
+                for j in (i + 1)..regions.len() {
+                    assert!(
+                        intersect_rects(regions[i].rect, regions[j].rect).is_none(),
+                        "overlapping hit regions {:?} and {:?}",
+                        regions[i].hit,
+                        regions[j].hit
+                    );
+                }
+            }
+        }
+
+        // Spot-check key hits in Host tab (tab = 0)
+        let host_regions = compute_settings_hit_regions(0, &defaults);
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingHostFps(144)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingHostBitrate(50_000)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingHostResolution(ResolutionMode::MatchClient)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingHostAudioExclude(1)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingHostFec(true)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingStartMinimized(true)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingsResetDefaults));
+
+        // Spot-check key hits in Client tab (tab = 1)
+        let client_regions = compute_settings_hit_regions(1, &defaults);
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientWindowed(true)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientWindowed(false)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientVsync(true)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientImmersive(false)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientOverlay(false)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientHud(false)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientRelativeMouse(true)));
+        assert!(client_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingClientFec(false)));
+    }
+
+    #[test]
+    fn devices_header_action_buttons_do_not_overlap() {
+        let btns = [RECT_BTN_ADD_FRIEND, RECT_BTN_SETTINGS_OPEN, RECT_BTN_REFRESH];
+        for i in 0..btns.len() {
+            assert!(btns[i].x >= 294.0 && btns[i].x + btns[i].w <= 838.5);
+            for j in (i + 1)..btns.len() {
+                assert!(intersect_rects(btns[i], btns[j]).is_none());
+            }
+        }
     }
 }

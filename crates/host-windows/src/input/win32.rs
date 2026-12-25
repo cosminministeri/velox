@@ -1,6 +1,40 @@
+use crate::display_mgr::DisplayRect;
+
 /// Maximum UTF-16 code units injected from a single `TextInput` message so a large payload
 /// cannot block or flood the Win32 input queue.
 pub const MAX_TEXT_INPUT_UNITS: usize = 512;
+
+/// Maps normalized `(0..=65535)` monitor coordinates onto Windows virtual-desktop normalized
+/// `(0..=65535)` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+pub fn map_norm_to_virtual_desktop(
+    x_norm: u16,
+    y_norm: u16,
+    monitor: DisplayRect,
+    virtual_screen: DisplayRect,
+) -> (i32, i32) {
+    let mon_w = monitor.width();
+    let mon_h = monitor.height();
+    let v_w = virtual_screen.width();
+    let v_h = virtual_screen.height();
+    if mon_w == 0 || mon_h == 0 || v_w <= 1 || v_h <= 1 {
+        return (i32::from(x_norm), i32::from(y_norm));
+    }
+
+    let px = f64::from(monitor.left)
+        + (f64::from(x_norm) / 65_535.0) * f64::from(mon_w.saturating_sub(1));
+    let py = f64::from(monitor.top)
+        + (f64::from(y_norm) / 65_535.0) * f64::from(mon_h.saturating_sub(1));
+
+    let vx = ((px - f64::from(virtual_screen.left)) * 65_535.0
+        / f64::from(v_w.saturating_sub(1)))
+    .round()
+    .clamp(0.0, 65_535.0) as i32;
+    let vy = ((py - f64::from(virtual_screen.top)) * 65_535.0
+        / f64::from(v_h.saturating_sub(1)))
+    .round()
+    .clamp(0.0, 65_535.0) as i32;
+    (vx, vy)
+}
 
 #[cfg(windows)]
 mod platform {
@@ -22,14 +56,15 @@ mod platform {
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, XBUTTON1, XBUTTON2,
+        GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
     };
 
-    use super::MAX_TEXT_INPUT_UNITS;
+    use super::{map_norm_to_virtual_desktop, DisplayRect, MAX_TEXT_INPUT_UNITS};
 
     const SEND_BATCH_SIZE: usize = 64;
     const UIPI_WARN_COOLDOWN_MS: u64 = 3_000;
@@ -208,19 +243,69 @@ mod platform {
         }
     }
 
+    fn query_virtual_screen_rect() -> Option<DisplayRect> {
+        // SAFETY: Read-only Win32 virtual desktop bounds query.
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width <= 1 || height <= 1 {
+                return None;
+            }
+            Some(DisplayRect {
+                left,
+                top,
+                right: left.saturating_add(width),
+                bottom: top.saturating_add(height),
+            })
+        }
+    }
+
+    fn absolute_mouse_input(
+        x_norm: u16,
+        y_norm: u16,
+        target_monitor: Option<DisplayRect>,
+    ) -> INPUT {
+        if let Some(mon) = target_monitor.filter(|m| !m.is_primary()) {
+            if let Some(vscreen) = query_virtual_screen_rect() {
+                let (vx, vy) = map_norm_to_virtual_desktop(x_norm, y_norm, mon, vscreen);
+                return mouse_input(
+                    vx,
+                    vy,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                );
+            }
+        }
+        mouse_input(
+            i32::from(x_norm),
+            i32::from(y_norm),
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+        )
+    }
+
     /// Translates a protocol `InputEvent` into Win32 `INPUT` structs without injecting them.
+    #[allow(dead_code)]
     pub fn build_inputs(event: &InputEvent) -> Vec<INPUT> {
+        build_inputs_for_display(event, None)
+    }
+
+    /// Translates a protocol `InputEvent` into Win32 `INPUT` structs targeting `target_monitor`
+    /// for absolute pointer coordinates while preserving raw `MOUSEEVENTF_MOVE` relative deltas.
+    pub fn build_inputs_for_display(
+        event: &InputEvent,
+        target_monitor: Option<DisplayRect>,
+    ) -> Vec<INPUT> {
         let mut out = Vec::new();
         match event {
             InputEvent::MouseMoveAbs { x_norm, y_norm } => {
-                out.push(mouse_input(
-                    i32::from(*x_norm),
-                    i32::from(*y_norm),
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                ));
+                out.push(absolute_mouse_input(*x_norm, *y_norm, target_monitor));
             }
             InputEvent::MouseMoveRel { dx, dy } => {
+                // Pure relative mouse delta (`MOUSEEVENTF_MOVE` WITHOUT `MOUSEEVENTF_ABSOLUTE`)
+                // for FPS/3D Raw Input and Secure Desktop compatibility.
                 out.push(mouse_input(
                     i32::from(*dx),
                     i32::from(*dy),
@@ -326,12 +411,7 @@ mod platform {
                 if *pointer_id != 0 {
                     return out;
                 }
-                let abs_move = mouse_input(
-                    i32::from(*x_norm),
-                    i32::from(*y_norm),
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                );
+                let abs_move = absolute_mouse_input(*x_norm, *y_norm, target_monitor);
                 match phase {
                     TouchPhase::Down => {
                         out.push(abs_move);
@@ -453,7 +533,14 @@ mod platform {
     /// Injects a validated protocol `InputEvent` into the active Windows desktop via `SendInput`,
     /// handling `SystemCommand::SendCtrlAltDel` via `sas.dll!SendSAS` and syncing to Secure Desktop
     /// (`Winlogon`) automatically when running as `NT AUTHORITY\SYSTEM`.
+    #[allow(dead_code)]
     pub fn inject_input(event: &InputEvent) {
+        inject_input_on_display(event, None);
+    }
+
+    /// Injects a validated protocol `InputEvent`, mapping absolute pointer events onto
+    /// `target_monitor` when viewing a secondary display.
+    pub fn inject_input_on_display(event: &InputEvent, target_monitor: Option<DisplayRect>) {
         if let InputEvent::SystemCommand { command } = event {
             match command {
                 SystemCommand::SendCtrlAltDel => {
@@ -472,7 +559,7 @@ mod platform {
             return;
         }
 
-        let inputs = build_inputs(event);
+        let inputs = build_inputs_for_display(event, target_monitor);
         if inputs.is_empty() {
             return;
         }
@@ -502,16 +589,23 @@ mod platform {
 mod platform {
     use velox_core::protocol::InputEvent;
 
+    use crate::display_mgr::DisplayRect;
+
     pub fn is_current_process_elevated() -> bool {
         false
     }
 
+    #[allow(dead_code)]
     pub fn inject_input(_event: &InputEvent) {}
+
+    pub fn inject_input_on_display(_event: &InputEvent, _target_monitor: Option<DisplayRect>) {}
 
     pub fn release_all_modifiers() {}
 }
 
-pub use platform::{inject_input, is_current_process_elevated, release_all_modifiers};
+#[allow(unused_imports)]
+pub use platform::inject_input;
+pub use platform::{inject_input_on_display, is_current_process_elevated, release_all_modifiers};
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -920,5 +1014,41 @@ mod tests {
                 assert_eq!(inp.Anonymous.ki.dwFlags, flags);
             }
         }
+    }
+
+    #[test]
+    fn relative_mouse_uses_pure_move_without_absolute_and_virtual_desktop_maps_secondary() {
+        let rel_min = build_inputs(&InputEvent::MouseMoveRel {
+            dx: i16::MIN,
+            dy: i16::MAX,
+        });
+        assert_eq!(rel_min.len(), 1);
+        assert_eq!(rel_min[0].r#type, INPUT_MOUSE);
+        unsafe {
+            assert_eq!(rel_min[0].Anonymous.mi.dx, i32::from(i16::MIN));
+            assert_eq!(rel_min[0].Anonymous.mi.dy, i32::from(i16::MAX));
+            assert_eq!(rel_min[0].Anonymous.mi.dwFlags, MOUSEEVENTF_MOVE);
+            assert_eq!(rel_min[0].Anonymous.mi.dwFlags.0 & MOUSEEVENTF_ABSOLUTE.0, 0);
+        }
+
+        // Dual monitor: primary [0..2560, 0..1440], secondary [2560..4480, 0..1080].
+        let vscreen = super::DisplayRect {
+            left: 0,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let secondary = super::DisplayRect {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1080,
+        };
+        let (tl_x, tl_y) = super::map_norm_to_virtual_desktop(0, 0, secondary, vscreen);
+        assert!(tl_x > 37_000 && tl_x < 38_000, "expected ~37449, got {tl_x}");
+        assert_eq!(tl_y, 0);
+        let (br_x, br_y) = super::map_norm_to_virtual_desktop(65_535, 65_535, secondary, vscreen);
+        assert_eq!(br_x, 65_535);
+        assert!(br_y > 49_000 && br_y < 49_500, "expected ~49140, got {br_y}");
     }
 }

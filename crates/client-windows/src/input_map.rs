@@ -13,9 +13,12 @@ pub const VK_END_CODE: u16 = 0x23;
 pub const VK_1_CODE: u16 = 0x31;
 pub const VK_2_CODE: u16 = 0x32;
 pub const VK_3_CODE: u16 = 0x33;
+pub const VK_D_CODE: u16 = 0x44;
 pub const VK_G_CODE: u16 = 0x47;
 pub const VK_H_CODE: u16 = 0x48;
+pub const VK_I_CODE: u16 = 0x49;
 pub const VK_L_CODE: u16 = 0x4C;
+pub const VK_M_CODE: u16 = 0x4D;
 pub const VK_N_CODE: u16 = 0x4E;
 pub const VK_Q_CODE: u16 = 0x51;
 pub const VK_R_CODE: u16 = 0x52;
@@ -146,8 +149,14 @@ pub enum SystemKeyDecision {
     LocalSendCtrlAltDel,
     /// Local viewer hotkey (`Ctrl+Alt+Shift+Q`): close the viewer window cleanly.
     LocalCloseViewer,
-    /// Local viewer hotkey (`Ctrl+Alt+Shift+G`): toggle system-key grab mode.
+    /// Local viewer hotkey (`Ctrl+Alt+Shift+G` or `Ctrl+Shift+I`): toggle immersive system-key grab.
     LocalToggleSystemKeyGrab,
+    /// Local viewer hotkey (`Ctrl+Shift+M`): toggle the in-session Overlay Menu.
+    LocalToggleOverlay,
+    /// Local viewer hotkey (`Ctrl+Shift+D`): cycle active remote monitor.
+    LocalCycleDisplay,
+    /// Local viewer hotkey (`Ctrl+Shift+R`): toggle Relative Mouse (3D/FPS Raw Input) ON/OFF.
+    LocalToggleRelativeMouse,
     /// Local viewer hotkey (`Ctrl+Alt+1`/`2`/`3`): switch live ABR quality profile.
     SetQualityProfile(QualityProfile),
 }
@@ -187,6 +196,15 @@ pub const fn should_intercept_system_key(
         }
         if vk == VK_G_CODE {
             return SystemKeyDecision::LocalToggleSystemKeyGrab;
+        }
+    }
+    if ctrl_down && shift_down && !alt_down {
+        match vk {
+            VK_M_CODE => return SystemKeyDecision::LocalToggleOverlay,
+            VK_D_CODE => return SystemKeyDecision::LocalCycleDisplay,
+            VK_R_CODE => return SystemKeyDecision::LocalToggleRelativeMouse,
+            VK_I_CODE => return SystemKeyDecision::LocalToggleSystemKeyGrab,
+            _ => {}
         }
     }
     if ctrl_down && alt_down && vk == VK_END_CODE {
@@ -529,8 +547,71 @@ pub const fn quality_profile_from_wparam(raw: usize) -> Option<QualityProfile> {
     }
 }
 
+/// Live telemetry & status flags rendered in the titlebar HUD and in-session Overlay Menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudTelemetry {
+    pub encode_us: u32,
+    pub decode_us: u32,
+    pub zero_copy: bool,
+    pub fec_active: bool,
+    pub relative_mouse: bool,
+    pub show_stats_hud: bool,
+}
+
+impl Default for HudTelemetry {
+    fn default() -> Self {
+        Self {
+            encode_us: 0,
+            decode_us: 0,
+            zero_copy: false,
+            fec_active: false,
+            relative_mouse: false,
+            show_stats_hud: true,
+        }
+    }
+}
+
+/// Formats the compact Parsec-style telemetry summary shown inside the Overlay Menu:
+/// `Enc X.Xms · Dec X.Xms · Net Xms · 60fps · XX.X Mb/s · ZC · FEC`.
+pub fn format_overlay_stats_line(stats: Option<SessionStats>, telemetry: HudTelemetry) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(8);
+    if telemetry.encode_us > 0 {
+        let enc_ms = f64::from(telemetry.encode_us) / 1000.0;
+        parts.push(format!("Enc {enc_ms:.1}ms"));
+    }
+    if telemetry.decode_us > 0 {
+        let dec_ms = f64::from(telemetry.decode_us) / 1000.0;
+        parts.push(format!("Dec {dec_ms:.1}ms"));
+    }
+    if let Some(s) = stats {
+        let rtt_ms = if s.rtt_ms.is_finite() && s.rtt_ms > 0.0 {
+            s.rtt_ms
+        } else {
+            0.0
+        };
+        let fps = if s.fps.is_finite() && s.fps > 0.0 {
+            s.fps
+        } else {
+            0.0
+        };
+        let mbps = f64::from(s.bitrate_kbps) / 1000.0;
+        parts.push(format!("Net {rtt_ms:.0}ms"));
+        parts.push(format!("{fps:.0}fps"));
+        parts.push(format!("{mbps:.1} Mb/s"));
+    } else if parts.is_empty() {
+        parts.push("In attesa stream...".to_owned());
+    }
+    if telemetry.zero_copy {
+        parts.push("ZC".to_owned());
+    }
+    if telemetry.fec_active {
+        parts.push("FEC".to_owned());
+    }
+    parts.join(" · ")
+}
+
 /// Formats the live viewer window title HUD string using the default system-key grab state.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub fn format_hud_title(
     platform: PlatformKind,
     video_dims: (u32, u32),
@@ -538,12 +619,21 @@ pub fn format_hud_title(
     profile: QualityProfile,
     stats: Option<SessionStats>,
 ) -> String {
-    format_hud_title_with_grab(platform, video_dims, codec_label, profile, stats, true)
+    format_hud_title_with_grab(
+        platform,
+        video_dims,
+        codec_label,
+        profile,
+        stats,
+        true,
+        HudTelemetry::default(),
+    )
 }
 
-/// Formats the live viewer window title HUD string with live telemetry, active codec & quality
-/// profile (`4G`, `Auto`, `Balanced`, `Ultra`), Windows system-key grab indicator
-/// (`[Keys: Remote]` / `[Keys: Local]`), and quick shortcut hints.
+/// Formats the live viewer window title HUD string with live telemetry (`Enc`/`Dec`/`Net`),
+/// active codec & quality profile (`4G`, `Auto`, `Balanced`, `Ultra`), status tags
+/// (`ZC`, `FEC`, `RelMouse`), Windows system-key grab indicator (`[Keys: Remote]` / `[Keys: Local]`),
+/// and quick shortcut hints. When `telemetry.show_stats_hud == false`, returns a clean minimal title.
 pub fn format_hud_title_with_grab(
     platform: PlatformKind,
     video_dims: (u32, u32),
@@ -551,12 +641,18 @@ pub fn format_hud_title_with_grab(
     profile: QualityProfile,
     stats: Option<SessionStats>,
     system_key_grab: bool,
+    telemetry: HudTelemetry,
 ) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(10);
-    match platform {
-        PlatformKind::Windows => parts.push("Velox".to_owned()),
-        PlatformKind::Android => parts.push("Velox [Android]".to_owned()),
+    let base_name = match platform {
+        PlatformKind::Windows => "Velox",
+        PlatformKind::Android => "Velox [Android]",
+    };
+    if !telemetry.show_stats_hud {
+        return base_name.to_owned();
     }
+
+    let mut parts: Vec<String> = Vec::with_capacity(14);
+    parts.push(base_name.to_owned());
 
     let (width, height) = video_dims;
     if width > 0 && height > 0 {
@@ -569,6 +665,15 @@ pub fn format_hud_title_with_grab(
     }
 
     parts.push(quality_profile_hud_label(profile).to_owned());
+
+    if telemetry.encode_us > 0 {
+        let enc_ms = f64::from(telemetry.encode_us) / 1000.0;
+        parts.push(format!("Enc {enc_ms:.1}ms"));
+    }
+    if telemetry.decode_us > 0 {
+        let dec_ms = f64::from(telemetry.decode_us) / 1000.0;
+        parts.push(format!("Dec {dec_ms:.1}ms"));
+    }
 
     match stats {
         Some(s) => {
@@ -588,9 +693,9 @@ pub fn format_hud_title_with_grab(
                 0.0
             };
             let mbps = f64::from(s.bitrate_kbps) / 1000.0;
+            parts.push(format!("Net {rtt_ms:.0}ms"));
             parts.push(format!("{fps:.0} fps"));
             parts.push(format!("{mbps:.1} Mb/s"));
-            parts.push(format!("{rtt_ms:.0} ms"));
             if loss >= 0.1 {
                 parts.push(format!("{loss:.1}% loss"));
             }
@@ -598,14 +703,24 @@ pub fn format_hud_title_with_grab(
         None => parts.push("Waiting for stream...".to_owned()),
     }
 
+    if telemetry.zero_copy {
+        parts.push("ZC".to_owned());
+    }
+    if telemetry.fec_active {
+        parts.push("FEC".to_owned());
+    }
+    if telemetry.relative_mouse {
+        parts.push("RelMouse".to_owned());
+    }
+
     match platform {
         PlatformKind::Windows if system_key_grab => {
             parts.push("[Keys: Remote]".to_owned());
-            parts.push("Ctrl+Alt+End=CAD".to_owned());
+            parts.push("Ctrl+Shift+M=Menu".to_owned());
         }
         PlatformKind::Windows => {
             parts.push("[Keys: Local]".to_owned());
-            parts.push("Ctrl+Alt+Shift+G=Grab".to_owned());
+            parts.push("Ctrl+Shift+I=Immersive".to_owned());
         }
         PlatformKind::Android => {}
     }
@@ -914,16 +1029,64 @@ mod tests {
             codec_hud_label(CodecId::Hevc),
             QualityProfile::LanUltra,
             Some(SessionStats {
-                rtt_ms: 71.0,
+                rtt_ms: 7.0,
                 fps: 60.0,
                 bitrate_kbps: 24_500,
                 packet_loss_pct: 0.0,
             }),
             true,
+            HudTelemetry {
+                encode_us: 3_800,
+                decode_us: 900,
+                zero_copy: true,
+                fec_active: true,
+                relative_mouse: true,
+                show_stats_hud: true,
+            },
         );
         assert_eq!(
             windows_live,
-            "Velox · 2560x1440 · HEVC · Ultra · 60 fps · 24.5 Mb/s · 71 ms · [Keys: Remote] · Ctrl+Alt+End=CAD"
+            "Velox · 2560x1440 · HEVC · Ultra · Enc 3.8ms · Dec 0.9ms · Net 7ms · 60 fps · 24.5 Mb/s · ZC · FEC · RelMouse · [Keys: Remote] · Ctrl+Shift+M=Menu"
+        );
+
+        let hidden_hud = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (2560, 1440),
+            codec_hud_label(CodecId::Hevc),
+            QualityProfile::LanUltra,
+            Some(SessionStats {
+                rtt_ms: 4.0,
+                fps: 60.0,
+                bitrate_kbps: 24_500,
+                packet_loss_pct: 0.0,
+            }),
+            true,
+            HudTelemetry {
+                show_stats_hud: false,
+                ..HudTelemetry::default()
+            },
+        );
+        assert_eq!(hidden_hud, "Velox");
+
+        let overlay_stats = format_overlay_stats_line(
+            Some(SessionStats {
+                rtt_ms: 5.0,
+                fps: 60.0,
+                bitrate_kbps: 25_000,
+                packet_loss_pct: 0.0,
+            }),
+            HudTelemetry {
+                encode_us: 3_600,
+                decode_us: 800,
+                zero_copy: true,
+                fec_active: true,
+                relative_mouse: false,
+                show_stats_hud: true,
+            },
+        );
+        assert_eq!(
+            overlay_stats,
+            "Enc 3.6ms · Dec 0.8ms · Net 5ms · 60fps · 25.0 Mb/s · ZC · FEC"
         );
 
         let android_title = format_hud_title(
@@ -940,7 +1103,7 @@ mod tests {
         );
         assert_eq!(
             android_title,
-            "Velox [Android] · 1080x2400 · H.264 · Auto · 60 fps · 12.5 Mb/s · 9 ms · 0.2% loss"
+            "Velox [Android] · 1080x2400 · H.264 · Auto · Net 9ms · 60 fps · 12.5 Mb/s · 0.2% loss"
         );
 
         let initial_title = format_hud_title(
@@ -952,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             initial_title,
-            "Velox · 2560x1440 · HEVC · 4G · Waiting for stream... · [Keys: Remote] · Ctrl+Alt+End=CAD"
+            "Velox · 2560x1440 · HEVC · 4G · Waiting for stream... · [Keys: Remote] · Ctrl+Shift+M=Menu"
         );
 
         let local_title = format_hud_title_with_grab(
@@ -962,10 +1125,11 @@ mod tests {
             QualityProfile::Balanced,
             None,
             false,
+            HudTelemetry::default(),
         );
         assert_eq!(
             local_title,
-            "Velox · 1920x1080 · H.264 · Balanced · Waiting for stream... · [Keys: Local] · Ctrl+Alt+Shift+G=Grab"
+            "Velox · 1920x1080 · H.264 · Balanced · Waiting for stream... · [Keys: Local] · Ctrl+Shift+I=Immersive"
         );
 
         // Edge cases: non-finite / negative stats and missing dims/codec do not emit NaN or empty separators.
@@ -981,8 +1145,9 @@ mod tests {
                 packet_loss_pct: f32::INFINITY,
             }),
             false,
+            HudTelemetry::default(),
         );
-        assert_eq!(sanitized, "Velox [Android] · Auto · 0 fps · 0.0 Mb/s · 0 ms");
+        assert_eq!(sanitized, "Velox [Android] · Auto · Net 0ms · 0 fps · 0.0 Mb/s");
     }
 
     #[test]
@@ -1091,7 +1256,9 @@ mod tests {
             SystemKeyDecision::ForwardToRemote
         );
 
-        // Local viewer hotkeys: Ctrl+Alt+End -> CAD, Ctrl+Alt+Shift+Q -> Close, Ctrl+Alt+Shift+G -> Toggle Grab.
+        // Local viewer hotkeys: Ctrl+Alt+End -> CAD, Ctrl+Alt+Shift+Q -> Close,
+        // Ctrl+Alt+Shift+G / Ctrl+Shift+I -> Toggle Grab, Ctrl+Shift+M -> Overlay,
+        // Ctrl+Shift+D -> Cycle Display, Ctrl+Shift+R -> Relative Mouse.
         assert_eq!(
             should_intercept_system_key(VK_END_CODE, true, true, false, false),
             SystemKeyDecision::LocalSendCtrlAltDel
@@ -1108,6 +1275,37 @@ mod tests {
             should_intercept_system_key(VK_G_CODE, true, true, false, true),
             SystemKeyDecision::LocalToggleSystemKeyGrab
         );
+        assert_eq!(
+            should_intercept_system_key(VK_M_CODE, true, false, false, true),
+            SystemKeyDecision::LocalToggleOverlay
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_D_CODE, true, false, false, true),
+            SystemKeyDecision::LocalCycleDisplay
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_R_CODE, true, false, false, true),
+            SystemKeyDecision::LocalToggleRelativeMouse
+        );
+        assert_eq!(
+            should_intercept_system_key(VK_I_CODE, true, false, false, true),
+            SystemKeyDecision::LocalToggleSystemKeyGrab
+        );
+        // Ctrl+Alt+Shift+M/D/R/I should NOT match the Ctrl+Shift-only shortcuts.
+        for vk in [VK_M_CODE, VK_D_CODE, VK_R_CODE, VK_I_CODE] {
+            assert_eq!(
+                should_intercept_system_key(vk, true, true, false, true),
+                SystemKeyDecision::PassThrough
+            );
+            assert_eq!(
+                should_intercept_system_key(vk, true, false, false, false),
+                SystemKeyDecision::PassThrough
+            );
+            assert_eq!(
+                should_intercept_system_key(vk, false, false, false, true),
+                SystemKeyDecision::PassThrough
+            );
+        }
 
         // Non-system keys & plain Tab/Esc/F4/Q/G/End pass through normally.
         assert_eq!(

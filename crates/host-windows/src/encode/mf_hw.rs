@@ -200,16 +200,21 @@ mod platform {
     use std::mem::ManuallyDrop;
 
     use velox_core::protocol::CodecId;
-    use windows::core::{GUID, Interface, VARIANT};
+    use windows::core::{IUnknown, GUID, Interface, VARIANT};
     use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Device, ID3D11Texture2D, D3D11_TEXTURE2D_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
     use windows::Win32::Media::MediaFoundation::{
         eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
-        ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-        IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-        MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnumEx, MFSampleExtension_CleanPoint,
-        MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+        ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
+        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnumEx,
+        MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
@@ -218,7 +223,8 @@ mod platform {
         MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
         MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_INFO,
+        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_INFO,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
         MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
@@ -308,9 +314,25 @@ mod platform {
         transform: IMFTransform,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
+        dxgi_manager: Option<IMFDXGIDeviceManager>,
+        zero_copy: bool,
         input_stream_id: u32,
         output_stream_id: u32,
         output_stream_info: MFT_OUTPUT_STREAM_INFO,
+    }
+
+    fn create_dxgi_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, String> {
+        let mut reset_token: u32 = 0;
+        let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+        // SAFETY: Standard Media Foundation DXGI device manager creation.
+        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt) }
+            .map_err(|e| format!("MFCreateDXGIDeviceManager failed: {e}"))?;
+        let manager = manager_opt
+            .ok_or_else(|| "MFCreateDXGIDeviceManager returned null".to_owned())?;
+        // SAFETY: Binds the shared multithread-protected `ID3D11Device` to the MF device manager.
+        unsafe { manager.ResetDevice(device, reset_token) }
+            .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice failed: {e}"))?;
+        Ok(manager)
     }
 
     fn codec_guid(codec: CodecId) -> Result<GUID, EncodeError> {
@@ -440,6 +462,7 @@ mod platform {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        d3d11_device: Option<&ID3D11Device>,
     ) -> Result<ActivatedMft, EncodeError> {
         let subtype = codec_guid(codec)?;
         let output_info = MFT_REGISTER_TYPE_INFO {
@@ -489,7 +512,15 @@ mod platform {
         let mut last_err = String::from("no candidate MFT configured cleanly");
 
         for activate in candidates {
-            match try_configure_candidate(activate, codec, width, height, fps, bitrate_kbps) {
+            match try_configure_candidate(
+                activate,
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                d3d11_device,
+            ) {
                 Ok(mft) => return Ok(mft),
                 Err((activate_to_shutdown, err)) => {
                     tracing::debug!(error = %err, "encoder MFT candidate skipped");
@@ -510,6 +541,7 @@ mod platform {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        d3d11_device: Option<&ID3D11Device>,
     ) -> Result<ActivatedMft, (IMFActivate, String)> {
         // SAFETY: Activates the candidate video encoder MFT.
         let transform: IMFTransform = match unsafe { activate.ActivateObject() } {
@@ -533,6 +565,58 @@ mod platform {
                     }
                 })
                 .unwrap_or(false)
+        };
+
+        // Attach shared D3D11 device manager BEFORE configuring media types or streaming
+        // so NVENC/AMF/QSV can accept VRAM `ID3D11Texture2D` surfaces directly (Zero-Copy).
+        let (dxgi_manager, zero_copy) = if let Some(dev) = d3d11_device {
+            match create_dxgi_device_manager(dev) {
+                Ok(manager) => {
+                    let unk_res: windows::core::Result<IUnknown> = manager.cast();
+                    match unk_res {
+                        Ok(manager_unk) => {
+                            let manager_ptr = manager_unk.as_raw() as usize;
+                            // SAFETY: `manager_unk` stays alive across `ProcessMessage` and
+                            // `manager` is retained for the full lifetime of the MFT on success.
+                            match unsafe {
+                                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr)
+                            } {
+                                Ok(()) => {
+                                    tracing::debug!(
+                                        codec = ?codec,
+                                        "MFT_MESSAGE_SET_D3D_MANAGER accepted (D3D11 Zero-Copy enabled)"
+                                    );
+                                    (Some(manager), true)
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        codec = ?codec,
+                                        error = %err,
+                                        "MFT rejected MFT_MESSAGE_SET_D3D_MANAGER; degrading cleanly to CPU NV12 buffer mode"
+                                    );
+                                    (None, false)
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "IMFDXGIDeviceManager cast to IUnknown failed; disabling zero-copy"
+                            );
+                            (None, false)
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "IMFDXGIDeviceManager setup failed; disabling zero-copy"
+                    );
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
         };
 
         let mut in_ids = [0u32; 1];
@@ -643,6 +727,8 @@ mod platform {
             transform,
             codec_api,
             event_gen,
+            dxgi_manager,
+            zero_copy,
             input_stream_id,
             output_stream_id,
             output_stream_info,
@@ -650,14 +736,15 @@ mod platform {
     }
 
     /// Windows Media Foundation hardware-accelerated H.264/HEVC encoder (NVIDIA NVENC MFT
-    /// on RTX GPUs with automatic software MFT fallback).
+    /// on RTX GPUs with Zero-Copy D3D11 VRAM input and automatic CPU/software MFT fallback).
     pub struct MfHardwareEncoder {
-        // NOTE: Field drop order matters! All COM interfaces drop BEFORE `_mf_guard`
-        // (`MFShutdown`) and `_com_guard` (`CoUninitialize`).
+        // NOTE: Field drop order matters! All COM interfaces drop BEFORE `dxgi_manager`,
+        // `_mf_guard` (`MFShutdown`), and `_com_guard` (`CoUninitialize`).
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
         transform: Option<IMFTransform>,
         activate: Option<IMFActivate>,
+        dxgi_manager: Option<IMFDXGIDeviceManager>,
         _mf_guard: MfGuard,
         _com_guard: ComGuard,
 
@@ -666,6 +753,7 @@ mod platform {
         height: u32,
         fps: u32,
         is_hardware: bool,
+        zero_copy: bool,
         input_stream_id: u32,
         output_stream_id: u32,
         output_stream_info: MFT_OUTPUT_STREAM_INFO,
@@ -681,6 +769,17 @@ mod platform {
             fps: u8,
             bitrate_kbps: u32,
         ) -> Result<Self, EncodeError> {
+            Self::new_with_d3d11(codec, width, height, fps, bitrate_kbps, None)
+        }
+
+        pub fn new_with_d3d11(
+            codec: CodecId,
+            width: u32,
+            height: u32,
+            fps: u8,
+            bitrate_kbps: u32,
+            d3d11_device: Option<&ID3D11Device>,
+        ) -> Result<Self, EncodeError> {
             let _ = codec_guid(codec)?;
             let (even_w, even_h) = align_even_dimensions(width, height)?;
             let y_len = (even_w as usize)
@@ -695,34 +794,65 @@ mod platform {
             let mf_guard = MfGuard::startup()?;
 
             let hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-            let (activated, is_hardware) =
-                match enumerate_and_activate(codec, hw_flags, even_w, even_h, fps_u32, bitrate_kbps)
-                {
-                    Ok(mft) => (mft, true),
-                    Err(hw_err) => {
-                        tracing::warn!(
-                            codec = ?codec,
-                            error = %hw_err,
-                            "hardware Media Foundation encoder unavailable; falling back to software MFT"
-                        );
-                        let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-                        let mft = enumerate_and_activate(
-                            codec,
-                            sw_flags,
-                            even_w,
-                            even_h,
-                            fps_u32,
-                            bitrate_kbps,
-                        )?;
-                        (mft, false)
-                    }
-                };
+            let hw_attempt = match enumerate_and_activate(
+                codec,
+                hw_flags,
+                even_w,
+                even_h,
+                fps_u32,
+                bitrate_kbps,
+                d3d11_device,
+            ) {
+                Ok(mft) => Ok(mft),
+                Err(zc_err) if d3d11_device.is_some() => {
+                    tracing::warn!(
+                        codec = ?codec,
+                        error = %zc_err,
+                        "hardware MFT init with D3D11 device manager failed; retrying hardware MFT in CPU NV12 mode"
+                    );
+                    enumerate_and_activate(
+                        codec,
+                        hw_flags,
+                        even_w,
+                        even_h,
+                        fps_u32,
+                        bitrate_kbps,
+                        None,
+                    )
+                }
+                Err(err) => Err(err),
+            };
+
+            let (activated, is_hardware) = match hw_attempt {
+                Ok(mft) => (mft, true),
+                Err(hw_err) => {
+                    tracing::warn!(
+                        codec = ?codec,
+                        error = %hw_err,
+                        "hardware Media Foundation encoder unavailable; falling back to software MFT"
+                    );
+                    let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+                    let mft = enumerate_and_activate(
+                        codec,
+                        sw_flags,
+                        even_w,
+                        even_h,
+                        fps_u32,
+                        bitrate_kbps,
+                        None,
+                    )?;
+                    (mft, false)
+                }
+            };
+
+            let zero_copy = is_hardware && activated.zero_copy;
 
             Ok(Self {
                 codec_api: activated.codec_api,
                 event_gen: activated.event_gen,
                 transform: Some(activated.transform),
                 activate: Some(activated.activate),
+                dxgi_manager: activated.dxgi_manager,
                 _mf_guard: mf_guard,
                 _com_guard: com_guard,
                 codec,
@@ -730,6 +860,7 @@ mod platform {
                 height: even_h,
                 fps: fps_u32,
                 is_hardware,
+                zero_copy,
                 input_stream_id: activated.input_stream_id,
                 output_stream_id: activated.output_stream_id,
                 output_stream_info: activated.output_stream_info,
@@ -740,6 +871,10 @@ mod platform {
 
         pub const fn is_hardware(&self) -> bool {
             self.is_hardware
+        }
+
+        pub const fn is_zero_copy(&self) -> bool {
+            self.zero_copy
         }
 
         pub const fn codec(&self) -> CodecId {
@@ -766,6 +901,83 @@ mod platform {
                     tracing::debug!(kbps, error = %err, "dynamic bitrate update rejected by MFT");
                 }
                 let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_bytes) };
+            }
+        }
+
+        /// Zero-Copy VRAM encode: wraps an existing GPU-resident `DXGI_FORMAT_NV12`
+        /// `ID3D11Texture2D` directly in an `IMFSample` via `MFCreateDXGISurfaceBuffer` with
+        /// zero CPU readback and zero per-frame pixel buffer allocation.
+        pub fn encode_d3d11_nv12(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            timestamp_100ns: i64,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedPacket>, EncodeError> {
+            if !self.zero_copy {
+                return Err(EncodeError::EncodeFailed(
+                    "encoder is not configured for D3D11 zero-copy input".to_owned(),
+                ));
+            }
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: Valid COM query of the caller's live `ID3D11Texture2D`.
+            unsafe { texture.GetDesc(&mut desc) };
+            if desc.Format != DXGI_FORMAT_NV12 {
+                return Err(EncodeError::EncodeFailed(format!(
+                    "expected DXGI_FORMAT_NV12 texture for zero-copy encode, got DXGI_FORMAT({})",
+                    desc.Format.0
+                )));
+            }
+            if desc.Width != self.width || desc.Height != self.height {
+                return Err(EncodeError::InvalidDimensions {
+                    width: desc.Width,
+                    height: desc.Height,
+                });
+            }
+
+            let sample = self.build_input_sample_from_d3d11_texture(texture, timestamp_100ns)?;
+            self.submit_sample(&sample, timestamp_100ns, force_keyframe)
+        }
+
+        fn build_input_sample_from_d3d11_texture(
+            &self,
+            texture: &ID3D11Texture2D,
+            timestamp_100ns: i64,
+        ) -> Result<IMFSample, EncodeError> {
+            // SAFETY: Wraps the VRAM `ID3D11Texture2D` without copying pixels; sets the
+            // contiguous buffer length via `IMF2DBuffer::GetContiguousLength` per MSDN so all
+            // hardware MFTs accept the DXGI surface buffer cleanly.
+            unsafe {
+                let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+                    .map_err(|e| {
+                        EncodeError::EncodeFailed(format!("MFCreateDXGISurfaceBuffer failed: {e}"))
+                    })?;
+
+                let contig_len = buffer
+                    .cast::<IMF2DBuffer>()
+                    .ok()
+                    .and_then(|b2d| b2d.GetContiguousLength().ok())
+                    .unwrap_or_else(|| {
+                        self.width
+                            .saturating_mul(self.height)
+                            .saturating_mul(3)
+                            / 2
+                    });
+                let _ = buffer.SetCurrentLength(contig_len);
+
+                let sample = MFCreateSample()
+                    .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
+                sample
+                    .SetSampleTime(timestamp_100ns)
+                    .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
+                let duration_100ns = 10_000_000i64 / i64::from(self.fps.max(1));
+                sample
+                    .SetSampleDuration(duration_100ns)
+                    .map_err(|e| EncodeError::EncodeFailed(e.to_string()))?;
+                Ok(sample)
             }
         }
 
@@ -1213,18 +1425,22 @@ mod platform {
     impl Drop for MfHardwareEncoder {
         fn drop(&mut self) {
             if let Some(ref transform) = self.transform {
-                // SAFETY: Best-effort end-of-stream notification before releasing COM pointers.
+                // SAFETY: Best-effort end-of-stream and D3D manager detach before COM teardown.
                 unsafe {
                     let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                    if self.zero_copy {
+                        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                    }
                 }
             }
             self.codec_api = None;
             self.event_gen = None;
             self.transform = None;
             if let Some(act) = self.activate.take() {
-                // SAFETY: Releases hardware MFT resources cleanly before `MFShutdown`.
+                // SAFETY: Releases hardware MFT resources cleanly before releasing `dxgi_manager` and `MFShutdown`.
                 let _ = unsafe { act.ShutdownObject() };
             }
+            self.dxgi_manager = None;
         }
     }
 }
@@ -1249,6 +1465,10 @@ mod platform {
         }
 
         pub const fn is_hardware(&self) -> bool {
+            false
+        }
+
+        pub const fn is_zero_copy(&self) -> bool {
             false
         }
 

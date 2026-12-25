@@ -2,6 +2,7 @@ mod audio;
 mod capture;
 mod clipboard;
 mod discovery;
+pub(crate) mod display_mgr;
 mod encode;
 mod input;
 mod probe;
@@ -28,9 +29,11 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    CodecId, DeviceCapabilities, MediaKind, PairingPayload, PlatformKind,
+    CodecId, DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload, PlatformKind,
+    ResolutionRequestMode, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
+use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 use velox_core::transport::{
     normalize_persistent_access_key, HostAuthDecision, HostAuthHook, HostEvent, HostSessionConfig,
     IncomingAuthRequest, QuicHostServer,
@@ -41,14 +44,23 @@ use velox_signaling::protocol::{
     PUNCH_DATAGRAM_MAGIC,
 };
 
-use crate::audio::wasapi::{start_wasapi_loopback, AudioPacket};
-use crate::capture::dxgi::{compute_target_stream_dims, DxgiCapturer, Nv12CaptureOutcome};
+use crate::audio::wasapi::{start_wasapi_loopback_with_options, AudioPacket, WasapiHandle};
+#[cfg(windows)]
+use crate::capture::dxgi::D3d11Nv12CaptureOutcome;
+use crate::capture::dxgi::{
+    compute_target_stream_dims, CaptureError, DxgiCapturer, Nv12CaptureOutcome,
+};
 use crate::clipboard::ClipboardSyncTracker;
 use crate::discovery::{start_discovery_responder, DiscoveryConfig};
+use crate::display_mgr::{
+    display_rect_for_index, enumerate_displays, DisplayRect, DisplayResolutionGuard,
+};
 use crate::encode::mf_hw::{
     align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
 };
-use crate::input::win32::{inject_input, is_current_process_elevated, release_all_modifiers};
+use crate::input::win32::{
+    inject_input_on_display, is_current_process_elevated, release_all_modifiers,
+};
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::service::ServiceLiveStatus;
 use crate::tray::{activate_existing_dashboard, start_tray, TrayConfig};
@@ -64,13 +76,15 @@ const DEFAULT_FPS: u8 = 60;
 const DEFAULT_BITRATE_KBPS: u32 = 15_000;
 const MIN_BITRATE_KBPS: u32 = 300;
 const MAX_BITRATE_KBPS: u32 = 150_000;
-const ENCODE_TEST_FRAMES: usize = 3;
+const ENCODE_TEST_FRAMES: usize = 5;
 const DXGI_CAPTURE_TIMEOUT_MS: u32 = 8;
 const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(300);
 const UPNP_LEASE_SECS: u32 = 3_600;
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(1_800);
 const SIGNALING_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
 const LIVE_STATUS_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+const SETTINGS_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+const HOST_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const APPROVAL_TIMEOUT_SECS: u32 = 25;
 
@@ -112,7 +126,9 @@ struct ServeOptions {
     port: u16,
     codec: CodecId,
     fps: u8,
+    fps_explicit: bool,
     bitrate_kbps: u32,
+    bitrate_explicit: bool,
     require_pairing: bool,
     enable_tray: bool,
     enable_audio: bool,
@@ -126,7 +142,9 @@ impl Default for ServeOptions {
             port: DEFAULT_PORT,
             codec: CodecId::H264,
             fps: DEFAULT_FPS,
+            fps_explicit: false,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            bitrate_explicit: false,
             require_pairing: true,
             enable_tray: true,
             enable_audio: true,
@@ -254,6 +272,7 @@ where
                     });
                 }
                 opts.fps = fps;
+                opts.fps_explicit = true;
             }
             "--bitrate-kbps" => {
                 let raw = next_utf8_value(&mut iter, "--bitrate-kbps")?;
@@ -272,6 +291,7 @@ where
                     });
                 }
                 opts.bitrate_kbps = kbps;
+                opts.bitrate_explicit = true;
             }
             "--no-pairing" => opts.require_pairing = false,
             "--no-tray" => opts.enable_tray = false,
@@ -421,142 +441,324 @@ fn run_encode_test() -> Result<(), HostError> {
         }
     };
 
-    let mut nv12_frames: Vec<(u32, u32, Vec<u8>, f64)> = Vec::with_capacity(ENCODE_TEST_FRAMES);
+    let mut packets = Vec::new();
+    let mut zero_copy_used = false;
     let mut used_gpu_vp = false;
     let mut capture_source = "synthetic";
+    let mut total_cap_ms = 0.0f64;
+    let mut total_enc_ms = 0.0f64;
+    let mut timed_frames = 0usize;
 
-    if let Some(ref mut cap) = capturer {
-        let mut scratch = Vec::new();
-        for attempt in 0..6 {
-            if nv12_frames.len() >= ENCODE_TEST_FRAMES {
-                break;
-            }
+    // 1. Try true Zero-Copy VRAM path (DXGI -> GPU VideoProcessor 8-slot NV12 ring -> NVENC MFT).
+    #[cfg(windows)]
+    let zero_copy_summary: Option<(CodecId, &'static str, u32, u32, usize)> = 'zc: {
+        let Some(ref mut cap) = capturer else {
+            break 'zc None;
+        };
+        let Some(d3d_dev) = cap.d3d11_device().cloned() else {
+            break 'zc None;
+        };
+
+        let mut first_frame = None;
+        let mut first_cap_ms = 0.0f64;
+        for _ in 0..6 {
             let t0 = Instant::now();
-            match cap.capture_frame_nv12(250, 1920, 1080, &mut scratch) {
-                Ok(Nv12CaptureOutcome::Frame {
+            match cap.capture_frame_d3d11_nv12(250, 1920, 1080) {
+                Ok(D3d11Nv12CaptureOutcome::Frame {
+                    texture,
                     width,
                     height,
-                    used_gpu_vp: gpu_vp,
                 }) => {
-                    let cap_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                    capture_source = if gpu_vp { "dxgi-gpu-nv12" } else { "dxgi-cpu-nv12" };
-                    used_gpu_vp = gpu_vp;
-                    if nv12_frames.is_empty()
-                        || (width, height) == (nv12_frames[0].0, nv12_frames[0].1)
-                    {
-                        nv12_frames.push((width, height, scratch.clone(), cap_ms));
-                    }
-                }
-                Ok(Nv12CaptureOutcome::Timeout) => {
-                    // On an idle desktop after the first real DXGI frame, reuse it cleanly.
-                    if let Some((w, h, data, _)) = nv12_frames.last().cloned() {
-                        nv12_frames.push((w, h, data, 0.0));
-                    } else if attempt == 5 {
-                        tracing::warn!("DXGI timed out before first frame; using synthetic fallback");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "DXGI NV12 frame capture failed; using synthetic fallback");
+                    first_cap_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    first_frame = Some((texture, width, height));
                     break;
+                }
+                Ok(D3d11Nv12CaptureOutcome::Timeout) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "DXGI D3D11 zero-copy capture unavailable; testing CPU NV12 path"
+                    );
+                    break 'zc None;
                 }
             }
         }
-    }
 
-    let mut packets = Vec::new();
-    let (encoder_codec, backend, dim_w, dim_h, input_frames);
-
-    if !nv12_frames.is_empty() {
-        let (first_w, first_h, _, _) = nv12_frames[0];
-        let (enc_w, enc_h) = align_even_dimensions(first_w, first_h)
-            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-
-        let mut encoder = MfHardwareEncoder::new(CodecId::H264, enc_w, enc_h, 60, 8_000)
-            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-        backend = if encoder.is_hardware() {
-            "hardware"
-        } else {
-            "software"
+        let Some((first_tex, first_w, first_h)) = first_frame else {
+            break 'zc None;
+        };
+        let Ok((enc_w, enc_h)) = align_even_dimensions(first_w, first_h) else {
+            break 'zc None;
+        };
+        let mut encoder = match MfHardwareEncoder::new_with_d3d11(
+            CodecId::H264,
+            enc_w,
+            enc_h,
+            60,
+            8_000,
+            Some(&d3d_dev),
+        ) {
+            Ok(enc) => enc,
+            Err(err) => {
+                tracing::warn!(error = %err, "zero-copy encoder init failed; falling back to CPU NV12 path");
+                break 'zc None;
+            }
         };
 
-        for (idx, (w, h, nv12, cap_ms)) in nv12_frames.iter().enumerate() {
-            let ts_100ns = (idx as i64) * 166_667;
-            let enc_t0 = Instant::now();
-            let produced = encoder
-                .encode_nv12(nv12, *w, *h, ts_100ns, idx == 0)
-                .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-            let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
-            tracing::info!(
-                frame = idx,
-                capture_ms = format_args!("{cap_ms:.2}"),
-                encode_ms = format_args!("{enc_ms:.2}"),
-                total_ms = format_args!("{:.2}", cap_ms + enc_ms),
-                used_gpu_vp,
-                packets = produced.len(),
-                "encode-test frame timing"
+        if !encoder.is_zero_copy() {
+            tracing::warn!(
+                "encoder did not accept D3D11 device manager (zero_copy=false); falling back to CPU NV12 path"
             );
-            packets.extend(produced);
+            drop(encoder);
+            break 'zc None;
         }
-        let flushed = encoder
-            .flush()
-            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-        packets.extend(flushed);
 
-        encoder_codec = encoder.codec();
-        (dim_w, dim_h) = encoder.dimensions();
-        input_frames = nv12_frames.len();
-    } else {
-        capture_source = "synthetic";
-        let w = 1280u32;
-        let h = 720u32;
-        let stride = (w as usize) * 4;
-        let mut encoder = MfHardwareEncoder::new(CodecId::H264, w, h, 60, 8_000)
-            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-        backend = if encoder.is_hardware() {
+        zero_copy_used = true;
+        used_gpu_vp = true;
+        capture_source = "dxgi-d3d11-zerocopy";
+        let backend = if encoder.is_hardware() {
             "hardware"
         } else {
             "software"
         };
 
+        let mut last_tex = first_tex;
+        let mut produced_frames = 0usize;
         for idx in 0..ENCODE_TEST_FRAMES {
-            let bgra = build_synthetic_bgra(w, h, idx);
+            let (tex, cap_ms) = if idx == 0 {
+                (last_tex.clone(), first_cap_ms)
+            } else {
+                let t0 = Instant::now();
+                match cap.capture_frame_d3d11_nv12(250, 1920, 1080) {
+                    Ok(D3d11Nv12CaptureOutcome::Frame {
+                        texture,
+                        width,
+                        height,
+                    }) if (width, height) == (first_w, first_h) => {
+                        last_tex = texture.clone();
+                        (texture, t0.elapsed().as_secs_f64() * 1_000.0)
+                    }
+                    Ok(D3d11Nv12CaptureOutcome::Timeout) => (last_tex.clone(), 0.0),
+                    Ok(D3d11Nv12CaptureOutcome::Frame { .. }) => (last_tex.clone(), 0.0),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "zero-copy capture failed mid-test");
+                        break;
+                    }
+                }
+            };
+
             let ts_100ns = (idx as i64) * 166_667;
             let enc_t0 = Instant::now();
-            let produced = encoder
-                .encode_bgra(&bgra, w, h, stride, ts_100ns, idx == 0)
-                .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-            let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
-            tracing::info!(
-                frame = idx,
-                encode_ms = format_args!("{enc_ms:.2}"),
-                packets = produced.len(),
-                "encode-test synthetic frame timing"
-            );
-            packets.extend(produced);
+            match encoder.encode_d3d11_nv12(&tex, ts_100ns, idx == 0) {
+                Ok(produced) => {
+                    let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
+                    total_cap_ms += cap_ms;
+                    total_enc_ms += enc_ms;
+                    timed_frames += 1;
+                    produced_frames += 1;
+                    tracing::info!(
+                        frame = idx,
+                        zero_copy = true,
+                        capture_ms = format_args!("{cap_ms:.2}"),
+                        encode_ms = format_args!("{enc_ms:.2}"),
+                        total_ms = format_args!("{:.2}", cap_ms + enc_ms),
+                        packets = produced.len(),
+                        "encode-test frame timing"
+                    );
+                    packets.extend(produced);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "zero-copy encode_d3d11_nv12 failed; falling back to CPU NV12 path"
+                    );
+                    packets.clear();
+                    total_cap_ms = 0.0;
+                    total_enc_ms = 0.0;
+                    timed_frames = 0;
+                    zero_copy_used = false;
+                    drop(encoder);
+                    break 'zc None;
+                }
+            }
         }
-        let flushed = encoder
-            .flush()
-            .map_err(|e| HostError::EncodeTest(e.to_string()))?;
-        packets.extend(flushed);
 
-        encoder_codec = encoder.codec();
-        (dim_w, dim_h) = encoder.dimensions();
-        input_frames = ENCODE_TEST_FRAMES;
-    }
+        if let Ok(flushed) = encoder.flush() {
+            packets.extend(flushed);
+        }
+        let codec = encoder.codec();
+        let (dim_w, dim_h) = encoder.dimensions();
+        // Drop encoder BEFORE capturer releases the shared `ID3D11Device`.
+        drop(encoder);
+        Some((codec, backend, dim_w, dim_h, produced_frames))
+    };
+
+    #[cfg(not(windows))]
+    let zero_copy_summary: Option<(CodecId, &'static str, u32, u32, usize)> = None;
+
+    let (encoder_codec, backend, dim_w, dim_h, input_frames) =
+        if let Some(summary) = zero_copy_summary {
+            summary
+        } else {
+            let mut nv12_frames: Vec<(u32, u32, Vec<u8>, f64)> =
+                Vec::with_capacity(ENCODE_TEST_FRAMES);
+
+            if let Some(ref mut cap) = capturer {
+                let mut scratch = Vec::new();
+                for attempt in 0..(ENCODE_TEST_FRAMES + 4) {
+                    if nv12_frames.len() >= ENCODE_TEST_FRAMES {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    match cap.capture_frame_nv12(250, 1920, 1080, &mut scratch) {
+                        Ok(Nv12CaptureOutcome::Frame {
+                            width,
+                            height,
+                            used_gpu_vp: gpu_vp,
+                        }) => {
+                            let cap_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                            capture_source = if gpu_vp {
+                                "dxgi-gpu-nv12"
+                            } else {
+                                "dxgi-cpu-nv12"
+                            };
+                            used_gpu_vp = gpu_vp;
+                            if nv12_frames.is_empty()
+                                || (width, height) == (nv12_frames[0].0, nv12_frames[0].1)
+                            {
+                                nv12_frames.push((width, height, scratch.clone(), cap_ms));
+                            }
+                        }
+                        Ok(Nv12CaptureOutcome::Timeout) => {
+                            if let Some((w, h, data, _)) = nv12_frames.last().cloned() {
+                                nv12_frames.push((w, h, data, 0.0));
+                            } else if attempt + 1 >= ENCODE_TEST_FRAMES + 4 {
+                                tracing::warn!(
+                                    "DXGI timed out before first frame; using synthetic fallback"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "DXGI NV12 frame capture failed; using synthetic fallback"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !nv12_frames.is_empty() {
+                let (first_w, first_h, _, _) = nv12_frames[0];
+                let (enc_w, enc_h) = align_even_dimensions(first_w, first_h)
+                    .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+
+                let mut encoder = MfHardwareEncoder::new(CodecId::H264, enc_w, enc_h, 60, 8_000)
+                    .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                let backend = if encoder.is_hardware() {
+                    "hardware"
+                } else {
+                    "software"
+                };
+
+                for (idx, (w, h, nv12, cap_ms)) in nv12_frames.iter().enumerate() {
+                    let ts_100ns = (idx as i64) * 166_667;
+                    let enc_t0 = Instant::now();
+                    let produced = encoder
+                        .encode_nv12(nv12, *w, *h, ts_100ns, idx == 0)
+                        .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                    let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
+                    total_cap_ms += *cap_ms;
+                    total_enc_ms += enc_ms;
+                    timed_frames += 1;
+                    tracing::info!(
+                        frame = idx,
+                        zero_copy = false,
+                        capture_ms = format_args!("{cap_ms:.2}"),
+                        encode_ms = format_args!("{enc_ms:.2}"),
+                        total_ms = format_args!("{:.2}", cap_ms + enc_ms),
+                        used_gpu_vp,
+                        packets = produced.len(),
+                        "encode-test frame timing"
+                    );
+                    packets.extend(produced);
+                }
+                let flushed = encoder
+                    .flush()
+                    .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                packets.extend(flushed);
+
+                let codec = encoder.codec();
+                let (dw, dh) = encoder.dimensions();
+                (codec, backend, dw, dh, nv12_frames.len())
+            } else {
+                capture_source = "synthetic";
+                let w = 1280u32;
+                let h = 720u32;
+                let stride = (w as usize) * 4;
+                let mut encoder = MfHardwareEncoder::new(CodecId::H264, w, h, 60, 8_000)
+                    .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                let backend = if encoder.is_hardware() {
+                    "hardware"
+                } else {
+                    "software"
+                };
+
+                for idx in 0..ENCODE_TEST_FRAMES {
+                    let bgra = build_synthetic_bgra(w, h, idx);
+                    let ts_100ns = (idx as i64) * 166_667;
+                    let enc_t0 = Instant::now();
+                    let produced = encoder
+                        .encode_bgra(&bgra, w, h, stride, ts_100ns, idx == 0)
+                        .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                    let enc_ms = enc_t0.elapsed().as_secs_f64() * 1_000.0;
+                    total_enc_ms += enc_ms;
+                    timed_frames += 1;
+                    tracing::info!(
+                        frame = idx,
+                        zero_copy = false,
+                        capture_ms = format_args!("0.00"),
+                        encode_ms = format_args!("{enc_ms:.2}"),
+                        total_ms = format_args!("{enc_ms:.2}"),
+                        packets = produced.len(),
+                        "encode-test synthetic frame timing"
+                    );
+                    packets.extend(produced);
+                }
+                let flushed = encoder
+                    .flush()
+                    .map_err(|e| HostError::EncodeTest(e.to_string()))?;
+                packets.extend(flushed);
+
+                let codec = encoder.codec();
+                let (dw, dh) = encoder.dimensions();
+                (codec, backend, dw, dh, ENCODE_TEST_FRAMES)
+            }
+        };
+
+    drop(capturer);
 
     let total_bytes: usize = packets.iter().map(|p| p.data.len()).sum();
     let annexb_keyframe = packets
         .iter()
         .any(|p| detect_annexb_keyframe(encoder_codec, &p.data));
     let any_keyframe = annexb_keyframe || packets.iter().any(|p| p.is_keyframe);
+    let denom = timed_frames.max(1) as f64;
+    let avg_capture_ms = total_cap_ms / denom;
+    let avg_encode_ms = total_enc_ms / denom;
 
     tracing::info!(
         backend,
+        zero_copy = zero_copy_used,
         capture_source,
         used_gpu_vp,
         codec = ?encoder_codec,
         resolution = %format!("{dim_w}x{dim_h}"),
         input_frames,
+        avg_capture_ms = format_args!("{avg_capture_ms:.2}"),
+        avg_encode_ms = format_args!("{avg_encode_ms:.2}"),
+        avg_total_ms = format_args!("{:.2}", avg_capture_ms + avg_encode_ms),
         output_packets = packets.len(),
         total_bytes,
         annexb_keyframe,
@@ -702,6 +904,10 @@ struct VideoPipelineState {
     target_max_height: Arc<AtomicU32>,
     target_fps: Arc<AtomicU8>,
     active_codec: Arc<AtomicU8>,
+    active_display_index: Arc<AtomicU8>,
+    last_capture_us: Arc<AtomicU32>,
+    last_encode_us: Arc<AtomicU32>,
+    zero_copy_active: Arc<AtomicBool>,
     start_instant: Instant,
 }
 
@@ -1552,6 +1758,20 @@ fn run_video_pipeline_thread(
     let mut applied_bitrate_kbps = state.target_bitrate_kbps.load(Ordering::Relaxed);
     let mut nv12_buf: Vec<u8> = Vec::new();
     let mut cached_nv12_dims: Option<(u32, u32)> = None;
+    #[cfg(windows)]
+    let mut cached_d3d11_frame: Option<(
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        u32,
+        u32,
+    )> = None;
+    #[cfg(windows)]
+    let mut zero_copy_disabled = false;
+    #[cfg(windows)]
+    let mut zero_copy_succeeded_once = false;
+    #[cfg(windows)]
+    let mut consecutive_zc_errors: u8 = 0;
+    #[cfg(windows)]
+    let mut zc_capturer_resets: u8 = 0;
     let mut cached_req_caps: (u32, u32) = (0, 0);
     let mut encoded_frame_seq: u64 = 0;
     let mut last_drop_keyframe_req: Option<Instant> = None;
@@ -1567,13 +1787,23 @@ fn run_video_pipeline_thread(
                 keep_awake_active = false;
             }
             if encoder.is_some() || capturer.is_some() {
+                // Always drop encoder and cached VRAM textures BEFORE dropping `capturer` (`ID3D11Device`).
                 encoder = None;
+                #[cfg(windows)]
+                {
+                    cached_d3d11_frame = None;
+                    zero_copy_disabled = false;
+                    zero_copy_succeeded_once = false;
+                }
                 capturer = None;
                 cached_nv12_dims = None;
                 nv12_buf.clear();
                 nv12_buf.shrink_to(0);
                 encoded_frame_seq = 0;
                 last_drop_keyframe_req = None;
+                state.zero_copy_active.store(false, Ordering::Release);
+                state.last_capture_us.store(0, Ordering::Relaxed);
+                state.last_encode_us.store(0, Ordering::Relaxed);
                 tracing::info!("no active client; paused DXGI capture and hardware encoder");
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1596,14 +1826,66 @@ fn run_video_pipeline_thread(
         let req_max_h = state.target_max_height.load(Ordering::Acquire);
         if cached_req_caps != (req_max_w, req_max_h) {
             cached_nv12_dims = None;
+            #[cfg(windows)]
+            {
+                cached_d3d11_frame = None;
+            }
             cached_req_caps = (req_max_w, req_max_h);
         }
 
+        let desired_display = state.active_display_index.load(Ordering::Acquire);
+        if capturer
+            .as_ref()
+            .is_some_and(|cap| cap.display_index() != desired_display)
+        {
+            tracing::info!(
+                target_display = desired_display,
+                "switching DXGI capturer to requested display"
+            );
+            // Drop encoder and cached VRAM texture BEFORE dropping `capturer` (`ID3D11Device`).
+            encoder = None;
+            #[cfg(windows)]
+            {
+                cached_d3d11_frame = None;
+                zero_copy_disabled = false;
+                zero_copy_succeeded_once = false;
+                consecutive_zc_errors = 0;
+                zc_capturer_resets = 0;
+            }
+            capturer = None;
+            cached_nv12_dims = None;
+            encoded_frame_seq = 0;
+            state.zero_copy_active.store(false, Ordering::Release);
+            state.force_keyframe.store(true, Ordering::Release);
+        }
+
         if capturer.is_none() {
-            match DxgiCapturer::new() {
+            match DxgiCapturer::new_for_display(desired_display) {
                 Ok(cap) => {
-                    tracing::info!("DXGI desktop duplication initialized");
+                    tracing::info!(
+                        display_index = cap.display_index(),
+                        "DXGI desktop duplication initialized"
+                    );
                     capturer = Some(cap);
+                }
+                Err(err) if desired_display != 0 => {
+                    tracing::warn!(
+                        display_index = desired_display,
+                        error = %err,
+                        "DXGI capture init failed for secondary display; falling back to primary display 0"
+                    );
+                    state.active_display_index.store(0, Ordering::Release);
+                    match DxgiCapturer::new_for_display(0) {
+                        Ok(cap) => capturer = Some(cap),
+                        Err(err0) => {
+                            tracing::warn!(
+                                error = %err0,
+                                "DXGI primary capture init failed; retrying in 500ms"
+                            );
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "DXGI capture init failed; retrying in 500ms");
@@ -1617,58 +1899,250 @@ fn run_video_pipeline_thread(
             continue;
         };
 
-        let capture_res =
-            cap.capture_frame_nv12(DXGI_CAPTURE_TIMEOUT_MS, req_max_w, req_max_h, &mut nv12_buf);
-        match capture_res {
-            Ok(Nv12CaptureOutcome::Frame { width, height, .. }) => {
-                cached_nv12_dims = Some((width, height));
-                encode_and_dispatch_nv12(
-                    &state,
-                    &mut encoder,
-                    &mut applied_bitrate_kbps,
-                    &mut encoded_frame_seq,
-                    &mut last_drop_keyframe_req,
-                    active_fps,
-                    synth_frame_dur_100ns,
+        // Preferred path on Windows: Zero-Copy VRAM DXGI -> D3D11 VideoProcessor NV12 ring -> NVENC MFT.
+        #[cfg(windows)]
+        let ran_zero_copy_tick = if !zero_copy_disabled {
+            let cap_t0 = Instant::now();
+            match cap.capture_frame_d3d11_nv12(DXGI_CAPTURE_TIMEOUT_MS, req_max_w, req_max_h) {
+                Ok(D3d11Nv12CaptureOutcome::Frame {
+                    texture,
                     width,
                     height,
-                    &nv12_buf,
-                    &video_tx,
-                );
-            }
-            Ok(Nv12CaptureOutcome::Timeout) => {
-                // If a client just joined or requested a keyframe while the desktop is static,
-                // re-encode the cached NV12 frame (only when matching current client caps).
-                if state.force_keyframe.load(Ordering::Acquire) {
-                    if let Some((w, h)) = cached_nv12_dims {
-                        encode_and_dispatch_nv12(
-                            &state,
-                            &mut encoder,
-                            &mut applied_bitrate_kbps,
-                            &mut encoded_frame_seq,
-                            &mut last_drop_keyframe_req,
-                            active_fps,
-                            synth_frame_dur_100ns,
-                            w,
-                            h,
-                            &nv12_buf,
-                            &video_tx,
-                        );
+                }) => {
+                    let cap_us = cap_t0
+                        .elapsed()
+                        .as_micros()
+                        .min(u128::from(u32::MAX)) as u32;
+                    state.last_capture_us.store(cap_us, Ordering::Relaxed);
+                    cached_d3d11_frame = Some((texture.clone(), width, height));
+                    let d3d_dev = cap.d3d11_device().cloned();
+                    match encode_and_dispatch_d3d11(
+                        &state,
+                        &mut encoder,
+                        &mut applied_bitrate_kbps,
+                        &mut encoded_frame_seq,
+                        &mut last_drop_keyframe_req,
+                        &mut zero_copy_succeeded_once,
+                        &mut consecutive_zc_errors,
+                        active_fps,
+                        synth_frame_dur_100ns,
+                        width,
+                        height,
+                        &texture,
+                        d3d_dev.as_ref(),
+                        &video_tx,
+                    ) {
+                        ZeroCopyDispatchOutcome::Ok => {
+                            zc_capturer_resets = 0;
+                        }
+                        ZeroCopyDispatchOutcome::RetryEncoder => {}
+                        ZeroCopyDispatchOutcome::ResetCapturer => {
+                            encoder = None;
+                            cached_d3d11_frame = None;
+                            capturer = None;
+                            consecutive_zc_errors = 0;
+                            zc_capturer_resets = zc_capturer_resets.saturating_add(1);
+                            state.zero_copy_active.store(false, Ordering::Release);
+                            state.force_keyframe.store(true, Ordering::Release);
+                            if zc_capturer_resets >= 2 {
+                                tracing::warn!(
+                                    "repeated zero-copy capturer resets; degrading cleanly to CPU NV12 path"
+                                );
+                                zero_copy_disabled = true;
+                            } else {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            continue;
+                        }
+                        ZeroCopyDispatchOutcome::DegradeToCpu => {
+                            zero_copy_disabled = true;
+                            cached_d3d11_frame = None;
+                            consecutive_zc_errors = 0;
+                            state.zero_copy_active.store(false, Ordering::Release);
+                            // Read back this already-captured VRAM frame so even a static desktop
+                            // delivers frame 0 immediately on CPU fallback without waiting for a repaint.
+                            if cap
+                                .readback_d3d11_nv12(&texture, width, height, &mut nv12_buf)
+                                .is_ok()
+                            {
+                                cached_nv12_dims = Some((width, height));
+                                encode_and_dispatch_nv12(
+                                    &state,
+                                    &mut encoder,
+                                    &mut applied_bitrate_kbps,
+                                    &mut encoded_frame_seq,
+                                    &mut last_drop_keyframe_req,
+                                    active_fps,
+                                    synth_frame_dur_100ns,
+                                    width,
+                                    height,
+                                    &nv12_buf,
+                                    &video_tx,
+                                );
+                            } else {
+                                state.force_keyframe.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    true
+                }
+                Ok(D3d11Nv12CaptureOutcome::Timeout) => {
+                    if state.force_keyframe.load(Ordering::Acquire) {
+                        if let Some((ref tex, w, h)) = cached_d3d11_frame {
+                            let d3d_dev = cap.d3d11_device().cloned();
+                            match encode_and_dispatch_d3d11(
+                                &state,
+                                &mut encoder,
+                                &mut applied_bitrate_kbps,
+                                &mut encoded_frame_seq,
+                                &mut last_drop_keyframe_req,
+                                &mut zero_copy_succeeded_once,
+                                &mut consecutive_zc_errors,
+                                active_fps,
+                                synth_frame_dur_100ns,
+                                w,
+                                h,
+                                tex,
+                                d3d_dev.as_ref(),
+                                &video_tx,
+                            ) {
+                                ZeroCopyDispatchOutcome::Ok => {
+                                    zc_capturer_resets = 0;
+                                }
+                                ZeroCopyDispatchOutcome::RetryEncoder => {}
+                                ZeroCopyDispatchOutcome::ResetCapturer => {
+                                    encoder = None;
+                                    cached_d3d11_frame = None;
+                                    capturer = None;
+                                    consecutive_zc_errors = 0;
+                                    zc_capturer_resets = zc_capturer_resets.saturating_add(1);
+                                    state.zero_copy_active.store(false, Ordering::Release);
+                                    state.force_keyframe.store(true, Ordering::Release);
+                                    if zc_capturer_resets >= 2 {
+                                        zero_copy_disabled = true;
+                                    } else {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                    continue;
+                                }
+                                ZeroCopyDispatchOutcome::DegradeToCpu => {
+                                    zero_copy_disabled = true;
+                                    cached_d3d11_frame = None;
+                                    consecutive_zc_errors = 0;
+                                    state.zero_copy_active.store(false, Ordering::Release);
+                                    state.force_keyframe.store(true, Ordering::Release);
+                                }
+                            }
+                        } else {
+                            continue;
+                        }
                     } else {
                         continue;
                     }
-                } else {
-                    // Do not sleep blindly after an idle DXGI timeout; re-entering AcquireNextFrame
-                    // immediately wakes on the next DWM frame with zero extra idle-to-active latency.
+                    true
+                }
+                Err(CaptureError::VideoProcessorUnavailable(reason)) => {
+                    tracing::warn!(
+                        reason = %reason,
+                        "DXGI zero-copy GPU VideoProcessor unavailable; switching cleanly to CPU NV12 fallback"
+                    );
+                    zero_copy_disabled = true;
+                    cached_d3d11_frame = None;
+                    if encoder.as_ref().is_some_and(|e| e.is_zero_copy()) {
+                        encoder = None;
+                    }
+                    state.zero_copy_active.store(false, Ordering::Release);
+                    state.force_keyframe.store(true, Ordering::Release);
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "DXGI zero-copy capture error; resetting capturer");
+                    encoder = None;
+                    cached_d3d11_frame = None;
+                    capturer = None;
+                    cached_nv12_dims = None;
+                    zero_copy_disabled = false;
+                    zero_copy_succeeded_once = false;
+                    state.zero_copy_active.store(false, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "DXGI capture error; resetting capturer");
-                capturer = None;
-                cached_nv12_dims = None;
-                std::thread::sleep(Duration::from_millis(250));
-                continue;
+        } else {
+            false
+        };
+
+        #[cfg(not(windows))]
+        let ran_zero_copy_tick = false;
+
+        if !ran_zero_copy_tick {
+            state.zero_copy_active.store(false, Ordering::Release);
+            let cap_t0 = Instant::now();
+            let capture_res = cap.capture_frame_nv12(
+                DXGI_CAPTURE_TIMEOUT_MS,
+                req_max_w,
+                req_max_h,
+                &mut nv12_buf,
+            );
+            match capture_res {
+                Ok(Nv12CaptureOutcome::Frame { width, height, .. }) => {
+                    let cap_us = cap_t0
+                        .elapsed()
+                        .as_micros()
+                        .min(u128::from(u32::MAX)) as u32;
+                    state.last_capture_us.store(cap_us, Ordering::Relaxed);
+                    cached_nv12_dims = Some((width, height));
+                    encode_and_dispatch_nv12(
+                        &state,
+                        &mut encoder,
+                        &mut applied_bitrate_kbps,
+                        &mut encoded_frame_seq,
+                        &mut last_drop_keyframe_req,
+                        active_fps,
+                        synth_frame_dur_100ns,
+                        width,
+                        height,
+                        &nv12_buf,
+                        &video_tx,
+                    );
+                }
+                Ok(Nv12CaptureOutcome::Timeout) => {
+                    if state.force_keyframe.load(Ordering::Acquire) {
+                        if let Some((w, h)) = cached_nv12_dims {
+                            encode_and_dispatch_nv12(
+                                &state,
+                                &mut encoder,
+                                &mut applied_bitrate_kbps,
+                                &mut encoded_frame_seq,
+                                &mut last_drop_keyframe_req,
+                                active_fps,
+                                synth_frame_dur_100ns,
+                                w,
+                                h,
+                                &nv12_buf,
+                                &video_tx,
+                            );
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "DXGI capture error; resetting capturer");
+                    encoder = None;
+                    #[cfg(windows)]
+                    {
+                        cached_d3d11_frame = None;
+                        zero_copy_disabled = false;
+                        zero_copy_succeeded_once = false;
+                    }
+                    capturer = None;
+                    cached_nv12_dims = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
             }
         }
 
@@ -1682,9 +2156,204 @@ fn run_video_pipeline_thread(
     if keep_awake_active {
         set_display_keep_awake(false);
     }
-    // Explicitly drop encoder before capturer on thread shutdown.
+    // Explicitly drop encoder & VRAM textures BEFORE capturer (`ID3D11Device`) on thread shutdown.
     drop(encoder);
+    #[cfg(windows)]
+    drop(cached_d3d11_frame);
     drop(capturer);
+}
+
+#[cfg(windows)]
+enum ZeroCopyDispatchOutcome {
+    Ok,
+    RetryEncoder,
+    ResetCapturer,
+    DegradeToCpu,
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn encode_and_dispatch_d3d11(
+    state: &VideoPipelineState,
+    encoder: &mut Option<MfHardwareEncoder>,
+    applied_bitrate_kbps: &mut u32,
+    encoded_frame_seq: &mut u64,
+    last_drop_keyframe_req: &mut Option<Instant>,
+    zero_copy_succeeded_once: &mut bool,
+    consecutive_zc_errors: &mut u8,
+    active_fps: u8,
+    synth_frame_dur_100ns: i64,
+    width: u32,
+    height: u32,
+    texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    d3d11_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    video_tx: &mpsc::Sender<EncodedVideoOut>,
+) -> ZeroCopyDispatchOutcome {
+    let Ok((even_w, even_h)) = align_even_dimensions(width, height) else {
+        return ZeroCopyDispatchOutcome::RetryEncoder;
+    };
+
+    let desired_codec = codec_from_u8(state.active_codec.load(Ordering::Acquire));
+    let desired_bitrate = state.target_bitrate_kbps.load(Ordering::Relaxed);
+
+    let needs_reinit = match encoder.as_ref() {
+        Some(enc) => {
+            !enc.is_zero_copy()
+                || enc.codec() != desired_codec
+                || enc.dimensions() != (even_w, even_h)
+                || enc.fps() != u32::from(active_fps)
+        }
+        None => true,
+    };
+
+    let mut fresh_encoder = false;
+    if needs_reinit {
+        *encoder = None;
+        let init_res = MfHardwareEncoder::new_with_d3d11(
+            desired_codec,
+            even_w,
+            even_h,
+            active_fps,
+            desired_bitrate,
+            d3d11_device,
+        )
+        .or_else(|hevc_err| {
+            if desired_codec == CodecId::Hevc {
+                tracing::warn!(
+                    error = %hevc_err,
+                    resolution = %format!("{even_w}x{even_h}"),
+                    "HEVC Media Foundation encoder initialization failed; falling back to H.264"
+                );
+                state
+                    .active_codec
+                    .store(codec_to_u8(CodecId::H264), Ordering::Release);
+                MfHardwareEncoder::new_with_d3d11(
+                    CodecId::H264,
+                    even_w,
+                    even_h,
+                    active_fps,
+                    desired_bitrate,
+                    d3d11_device,
+                )
+            } else {
+                Err(hevc_err)
+            }
+        });
+
+        match init_res {
+            Ok(enc) => {
+                let backend = if enc.is_hardware() {
+                    "hardware"
+                } else {
+                    "software"
+                };
+                let is_zc = enc.is_zero_copy();
+                tracing::info!(
+                    backend,
+                    zero_copy = is_zc,
+                    codec = ?enc.codec(),
+                    resolution = %format!("{even_w}x{even_h}"),
+                    fps = active_fps,
+                    bitrate_kbps = desired_bitrate,
+                    "Media Foundation video encoder started"
+                );
+                *applied_bitrate_kbps = desired_bitrate;
+                *encoder = Some(enc);
+                fresh_encoder = true;
+                if !is_zc {
+                    return ZeroCopyDispatchOutcome::DegradeToCpu;
+                }
+            }
+            Err(err) => {
+                *consecutive_zc_errors = consecutive_zc_errors.saturating_add(1);
+                tracing::error!(
+                    error = %err,
+                    previously_succeeded = *zero_copy_succeeded_once,
+                    consecutive_errors = *consecutive_zc_errors,
+                    "failed to initialize Media Foundation encoder"
+                );
+                if !*zero_copy_succeeded_once {
+                    return ZeroCopyDispatchOutcome::DegradeToCpu;
+                } else if *consecutive_zc_errors >= 3 {
+                    return ZeroCopyDispatchOutcome::ResetCapturer;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                return ZeroCopyDispatchOutcome::RetryEncoder;
+            }
+        }
+    }
+
+    let Some(ref mut enc) = encoder else {
+        return ZeroCopyDispatchOutcome::RetryEncoder;
+    };
+    if !enc.is_zero_copy() {
+        return ZeroCopyDispatchOutcome::DegradeToCpu;
+    }
+
+    state.zero_copy_active.store(true, Ordering::Release);
+
+    if desired_bitrate.abs_diff(*applied_bitrate_kbps) >= (*applied_bitrate_kbps / 20).max(500) {
+        enc.set_bitrate_kbps(desired_bitrate);
+        *applied_bitrate_kbps = desired_bitrate;
+        tracing::debug!(bitrate_kbps = desired_bitrate, "updated encoder target bitrate");
+    }
+
+    let force_kf = fresh_encoder || state.force_keyframe.swap(false, Ordering::AcqRel);
+    let synth_ts_100ns = (*encoded_frame_seq as i64).saturating_mul(synth_frame_dur_100ns);
+    *encoded_frame_seq = encoded_frame_seq.wrapping_add(1);
+    let wire_ts_us = (state.start_instant.elapsed().as_micros() & 0xFFFF_FFFF) as u32;
+
+    let enc_t0 = Instant::now();
+    match enc.encode_d3d11_nv12(texture, synth_ts_100ns, force_kf) {
+        Ok(packets) => {
+            let enc_us = enc_t0
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            state.last_encode_us.store(enc_us, Ordering::Relaxed);
+            *zero_copy_succeeded_once = true;
+            *consecutive_zc_errors = 0;
+            for pkt in packets {
+                if pkt.data.is_empty() {
+                    continue;
+                }
+                let item = EncodedVideoOut {
+                    codec: enc.codec(),
+                    timestamp_us: wire_ts_us,
+                    is_keyframe: pkt.is_keyframe,
+                    data: pkt.data,
+                };
+                if video_tx.try_send(item).is_err() {
+                    let can_request = last_drop_keyframe_req
+                        .is_none_or(|prev| prev.elapsed() >= DROP_KEYFRAME_COOLDOWN);
+                    if can_request {
+                        *last_drop_keyframe_req = Some(Instant::now());
+                        state.force_keyframe.store(true, Ordering::Release);
+                    }
+                }
+            }
+            ZeroCopyDispatchOutcome::Ok
+        }
+        Err(err) => {
+            *consecutive_zc_errors = consecutive_zc_errors.saturating_add(1);
+            tracing::warn!(
+                error = %err,
+                previously_succeeded = *zero_copy_succeeded_once,
+                consecutive_errors = *consecutive_zc_errors,
+                "zero-copy frame encode failed"
+            );
+            *encoder = None;
+            *encoded_frame_seq = 0;
+            state.force_keyframe.store(true, Ordering::Release);
+            if !*zero_copy_succeeded_once {
+                ZeroCopyDispatchOutcome::DegradeToCpu
+            } else if *consecutive_zc_errors >= 3 {
+                ZeroCopyDispatchOutcome::ResetCapturer
+            } else {
+                ZeroCopyDispatchOutcome::RetryEncoder
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,7 +2379,8 @@ fn encode_and_dispatch_nv12(
 
     let needs_reinit = match encoder.as_ref() {
         Some(enc) => {
-            enc.codec() != desired_codec
+            enc.is_zero_copy()
+                || enc.codec() != desired_codec
                 || enc.dimensions() != (even_w, even_h)
                 || enc.fps() != u32::from(active_fps)
         }
@@ -1753,6 +2423,7 @@ fn encode_and_dispatch_nv12(
                 };
                 tracing::info!(
                     backend,
+                    zero_copy = false,
                     codec = ?enc.codec(),
                     resolution = %format!("{even_w}x{even_h}"),
                     fps = active_fps,
@@ -1789,8 +2460,14 @@ fn encode_and_dispatch_nv12(
     *encoded_frame_seq = encoded_frame_seq.wrapping_add(1);
     let wire_ts_us = (state.start_instant.elapsed().as_micros() & 0xFFFF_FFFF) as u32;
 
+    let enc_t0 = Instant::now();
     match enc.encode_nv12(nv12, even_w, even_h, synth_ts_100ns, force_kf) {
         Ok(packets) => {
+            let enc_us = enc_t0
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            state.last_encode_us.store(enc_us, Ordering::Relaxed);
             for pkt in packets {
                 if pkt.data.is_empty() {
                     continue;
@@ -1829,6 +2506,60 @@ fn encode_and_dispatch_nv12(
     }
 }
 
+fn clamp_display_index(requested: u8, displays: &[DisplayInfo]) -> u8 {
+    if displays.iter().any(|d| d.index == requested) {
+        requested
+    } else {
+        displays.first().map_or(0, |d| d.index)
+    }
+}
+
+fn resolve_target_resolution(
+    override_mode: Option<ResolutionRequestMode>,
+    settings_mode: ResolutionMode,
+    client_dims: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    if let Some(req) = override_mode {
+        return match req {
+            ResolutionRequestMode::KeepHost => None,
+            ResolutionRequestMode::MatchClient { width, height }
+            | ResolutionRequestMode::Fixed { width, height } => Some((width, height)),
+        };
+    }
+    match settings_mode {
+        ResolutionMode::KeepHost => None,
+        ResolutionMode::MatchClient => client_dims.filter(|&(w, h)| w > 0 && h > 0),
+        ResolutionMode::Fixed1080p => Some((1920, 1080)),
+        ResolutionMode::Fixed1440p => Some((2560, 1440)),
+    }
+}
+
+fn spawn_wasapi_instance(
+    exclude_process: Option<String>,
+    audio_muted: &Arc<AtomicBool>,
+    audio_tx: &mpsc::Sender<AudioPacket>,
+    client_active: &Arc<AtomicBool>,
+    start_instant: Instant,
+) -> Option<WasapiHandle> {
+    // Use a dedicated per-instance stop flag so live settings hot-reload can restart WASAPI
+    // without setting the host's global `shutdown` atomic.
+    let instance_stop = Arc::new(AtomicBool::new(false));
+    match start_wasapi_loopback_with_options(
+        exclude_process,
+        Arc::clone(audio_muted),
+        audio_tx.clone(),
+        instance_stop,
+        Arc::clone(client_active),
+        start_instant,
+    ) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!(error = %err, "WASAPI audio thread failed to start");
+            None
+        }
+    }
+}
+
 fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
     init_dpi_awareness();
     let caps = probe_capabilities();
@@ -1847,7 +2578,33 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         .map_err(|e| HostError::Runtime(format!("tokio runtime build failed: {e}")))?;
 
     rt.block_on(async move {
-        let (width, height) = if caps.has_valid_display() {
+        let settings_path = id_dir.join(SETTINGS_FILENAME);
+        let settings_present_at_start = settings_path.exists();
+        let mut current_settings = VeloxSettings::load(&settings_path);
+        let mut last_settings_stamp = file_stamp(&settings_path);
+
+        let mut host_max_fps = if opts.fps_explicit {
+            opts.fps
+        } else if settings_present_at_start {
+            current_settings.host_fps
+        } else {
+            opts.fps
+        }
+        .max(1);
+        let mut host_max_bitrate_kbps = if opts.bitrate_explicit {
+            opts.bitrate_kbps
+        } else if settings_present_at_start {
+            current_settings.host_max_bitrate_kbps
+        } else {
+            opts.bitrate_kbps
+        }
+        .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+
+        let mut displays_cache = enumerate_displays();
+        let initial_display = clamp_display_index(current_settings.host_display_index, &displays_cache);
+        let (width, height) = if let Some(d) = displays_cache.iter().find(|d| d.index == initial_display) {
+            (d.width, d.height)
+        } else if caps.has_valid_display() {
             (
                 u16::try_from(caps.primary_width).unwrap_or(1920),
                 u16::try_from(caps.primary_height).unwrap_or(1080),
@@ -1866,7 +2623,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             default_codec: opts.codec,
             width,
             height,
-            fps: opts.fps,
+            fps: host_max_fps,
             require_pairing_code: opts.require_pairing,
         };
 
@@ -1874,6 +2631,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let (server, mut event_rx) = QuicHostServer::bind(bind_addr, identity, host_cfg)
             .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
+        server.set_fec_enabled(current_settings.host_fec_enabled);
 
         let running_as_system = service::is_running_as_system();
         if running_as_system {
@@ -1968,8 +2726,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             pairing_uri = %pairing_uri,
             codec = ?opts.codec,
             resolution = %format!("{width}x{height}"),
-            fps = opts.fps,
-            bitrate_kbps = opts.bitrate_kbps,
+            fps = host_max_fps,
+            bitrate_kbps = host_max_bitrate_kbps,
             require_pairing = opts.require_pairing,
             has_persistent_access_key = server.has_persistent_access_key(),
             elevated,
@@ -1986,11 +2744,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_active = Arc::new(AtomicBool::new(false));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let target_bitrate_kbps = Arc::new(AtomicU32::new(opts.bitrate_kbps));
+        let target_bitrate_kbps = Arc::new(AtomicU32::new(host_max_bitrate_kbps));
         let target_max_width = Arc::new(AtomicU32::new(0));
         let target_max_height = Arc::new(AtomicU32::new(0));
-        let target_fps = Arc::new(AtomicU8::new(opts.fps.max(1)));
+        let target_fps = Arc::new(AtomicU8::new(host_max_fps));
         let active_codec = Arc::new(AtomicU8::new(codec_to_u8(opts.codec)));
+        let active_display_index = Arc::new(AtomicU8::new(initial_display));
+        let last_capture_us = Arc::new(AtomicU32::new(0));
+        let last_encode_us = Arc::new(AtomicU32::new(0));
+        let zero_copy_active = Arc::new(AtomicBool::new(false));
+        let audio_muted = Arc::new(AtomicBool::new(!current_settings.host_audio_enabled));
+        let mut client_audio_muted = false;
+        let mut active_display_rect: Option<DisplayRect> = display_rect_for_index(initial_display);
+        let mut resolution_guard: Option<DisplayResolutionGuard> = None;
+        let mut active_res_override: Option<ResolutionRequestMode> = None;
+        let mut connected_client_max_dims: Option<(u16, u16)> = None;
+        let mut connected_client_max_fps: u8 = 0;
         let upnp_active = Arc::new(AtomicBool::new(false));
         let live_status_dirty = Arc::new(AtomicBool::new(true));
         let start_instant = Instant::now();
@@ -2068,7 +2837,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 port: server.local_addr().port(),
                 pairing_code: server.pairing_code().to_owned(),
                 resolution: format!("{width}x{height}"),
-                fps: opts.fps,
+                fps: host_max_fps,
                 elevated,
                 running_as_system,
                 companion_service_mode: false,
@@ -2145,21 +2914,21 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             live_status_dirty.store(false, Ordering::Release);
         }
 
-        // Audio loopback capture -> QUIC audio datagrams.
+        // Audio loopback capture -> QUIC audio datagrams (supports live per-app echo cancel & mute).
         let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(16);
-        let wasapi_handle = if opts.enable_audio {
-            match start_wasapi_loopback(
-                audio_tx,
-                Arc::clone(&shutdown),
-                Arc::clone(&client_active),
+        let mut wasapi_handle: Option<WasapiHandle> = if opts.enable_audio {
+            spawn_wasapi_instance(
+                current_settings.host_audio_exclude_process.clone(),
+                &audio_muted,
+                &audio_tx,
+                &client_active,
                 start_instant,
-            ) {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    tracing::warn!(error = %err, "WASAPI audio thread failed to start");
-                    None
-                }
-            }
+            )
+        } else {
+            None
+        };
+        let audio_tx_template = if opts.enable_audio {
+            Some(audio_tx)
         } else {
             drop(audio_tx);
             None
@@ -2205,6 +2974,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             target_max_height: Arc::clone(&target_max_height),
             target_fps: Arc::clone(&target_fps),
             active_codec: Arc::clone(&active_codec),
+            active_display_index: Arc::clone(&active_display_index),
+            last_capture_us: Arc::clone(&last_capture_us),
+            last_encode_us: Arc::clone(&last_encode_us),
+            zero_copy_active: Arc::clone(&zero_copy_active),
             start_instant,
         };
         let video_thread = std::thread::Builder::new()
@@ -2283,7 +3056,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         // Main event & shutdown coordination loop.
         let mut shutdown_poll = tokio::time::interval(Duration::from_millis(100));
         shutdown_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut telemetry_poll = tokio::time::interval(HOST_TELEMETRY_INTERVAL);
+        telemetry_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_live_sync = Instant::now();
+        let mut last_settings_poll = Instant::now();
         let mut live_sync_count: u64 = 0;
         let access_key_path = id_dir.join("access.key");
         let signaling_conf_path = id_dir.join(SIGNALING_CONF_FILENAME);
@@ -2300,6 +3076,23 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     shutdown.store(true, Ordering::SeqCst);
                     break;
                 }
+                _ = telemetry_poll.tick() => {
+                    if client_active.load(Ordering::Relaxed) && server.has_client().await {
+                        let capture_us = last_capture_us.load(Ordering::Relaxed);
+                        let encode_us = last_encode_us.load(Ordering::Relaxed);
+                        let act_disp = active_display_index
+                            .load(Ordering::Acquire)
+                            .min((MAX_DISPLAYS - 1) as u8);
+                        let disp_count = u8::try_from(displays_cache.len())
+                            .unwrap_or(1)
+                            .clamp(1, MAX_DISPLAYS as u8);
+                        let zc = zero_copy_active.load(Ordering::Acquire);
+                        let fec = server.is_fec_active_for_client();
+                        let _ = server
+                            .send_host_telemetry(capture_us, encode_us, act_disp, disp_count, zc, fec)
+                            .await;
+                    }
+                }
                 _ = shutdown_poll.tick() => {
                     if opts.system_host_mode && service::poll_system_host_stop_event() {
                         tracing::info!("VeloxService stop event signaled; shutting down --system-host");
@@ -2310,6 +3103,146 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         tracing::info!("shutdown signal received; stopping Velox Host");
                         break;
                     }
+
+                    // Hot-reload `settings.json` every ~2s on mtime change in both GUI and Service mode.
+                    if last_settings_poll.elapsed() >= SETTINGS_RELOAD_INTERVAL {
+                        last_settings_poll = Instant::now();
+                        let settings_stamp = file_stamp(&settings_path);
+                        if settings_stamp != last_settings_stamp {
+                            last_settings_stamp = settings_stamp;
+                            let new_settings = VeloxSettings::load(&settings_path);
+                            server.set_fec_enabled(new_settings.host_fec_enabled);
+
+                            host_max_fps = new_settings.host_fps.max(1);
+                            host_max_bitrate_kbps = new_settings
+                                .host_max_bitrate_kbps
+                                .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+
+                            if client_active.load(Ordering::Relaxed) {
+                                let min_fps = 15u8.min(host_max_fps);
+                                let new_fps = if connected_client_max_fps == 0 {
+                                    host_max_fps
+                                } else {
+                                    connected_client_max_fps.clamp(min_fps, host_max_fps)
+                                };
+                                target_fps.store(new_fps, Ordering::Release);
+                                let cur_kbps = target_bitrate_kbps.load(Ordering::Relaxed);
+                                if cur_kbps > host_max_bitrate_kbps {
+                                    target_bitrate_kbps
+                                        .store(host_max_bitrate_kbps, Ordering::Relaxed);
+                                }
+                            } else {
+                                target_fps.store(host_max_fps, Ordering::Release);
+                                target_bitrate_kbps.store(host_max_bitrate_kbps, Ordering::Relaxed);
+                            }
+
+                            audio_muted.store(
+                                !new_settings.host_audio_enabled || client_audio_muted,
+                                Ordering::Release,
+                            );
+
+                            if new_settings.host_audio_exclude_process
+                                != current_settings.host_audio_exclude_process
+                            {
+                                if let Some(ref tx_ref) = audio_tx_template {
+                                    if let Some(old_wasapi) = wasapi_handle.take() {
+                                        old_wasapi.stop();
+                                    }
+                                    wasapi_handle = spawn_wasapi_instance(
+                                        new_settings.host_audio_exclude_process.clone(),
+                                        &audio_muted,
+                                        tx_ref,
+                                        &client_active,
+                                        start_instant,
+                                    );
+                                }
+                            }
+
+                            let display_changed = new_settings.host_display_index
+                                != current_settings.host_display_index;
+                            let res_mode_changed = new_settings.host_resolution_mode
+                                != current_settings.host_resolution_mode;
+
+                            current_settings = new_settings;
+
+                            if display_changed || res_mode_changed {
+                                displays_cache = enumerate_displays();
+                                let cur_disp = if display_changed {
+                                    let clamped = clamp_display_index(
+                                        current_settings.host_display_index,
+                                        &displays_cache,
+                                    );
+                                    active_display_index.store(clamped, Ordering::Release);
+                                    clamped
+                                } else {
+                                    active_display_index.load(Ordering::Acquire)
+                                };
+
+                                if res_mode_changed {
+                                    active_res_override = None;
+                                }
+
+                                if client_active.load(Ordering::Relaxed) {
+                                    resolution_guard = None;
+                                    if let Some((rw, rh)) = resolve_target_resolution(
+                                        active_res_override,
+                                        current_settings.host_resolution_mode,
+                                        connected_client_max_dims,
+                                    ) {
+                                        match DisplayResolutionGuard::apply_resolution(
+                                            cur_disp, rw, rh,
+                                        ) {
+                                            Ok(guard) => {
+                                                let (aw, ah) = guard.applied_dimensions();
+                                                resolution_guard = Some(guard);
+                                                if res_mode_changed {
+                                                    target_max_width
+                                                        .store(u32::from(aw), Ordering::Release);
+                                                    target_max_height
+                                                        .store(u32::from(ah), Ordering::Release);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    display = cur_disp,
+                                                    requested = %format!("{rw}x{rh}"),
+                                                    error = %err,
+                                                    "failed to adapt host display resolution from settings"
+                                                );
+                                            }
+                                        }
+                                    } else if res_mode_changed {
+                                        let (cw, ch) = connected_client_max_dims.unwrap_or((0, 0));
+                                        target_max_width.store(u32::from(cw), Ordering::Release);
+                                        target_max_height.store(u32::from(ch), Ordering::Release);
+                                    }
+                                    displays_cache = enumerate_displays();
+                                    let safe_disp = clamp_display_index(cur_disp, &displays_cache);
+                                    active_display_rect = display_rect_for_index(safe_disp);
+                                    force_keyframe.store(true, Ordering::Release);
+                                    if !displays_cache.is_empty() {
+                                        let _ = server
+                                            .send_display_list(displays_cache.clone(), safe_disp)
+                                            .await;
+                                    }
+                                } else {
+                                    active_display_rect = display_rect_for_index(cur_disp);
+                                }
+                            }
+
+                            tracing::info!(
+                                host_fps = current_settings.host_fps,
+                                max_bitrate_kbps = current_settings.host_max_bitrate_kbps,
+                                resolution_mode = ?current_settings.host_resolution_mode,
+                                display_index = current_settings.host_display_index,
+                                audio_enabled = current_settings.host_audio_enabled,
+                                audio_exclude = %current_settings.host_audio_exclude_process.as_deref().unwrap_or("none"),
+                                fec_enabled = current_settings.host_fec_enabled,
+                                "hot-reloaded settings.json live"
+                            );
+                        }
+                    }
+
                     if opts.system_host_mode {
                         let dirty = live_status_dirty.swap(false, Ordering::AcqRel);
                         let periodic = last_live_sync.elapsed() >= LIVE_STATUS_SYNC_INTERVAL;
@@ -2388,9 +3321,79 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 CodecId::H264 | CodecId::Hevc => peer.preferred_codec,
                                 CodecId::Opus => opts.codec,
                             };
-                            let req_max_w = u32::from(peer.max_width);
-                            let req_max_h = u32::from(peer.max_height);
-                            let host_max_fps = opts.fps.max(1);
+                            client_audio_muted = false;
+                            audio_muted
+                                .store(!current_settings.host_audio_enabled, Ordering::Release);
+                            active_res_override = None;
+                            connected_client_max_dims = Some((peer.max_width, peer.max_height));
+                            connected_client_max_fps = peer.max_fps;
+
+                            displays_cache = enumerate_displays();
+                            let active_disp = clamp_display_index(
+                                current_settings.host_display_index,
+                                &displays_cache,
+                            );
+                            active_display_index.store(active_disp, Ordering::Release);
+
+                            // Apply configured host resolution adaptation (restored cleanly on disconnect).
+                            resolution_guard = None;
+                            if let Some((rw, rh)) = resolve_target_resolution(
+                                None,
+                                current_settings.host_resolution_mode,
+                                connected_client_max_dims,
+                            ) {
+                                match DisplayResolutionGuard::apply_resolution(
+                                    active_disp,
+                                    rw,
+                                    rh,
+                                ) {
+                                    Ok(guard) => {
+                                        resolution_guard = Some(guard);
+                                        displays_cache = enumerate_displays();
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            display = active_disp,
+                                            requested = %format!("{rw}x{rh}"),
+                                            error = %err,
+                                            "host resolution adaptation unavailable; keeping native resolution"
+                                        );
+                                    }
+                                }
+                            }
+                            let safe_disp = clamp_display_index(active_disp, &displays_cache);
+                            active_display_index.store(safe_disp, Ordering::Release);
+                            active_display_rect = display_rect_for_index(safe_disp);
+
+                            if !displays_cache.is_empty() {
+                                if let Err(err) = server
+                                    .send_display_list(displays_cache.clone(), safe_disp)
+                                    .await
+                                {
+                                    tracing::debug!(error = %err, "failed to send initial DisplayList");
+                                }
+                            }
+
+                            let (disp_w, disp_h) = displays_cache
+                                .iter()
+                                .find(|d| d.index == safe_disp)
+                                .map(|d| (u32::from(d.width), u32::from(d.height)))
+                                .unwrap_or((u32::from(width), u32::from(height)));
+
+                            let (peer_w, peer_h) = (u32::from(peer.max_width), u32::from(peer.max_height));
+                            let (req_max_w, req_max_h) = match current_settings.host_resolution_mode {
+                                ResolutionMode::Fixed1080p => (
+                                    if peer_w == 0 { 1920 } else { peer_w.min(1920) },
+                                    if peer_h == 0 { 1080 } else { peer_h.min(1080) },
+                                ),
+                                ResolutionMode::Fixed1440p => (
+                                    if peer_w == 0 { 2560 } else { peer_w.min(2560) },
+                                    if peer_h == 0 { 1440 } else { peer_h.min(1440) },
+                                ),
+                                ResolutionMode::KeepHost | ResolutionMode::MatchClient => {
+                                    (peer_w, peer_h)
+                                }
+                            };
                             let min_fps = 15u8.min(host_max_fps);
                             let negotiated_fps = if peer.max_fps == 0 {
                                 host_max_fps
@@ -2398,8 +3401,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 peer.max_fps.clamp(min_fps, host_max_fps)
                             };
                             let (stream_w, stream_h) = compute_target_stream_dims(
-                                u32::from(width),
-                                u32::from(height),
+                                disp_w,
+                                disp_h,
                                 req_max_w,
                                 req_max_h,
                             );
@@ -2408,6 +3411,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 client_platform = ?peer.client_platform,
                                 remote_addr = %peer.remote_addr,
                                 codec = ?chosen,
+                                active_display = safe_disp,
+                                display_count = displays_cache.len(),
                                 requested_max = %format!("{req_max_w}x{req_max_h}@{negotiated_fps}fps"),
                                 stream_target = %format!("{stream_w}x{stream_h}@{negotiated_fps}fps"),
                                 "client connected; activating stream"
@@ -2417,8 +3422,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             } else if stream_w <= 1920 {
                                 8_000
                             } else {
-                                opts.bitrate_kbps
+                                host_max_bitrate_kbps
                             }
+                            .min(host_max_bitrate_kbps)
                             .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
                             target_max_width.store(req_max_w, Ordering::Release);
                             target_max_height.store(req_max_h, Ordering::Release);
@@ -2436,14 +3442,16 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             }
                         }
                         HostEvent::Input(ev) => {
-                            inject_input(&ev);
+                            inject_input_on_display(&ev, active_display_rect);
                         }
                         HostEvent::KeyframeRequested => {
                             tracing::debug!("keyframe requested by client");
                             force_keyframe.store(true, Ordering::Release);
                         }
                         HostEvent::BitrateHint { target_kbps } => {
-                            let clamped = target_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                            let clamped = target_kbps
+                                .min(host_max_bitrate_kbps)
+                                .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
                             target_bitrate_kbps.store(clamped, Ordering::Relaxed);
                         }
                         HostEvent::ClipboardReceived(payload) => {
@@ -2459,28 +3467,158 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             tracing::info!(reason = %reason, "client disconnected");
                             release_all_modifiers();
                             if !server.has_client().await {
+                                resolution_guard = None;
+                                active_res_override = None;
+                                connected_client_max_dims = None;
+                                connected_client_max_fps = 0;
+                                client_audio_muted = false;
+                                audio_muted.store(
+                                    !current_settings.host_audio_enabled,
+                                    Ordering::Release,
+                                );
                                 client_active.store(false, Ordering::SeqCst);
                                 target_max_width.store(0, Ordering::Release);
                                 target_max_height.store(0, Ordering::Release);
-                                target_fps.store(opts.fps.max(1), Ordering::Release);
-                                target_bitrate_kbps.store(opts.bitrate_kbps, Ordering::Relaxed);
+                                target_fps.store(host_max_fps, Ordering::Release);
+                                target_bitrate_kbps.store(host_max_bitrate_kbps, Ordering::Relaxed);
+                                displays_cache = enumerate_displays();
+                                let cur_disp = clamp_display_index(
+                                    active_display_index.load(Ordering::Acquire),
+                                    &displays_cache,
+                                );
+                                active_display_rect = display_rect_for_index(cur_disp);
                                 if let Some(ref tray) = tray_handle {
                                     tray.set_connected_client(None);
                                 }
                             }
+                        }
+                        HostEvent::SwitchDisplayRequested(idx) => {
+                            displays_cache = enumerate_displays();
+                            if displays_cache.iter().any(|d| d.index == idx) {
+                                // Restore previous monitor before switching away.
+                                resolution_guard = None;
+                                active_display_index.store(idx, Ordering::Release);
+                                if let Some((rw, rh)) = resolve_target_resolution(
+                                    active_res_override,
+                                    current_settings.host_resolution_mode,
+                                    connected_client_max_dims,
+                                ) {
+                                    if let Ok(guard) =
+                                        DisplayResolutionGuard::apply_resolution(idx, rw, rh)
+                                    {
+                                        resolution_guard = Some(guard);
+                                        displays_cache = enumerate_displays();
+                                    }
+                                }
+                                let safe_idx = clamp_display_index(idx, &displays_cache);
+                                active_display_index.store(safe_idx, Ordering::Release);
+                                active_display_rect = display_rect_for_index(safe_idx);
+                                force_keyframe.store(true, Ordering::Release);
+                                tracing::info!(
+                                    display_index = safe_idx,
+                                    display_count = displays_cache.len(),
+                                    "switched active capture display per client request"
+                                );
+                                if !displays_cache.is_empty() {
+                                    let _ = server
+                                        .send_display_list(displays_cache.clone(), safe_idx)
+                                        .await;
+                                }
+                            } else {
+                                let cur = clamp_display_index(
+                                    active_display_index.load(Ordering::Acquire),
+                                    &displays_cache,
+                                );
+                                tracing::warn!(
+                                    requested = idx,
+                                    available = displays_cache.len(),
+                                    "ignoring out-of-range SwitchDisplayRequested"
+                                );
+                                if !displays_cache.is_empty() {
+                                    let _ = server
+                                        .send_display_list(displays_cache.clone(), cur)
+                                        .await;
+                                }
+                            }
+                        }
+                        HostEvent::ResolutionModeRequested(req_mode) => {
+                            active_res_override = Some(req_mode);
+                            let cur_disp = active_display_index.load(Ordering::Acquire);
+                            resolution_guard = None;
+                            match req_mode {
+                                ResolutionRequestMode::KeepHost => {
+                                    let (cw, ch) = connected_client_max_dims.unwrap_or((0, 0));
+                                    target_max_width.store(u32::from(cw), Ordering::Release);
+                                    target_max_height.store(u32::from(ch), Ordering::Release);
+                                    tracing::info!(
+                                        display = cur_disp,
+                                        "restored host native display resolution per client request"
+                                    );
+                                }
+                                ResolutionRequestMode::MatchClient { width: rw, height: rh }
+                                | ResolutionRequestMode::Fixed { width: rw, height: rh } => {
+                                    match DisplayResolutionGuard::apply_resolution(
+                                        cur_disp, rw, rh,
+                                    ) {
+                                        Ok(guard) => {
+                                            let (aw, ah) = guard.applied_dimensions();
+                                            resolution_guard = Some(guard);
+                                            target_max_width
+                                                .store(u32::from(aw), Ordering::Release);
+                                            target_max_height
+                                                .store(u32::from(ah), Ordering::Release);
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                display = cur_disp,
+                                                requested = %format!("{rw}x{rh}"),
+                                                error = %err,
+                                                "ResolutionModeRequested display switch rejected; clamping stream scale instead"
+                                            );
+                                            target_max_width
+                                                .store(u32::from(rw), Ordering::Release);
+                                            target_max_height
+                                                .store(u32::from(rh), Ordering::Release);
+                                        }
+                                    }
+                                }
+                            }
+                            displays_cache = enumerate_displays();
+                            let safe_disp = clamp_display_index(cur_disp, &displays_cache);
+                            active_display_rect = display_rect_for_index(safe_disp);
+                            force_keyframe.store(true, Ordering::Release);
+                            if !displays_cache.is_empty() {
+                                let _ = server
+                                    .send_display_list(displays_cache.clone(), safe_disp)
+                                    .await;
+                            }
+                        }
+                        HostEvent::AudioMuteChanged(muted) => {
+                            client_audio_muted = muted;
+                            audio_muted.store(
+                                !current_settings.host_audio_enabled || client_audio_muted,
+                                Ordering::Release,
+                            );
+                            tracing::info!(
+                                client_muted = muted,
+                                host_audio_enabled = current_settings.host_audio_enabled,
+                                "updated host audio mute state"
+                            );
                         }
                     }
                 }
             }
         }
 
-        // Graceful shutdown order: stop network, stop background tasks, join OS threads.
+        // Graceful shutdown order: restore display resolution immediately, stop network, stop tasks, join OS threads.
+        drop(resolution_guard);
         shutdown.store(true, Ordering::SeqCst);
         client_active.store(false, Ordering::SeqCst);
         server.shutdown().await;
 
         signaling_task.abort();
         clipboard_task.abort();
+        drop(audio_tx_template);
         audio_task.abort();
         video_task.abort();
 
@@ -2563,7 +3701,7 @@ fn try_dispatch_service_modes(raw_args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
-fn run_companion_dashboard(starts_minimized: bool) -> ExitCode {
+fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCode {
     let config_dir = match service::shared_service_config_dir() {
         Some(dir) => dir,
         None => match host_identity_dir() {
@@ -2697,6 +3835,9 @@ fn run_companion_dashboard(starts_minimized: bool) -> ExitCode {
         "VeloxService active; launching Dashboard in Companion Mode (zero port bindings)"
     );
 
+    let effective_settings = crate::tray::load_effective_settings_for_startup(&config_dir);
+    let show_on_start = !starts_minimized && (explicit_gui || !effective_settings.start_minimized);
+
     let Some(tray_handle) = start_tray(TrayConfig {
         host_name,
         velox_id,
@@ -2708,12 +3849,12 @@ fn run_companion_dashboard(starts_minimized: bool) -> ExitCode {
         port,
         pairing_code,
         resolution,
-        fps: DEFAULT_FPS,
+        fps: effective_settings.host_fps.max(1),
         elevated: true,
         running_as_system: live.as_ref().is_none_or(|s| s.running_as_system),
         companion_service_mode: true,
         live_status_dir: Some(live_status_dir),
-        show_on_start: !starts_minimized,
+        show_on_start,
         config_dir,
         initial_access_key,
         initial_signaling_server,
@@ -2848,6 +3989,7 @@ pub fn run_gui_app() -> ExitCode {
     init_dpi_awareness();
     updater::cleanup_staged_updater_if_requested(&raw_args);
 
+    let explicit_gui = raw_args.iter().any(|a| a.to_str() == Some("--gui"));
     let starts_minimized = raw_args
         .iter()
         .any(|a| a.to_str() == Some("--minimized"));
@@ -2868,7 +4010,7 @@ pub fn run_gui_app() -> ExitCode {
                 }
             }
         }
-        return run_companion_dashboard(starts_minimized);
+        return run_companion_dashboard(starts_minimized, explicit_gui);
     }
 
     let sanitized_gui_args = updater::strip_cleanup_staged_args(&raw_args);
@@ -2883,8 +4025,13 @@ pub fn run_gui_app() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let startup_settings = host_identity_dir()
+        .ok()
+        .map(|d| crate::tray::load_effective_settings_for_startup(&d))
+        .unwrap_or_default();
     opts.enable_tray = true;
-    opts.show_dashboard_on_start = !starts_minimized;
+    opts.show_dashboard_on_start =
+        !starts_minimized && (explicit_gui || !startup_settings.start_minimized);
 
     match run_serve(opts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -2972,7 +4119,9 @@ mod tests {
                 port: 50_000,
                 codec: CodecId::Hevc,
                 fps: 120,
+                fps_explicit: true,
                 bitrate_kbps: 25_000,
+                bitrate_explicit: true,
                 require_pairing: false,
                 enable_tray: false,
                 enable_audio: false,

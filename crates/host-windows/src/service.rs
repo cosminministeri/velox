@@ -2478,6 +2478,7 @@ mod win {
             "signaling.conf",
             "last_target.txt",
             "github.token",
+            velox_core::settings::SETTINGS_FILENAME,
         ];
         const SECRET_FILES: &[&str] = &[
             "host_key.der",
@@ -2491,6 +2492,7 @@ mod win {
             "live_status.json",
             "signaling.conf",
             "last_target.txt",
+            velox_core::settings::SETTINGS_FILENAME,
             SERVICE_MODE_MARKER,
         ];
 

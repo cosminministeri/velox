@@ -259,6 +259,23 @@ impl Drop for TrayHandle {
     }
 }
 
+/// Loads effective `VeloxSettings` for startup (`config_dir\settings.json` overlaid with the
+/// per-user client fallback file in `%APPDATA%\Velox\client_settings.json` when newer).
+pub(crate) fn load_effective_settings_for_startup(
+    config_dir: &std::path::Path,
+) -> velox_core::settings::VeloxSettings {
+    #[cfg(windows)]
+    {
+        platform::load_effective_settings_for_startup(config_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        velox_core::settings::VeloxSettings::load(
+            &config_dir.join(velox_core::settings::SETTINGS_FILENAME),
+        )
+    }
+}
+
 /// Requests graceful exit of any existing `VeloxHostDashboardClass` windows (owned by other PIDs)
 /// and waits up to 4 seconds for their processes to terminate before `VeloxService` binds UDP 47984.
 pub(crate) fn close_all_existing_dashboard_windows() {
@@ -326,6 +343,7 @@ mod platform {
     };
     use velox_core::protocol::PairingPayload;
     use velox_core::security::encode_pairing_uri;
+    use velox_core::settings::{VeloxSettings, SETTINGS_FILENAME};
     use velox_signaling::client::{check_presence_on_socket, register_peer};
     use velox_signaling::protocol::{generate_auth_token, MAX_PRESENCE_QUERY_PEERS};
     use windows::core::PCWSTR;
@@ -386,12 +404,16 @@ mod platform {
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
         APP_VERSION,
     };
-    use crate::{apply_shared_secret_acl_if_needed, format_config_write_error, FRIENDS_FILENAME};
+    use crate::{
+        apply_shared_read_acl_if_needed, apply_shared_secret_acl_if_needed,
+        format_config_write_error, FRIENDS_FILENAME,
+    };
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.7.2";
-    const WINDOW_TITLE: &str = "Velox v0.7.2";
+    const APP_VERSION_TAG: &str = "v0.8.0";
+    const WINDOW_TITLE: &str = "Velox v0.8.0";
+    const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -654,11 +676,174 @@ mod platform {
         Ok(did_remove)
     }
 
+    fn append_client_settings_args(args: &mut Vec<String>, settings: &VeloxSettings) {
+        if !settings.client_windowed_default {
+            args.push("--fullscreen".to_owned());
+        }
+        if settings.client_vsync {
+            args.push("--vsync".to_owned());
+        }
+        if !settings.client_immersive_default {
+            args.push("--no-immersive".to_owned());
+        }
+        if !settings.client_show_overlay_button {
+            args.push("--no-overlay".to_owned());
+        }
+        if !settings.client_show_stats_hud {
+            args.push("--no-hud".to_owned());
+        }
+        if settings.client_relative_mouse_default {
+            args.push("--relative-mouse".to_owned());
+        }
+        if !settings.client_fec_enabled {
+            args.push("--no-fec".to_owned());
+        }
+    }
+
+    fn user_fallback_settings_path(config_dir: &Path) -> Option<PathBuf> {
+        let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+        let user_dir = PathBuf::from(appdata).join("Velox");
+        if user_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&config_dir.to_string_lossy())
+        {
+            return None;
+        }
+        Some(user_dir.join(CLIENT_FALLBACK_SETTINGS_FILENAME))
+    }
+
+    fn is_permission_denied_error_msg(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("os error 5")
+            || lower.contains("os error 13")
+            || lower.contains("permission denied")
+            || lower.contains("access is denied")
+            || lower.contains("accesso negato")
+    }
+
+    fn overlay_client_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
+        dst.client_windowed_default = src.client_windowed_default;
+        dst.client_vsync = src.client_vsync;
+        dst.client_immersive_default = src.client_immersive_default;
+        dst.client_show_overlay_button = src.client_show_overlay_button;
+        dst.client_show_stats_hud = src.client_show_stats_hud;
+        dst.client_relative_mouse_default = src.client_relative_mouse_default;
+        dst.client_fec_enabled = src.client_fec_enabled;
+    }
+
+    fn overlay_user_local_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
+        overlay_client_settings(dst, src);
+        dst.start_minimized = src.start_minimized;
+    }
+
+    fn overlay_host_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
+        dst.host_fps = src.host_fps;
+        dst.host_max_bitrate_kbps = src.host_max_bitrate_kbps;
+        dst.host_resolution_mode = src.host_resolution_mode;
+        dst.host_display_index = src.host_display_index;
+        dst.host_audio_enabled = src.host_audio_enabled;
+        dst.host_audio_exclude_process = src.host_audio_exclude_process.clone();
+        dst.host_fec_enabled = src.host_fec_enabled;
+        dst.start_minimized = src.start_minimized;
+    }
+
+    pub(super) fn load_effective_settings_for_startup(config_dir: &Path) -> VeloxSettings {
+        load_effective_settings(config_dir, user_fallback_settings_path(config_dir).as_deref())
+    }
+
+    fn load_effective_settings(
+        config_dir: &Path,
+        client_fallback_path: Option<&Path>,
+    ) -> VeloxSettings {
+        let main_path = config_dir.join(SETTINGS_FILENAME);
+        let mut settings = VeloxSettings::load(&main_path);
+        if let Some(fb_path) = client_fallback_path {
+            if fb_path.is_file() {
+                let main_mtime = std::fs::metadata(&main_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let fb_mtime = std::fs::metadata(fb_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let use_fallback = match (main_mtime, fb_mtime) {
+                    (None, _) => true,
+                    (Some(m), Some(f)) => f >= m,
+                    (Some(_), None) => false,
+                };
+                if use_fallback {
+                    let fb_settings = VeloxSettings::load(fb_path);
+                    overlay_user_local_settings(&mut settings, &fb_settings);
+                }
+            }
+        }
+        settings
+    }
+
+    fn finalize_settings_save(
+        main_path: &Path,
+        client_fallback_path: Option<&Path>,
+        new_settings: &VeloxSettings,
+        is_host_change: bool,
+        primary_result: Result<(), String>,
+    ) -> Result<String, String> {
+        match primary_result {
+            Ok(()) => {
+                apply_shared_read_acl_if_needed(main_path);
+                if let Some(fb_path) = client_fallback_path {
+                    if fb_path.is_file() {
+                        let _ = std::fs::remove_file(fb_path);
+                    }
+                }
+                Ok("Impostazioni salvate (attive subito)".to_owned())
+            }
+            Err(err) if is_permission_denied_error_msg(&err) => {
+                if is_host_change {
+                    Err(
+                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host"
+                            .to_owned(),
+                    )
+                } else if let Some(fb_path) = client_fallback_path {
+                    match new_settings.save_atomic(fb_path) {
+                        Ok(()) => Ok(
+                            "Preferenze Client salvate localmente (per impostazioni Host serve Admin)"
+                                .to_owned(),
+                        ),
+                        Err(fb_err) => Err(format!("Errore salvataggio Client: {fb_err}")),
+                    }
+                } else {
+                    Err(
+                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host"
+                            .to_owned(),
+                    )
+                }
+            }
+            Err(err) => Err(format!("Errore salvataggio impostazioni: {err}")),
+        }
+    }
+
+    fn save_settings_with_fallback(
+        config_dir: &Path,
+        client_fallback_path: Option<&Path>,
+        new_settings: &VeloxSettings,
+        is_host_change: bool,
+    ) -> Result<String, String> {
+        let main_path = config_dir.join(SETTINGS_FILENAME);
+        let primary_result = new_settings.save_atomic(&main_path);
+        finalize_settings_save(
+            &main_path,
+            client_fallback_path,
+            new_settings,
+            is_host_change,
+            primary_result,
+        )
+    }
+
     fn build_friend_launch_args(
         entry: &FriendEntry,
         fallback_signaling: Option<&str>,
         profile: &str,
         codec: &str,
+        settings: &VeloxSettings,
     ) -> Result<Vec<String>, String> {
         let candidates = ordered_connect_candidates(entry);
         let signaling = entry
@@ -672,7 +857,7 @@ mod platform {
             return Err("Nessun endpoint o server signaling disponibile per questo amico.".to_owned());
         }
 
-        let mut args = Vec::with_capacity(14);
+        let mut args = Vec::with_capacity(20);
         if !candidates.is_empty() {
             let joined = candidates
                 .iter()
@@ -696,6 +881,7 @@ mod platform {
         args.push(normalize_codec_arg(codec).to_owned());
         args.push("--profile".to_owned());
         args.push(profile.to_owned());
+        append_client_settings_args(&mut args, settings);
         Ok(args)
     }
 
@@ -1218,6 +1404,11 @@ mod platform {
         live: LiveDisplayInfo,
         host_feedback: String,
         host_feedback_is_err: bool,
+        show_settings_view: bool,
+        settings_tab: usize, // 0 = Host, 1 = Client
+        settings: VeloxSettings,
+        settings_feedback: String,
+        settings_feedback_is_err: bool,
     }
 
     struct DashboardContext {
@@ -1493,6 +1684,7 @@ mod platform {
         pin_raw: &str,
         profile: &str,
         codec: &str,
+        settings: &VeloxSettings,
     ) -> Result<Vec<String>, String> {
         let target = target_raw.trim();
         if target.is_empty() {
@@ -1532,6 +1724,7 @@ mod platform {
         args.push(normalize_codec_arg(codec).to_owned());
         args.push("--profile".to_owned());
         args.push(profile.to_owned());
+        append_client_settings_args(&mut args, settings);
         Ok(args)
     }
 
@@ -2081,8 +2274,13 @@ mod platform {
         let target_raw = read_window_text(ctx.edit_target);
         let pin_raw = read_window_text(ctx.edit_pin);
         let access_key_raw = read_window_text(ctx.edit_access_key);
+        let settings = load_effective_settings(
+            &ctx.config.config_dir,
+            user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
+        );
         let (profile_idx, codec_idx, selected_friend_id, fallback_sig) = {
-            let st = ctx.state.borrow();
+            let mut st = ctx.state.borrow_mut();
+            st.settings = settings.clone();
             (
                 st.selected_quality,
                 st.selected_codec as i32,
@@ -2115,7 +2313,13 @@ mod platform {
                     );
                     return;
                 }
-                match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile, codec) {
+                match build_friend_launch_args(
+                    &friend,
+                    fallback_sig.as_deref(),
+                    profile,
+                    codec,
+                    &settings,
+                ) {
                     Ok(args) => {
                         spawn_viewer_process(hwnd, ctx, &friend.name, args);
                         return;
@@ -2133,8 +2337,13 @@ mod platform {
         if starts_with_ignore_ascii_case(trimmed_target, "velox://friend?") {
             match decode_friend_code(trimmed_target) {
                 Ok(friend) => {
-                    match build_friend_launch_args(&friend, fallback_sig.as_deref(), profile, codec)
-                    {
+                    match build_friend_launch_args(
+                        &friend,
+                        fallback_sig.as_deref(),
+                        profile,
+                        codec,
+                        &settings,
+                    ) {
                         Ok(args) => {
                             spawn_viewer_process(hwnd, ctx, &friend.name, args);
                             return;
@@ -2159,13 +2368,14 @@ mod platform {
             pin_raw
         };
 
-        let args = match build_client_launch_args(&target_raw, &effective_pin, profile, codec) {
-            Ok(a) => a,
-            Err(msg) => {
-                set_client_feedback(ctx, msg, true);
-                return;
-            }
-        };
+        let args =
+            match build_client_launch_args(&target_raw, &effective_pin, profile, codec, &settings) {
+                Ok(a) => a,
+                Err(msg) => {
+                    set_client_feedback(ctx, msg, true);
+                    return;
+                }
+            };
 
         save_last_target(&ctx.config.config_dir, &target_raw);
         let target_label = trimmed_target.to_owned();
@@ -3054,6 +3264,14 @@ mod platform {
         };
         let initial_feedback_err = !config.elevated && !config.companion_service_mode;
 
+        let mut initial_settings = load_effective_settings(
+            &config.config_dir,
+            user_fallback_settings_path(&config.config_dir).as_deref(),
+        );
+        if !config.config_dir.join(SETTINGS_FILENAME).is_file() && config.fps > 0 {
+            initial_settings.host_fps = config.fps;
+            initial_settings.sanitize();
+        }
         let live = LiveDisplayInfo::from_config(&config);
         let client_feedback = Arc::new(Mutex::new(ClientFeedbackState {
             message: String::new(),
@@ -3104,6 +3322,11 @@ mod platform {
                 live,
                 host_feedback: initial_feedback,
                 host_feedback_is_err: initial_feedback_err,
+                show_settings_view: false,
+                settings_tab: 0,
+                settings: initial_settings,
+                settings_feedback: String::new(),
+                settings_feedback_is_err: false,
             }),
         });
         let ctx_ptr = std::ptr::from_ref(ctx_box.as_ref()) as isize;
@@ -3168,17 +3391,23 @@ mod platform {
             while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
                 if msg.message == WM_KEYDOWN {
                     let vk = msg.wParam.0 as u16;
-                    if vk == VK_RETURN.0 {
+                    let in_settings = ctx_box.state.borrow().show_settings_view;
+                    if vk == VK_ESCAPE.0 && in_settings && !ctx_box.modal_open.get() {
+                        unsafe { set_settings_view_visible(hwnd, &ctx_box, false) };
+                        continue;
+                    } else if vk == VK_RETURN.0 {
                         if msg.hwnd == edit_access_key {
                             unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::SaveAccessKey) };
                             continue;
                         }
-                        if msg.hwnd == edit_target || msg.hwnd == edit_pin {
+                        if !in_settings && (msg.hwnd == edit_target || msg.hwnd == edit_pin) {
                             unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::QuickConnect) };
                             continue;
                         }
                     } else if vk == VK_TAB.0 {
-                        let next = if msg.hwnd == edit_access_key {
+                        let next = if in_settings {
+                            edit_access_key
+                        } else if msg.hwnd == edit_access_key {
                             edit_target
                         } else if msg.hwnd == edit_target {
                             edit_pin
@@ -3408,7 +3637,14 @@ mod platform {
 
             let (host_right_meta, host_right_connected) = match connected_peer {
                 Some(peer) => (format!("● {peer}"), true),
-                None => (format!("{} · {} fps", ctx.config.resolution, ctx.config.fps), false),
+                None => {
+                    let active_fps = if st.settings.host_fps > 0 {
+                        st.settings.host_fps
+                    } else {
+                        ctx.config.fps
+                    };
+                    (format!("{} · {} fps", ctx.config.resolution, active_fps), false)
+                }
             };
 
             let (net_badge_label, net_badge_tone, primary_addr) =
@@ -3498,6 +3734,11 @@ mod platform {
                 focused_edit: st.focused_edit,
                 hovered: st.hovered,
                 pressed: st.pressed,
+                show_settings_view: st.show_settings_view,
+                settings_tab: st.settings_tab,
+                settings: st.settings.clone(),
+                settings_feedback: st.settings_feedback.clone(),
+                settings_feedback_is_err: st.settings_feedback_is_err,
             }
         };
 
@@ -3601,6 +3842,77 @@ mod platform {
             }
             None => false,
         }
+    }
+
+    unsafe fn set_settings_view_visible(hwnd: HWND, ctx: &DashboardContext, visible: bool) {
+        if visible {
+            let fresh_settings = load_effective_settings(
+                &ctx.config.config_dir,
+                user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
+            );
+            let _ = ShowWindow(ctx.edit_target, SW_HIDE);
+            let _ = ShowWindow(ctx.edit_pin, SW_HIDE);
+            let need_blur = {
+                let mut st = ctx.state.borrow_mut();
+                st.settings = fresh_settings;
+                st.show_settings_view = true;
+                st.hovered = None;
+                st.pressed = None;
+                if st.focused_edit == 2 || st.focused_edit == 3 {
+                    st.focused_edit = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_blur {
+                let _ = SetFocus(hwnd);
+            }
+        } else {
+            let _ = ShowWindow(ctx.edit_target, SW_SHOW);
+            let _ = ShowWindow(ctx.edit_pin, SW_SHOW);
+            let mut st = ctx.state.borrow_mut();
+            st.show_settings_view = false;
+            st.hovered = None;
+            st.pressed = None;
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn apply_and_save_setting<F>(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        is_host_change: bool,
+        mutate: F,
+    ) where
+        F: FnOnce(&mut VeloxSettings),
+    {
+        let mut candidate = ctx.state.borrow().settings.clone();
+        mutate(&mut candidate);
+        candidate.sanitize();
+
+        let fallback = user_fallback_settings_path(&ctx.config.config_dir);
+        let save_res = save_settings_with_fallback(
+            &ctx.config.config_dir,
+            fallback.as_deref(),
+            &candidate,
+            is_host_change,
+        );
+        {
+            let mut st = ctx.state.borrow_mut();
+            match save_res {
+                Ok(msg) => {
+                    st.settings = candidate;
+                    st.settings_feedback = msg;
+                    st.settings_feedback_is_err = false;
+                }
+                Err(msg) => {
+                    st.settings_feedback = msg;
+                    st.settings_feedback_is_err = true;
+                }
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
@@ -3971,6 +4283,84 @@ mod platform {
                 sync_live_status_from_sources(ctx);
                 spawn_background_peer_refresh(hwnd, ctx, true);
             }
+            DashboardHit::ToggleSettingsView => {
+                let next_visible = !ctx.state.borrow().show_settings_view;
+                set_settings_view_visible(hwnd, ctx, next_visible);
+            }
+            DashboardHit::SettingsTab(tab) => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.settings_tab = tab.min(1);
+                    st.hovered = None;
+                    st.pressed = None;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingHostFps(fps) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| s.host_fps = fps);
+            }
+            DashboardHit::SettingHostBitrate(kbps) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| s.host_max_bitrate_kbps = kbps);
+            }
+            DashboardHit::SettingHostResolution(mode) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| s.host_resolution_mode = mode);
+            }
+            DashboardHit::SettingHostAudio(enabled) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| s.host_audio_enabled = enabled);
+            }
+            DashboardHit::SettingHostAudioExclude(idx) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.host_audio_exclude_process = match idx {
+                        1 => Some("discord.exe".to_owned()),
+                        2 => Some("ms-teams.exe".to_owned()),
+                        _ => None,
+                    };
+                });
+            }
+            DashboardHit::SettingHostFec(enabled) => {
+                apply_and_save_setting(hwnd, ctx, true, |s| s.host_fec_enabled = enabled);
+            }
+            DashboardHit::SettingStartMinimized(minimized) => {
+                // `start_minimized` controls the user's own Dashboard GUI startup, so allow
+                // saving it via the per-user fallback even in non-elevated Companion Mode.
+                apply_and_save_setting(hwnd, ctx, false, |s| s.start_minimized = minimized);
+            }
+            DashboardHit::SettingClientWindowed(windowed) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| s.client_windowed_default = windowed);
+            }
+            DashboardHit::SettingClientVsync(vsync) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| s.client_vsync = vsync);
+            }
+            DashboardHit::SettingClientImmersive(immersive) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.client_immersive_default = immersive;
+                });
+            }
+            DashboardHit::SettingClientOverlay(show) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| s.client_show_overlay_button = show);
+            }
+            DashboardHit::SettingClientHud(show) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| s.client_show_stats_hud = show);
+            }
+            DashboardHit::SettingClientRelativeMouse(rel) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.client_relative_mouse_default = rel;
+                });
+            }
+            DashboardHit::SettingClientFec(enabled) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| s.client_fec_enabled = enabled);
+            }
+            DashboardHit::SettingsResetDefaults => {
+                let is_host_tab = ctx.state.borrow().settings_tab == 0;
+                let defaults = VeloxSettings::default();
+                apply_and_save_setting(hwnd, ctx, is_host_tab, |s| {
+                    if is_host_tab {
+                        overlay_host_settings(s, &defaults);
+                    } else {
+                        overlay_client_settings(s, &defaults);
+                    }
+                });
+            }
             DashboardHit::CardSelect(idx) => {
                 let _ = select_card_by_index(hwnd, ctx, idx);
             }
@@ -4323,11 +4713,12 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi);
+                    let in_settings = ctx.state.borrow().show_settings_view;
                     let focus_target = if dip_box_contains(RECT_EDIT_ACCESS_KEY, dx, dy) {
                         Some(ctx.edit_access_key)
-                    } else if dip_box_contains(RECT_EDIT_TARGET, dx, dy) {
+                    } else if !in_settings && dip_box_contains(RECT_EDIT_TARGET, dx, dy) {
                         Some(ctx.edit_target)
-                    } else if dip_box_contains(RECT_EDIT_PIN, dx, dy) {
+                    } else if !in_settings && dip_box_contains(RECT_EDIT_PIN, dx, dy) {
                         Some(ctx.edit_pin)
                     } else {
                         None
@@ -4368,15 +4759,19 @@ mod platform {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
-                        let max_scroll = compute_grid_max_scroll(st.combo_items.len());
-                        if max_scroll > 0.0 {
-                            let next = (st.scroll_y - (delta as f32 / 120.0) * 44.0)
-                                .clamp(0.0, max_scroll);
-                            let ch = (next - st.scroll_y).abs() > 0.5;
-                            st.scroll_y = next;
-                            ch
-                        } else {
+                        if st.show_settings_view {
                             false
+                        } else {
+                            let max_scroll = compute_grid_max_scroll(st.combo_items.len());
+                            if max_scroll > 0.0 {
+                                let next = (st.scroll_y - (delta as f32 / 120.0) * 44.0)
+                                    .clamp(0.0, max_scroll);
+                                let ch = (next - st.scroll_y).abs() > 0.5;
+                                st.scroll_y = next;
+                                ch
+                            } else {
+                                false
+                            }
                         }
                     };
                     if changed {
@@ -4479,14 +4874,16 @@ mod platform {
         use std::time::SystemTime;
 
         use velox_core::friends::{decode_friend_code, FriendAccess, FriendEntry, FriendsStore};
+        use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 
         use super::{
             build_client_launch_args, build_friend_launch_args, build_unified_combo_entries,
             codec_arg_from_combo_index, create_and_store_friend_invite,
-            extract_host_ip_from_target, format_update_pill_label, parse_add_friend_modal_input,
+            extract_host_ip_from_target, finalize_settings_save, format_update_pill_label,
+            is_permission_denied_error_msg, load_effective_settings, parse_add_friend_modal_input,
             parse_tailscale_status_output, parse_velox_window_version, remove_and_save_friend,
-            summarize_client_failure, upsert_and_save_friend, ComboEntry, InviteBuildParams,
-            UpdateBusy, WINDOW_TITLE,
+            save_settings_with_fallback, summarize_client_failure, upsert_and_save_friend,
+            ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
         };
         use crate::tray::TailscalePeer;
 
@@ -4495,11 +4892,13 @@ mod platform {
 
         #[test]
         fn builds_pair_uri_and_manual_connect_args_cleanly() {
+            let defaults = VeloxSettings::default();
             let uri_args = build_client_launch_args(
                 "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
                 "",
                 "cellular",
                 "h264",
+                &defaults,
             )
             .expect("uri args");
             assert_eq!(
@@ -4513,10 +4912,16 @@ mod platform {
                     "cellular",
                 ]
             );
+            assert!(!uri_args.contains(&"--fullscreen".to_owned()));
 
-            let manual_args =
-                build_client_launch_args("100.123.217.67", "MyKey123", "auto", "hevc")
-                    .expect("manual args");
+            let manual_args = build_client_launch_args(
+                "100.123.217.67",
+                "MyKey123",
+                "auto",
+                "hevc",
+                &defaults,
+            )
+            .expect("manual args");
             assert_eq!(
                 manual_args,
                 vec![
@@ -4530,15 +4935,17 @@ mod platform {
                     "auto",
                 ]
             );
+            assert!(!manual_args.contains(&"--fullscreen".to_owned()));
 
             assert_eq!(codec_arg_from_combo_index(0), "h264");
             assert_eq!(codec_arg_from_combo_index(1), "hevc");
             assert_eq!(codec_arg_from_combo_index(-1), "h264");
-            assert!(build_client_launch_args("   ", "", "auto", "h264").is_err());
+            assert!(build_client_launch_args("   ", "", "auto", "h264", &defaults).is_err());
         }
 
         #[test]
         fn builds_friend_launch_args_with_ordered_endpoints_and_signaling() {
+            let defaults = VeloxSettings::default();
             let friend = FriendEntry {
                 velox_id: "VLX-7F3A-9C1B".to_owned(),
                 name: "Marco-PC".to_owned(),
@@ -4553,8 +4960,8 @@ mod platform {
                 signaling_server: Some("sig.example:47985".to_owned()),
             };
 
-            let args =
-                build_friend_launch_args(&friend, None, "ultra", "hevc").expect("friend args");
+            let args = build_friend_launch_args(&friend, None, "ultra", "hevc", &defaults)
+                .expect("friend args");
             assert_eq!(
                 args,
                 vec![
@@ -4574,6 +4981,7 @@ mod platform {
                     "ultra",
                 ]
             );
+            assert!(!args.contains(&"--fullscreen".to_owned()));
 
             // Signaling-only friend works using fallback signaling server.
             let sig_only = FriendEntry {
@@ -4583,16 +4991,180 @@ mod platform {
                 signaling_server: None,
                 ..friend.clone()
             };
-            let sig_args =
-                build_friend_launch_args(&sig_only, Some("vps.test:47985"), "auto", "h264")
-                    .expect("sig-only args");
+            let sig_args = build_friend_launch_args(
+                &sig_only,
+                Some("vps.test:47985"),
+                "auto",
+                "h264",
+                &defaults,
+            )
+            .expect("sig-only args");
             assert!(sig_args.contains(&"--signaling".to_owned()));
             assert!(sig_args.contains(&"vps.test:47985".to_owned()));
             assert!(sig_args.contains(&"h264".to_owned()));
             assert!(!sig_args.contains(&"--endpoints".to_owned()));
 
             // No endpoints and no signaling returns error.
-            assert!(build_friend_launch_args(&sig_only, None, "auto", "h264").is_err());
+            assert!(build_friend_launch_args(&sig_only, None, "auto", "h264", &defaults).is_err());
+        }
+
+        #[test]
+        fn client_settings_default_opens_windowed_and_forwards_all_custom_flags() {
+            let defaults = VeloxSettings::default();
+            assert!(defaults.client_windowed_default);
+            let def_args = build_client_launch_args(
+                "192.168.1.10",
+                "1234",
+                "auto",
+                "h264",
+                &defaults,
+            )
+            .expect("default args");
+            for forbidden in [
+                "--fullscreen",
+                "--vsync",
+                "--no-immersive",
+                "--no-overlay",
+                "--no-hud",
+                "--relative-mouse",
+                "--no-fec",
+            ] {
+                assert!(
+                    !def_args.contains(&forbidden.to_owned()),
+                    "default settings must not emit {forbidden}"
+                );
+            }
+
+            let all_custom = VeloxSettings {
+                client_windowed_default: false,
+                client_vsync: true,
+                client_immersive_default: false,
+                client_show_overlay_button: false,
+                client_show_stats_hud: false,
+                client_relative_mouse_default: true,
+                client_fec_enabled: false,
+                ..VeloxSettings::default()
+            };
+            let custom_args = build_client_launch_args(
+                "192.168.1.10",
+                "1234",
+                "ultra",
+                "hevc",
+                &all_custom,
+            )
+            .expect("custom args");
+            for required in [
+                "--fullscreen",
+                "--vsync",
+                "--no-immersive",
+                "--no-overlay",
+                "--no-hud",
+                "--relative-mouse",
+                "--no-fec",
+            ] {
+                assert!(
+                    custom_args.contains(&required.to_owned()),
+                    "custom settings must emit {required}"
+                );
+            }
+
+            let friend = FriendEntry {
+                velox_id: "VLX-1234-5678".to_owned(),
+                name: "TestPC".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.20".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+            };
+            let friend_args =
+                build_friend_launch_args(&friend, None, "auto", "h264", &all_custom)
+                    .expect("friend custom args");
+            for required in [
+                "--fullscreen",
+                "--vsync",
+                "--no-immersive",
+                "--no-overlay",
+                "--no-hud",
+                "--relative-mouse",
+                "--no-fec",
+            ] {
+                assert!(
+                    friend_args.contains(&required.to_owned()),
+                    "friend launch must emit {required}"
+                );
+            }
+        }
+
+        #[test]
+        fn settings_save_load_and_companion_permission_denied_fallback() {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "velox-settings-ui-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let main_dir = tmp_dir.join("programdata");
+            let fallback_path = tmp_dir.join("appdata").join("client_settings.json");
+
+            let base = VeloxSettings {
+                host_fps: 120,
+                host_resolution_mode: ResolutionMode::MatchClient,
+                host_audio_exclude_process: Some("discord.exe".to_owned()),
+                client_windowed_default: true,
+                client_vsync: false,
+                ..VeloxSettings::default()
+            };
+            let msg = save_settings_with_fallback(&main_dir, Some(&fallback_path), &base, true)
+                .expect("primary save");
+            assert!(msg.contains("salvate"));
+            assert!(main_dir.join(SETTINGS_FILENAME).is_file());
+            assert_eq!(load_effective_settings(&main_dir, Some(&fallback_path)), base);
+
+            // Simulated non-elevated Companion Mode PermissionDenied on Host change -> error!
+            assert!(is_permission_denied_error_msg(
+                "failed to save settings atomically: Access is denied. (os error 5)"
+            ));
+            let host_denied = finalize_settings_save(
+                &main_dir.join(SETTINGS_FILENAME),
+                Some(&fallback_path),
+                &base,
+                true,
+                Err("failed to save settings atomically: Access is denied. (os error 5)".to_owned()),
+            );
+            assert!(host_denied.is_err());
+            assert!(host_denied.unwrap_err().contains("Admin"));
+
+            // Simulated non-elevated Companion Mode PermissionDenied on Client change -> local fallback!
+            let mut client_changed = base.clone();
+            client_changed.host_fps = 30; // must NOT override host setting on reload
+            client_changed.client_windowed_default = false;
+            client_changed.client_vsync = true;
+            let client_ok = finalize_settings_save(
+                &main_dir.join(SETTINGS_FILENAME),
+                Some(&fallback_path),
+                &client_changed,
+                false,
+                Err("failed to save settings atomically: Accesso negato. (os error 5)".to_owned()),
+            )
+            .expect("client local fallback succeeds");
+            assert!(client_ok.contains("Client"));
+            assert!(fallback_path.is_file());
+
+            // Effective load preserves Host settings from main_dir and overlays Client settings from fallback!
+            let merged = load_effective_settings(&main_dir, Some(&fallback_path));
+            assert_eq!(merged.host_fps, 120);
+            assert_eq!(merged.host_resolution_mode, ResolutionMode::MatchClient);
+            assert!(!merged.client_windowed_default);
+            assert!(merged.client_vsync);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
 
         #[test]
@@ -4863,18 +5435,19 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.6.1"), (0, 6, 1));
             assert_eq!(parse_velox_window_version("Velox v0.7.0"), (0, 7, 0));
             assert_eq!(parse_velox_window_version("Velox v0.7.1"), (0, 7, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 2));
+            assert_eq!(parse_velox_window_version("Velox v0.7.2"), (0, 7, 2));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 8, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.7.2")
-                    > parse_velox_window_version("Velox v0.7.1")
+                parse_velox_window_version("Velox v0.8.0")
+                    > parse_velox_window_version("Velox v0.7.2")
             );
             assert!(
-                parse_velox_window_version("Velox v0.7.3")
+                parse_velox_window_version("Velox v0.8.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.8")
+                parse_velox_window_version("Velox v0.9")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 

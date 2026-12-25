@@ -3,6 +3,7 @@ package com.velox.remote.video
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.view.Surface
 import com.velox.remote.ffi.FfiCodec
 import java.io.IOException
@@ -23,14 +24,29 @@ class HardwareDecoder(
 ) {
     private val lock = Any()
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val enqueuePtsRing = LongArray(TIMING_RING_SIZE) { -1L }
+    private val enqueueNsRing = LongArray(TIMING_RING_SIZE)
+    private var timingRingHead: Int = 0
+
+    @Volatile
+    private var decodeMsEma: Float = 0f
 
     private var mediaCodec: MediaCodec? = null
     private var released: Boolean = false
     private var awaitingKeyframe: Boolean = true
     private var lastPtsUs: Long = -1L
+    private var pendingFormatWidth: Int = 0
+    private var pendingFormatHeight: Int = 0
 
     val isReady: Boolean
         get() = synchronized(lock) { !released && mediaCodec != null }
+
+    /**
+     * Exponential moving average of hardware decode latency in milliseconds.
+     * Lock-free, allocation-free read safe from any thread.
+     */
+    val decodeMs: Float
+        get() = decodeMsEma
 
     init {
         val safeWidth = width.coerceAtLeast(MIN_DIMENSION)
@@ -50,6 +66,7 @@ class HardwareDecoder(
         var notifyCodecError = false
         var newWidth = 0
         var newHeight = 0
+        val submitStartNs = SystemClock.elapsedRealtimeNanos()
 
         synchronized(lock) {
             val activeCodec = mediaCodec
@@ -62,22 +79,17 @@ class HardwareDecoder(
 
             try {
                 // Drain any already-decoded frames before requesting an input slot.
-                drainOutputLocked(activeCodec) { w, h ->
-                    newWidth = w
-                    newHeight = h
-                }
+                drainOutputLocked(activeCodec, submitStartNs)
 
                 var inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
                 if (inputIndex < 0 && isKeyframe) {
-                    drainOutputLocked(activeCodec) { w, h ->
-                        newWidth = w
-                        newHeight = h
-                    }
+                    drainOutputLocked(activeCodec, submitStartNs)
                     inputIndex = activeCodec.dequeueInputBuffer(KEYFRAME_DEQUEUE_TIMEOUT_US)
                 }
 
                 if (inputIndex < 0) {
                     awaitingKeyframe = true
+                    clearTimingRingLocked()
                     notifyCodecError = true
                 } else {
                     val inputBuffer = activeCodec.getInputBuffer(inputIndex)
@@ -85,18 +97,17 @@ class HardwareDecoder(
                     if (inputBuffer == null || data.size > inputBuffer.capacity()) {
                         activeCodec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
                         awaitingKeyframe = true
+                        clearTimingRingLocked()
                         notifyCodecError = true
                     } else {
                         inputBuffer.clear()
                         inputBuffer.put(data)
                         val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        recordEnqueueTimeLocked(ptsUs, SystemClock.elapsedRealtimeNanos())
                         activeCodec.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
                     }
 
-                    drainOutputLocked(activeCodec) { w, h ->
-                        newWidth = w
-                        newHeight = h
-                    }
+                    drainOutputLocked(activeCodec, submitStartNs)
                 }
             } catch (e: MediaCodec.CodecException) {
                 handleCodecFailureLocked(activeCodec, recoverable = e.isTransient || e.isRecoverable)
@@ -104,6 +115,13 @@ class HardwareDecoder(
             } catch (_: IllegalStateException) {
                 handleCodecFailureLocked(activeCodec, recoverable = false)
                 notifyCodecError = true
+            }
+
+            if (pendingFormatWidth > 0 && pendingFormatHeight > 0) {
+                newWidth = pendingFormatWidth
+                newHeight = pendingFormatHeight
+                pendingFormatWidth = 0
+                pendingFormatHeight = 0
             }
         }
 
@@ -122,6 +140,7 @@ class HardwareDecoder(
         synchronized(lock) {
             if (released) return
             awaitingKeyframe = true
+            clearTimingRingLocked()
         }
     }
 
@@ -175,6 +194,7 @@ class HardwareDecoder(
             }
             mediaCodec = activeCodec
             awaitingKeyframe = true
+            clearTimingRingLocked()
             return true
         }
     }
@@ -218,9 +238,10 @@ class HardwareDecoder(
 
     private fun drainOutputLocked(
         activeCodec: MediaCodec,
-        onFormatSize: (Int, Int) -> Unit,
+        submitStartNs: Long,
     ) {
         var pendingRenderIndex = -1
+        var pendingRenderPtsUs = -1L
         var iterations = 0
         try {
             while (iterations < MAX_DRAIN_ITERATIONS) {
@@ -234,7 +255,11 @@ class HardwareDecoder(
                             // Keep only the newest decoded frame; drop any older queued frame so
                             // SurfaceTexture never accumulates display latency.
                             val previousIndex = pendingRenderIndex
+                            if (previousIndex >= 0 && pendingRenderPtsUs >= 0L) {
+                                consumeEnqueueNsLocked(pendingRenderPtsUs)
+                            }
                             pendingRenderIndex = outputIndex
+                            pendingRenderPtsUs = bufferInfo.presentationTimeUs
                             if (previousIndex >= 0) {
                                 activeCodec.releaseOutputBuffer(previousIndex, false)
                             }
@@ -264,7 +289,8 @@ class HardwareDecoder(
                         val w = if (cropW > 0) cropW else outFormat.getIntegerOrDefault(MediaFormat.KEY_WIDTH)
                         val h = if (cropH > 0) cropH else outFormat.getIntegerOrDefault(MediaFormat.KEY_HEIGHT)
                         if (w > 0 && h > 0) {
-                            onFormatSize(w, h)
+                            pendingFormatWidth = w
+                            pendingFormatHeight = h
                         }
                     }
 
@@ -275,8 +301,26 @@ class HardwareDecoder(
 
             if (pendingRenderIndex >= 0) {
                 val indexToRender = pendingRenderIndex
+                val renderedPtsUs = pendingRenderPtsUs
                 pendingRenderIndex = -1
+                pendingRenderPtsUs = -1L
                 activeCodec.releaseOutputBuffer(indexToRender, true)
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val startNs = if (renderedPtsUs >= 0L) {
+                    val matched = consumeEnqueueNsLocked(renderedPtsUs)
+                    if (matched > 0L) matched else submitStartNs
+                } else {
+                    submitStartNs
+                }
+                val sampleMs = (nowNs - startNs) / 1_000_000f
+                if (sampleMs.isFinite() && sampleMs in 0f..MAX_VALID_DECODE_MS) {
+                    val prev = decodeMsEma
+                    decodeMsEma = if (prev <= 0f) {
+                        sampleMs
+                    } else {
+                        prev * (1f - DECODE_EMA_ALPHA) + sampleMs * DECODE_EMA_ALPHA
+                    }
+                }
             }
         } finally {
             if (pendingRenderIndex >= 0) {
@@ -295,6 +339,7 @@ class HardwareDecoder(
 
     private fun handleCodecFailureLocked(activeCodec: MediaCodec, recoverable: Boolean) {
         awaitingKeyframe = true
+        clearTimingRingLocked()
         if (recoverable) {
             val flushed = try {
                 activeCodec.flush()
@@ -310,6 +355,30 @@ class HardwareDecoder(
         mediaCodec = null
         released = true
         releaseCodecSafely(activeCodec)
+    }
+
+    private fun recordEnqueueTimeLocked(ptsUs: Long, nowNs: Long) {
+        val idx = timingRingHead
+        enqueuePtsRing[idx] = ptsUs
+        enqueueNsRing[idx] = nowNs
+        timingRingHead = (idx + 1) and TIMING_RING_MASK
+    }
+
+    private fun consumeEnqueueNsLocked(ptsUs: Long): Long {
+        for (i in 0 until TIMING_RING_SIZE) {
+            if (enqueuePtsRing[i] == ptsUs) {
+                enqueuePtsRing[i] = -1L
+                return enqueueNsRing[i]
+            }
+        }
+        return -1L
+    }
+
+    private fun clearTimingRingLocked() {
+        for (i in 0 until TIMING_RING_SIZE) {
+            enqueuePtsRing[i] = -1L
+        }
+        timingRingHead = 0
     }
 
     private fun nextMonotonicPtsUs(candidateUs: Long): Long {
@@ -361,6 +430,10 @@ class HardwareDecoder(
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val KEYFRAME_DEQUEUE_TIMEOUT_US = 5_000L
         private const val MAX_DRAIN_ITERATIONS = 32
+        private const val TIMING_RING_SIZE = 16
+        private const val TIMING_RING_MASK = TIMING_RING_SIZE - 1
+        private const val DECODE_EMA_ALPHA = 0.2f
+        private const val MAX_VALID_DECODE_MS = 500f
         private const val KEY_CROP_LEFT = "crop-left"
         private const val KEY_CROP_RIGHT = "crop-right"
         private const val KEY_CROP_TOP = "crop-top"

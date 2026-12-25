@@ -16,6 +16,8 @@ pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 pub const MAX_PAIRING_FIELD_BYTES: usize = 256;
 pub const MAX_VIDEO_DIMENSION: u16 = 16_384;
 pub const MAX_VIDEO_FPS: u8 = 240;
+pub const MAX_DISPLAYS: usize = 16;
+pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -215,6 +217,22 @@ pub struct DeviceCapabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub index: u8,
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionRequestMode {
+    KeepHost,
+    MatchClient { width: u16, height: u16 },
+    Fixed { width: u16, height: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
         protocol_version: u16,
@@ -249,6 +267,31 @@ pub enum ControlMessage {
     },
     Disconnect {
         reason: String,
+    },
+    ClientCapabilities {
+        supports_fec: bool,
+        supports_multi_display: bool,
+    },
+    DisplayList {
+        displays: Vec<DisplayInfo>,
+        active_index: u8,
+    },
+    SwitchDisplay {
+        display_index: u8,
+    },
+    HostTelemetry {
+        capture_us: u32,
+        encode_us: u32,
+        active_display: u8,
+        display_count: u8,
+        zero_copy: bool,
+        fec_active: bool,
+    },
+    RequestResolutionMode {
+        mode: ResolutionRequestMode,
+    },
+    SetAudioMute {
+        muted: bool,
     },
 }
 
@@ -330,6 +373,48 @@ fn has_disallowed_control_chars(s: &str, allow_newlines_tabs: bool) -> bool {
     })
 }
 
+impl DisplayInfo {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if usize::from(self.index) >= MAX_DISPLAYS {
+            return Err(ProtocolError::InvalidField("display index"));
+        }
+        if self.name.is_empty()
+            || self.name.len() > MAX_DISPLAY_NAME_BYTES
+            || has_disallowed_control_chars(&self.name, false)
+        {
+            return Err(ProtocolError::InvalidField("display name"));
+        }
+        if self.width == 0
+            || self.width > MAX_VIDEO_DIMENSION
+            || self.height == 0
+            || self.height > MAX_VIDEO_DIMENSION
+        {
+            return Err(ProtocolError::InvalidField("display width/height"));
+        }
+        Ok(())
+    }
+}
+
+impl ResolutionRequestMode {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match *self {
+            Self::KeepHost => Ok(()),
+            Self::MatchClient { width, height } | Self::Fixed { width, height } => {
+                if width == 0
+                    || width > MAX_VIDEO_DIMENSION
+                    || height == 0
+                    || height > MAX_VIDEO_DIMENSION
+                {
+                    return Err(ProtocolError::InvalidField(
+                        "resolution mode width/height",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl ControlMessage {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
@@ -406,7 +491,54 @@ impl ControlMessage {
                     return Err(ProtocolError::InvalidField("disconnect reason"));
                 }
             }
-            Self::RequestKeyframe | Self::Ping { .. } | Self::Pong { .. } => {}
+            Self::DisplayList {
+                displays,
+                active_index,
+            } => {
+                if displays.len() > MAX_DISPLAYS {
+                    return Err(ProtocolError::InvalidField("display list count"));
+                }
+                if usize::from(*active_index) >= MAX_DISPLAYS {
+                    return Err(ProtocolError::InvalidField("display active_index"));
+                }
+                let mut seen_indices = [false; MAX_DISPLAYS];
+                for disp in displays {
+                    disp.validate()?;
+                    let slot = usize::from(disp.index);
+                    if seen_indices[slot] {
+                        return Err(ProtocolError::InvalidField("duplicate display index"));
+                    }
+                    seen_indices[slot] = true;
+                }
+                if !displays.is_empty() && !seen_indices[usize::from(*active_index)] {
+                    return Err(ProtocolError::InvalidField("display active_index"));
+                }
+            }
+            Self::SwitchDisplay { display_index } => {
+                if usize::from(*display_index) >= MAX_DISPLAYS {
+                    return Err(ProtocolError::InvalidField("display_index"));
+                }
+            }
+            Self::HostTelemetry {
+                active_display,
+                display_count,
+                ..
+            } => {
+                if usize::from(*display_count) > MAX_DISPLAYS {
+                    return Err(ProtocolError::InvalidField("display_count"));
+                }
+                if usize::from(*active_display) >= MAX_DISPLAYS {
+                    return Err(ProtocolError::InvalidField("active_display"));
+                }
+            }
+            Self::RequestResolutionMode { mode } => {
+                mode.validate()?;
+            }
+            Self::RequestKeyframe
+            | Self::Ping { .. }
+            | Self::Pong { .. }
+            | Self::ClientCapabilities { .. }
+            | Self::SetAudioMute { .. } => {}
         }
         Ok(())
     }
@@ -847,5 +979,173 @@ mod tests {
             pairing_code: "VELOX-9942".to_owned(),
         };
         assert!(valid_pairing.validate().is_ok());
+    }
+
+    #[test]
+    fn v08_control_message_extensions_roundtrip_discriminants_and_validation() {
+        let cases: Vec<(u8, ControlMessage)> = vec![
+            (
+                7,
+                ControlMessage::ClientCapabilities {
+                    supports_fec: true,
+                    supports_multi_display: true,
+                },
+            ),
+            (
+                8,
+                ControlMessage::DisplayList {
+                    displays: vec![
+                        DisplayInfo {
+                            index: 0,
+                            name: "Primary OLED 2560x1440".to_owned(),
+                            width: 2560,
+                            height: 1440,
+                            is_primary: true,
+                        },
+                        DisplayInfo {
+                            index: 1,
+                            name: "Secondary IPS 1920x1080".to_owned(),
+                            width: 1920,
+                            height: 1080,
+                            is_primary: false,
+                        },
+                    ],
+                    active_index: 1,
+                },
+            ),
+            (9, ControlMessage::SwitchDisplay { display_index: 1 }),
+            (
+                10,
+                ControlMessage::HostTelemetry {
+                    capture_us: 1200,
+                    encode_us: 3900,
+                    active_display: 0,
+                    display_count: 2,
+                    zero_copy: true,
+                    fec_active: true,
+                },
+            ),
+            (
+                11,
+                ControlMessage::RequestResolutionMode {
+                    mode: ResolutionRequestMode::MatchClient {
+                        width: 1920,
+                        height: 1080,
+                    },
+                },
+            ),
+            (12, ControlMessage::SetAudioMute { muted: true }),
+        ];
+
+        // Existing discriminants remain untouched (Disconnect == 6).
+        let disc_wire = encode_message(&ControlMessage::Disconnect {
+            reason: "bye".to_owned(),
+        })
+        .expect("encode disconnect");
+        assert_eq!(disc_wire[0], 6);
+
+        for (expected_tag, msg) in cases {
+            msg.validate().expect("valid control message");
+            let wire = encode_message(&msg).expect("encode");
+            assert_eq!(wire[0], expected_tag, "discriminant mismatch for {msg:?}");
+            let decoded: ControlMessage = decode_message(&wire).expect("decode");
+            decoded.validate().expect("decoded valid");
+            assert_eq!(decoded, msg);
+        }
+
+        // Validation rejections: too many displays, invalid name, control chars, oversized dims, bad index.
+        let too_many: Vec<DisplayInfo> = (0..=MAX_DISPLAYS)
+            .map(|i| DisplayInfo {
+                index: (i % MAX_DISPLAYS) as u8,
+                name: format!("Display {i}"),
+                width: 1920,
+                height: 1080,
+                is_primary: i == 0,
+            })
+            .collect();
+        assert!(ControlMessage::DisplayList {
+            displays: too_many,
+            active_index: 0,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::DisplayList {
+            displays: vec![DisplayInfo {
+                index: 0,
+                name: "Bad\nName".to_owned(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            }],
+            active_index: 0,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::DisplayList {
+            displays: vec![DisplayInfo {
+                index: 0,
+                name: "x".repeat(MAX_DISPLAY_NAME_BYTES + 1),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            }],
+            active_index: 0,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::DisplayList {
+            displays: vec![DisplayInfo {
+                index: 0,
+                name: "Monitor 1".to_owned(),
+                width: MAX_VIDEO_DIMENSION + 1,
+                height: 1080,
+                is_primary: true,
+            }],
+            active_index: 0,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::DisplayList {
+            displays: vec![DisplayInfo {
+                index: 0,
+                name: "Monitor 1".to_owned(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            }],
+            active_index: 1,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::SwitchDisplay {
+            display_index: MAX_DISPLAYS as u8,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::HostTelemetry {
+            capture_us: 100,
+            encode_us: 200,
+            active_display: 0,
+            display_count: (MAX_DISPLAYS as u8) + 1,
+            zero_copy: true,
+            fec_active: false,
+        }
+        .validate()
+        .is_err());
+
+        assert!(ControlMessage::RequestResolutionMode {
+            mode: ResolutionRequestMode::Fixed {
+                width: 0,
+                height: 1080,
+            },
+        }
+        .validate()
+        .is_err());
     }
 }

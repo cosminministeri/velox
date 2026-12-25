@@ -1,10 +1,12 @@
 pub mod abr;
 pub mod audio;
+pub mod fec;
 pub mod friends;
 pub mod nat;
 pub mod packetizer;
 pub mod protocol;
 pub mod security;
+pub mod settings;
 pub mod stats;
 pub mod transport;
 

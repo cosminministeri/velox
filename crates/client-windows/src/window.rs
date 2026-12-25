@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use thiserror::Error;
 use velox_core::abr::QualityProfile;
-use velox_core::protocol::{CodecId, DeviceCapabilities, PlatformKind};
+use velox_core::protocol::{CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
 
@@ -11,8 +12,9 @@ use crate::clipboard::ClipboardSync;
 use crate::decode::mf_hw::DecodedFrame;
 use crate::input_map::{
     codec_hud_label, format_hud_title_with_grab, quality_profile_from_wparam,
-    quality_profile_to_wparam,
+    quality_profile_to_wparam, HudTelemetry,
 };
+use crate::overlay_d2d::OverlayResolutionChoice;
 
 #[derive(Debug, Error)]
 pub enum WindowError {
@@ -34,8 +36,33 @@ pub struct ViewerWindowConfig {
     pub initial_profile: QualityProfile,
     pub screen_width: i32,
     pub screen_height: i32,
+    /// Must remain `false` by default so Velox always opens windowed unless `--fullscreen` is passed.
+    pub start_fullscreen: bool,
+    pub initial_vsync: bool,
+    pub initial_immersive: bool,
+    pub show_overlay_button: bool,
+    pub show_stats_hud: bool,
+    pub initial_relative_mouse: bool,
+    pub initial_resolution_choice: OverlayResolutionChoice,
+    pub audio_mute_flag: Option<Arc<AtomicBool>>,
     pub session: Arc<QuicClientSession>,
     pub clipboard: Arc<Mutex<ClipboardSync>>,
+}
+
+#[cfg(windows)]
+struct SendD3d11Device(windows::Win32::Graphics::Direct3D11::ID3D11Device);
+
+// SAFETY: `ID3D11Device` methods are thread-safe and `D3d11VideoRenderer::new` enables
+// `ID3D11Multithread::SetMultithreadProtected(TRUE)` before publishing this handle.
+#[cfg(windows)]
+unsafe impl Send for SendD3d11Device {}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct D3d11DeviceSlot {
+    ready: bool,
+    generation: u64,
+    device: Option<SendD3d11Device>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -44,37 +71,115 @@ struct SharedWindowState {
     hwnd_raw: AtomicIsize,
     close_requested: AtomicBool,
     system_key_grab_enabled: AtomicBool,
+    show_stats_hud: AtomicBool,
+    relative_mouse_active: AtomicBool,
     active_codec: AtomicU8,
     active_profile: AtomicUsize,
+    encode_us: AtomicU32,
+    capture_us: AtomicU32,
+    decode_us: AtomicU32,
+    host_zero_copy: AtomicBool,
+    client_zero_copy: AtomicBool,
+    fec_active: AtomicBool,
+    active_display: AtomicU8,
+    display_count: AtomicU8,
+    displays: Mutex<Vec<DisplayInfo>>,
     latest_frame: Mutex<Option<DecodedFrame>>,
     latest_title: Mutex<Option<String>>,
     last_video_dims: Mutex<(u32, u32)>,
     last_stats: Mutex<Option<SessionStats>>,
+    #[cfg(windows)]
+    d3d11_device_slot: Mutex<D3d11DeviceSlot>,
+    #[cfg(windows)]
+    d3d11_device_cv: Condvar,
 }
 
-/// Thread-safe handle allowing decoder and network tasks to push frames, HUD stats, and
-/// shutdown notifications to the native Win32 viewer window.
+impl SharedWindowState {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn telemetry_snapshot(&self) -> HudTelemetry {
+        HudTelemetry {
+            encode_us: self.encode_us.load(Ordering::Relaxed),
+            decode_us: self.decode_us.load(Ordering::Relaxed),
+            zero_copy: self.host_zero_copy.load(Ordering::Relaxed)
+                || self.client_zero_copy.load(Ordering::Relaxed),
+            fec_active: self.fec_active.load(Ordering::Relaxed),
+            relative_mouse: self.relative_mouse_active.load(Ordering::Relaxed),
+            show_stats_hud: self.show_stats_hud.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_d3d11_generation(&self) -> u64 {
+        self.d3d11_device_slot
+            .lock()
+            .map(|slot| slot.generation)
+            .unwrap_or(0)
+    }
+
+    #[cfg(windows)]
+    fn publish_d3d11_device(
+        &self,
+        device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    ) {
+        if let Ok(mut slot) = self.d3d11_device_slot.lock() {
+            slot.ready = true;
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.device = device.map(SendD3d11Device);
+            self.d3d11_device_cv.notify_all();
+        }
+    }
+
+    #[cfg(windows)]
+    fn ensure_d3d11_ready_signaled(&self) {
+        if let Ok(mut slot) = self.d3d11_device_slot.lock() {
+            if !slot.ready {
+                slot.ready = true;
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.device = None;
+                self.d3d11_device_cv.notify_all();
+            }
+        }
+    }
+}
+
+/// Thread-safe handle allowing decoder and network tasks to push frames, HUD stats, display
+/// lists, host telemetry, and shutdown notifications to the native Win32 viewer window.
 #[derive(Clone)]
 pub struct WindowHandle {
     shared: Arc<SharedWindowState>,
 }
 
 impl WindowHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         host_platform: PlatformKind,
         initial_width: u16,
         initial_height: u16,
         initial_codec: CodecId,
         initial_profile: QualityProfile,
+        initial_immersive: bool,
+        show_stats_hud: bool,
+        fec_enabled: bool,
     ) -> Self {
         Self {
             shared: Arc::new(SharedWindowState {
                 host_platform,
                 hwnd_raw: AtomicIsize::new(0),
                 close_requested: AtomicBool::new(false),
-                system_key_grab_enabled: AtomicBool::new(true),
+                system_key_grab_enabled: AtomicBool::new(initial_immersive),
+                show_stats_hud: AtomicBool::new(show_stats_hud),
+                relative_mouse_active: AtomicBool::new(false),
                 active_codec: AtomicU8::new(initial_codec as u8),
                 active_profile: AtomicUsize::new(quality_profile_to_wparam(initial_profile)),
+                encode_us: AtomicU32::new(0),
+                capture_us: AtomicU32::new(0),
+                decode_us: AtomicU32::new(0),
+                host_zero_copy: AtomicBool::new(false),
+                client_zero_copy: AtomicBool::new(false),
+                fec_active: AtomicBool::new(fec_enabled),
+                active_display: AtomicU8::new(0),
+                display_count: AtomicU8::new(1),
+                displays: Mutex::new(Vec::new()),
                 latest_frame: Mutex::new(None),
                 latest_title: Mutex::new(None),
                 last_video_dims: Mutex::new((
@@ -82,8 +187,48 @@ impl WindowHandle {
                     u32::from(initial_height),
                 )),
                 last_stats: Mutex::new(None),
+                #[cfg(windows)]
+                d3d11_device_slot: Mutex::new(D3d11DeviceSlot::default()),
+                #[cfg(windows)]
+                d3d11_device_cv: Condvar::new(),
             }),
         }
+    }
+
+    /// Waits up to `timeout` for the UI thread to publish its shared `ID3D11Device` for zero-copy
+    /// Media Foundation hardware decoding, returning `(generation, Option<ID3D11Device>)`.
+    #[cfg(windows)]
+    pub fn wait_d3d11_device(
+        &self,
+        timeout: Duration,
+    ) -> (u64, Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>) {
+        let Ok(mut slot) = self.shared.d3d11_device_slot.lock() else {
+            return (0, None);
+        };
+        if !slot.ready {
+            if let Ok((guard, _)) = self
+                .shared
+                .d3d11_device_cv
+                .wait_timeout_while(slot, timeout, |s| !s.ready)
+            {
+                slot = guard;
+            } else {
+                return (0, None);
+            }
+        }
+        (slot.generation, slot.device.as_ref().map(|d| d.0.clone()))
+    }
+
+    /// Returns the latest `(generation, Option<ID3D11Device>)` without blocking so the decoder
+    /// thread can seamlessly re-bind after a D3D11 device TDR recovery or GDI fallback switch.
+    #[cfg(windows)]
+    pub fn current_d3d11_device(
+        &self,
+    ) -> (u64, Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>) {
+        let Ok(slot) = self.shared.d3d11_device_slot.lock() else {
+            return (0, None);
+        };
+        (slot.generation, slot.device.as_ref().map(|d| d.0.clone()))
     }
 
     /// Updates the active video codec label shown in the viewer HUD titlebar.
@@ -98,11 +243,17 @@ impl WindowHandle {
         }
     }
 
-    /// Publishes the newest decoded NV12 frame (overwriting any unrendered older frame for
-    /// minimum latency) and wakes the Win32 UI thread to present.
+    /// Publishes the newest decoded video frame (zero-copy D3D11 NV12 or CPU NV12), updates
+    /// live decode latency telemetry, and wakes the Win32 UI thread to present immediately.
     pub fn present_frame(&self, frame: DecodedFrame) {
+        self.shared
+            .decode_us
+            .store(frame.decode_us(), Ordering::Relaxed);
+        self.shared
+            .client_zero_copy
+            .store(frame.is_zero_copy(), Ordering::Relaxed);
         if let Ok(mut dims) = self.shared.last_video_dims.lock() {
-            *dims = (frame.width, frame.height);
+            *dims = (frame.width(), frame.height());
         }
         if let Ok(mut slot) = self.shared.latest_frame.lock() {
             *slot = Some(frame);
@@ -114,7 +265,57 @@ impl WindowHandle {
         );
     }
 
-    /// Updates the live HUD window title from the latest `ClientEvent::Stats`.
+    /// Updates the remote monitor list from `ClientEvent::DisplayListUpdated`.
+    pub fn update_displays(&self, displays: Vec<DisplayInfo>, active_index: u8) {
+        let count = u8::try_from(displays.len()).unwrap_or(u8::MAX);
+        self.shared
+            .active_display
+            .store(active_index, Ordering::Release);
+        self.shared
+            .display_count
+            .store(count.max(1), Ordering::Release);
+        if let Ok(mut slot) = self.shared.displays.lock() {
+            *slot = displays;
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Updates host-side capture/encode/ZC/FEC telemetry from `ClientEvent::HostTelemetryUpdated`.
+    pub fn update_host_telemetry(
+        &self,
+        capture_us: u32,
+        encode_us: u32,
+        active_display: u8,
+        display_count: u8,
+        zero_copy: bool,
+        fec_active: bool,
+    ) {
+        self.shared.capture_us.store(capture_us, Ordering::Relaxed);
+        self.shared.encode_us.store(encode_us, Ordering::Relaxed);
+        self.shared
+            .active_display
+            .store(active_display, Ordering::Relaxed);
+        if display_count > 0 {
+            self.shared
+                .display_count
+                .store(display_count, Ordering::Relaxed);
+        }
+        self.shared
+            .host_zero_copy
+            .store(zero_copy, Ordering::Relaxed);
+        self.shared.fec_active.store(fec_active, Ordering::Relaxed);
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_UPDATE_TITLE,
+        );
+    }
+
+    /// Updates the live HUD window title and Overlay telemetry from `ClientEvent::Stats`.
     pub fn update_stats(&self, stats: SessionStats) {
         if let Ok(mut slot) = self.shared.last_stats.lock() {
             *slot = Some(stats);
@@ -138,6 +339,7 @@ impl WindowHandle {
             profile,
             Some(stats),
             grab_enabled,
+            self.shared.telemetry_snapshot(),
         );
         if let Ok(mut slot) = self.shared.latest_title.lock() {
             *slot = Some(title);
@@ -180,62 +382,75 @@ pub fn run_viewer_window(
 mod win_impl {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use velox_core::abr::QualityProfile;
     use velox_core::protocol::{
-        CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind, SystemCommand,
-        TouchPhase,
+        CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind, ResolutionRequestMode,
+        SystemCommand, TouchPhase,
     };
     use velox_core::transport::QuicClientSession;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
-        DeleteDC, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect,
-        MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits, UpdateWindow,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
-        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+        CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+        InvalidateRect, MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits,
+        UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP,
+        HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_END, VK_F11,
-        VK_F4, VK_G, VK_K, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_Q, VK_RCONTROL, VK_RMENU,
-        VK_RSHIFT, VK_SHIFT,
+        GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_END, VK_ESCAPE,
+        VK_F11, VK_F4, VK_G, VK_K, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_Q, VK_RCONTROL,
+        VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    };
+    use windows::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+        RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT,
+        RIM_TYPEMOUSE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-        GetWindowPlacement, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-        SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-        UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-        HC_ACTION, HHOOK, HMENU, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-        LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
-        XBUTTON1, XBUTTON2,
+        AdjustWindowRectEx, CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW,
+        DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW,
+        GetWindowLongPtrW, GetWindowPlacement, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+        SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowCursor, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+        GWLP_USERDATA, GWL_STYLE, HC_ACTION, HHOOK, HMENU, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
+        LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
+        WH_KEYBOARD_LL,
+        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+        WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_DPICHANGED, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_MOVE,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VISIBLE, XBUTTON1, XBUTTON2,
     };
 
     use super::{SharedWindowState, ViewerWindowConfig, WindowError, WindowHandle};
     use crate::clipboard::ClipboardSync;
     use crate::decode::mf_hw::DecodedFrame;
     use crate::input_map::{
-        codec_hud_label, compute_initial_window_size, compute_letterbox_rect, format_hud_title,
+        codec_hud_label, compute_initial_window_size, compute_letterbox_rect,
         format_hud_title_with_grab, modifier_bit_for_vk, pack_hook_key_wparam,
         quality_profile_from_wparam, quality_profile_to_wparam, resolve_hook_scancode,
         should_intercept_system_key, translate_android_shortcut,
         translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
         RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
         MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
-        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_END_CODE, VK_G_CODE, VK_Q_CODE,
+        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_D_CODE, VK_END_CODE, VK_G_CODE, VK_I_CODE, VK_M_CODE,
+        VK_Q_CODE, VK_R_CODE,
+    };
+    use crate::overlay_d2d::{
+        decode_overlay_action, NativeOverlay, OverlayAction, OverlayRenderVm,
+        OverlayResolutionChoice,
     };
     use crate::render_d3d11::D3d11VideoRenderer;
 
@@ -246,13 +461,25 @@ mod win_impl {
     const WM_APP_SEND_CTRL_ALT_DEL: u32 = WM_USER + 5;
     const WM_APP_TOGGLE_GRAB: u32 = WM_USER + 6;
     const WM_APP_SET_PROFILE: u32 = WM_USER + 7;
+    const WM_APP_TOGGLE_OVERLAY: u32 = WM_USER + 8;
+    const WM_APP_CYCLE_DISPLAY: u32 = WM_USER + 9;
+    const WM_APP_TOGGLE_RELATIVE_MOUSE: u32 = WM_USER + 10;
+    const WM_APP_OVERLAY_ACTION: u32 = WM_USER + 11;
+    pub const WM_APP_SYNC_OVERLAY: u32 = WM_USER + 12;
 
-    const SHORTCUT_BIT_CAD: u8 = 1 << 0;
-    const SHORTCUT_BIT_CLOSE: u8 = 1 << 1;
-    const SHORTCUT_BIT_GRAB: u8 = 1 << 2;
-    const SHORTCUT_BIT_PROFILE_1: u8 = 1 << 3;
-    const SHORTCUT_BIT_PROFILE_2: u8 = 1 << 4;
-    const SHORTCUT_BIT_PROFILE_3: u8 = 1 << 5;
+    const SHORTCUT_BIT_CAD: u16 = 1 << 0;
+    const SHORTCUT_BIT_CLOSE: u16 = 1 << 1;
+    const SHORTCUT_BIT_GRAB: u16 = 1 << 2;
+    const SHORTCUT_BIT_PROFILE_1: u16 = 1 << 3;
+    const SHORTCUT_BIT_PROFILE_2: u16 = 1 << 4;
+    const SHORTCUT_BIT_PROFILE_3: u16 = 1 << 5;
+    const SHORTCUT_BIT_OVERLAY: u16 = 1 << 6;
+    const SHORTCUT_BIT_CYCLE_DISPLAY: u16 = 1 << 7;
+    const SHORTCUT_BIT_REL_MOUSE: u16 = 1 << 8;
+    const SHORTCUT_BIT_IMMERSIVE_I: u16 = 1 << 9;
+
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 
     const TIMER_CLIPBOARD_ID: usize = 1;
     const TIMER_CLIPBOARD_MS: u32 = 350;
@@ -264,7 +491,7 @@ mod win_impl {
     static ACTIVE_GRAB_HWND: AtomicIsize = AtomicIsize::new(0);
     static ACTIVE_GRAB_ENABLED: AtomicBool = AtomicBool::new(false);
     static GRAB_MODIFIERS: AtomicU32 = AtomicU32::new(0);
-    static HOOK_SHORTCUT_HELD: AtomicU8 = AtomicU8::new(0);
+    static HOOK_SHORTCUT_HELD: AtomicU16 = AtomicU16::new(0);
 
     pub fn post_to_hwnd(raw: isize, msg: u32) {
         if raw == 0 {
@@ -346,17 +573,21 @@ mod win_impl {
                 return None;
             }
             let init_mods = sample_async_modifiers();
-            // If the user just re-enabled grab via Ctrl+Alt+Shift+G and is still holding G,
-            // pre-mark the shortcut bit so key-repeat does not immediately toggle grab off again.
-            let init_held = if (init_mods & MOD_CTRL_MASK) != 0
+            let mut init_held = 0u16;
+            if (init_mods & MOD_CTRL_MASK) != 0
                 && (init_mods & MOD_ALT_MASK) != 0
                 && (init_mods & MOD_SHIFT_MASK) != 0
                 && async_key_down(VK_G.0)
             {
-                SHORTCUT_BIT_GRAB
-            } else {
-                0
-            };
+                init_held |= SHORTCUT_BIT_GRAB;
+            }
+            if (init_mods & MOD_CTRL_MASK) != 0
+                && (init_mods & MOD_ALT_MASK) == 0
+                && (init_mods & MOD_SHIFT_MASK) != 0
+                && async_key_down(VK_I_CODE)
+            {
+                init_held |= SHORTCUT_BIT_IMMERSIVE_I;
+            }
             GRAB_MODIFIERS.store(init_mods, Ordering::Release);
             HOOK_SHORTCUT_HELD.store(init_held, Ordering::Release);
             ACTIVE_GRAB_HWND.store(raw, Ordering::Release);
@@ -399,12 +630,19 @@ mod win_impl {
         }
     }
 
-    /// Stack RAII guard guaranteeing `ACTIVE_GRAB_*` globals never point to a destroyed HWND.
-    struct ActiveHwndCleanupGuard(isize);
+    /// Stack RAII guard guaranteeing `ACTIVE_GRAB_*` globals, `ClipCursor`, and D3D11 readiness
+    /// are ALWAYS released cleanly even on early return or panic.
+    struct ViewerSessionCleanupGuard {
+        hwnd_raw: isize,
+        shared: Arc<SharedWindowState>,
+    }
 
-    impl Drop for ActiveHwndCleanupGuard {
+    impl Drop for ViewerSessionCleanupGuard {
         fn drop(&mut self) {
-            clear_grab_globals_if_owner(self.0);
+            clear_grab_globals_if_owner(self.hwnd_raw);
+            self.shared.ensure_d3d11_ready_signaled();
+            // SAFETY: `ClipCursor(None)` is idempotent and guarantees the user can never be trapped.
+            let _ = unsafe { ClipCursor(None) };
         }
     }
 
@@ -461,9 +699,13 @@ mod win_impl {
                 VK_END_CODE => SHORTCUT_BIT_CAD,
                 VK_Q_CODE => SHORTCUT_BIT_CLOSE,
                 VK_G_CODE => SHORTCUT_BIT_GRAB,
+                VK_I_CODE => SHORTCUT_BIT_IMMERSIVE_I,
                 VK_1_CODE => SHORTCUT_BIT_PROFILE_1,
                 VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
                 VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
+                VK_M_CODE => SHORTCUT_BIT_OVERLAY,
+                VK_D_CODE => SHORTCUT_BIT_CYCLE_DISPLAY,
+                VK_R_CODE => SHORTCUT_BIT_REL_MOUSE,
                 _ => 0,
             };
             if shortcut_bit != 0
@@ -525,13 +767,55 @@ mod win_impl {
                 LRESULT(1)
             }
             SystemKeyDecision::LocalToggleSystemKeyGrab => {
+                let bit = if vk == VK_I_CODE {
+                    SHORTCUT_BIT_IMMERSIVE_I
+                } else {
+                    SHORTCUT_BIT_GRAB
+                };
+                if pressed && (HOOK_SHORTCUT_HELD.fetch_or(bit, Ordering::AcqRel) & bit) == 0 {
+                    let _ = unsafe {
+                        PostMessageW(target_hwnd, WM_APP_TOGGLE_GRAB, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalToggleOverlay => {
                 if pressed
-                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_GRAB, Ordering::AcqRel)
-                        & SHORTCUT_BIT_GRAB)
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_OVERLAY, Ordering::AcqRel)
+                        & SHORTCUT_BIT_OVERLAY)
                         == 0
                 {
                     let _ = unsafe {
-                        PostMessageW(target_hwnd, WM_APP_TOGGLE_GRAB, WPARAM(0), LPARAM(0))
+                        PostMessageW(target_hwnd, WM_APP_TOGGLE_OVERLAY, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalCycleDisplay => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_CYCLE_DISPLAY, Ordering::AcqRel)
+                        & SHORTCUT_BIT_CYCLE_DISPLAY)
+                        == 0
+                {
+                    let _ = unsafe {
+                        PostMessageW(target_hwnd, WM_APP_CYCLE_DISPLAY, WPARAM(0), LPARAM(0))
+                    };
+                }
+                LRESULT(1)
+            }
+            SystemKeyDecision::LocalToggleRelativeMouse => {
+                if pressed
+                    && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_REL_MOUSE, Ordering::AcqRel)
+                        & SHORTCUT_BIT_REL_MOUSE)
+                        == 0
+                {
+                    let _ = unsafe {
+                        PostMessageW(
+                            target_hwnd,
+                            WM_APP_TOGGLE_RELATIVE_MOUSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
                     };
                 }
                 LRESULT(1)
@@ -589,16 +873,13 @@ mod win_impl {
         fn destroy_surface(&mut self) {
             if !self.mem_dc.is_invalid() {
                 if !self.old_bitmap.is_invalid() {
-                    // SAFETY: Restores original bitmap before deleting our offscreen HBITMAP.
                     let _ = unsafe { SelectObject(self.mem_dc, self.old_bitmap) };
                     self.old_bitmap = HGDIOBJ::default();
                 }
                 if !self.bitmap.is_invalid() {
-                    // SAFETY: Deletes the offscreen HBITMAP.
                     let _ = unsafe { DeleteObject(HGDIOBJ::from(self.bitmap)) };
                     self.bitmap = HBITMAP::default();
                 }
-                // SAFETY: Deletes the memory DC.
                 let _ = unsafe { DeleteDC(self.mem_dc) };
                 self.mem_dc = HDC::default();
             }
@@ -609,7 +890,6 @@ mod win_impl {
         fn destroy_all(&mut self) {
             self.destroy_surface();
             if !self.bg_brush.is_invalid() {
-                // SAFETY: Deletes the solid background brush.
                 let _ = unsafe { DeleteObject(HGDIOBJ::from(self.bg_brush)) };
                 self.bg_brush = HBRUSH::default();
             }
@@ -625,7 +905,6 @@ mod win_impl {
 
             self.destroy_surface();
 
-            // SAFETY: Creates a compatible memory DC and bitmap for flicker-free presentation.
             let mem_dc = unsafe { CreateCompatibleDC(paint_dc) };
             if mem_dc.is_invalid() {
                 return false;
@@ -664,15 +943,15 @@ mod win_impl {
             };
 
             if !self.bg_brush.is_invalid() {
-                // SAFETY: Fills client bounds with `#0B111E` before drawing the video frame.
                 unsafe { FillRect(target_dc, client_rect, self.bg_brush) };
             }
 
             if let Some(frame) = frame {
-                let expected_bytes = (frame.width as usize)
-                    .saturating_mul(frame.height as usize)
+                let expected_bytes = (frame.width() as usize)
+                    .saturating_mul(frame.height() as usize)
                     .saturating_mul(4);
-                if let (Ok(fw), Ok(fh)) = (i32::try_from(frame.width), i32::try_from(frame.height))
+                if let (Ok(fw), Ok(fh)) =
+                    (i32::try_from(frame.width()), i32::try_from(frame.height()))
                 {
                     if fw > 0 && fh > 0 && video_rect.width > 0 && video_rect.height > 0 {
                         if let Ok(bgra) = frame.to_bgra() {
@@ -681,7 +960,6 @@ mod win_impl {
                                     bmiHeader: BITMAPINFOHEADER {
                                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                                         biWidth: fw,
-                                        // Negative height specifies a top-down DIB matching `to_bgra`.
                                         biHeight: -fh,
                                         biPlanes: 1,
                                         biBitCount: 32,
@@ -695,9 +973,6 @@ mod win_impl {
                                     bmiColors: [Default::default()],
                                 };
 
-                                // SAFETY: `bgra` holds at least `width * height * 4` bytes and `bmi`
-                                // describes the exact top-down 32bpp BGRA layout. `COLORONCOLOR`
-                                // avoids GDI's ultra-slow software `HALFTONE` filter on fallback.
                                 unsafe {
                                     SetStretchBltMode(target_dc, COLORONCOLOR);
                                     StretchDIBits(
@@ -723,7 +998,6 @@ mod win_impl {
             }
 
             if target_dc == self.mem_dc {
-                // SAFETY: Atomic blit from offscreen backbuffer to the window paint DC.
                 let _ = unsafe {
                     BitBlt(
                         paint_dc,
@@ -753,12 +1027,15 @@ mod win_impl {
         session: Arc<QuicClientSession>,
         clipboard: Arc<Mutex<ClipboardSync>>,
         shared: Arc<SharedWindowState>,
+        audio_mute_flag: Option<Arc<AtomicBool>>,
         hinstance: HINSTANCE,
-        current_frame: Option<Arc<DecodedFrame>>,
+        current_frame: Option<Rc<DecodedFrame>>,
         video_w: u16,
         video_h: u16,
         client_w: i32,
         client_h: i32,
+        screen_w: i32,
+        screen_h: i32,
         video_rect: VideoRect,
         left_button_down: bool,
         pending_high_surrogate: Option<u16>,
@@ -766,6 +1043,15 @@ mod win_impl {
         saved_style: WINDOW_STYLE,
         saved_placement: WINDOWPLACEMENT,
         system_key_grab_enabled: bool,
+        vsync_enabled: bool,
+        show_overlay_button: bool,
+        overlay_menu_open: bool,
+        relative_mouse_requested: bool,
+        relative_mouse_captured: bool,
+        cursor_hidden: bool,
+        raw_mouse_registered: bool,
+        audio_muted: bool,
+        resolution_choice: OverlayResolutionChoice,
         has_focus: bool,
         keyboard_hook: Option<KeyboardHookGuard>,
         held_modifiers: RemoteModifierTracker,
@@ -774,6 +1060,7 @@ mod win_impl {
         d3d11_retry_after: Option<std::time::Instant>,
         d3d11_retry_attempts: u8,
         backbuffer: Option<Backbuffer>,
+        overlay: Option<NativeOverlay>,
     }
 
     enum KeyAction {
@@ -782,6 +1069,10 @@ mod win_impl {
         SendCtrlAltDel,
         CloseViewer,
         ToggleSystemKeyGrab,
+        ToggleOverlay,
+        CloseOverlay,
+        CycleDisplay,
+        ToggleRelativeMouse,
         SetQualityProfile(QualityProfile),
         PassToDefWindowProc,
     }
@@ -794,9 +1085,14 @@ mod win_impl {
 
     /// Emits `KEYUP` events for every modifier currently held down on the remote Windows host,
     /// clears `state.held_modifiers`, and resets `GRAB_MODIFIERS`.
-    /// Returns the number of modifier release events queued.
     fn release_held_modifiers(state: &mut WindowState) -> usize {
         GRAB_MODIFIERS.store(0, Ordering::Release);
+        release_remote_modifiers_only(state)
+    }
+
+    /// Drains remote held modifiers without resetting `GRAB_MODIFIERS` (used for in-session local
+    /// hotkeys where physical Ctrl/Shift/Alt may still remain held locally).
+    fn release_remote_modifiers_only(state: &mut WindowState) -> usize {
         let releases = state.held_modifiers.take_release_events();
         let count = releases.len();
         if state.host_platform == PlatformKind::Windows {
@@ -846,7 +1142,6 @@ mod win_impl {
                             state.keyboard_hook = guard_slot.take();
                         }
                     });
-                    // Drop outside any `RefCell<WindowState>` borrow if state changed or vanished.
                     drop(guard_slot);
                 }
             }
@@ -857,8 +1152,238 @@ mod win_impl {
         }
     }
 
+    fn compute_client_screen_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+            return None;
+        }
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        if !unsafe { ClientToScreen(hwnd, &mut tl).as_bool() }
+            || !unsafe { ClientToScreen(hwnd, &mut br).as_bool() }
+        {
+            return None;
+        }
+        Some(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+
+    fn register_raw_mouse_device(hwnd: HWND, enable: bool) -> bool {
+        let device = RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC,
+            usUsage: HID_USAGE_GENERIC_MOUSE,
+            dwFlags: if enable {
+                RAWINPUTDEVICE_FLAGS(0)
+            } else {
+                RIDEV_REMOVE
+            },
+            hwndTarget: if enable { hwnd } else { HWND::default() },
+        };
+        // SAFETY: `device` is a properly sized `RAWINPUTDEVICE` descriptor.
+        unsafe {
+            RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+        }
+    }
+
+    /// Synchronizes Raw Input (`WM_INPUT`), `ClipCursor`, and balanced `ShowCursor(false/true)`
+    /// without holding any `RefCell<WindowState>` borrow across Win32 API calls.
+    ///
+    /// Guarantees immediate cursor release on focus loss, deactivation, overlay open, toggle off,
+    /// or window close so the user can never be trapped.
+    fn sync_relative_mouse(hwnd: HWND) {
+        let decision = with_state_mut(hwnd, |state| {
+            let want_capture = state.host_platform == PlatformKind::Windows
+                && state.relative_mouse_requested
+                && state.has_focus
+                && !state.overlay_menu_open;
+            (
+                want_capture,
+                state.relative_mouse_captured,
+                state.raw_mouse_registered,
+                state.cursor_hidden,
+            )
+        });
+
+        let Some((want_capture, was_captured, was_registered, was_hidden)) = decision else {
+            return;
+        };
+
+        let clip_rect = if want_capture {
+            compute_client_screen_rect(hwnd)
+        } else {
+            None
+        };
+
+        if let Some(clip_rect) = clip_rect {
+            let registered = if !was_registered {
+                register_raw_mouse_device(hwnd, true)
+            } else {
+                true
+            };
+            if !registered {
+                tracing::warn!("RegisterRawInputDevices(mouse) failed; keeping absolute mouse");
+                let _ = with_state_mut(hwnd, |state| {
+                    state.relative_mouse_requested = false;
+                    state.relative_mouse_captured = false;
+                    state
+                        .shared
+                        .relative_mouse_active
+                        .store(false, Ordering::Release);
+                });
+                return;
+            }
+            let _ = unsafe { ClipCursor(Some(&clip_rect)) };
+            let mut hidden = was_hidden;
+            if !hidden {
+                // SAFETY: Balanced strictly with `cursor_hidden` boolean guard.
+                unsafe {
+                    ShowCursor(false);
+                }
+                hidden = true;
+            }
+            let title_opt = with_state_mut(hwnd, |state| {
+                state.raw_mouse_registered = true;
+                state.cursor_hidden = hidden;
+                state.relative_mouse_captured = true;
+                state
+                    .shared
+                    .relative_mouse_active
+                    .store(true, Ordering::Release);
+                if !was_captured {
+                    Some(format_title_from_state(state))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(title) = title_opt {
+                let wide = to_wide_nul(&title);
+                let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+            }
+            if !was_captured {
+                sync_overlay(hwnd);
+            }
+        } else {
+            if was_captured {
+                // SAFETY: Always unclip cursor immediately when releasing capture.
+                let _ = unsafe { ClipCursor(None) };
+            }
+            let mut hidden = was_hidden;
+            if hidden {
+                // SAFETY: Balanced strictly with `cursor_hidden` boolean guard.
+                unsafe {
+                    ShowCursor(true);
+                }
+                hidden = false;
+            }
+            if was_registered {
+                let _ = register_raw_mouse_device(hwnd, false);
+            }
+            let title_opt = with_state_mut(hwnd, |state| {
+                state.raw_mouse_registered = false;
+                state.cursor_hidden = hidden;
+                state.relative_mouse_captured = false;
+                state
+                    .shared
+                    .relative_mouse_active
+                    .store(false, Ordering::Release);
+                if was_captured {
+                    Some(format_title_from_state(state))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(title) = title_opt {
+                let wide = to_wide_nul(&title);
+                let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+            }
+            if was_captured {
+                sync_overlay(hwnd);
+            }
+        }
+    }
+
+    fn build_overlay_vm(state: &WindowState) -> OverlayRenderVm {
+        let stats = state.shared.last_stats.lock().ok().and_then(|g| *g);
+        let profile =
+            quality_profile_from_wparam(state.shared.active_profile.load(Ordering::Acquire))
+                .unwrap_or(QualityProfile::Auto);
+        let displays = state
+            .shared
+            .displays
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let active_display = state.shared.active_display.load(Ordering::Acquire);
+        OverlayRenderVm {
+            host_platform: state.host_platform,
+            // Hide the clickable floating badge while Relative Mouse is captured inside
+            // `ClipCursor` so 3D/FPS mouse clicks never accidentally trigger the Overlay menu.
+            // `Ctrl+Shift+M` remains active at all times.
+            show_button: state.show_overlay_button && !state.relative_mouse_captured,
+            menu_open: state.overlay_menu_open,
+            profile,
+            displays,
+            active_display,
+            resolution_choice: state.resolution_choice,
+            vsync_enabled: state.vsync_enabled,
+            relative_mouse_enabled: state.relative_mouse_requested,
+            immersive_keys_enabled: state.system_key_grab_enabled,
+            audio_muted: state.audio_muted,
+            is_fullscreen: state.is_fullscreen,
+            stats,
+            telemetry: state.shared.telemetry_snapshot(),
+        }
+    }
+
+    /// Updates and repaints the native Direct2D overlay without holding `RefCell<WindowState>`
+    /// across Win32 calls.
+    fn sync_overlay(hwnd: HWND) {
+        let ctx = with_state_mut(hwnd, |state| {
+            let overlay = state.overlay.take()?;
+            let vm = build_overlay_vm(state);
+            Some((overlay, vm))
+        })
+        .flatten();
+
+        if let Some((mut overlay, vm)) = ctx {
+            overlay.update(vm);
+            let _ = with_state_mut(hwnd, |state| {
+                if state.overlay.is_none() {
+                    state.overlay = Some(overlay);
+                }
+            });
+        }
+    }
+
+    fn reposition_overlay_only(hwnd: HWND) {
+        let overlay_opt = with_state_mut(hwnd, |state| state.overlay.take()).flatten();
+        if let Some(overlay) = overlay_opt {
+            overlay.reposition();
+            let _ = with_state_mut(hwnd, |state| {
+                if state.overlay.is_none() {
+                    state.overlay = Some(overlay);
+                }
+            });
+        }
+    }
+
     /// Formats the current viewer HUD title directly from live UI-thread state so instant
-    /// profile/grab switches and async stats ticks can never stomp on each other.
+    /// profile/grab/telemetry updates never stomp on each other.
     fn format_title_from_state(state: &WindowState) -> String {
         let stats = state.shared.last_stats.lock().ok().and_then(|g| *g);
         let codec = CodecId::try_from(state.shared.active_codec.load(Ordering::Acquire))
@@ -873,16 +1398,18 @@ mod win_impl {
             profile,
             stats,
             state.system_key_grab_enabled,
+            state.shared.telemetry_snapshot(),
         )
     }
 
-    /// Toggles Windows system-key grab (`Ctrl+Alt+Shift+G`), updates the hook immediately, and
-    /// refreshes the HUD window title (`[Keys: Remote]` / `[Keys: Local]`).
+    /// Toggles Windows immersive system-key grab (`Ctrl+Alt+Shift+G` / `Ctrl+Shift+I`), updates
+    /// the hook immediately, and refreshes both the HUD window title and Overlay Menu.
     fn toggle_system_key_grab(hwnd: HWND) {
         let updated = with_state_mut(hwnd, |state| {
             if state.host_platform != PlatformKind::Windows {
                 return None;
             }
+            let _ = release_remote_modifiers_only(state);
             state.system_key_grab_enabled = !state.system_key_grab_enabled;
             let enabled = state.system_key_grab_enabled;
             state
@@ -900,26 +1427,203 @@ mod win_impl {
         if let Some((enabled, title)) = updated {
             tracing::info!(
                 system_key_grab_enabled = enabled,
-                "toggled Windows system-key grab mode via Ctrl+Alt+Shift+G"
+                "toggled Windows immersive system-key grab mode"
             );
             sync_keyboard_hook(hwnd);
             let wide = to_wide_nul(&title);
             let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+            sync_overlay(hwnd);
         }
     }
 
-    /// Applies a live quality profile switch (`Ctrl+Alt+1`/`2`/`3` or `WM_APP_SET_PROFILE`),
-    /// releases remote modifiers held prior to the local hotkey (without touching `GRAB_MODIFIERS`),
-    /// and immediately updates the HUD titlebar without holding `RefCell<WindowState>` across
-    /// Win32 API calls.
+    fn set_overlay_menu_open(hwnd: HWND, open: bool) {
+        let changed = with_state_mut(hwnd, |state| {
+            let _ = release_remote_modifiers_only(state);
+            if state.overlay_menu_open == open {
+                return false;
+            }
+            state.overlay_menu_open = open;
+            true
+        })
+        .unwrap_or(false);
+
+        if changed {
+            // Opening overlay immediately releases ClipCursor + restores cursor; closing re-engages
+            // relative mouse if it was active and viewer has focus.
+            sync_relative_mouse(hwnd);
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn toggle_overlay_menu(hwnd: HWND) {
+        let next = with_state(hwnd, |state| !state.overlay_menu_open).unwrap_or(false);
+        set_overlay_menu_open(hwnd, next);
+    }
+
+    fn toggle_relative_mouse(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            if state.host_platform != PlatformKind::Windows {
+                return None;
+            }
+            let _ = release_remote_modifiers_only(state);
+            state.relative_mouse_requested = !state.relative_mouse_requested;
+            Some(state.relative_mouse_requested)
+        })
+        .flatten();
+
+        if let Some(enabled) = toggled {
+            tracing::info!(
+                relative_mouse = enabled,
+                "toggled Relative Mouse (3D/FPS Raw Input)"
+            );
+            sync_relative_mouse(hwnd);
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn switch_to_display(hwnd: HWND, display_index: u8) {
+        let switched = with_state_mut(hwnd, |state| {
+            let _ = release_remote_modifiers_only(state);
+            match state.session.switch_display(display_index) {
+                Ok(()) => {
+                    state
+                        .shared
+                        .active_display
+                        .store(display_index, Ordering::Release);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        display_index,
+                        error = %err,
+                        "failed to send SwitchDisplay control message"
+                    );
+                    false
+                }
+            }
+        })
+        .unwrap_or(false);
+
+        if switched {
+            tracing::info!(display_index, "requested remote monitor switch");
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn cycle_display(hwnd: HWND) {
+        let next_idx = with_state_mut(hwnd, |state| {
+            let _ = release_remote_modifiers_only(state);
+            let active = state.shared.active_display.load(Ordering::Acquire);
+            let displays = state.shared.displays.lock().ok().map(|g| g.clone());
+            if let Some(list) = displays {
+                if list.len() >= 2 {
+                    let pos = list.iter().position(|d| d.index == active).unwrap_or(0);
+                    return Some(list[(pos + 1) % list.len()].index);
+                }
+            }
+            let count = state.shared.display_count.load(Ordering::Acquire);
+            if count >= 2 {
+                Some((active.wrapping_add(1)) % count)
+            } else {
+                None
+            }
+        })
+        .flatten();
+
+        if let Some(idx) = next_idx {
+            switch_to_display(hwnd, idx);
+        } else {
+            tracing::debug!("Ctrl+Shift+D ignored: remote host reports a single display");
+        }
+    }
+
+    fn apply_resolution_choice(hwnd: HWND, choice: OverlayResolutionChoice) {
+        let applied = with_state_mut(hwnd, |state| {
+            let mode = match choice {
+                OverlayResolutionChoice::KeepHost => ResolutionRequestMode::KeepHost,
+                OverlayResolutionChoice::MatchClient => {
+                    let w = if state.screen_w > 0 {
+                        state.screen_w.clamp(640, 7680) as u16
+                    } else {
+                        1920
+                    };
+                    let h = if state.screen_h > 0 {
+                        state.screen_h.clamp(480, 4320) as u16
+                    } else {
+                        1080
+                    };
+                    ResolutionRequestMode::MatchClient {
+                        width: w,
+                        height: h,
+                    }
+                }
+                OverlayResolutionChoice::Fixed1080p => ResolutionRequestMode::Fixed {
+                    width: 1920,
+                    height: 1080,
+                },
+            };
+            match state.session.request_resolution_mode(mode) {
+                Ok(()) => {
+                    state.resolution_choice = choice;
+                    Some(mode)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        mode = ?mode,
+                        error = %err,
+                        "failed to request host resolution mode"
+                    );
+                    None
+                }
+            }
+        })
+        .flatten();
+
+        if let Some(mode) = applied {
+            tracing::info!(mode = ?mode, "requested host resolution mode");
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn toggle_vsync(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            state.vsync_enabled = !state.vsync_enabled;
+            let enabled = state.vsync_enabled;
+            if let Some(ref mut d3d11) = state.d3d11 {
+                d3d11.set_vsync(enabled);
+            }
+            enabled
+        });
+        if let Some(enabled) = toggled {
+            tracing::info!(vsync = enabled, "toggled D3D11 VSync presentation");
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn toggle_audio_mute(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            state.audio_muted = !state.audio_muted;
+            let muted = state.audio_muted;
+            if let Some(ref flag) = state.audio_mute_flag {
+                flag.store(muted, Ordering::Relaxed);
+            }
+            if let Err(err) = state.session.set_audio_mute(muted) {
+                tracing::warn!(muted, error = %err, "failed to send SetAudioMute to host");
+            }
+            muted
+        });
+        if let Some(muted) = toggled {
+            tracing::info!(audio_muted = muted, "toggled local + remote audio mute");
+            sync_overlay(hwnd);
+        }
+    }
+
+    /// Applies a live quality profile switch (`Ctrl+Alt+1`/`2`/`3`, `WM_APP_SET_PROFILE`, or
+    /// Overlay pill click), releases remote modifiers held prior to the local hotkey, and
+    /// immediately updates both the HUD titlebar and Overlay Menu.
     fn apply_quality_profile(hwnd: HWND, profile: QualityProfile) {
         let updated = with_state_mut(hwnd, |state| {
-            // Drain any Ctrl/Alt already forwarded to the remote PC before 1/2/3 was intercepted
-            // so releasing Alt locally does not trigger an orphan menu-bar focus on the host.
-            let releases = state.held_modifiers.take_release_events();
-            if !releases.is_empty() {
-                state.send_events(releases);
-            }
+            let _ = release_remote_modifiers_only(state);
             match state.session.set_quality_profile(profile) {
                 Ok(target_kbps) => {
                     state
@@ -952,33 +1656,123 @@ mod win_impl {
             );
             let wide = to_wide_nul(&title);
             let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn handle_overlay_action(hwnd: HWND, action: OverlayAction) {
+        match action {
+            OverlayAction::ToggleMenu => toggle_overlay_menu(hwnd),
+            OverlayAction::CloseMenu => set_overlay_menu_open(hwnd, false),
+            OverlayAction::SetProfile(profile) => apply_quality_profile(hwnd, profile),
+            OverlayAction::SwitchDisplay(idx) => switch_to_display(hwnd, idx),
+            OverlayAction::SetResolution(choice) => apply_resolution_choice(hwnd, choice),
+            OverlayAction::ToggleVsync => toggle_vsync(hwnd),
+            OverlayAction::ToggleRelativeMouse => toggle_relative_mouse(hwnd),
+            OverlayAction::ToggleImmersiveKeys => toggle_system_key_grab(hwnd),
+            OverlayAction::ToggleAudioMute => toggle_audio_mute(hwnd),
+            OverlayAction::ToggleFullscreen => toggle_fullscreen(hwnd),
+            OverlayAction::SendCtrlAltDel => {
+                let _ = unsafe {
+                    PostMessageW(hwnd, WM_APP_SEND_CTRL_ALT_DEL, WPARAM(0), LPARAM(0))
+                };
+            }
+            OverlayAction::Disconnect => {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
+    fn handle_raw_mouse_input(hwnd: HWND, lparam: LPARAM) {
+        let should_process = with_state(hwnd, |state| state.relative_mouse_captured).unwrap_or(false);
+        if !should_process {
+            return;
+        }
+        let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+        let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let mut stack_buf = [0u8; 128];
+        let mut size = stack_buf.len() as u32;
+        let mut heap_buf: Vec<u8> = Vec::new();
+
+        // SAFETY: `stack_buf` is 128 bytes (larger than `sizeof(RAWINPUT)` on x86/x64).
+        let read = unsafe {
+            GetRawInputData(
+                hraw,
+                RID_INPUT,
+                Some(stack_buf.as_mut_ptr().cast::<c_void>()),
+                &mut size,
+                header_size,
+            )
+        };
+        let bytes: &[u8] = if read != u32::MAX && (read as usize) >= std::mem::size_of::<RAWINPUTHEADER>() {
+            &stack_buf[..read as usize]
+        } else {
+            let mut needed = 0u32;
+            let probe = unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut needed, header_size) };
+            if probe != 0 || (needed as usize) < std::mem::size_of::<RAWINPUT>() || needed > 4096 {
+                return;
+            }
+            heap_buf.resize(needed as usize, 0);
+            let mut out_size = needed;
+            let got = unsafe {
+                GetRawInputData(
+                    hraw,
+                    RID_INPUT,
+                    Some(heap_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut out_size,
+                    header_size,
+                )
+            };
+            if got == u32::MAX || (got as usize) < std::mem::size_of::<RAWINPUT>() {
+                return;
+            }
+            &heap_buf[..got as usize]
+        };
+
+        if bytes.len() < std::mem::size_of::<RAWINPUT>() {
+            return;
+        }
+        // SAFETY: `bytes.len() >= sizeof(RAWINPUT)`; `read_unaligned` avoids alignment UB.
+        let raw: RAWINPUT = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<RAWINPUT>()) };
+        if raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+        // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union field.
+        let mouse = unsafe { raw.data.mouse };
+        if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0 {
+            return;
+        }
+        let dx = mouse
+            .lLastX
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let dy = mouse
+            .lLastY
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        if dx != 0 || dy != 0 {
+            let _ = with_state(hwnd, |state| {
+                let _ = state.session.send_input(InputEvent::MouseMoveRel { dx, dy });
+            });
         }
     }
 
     /// Borrows `WindowState` immutably from `GWLP_USERDATA` for the duration of `f`.
-    /// Never holds a borrow across caller Win32 API calls and never panics on re-entrancy.
     #[inline]
     fn with_state<R>(hwnd: HWND, f: impl FnOnce(&WindowState) -> R) -> Option<R> {
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<WindowState>;
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `ptr` points to the heap-allocated `RefCell<WindowState>` stored in
-        // `GWLP_USERDATA` on the UI thread; the borrow ends before returning.
         let cell: &RefCell<WindowState> = unsafe { &*ptr };
         cell.try_borrow().ok().map(|guard| f(&guard))
     }
 
     /// Borrows `WindowState` mutably from `GWLP_USERDATA` for the duration of `f`.
-    /// Never holds a borrow across caller Win32 API calls and never panics on re-entrancy.
     #[inline]
     fn with_state_mut<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<WindowState>;
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `ptr` points to the heap-allocated `RefCell<WindowState>` stored in
-        // `GWLP_USERDATA` on the UI thread; the borrow ends before returning.
         let cell: &RefCell<WindowState> = unsafe { &*ptr };
         cell.try_borrow_mut().ok().map(|mut guard| f(&mut guard))
     }
@@ -991,20 +1785,19 @@ mod win_impl {
         Unavailable,
         Ready {
             renderer: Option<D3d11VideoRenderer>,
-            frame: Option<Arc<DecodedFrame>>,
+            frame: Option<Rc<DecodedFrame>>,
             video_rect: VideoRect,
             cw: i32,
             ch: i32,
+            vsync: bool,
+            shared: Arc<SharedWindowState>,
         },
     }
 
     /// Presents the current frame via D3D11 without holding a `RefCell<WindowState>` borrow
-    /// across DXGI/D3D11 calls. Returns `true` if D3D11 handled presentation (or is actively
-    /// presenting / minimized), or `false` if the caller should paint with the GDI fallback.
+    /// across DXGI/D3D11 calls.
     fn present_with_d3d11(hwnd: HWND) -> bool {
         let acquired = with_state_mut(hwnd, |state| {
-            // Re-entrant WM_PAINT/WM_SIZE while ResizeBuffers/Present/CreateSwapChain is on the
-            // stack: never fall through to illegal GDI BitBlt over a FLIP_DISCARD SwapChain.
             if state.d3d11_in_use {
                 return D3d11Acquire::InUse;
             }
@@ -1016,9 +1809,10 @@ mod win_impl {
                     video_rect: state.video_rect,
                     cw: state.client_w,
                     ch: state.client_h,
+                    vsync: state.vsync_enabled,
+                    shared: Arc::clone(&state.shared),
                 };
             }
-            // Retry D3D11 recovery after transient GPU TDR or display hot-plug backoff.
             if state.client_w > 0
                 && state.client_h > 0
                 && state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES
@@ -1035,13 +1829,15 @@ mod win_impl {
                     video_rect: state.video_rect,
                     cw: state.client_w,
                     ch: state.client_h,
+                    vsync: state.vsync_enabled,
+                    shared: Arc::clone(&state.shared),
                 };
             }
             D3d11Acquire::Unavailable
         })
         .unwrap_or(D3d11Acquire::Unavailable);
 
-        let (renderer_opt, frame, video_rect, cw, ch) = match acquired {
+        let (renderer_opt, frame, video_rect, cw, ch, vsync, shared) = match acquired {
             D3d11Acquire::InUse => return true,
             D3d11Acquire::Unavailable => return false,
             D3d11Acquire::Ready {
@@ -1050,7 +1846,9 @@ mod win_impl {
                 video_rect,
                 cw,
                 ch,
-            } => (renderer, frame, video_rect, cw, ch),
+                vsync,
+                shared,
+            } => (renderer, frame, video_rect, cw, ch, vsync, shared),
         };
 
         if cw <= 0 || ch <= 0 {
@@ -1064,7 +1862,18 @@ mod win_impl {
         }
 
         if let Some(mut renderer) = renderer_opt {
-            match renderer.render(frame.as_deref(), video_rect, cw as u32, ch as u32) {
+            renderer.set_vsync(vsync);
+            // Guard against cross-device textures still in flight after a TDR device recovery:
+            // discard any zero-copy frame belonging to an older `ID3D11Device` generation before
+            // passing it to `renderer.render(...)`.
+            let current_gen = shared.current_d3d11_generation();
+            let safe_frame = frame.as_deref().filter(|f| match f {
+                DecodedFrame::D3d11Nv12 {
+                    device_generation, ..
+                } => *device_generation == current_gen,
+                DecodedFrame::CpuNv12(_) => true,
+            });
+            match renderer.render(safe_frame, video_rect, cw as u32, ch as u32) {
                 Ok(()) => {
                     let _ = with_state_mut(hwnd, |state| {
                         if state.d3d11.is_none() {
@@ -1093,12 +1902,24 @@ mod win_impl {
 
         match D3d11VideoRenderer::new(hwnd, cw as u32, ch as u32) {
             Ok(mut recovered) => {
-                match recovered.render(frame.as_deref(), video_rect, cw as u32, ch as u32) {
+                recovered.set_vsync(vsync);
+                // Publish the fresh device immediately so the zero-copy decoder re-binds cleanly.
+                shared.publish_d3d11_device(Some(recovered.d3d11_device().clone()));
+                // Drop any old zero-copy texture tied to the lost D3D11 device before presenting.
+                let safe_frame = frame.as_deref().filter(|f| !f.is_zero_copy());
+                match recovered.render(safe_frame, video_rect, cw as u32, ch as u32) {
                     Ok(()) => {
                         tracing::info!("D3D11 video renderer recovered cleanly");
                         let _ = with_state_mut(hwnd, |state| {
                             if state.d3d11.is_none() {
                                 state.d3d11 = Some(recovered);
+                            }
+                            if state
+                                .current_frame
+                                .as_deref()
+                                .is_some_and(DecodedFrame::is_zero_copy)
+                            {
+                                state.current_frame = None;
                             }
                             state.d3d11_retry_attempts = 0;
                             state.d3d11_retry_after = None;
@@ -1108,6 +1929,7 @@ mod win_impl {
                     }
                     Err(retry_err) => {
                         drop(recovered);
+                        shared.publish_d3d11_device(None);
                         tracing::warn!(
                             error = %retry_err,
                             "D3D11 post-recovery render failed; using temporary GDI fallback"
@@ -1124,6 +1946,7 @@ mod win_impl {
                 }
             }
             Err(recreate_err) => {
+                shared.publish_d3d11_device(None);
                 tracing::warn!(
                     error = %recreate_err,
                     "D3D11 recovery failed; using temporary GDI fallback"
@@ -1140,9 +1963,8 @@ mod win_impl {
         }
     }
 
-    /// Toggles borderless fullscreen without holding any `RefCell<WindowState>` borrow across
-    /// Win32 API calls (`GetWindowPlacement`, `SetWindowLongPtrW`, `SetWindowPlacement`,
-    /// `SetWindowPos`) that can synchronously re-enter `viewer_wnd_proc`.
+    /// Toggles borderless fullscreen (`F11` or Overlay button) without holding any
+    /// `RefCell<WindowState>` borrow across Win32 calls.
     fn toggle_fullscreen(hwnd: HWND) {
         let Some(is_fullscreen) = with_state(hwnd, |state| state.is_fullscreen) else {
             return;
@@ -1223,6 +2045,9 @@ mod win_impl {
                 );
             }
         }
+
+        sync_relative_mouse(hwnd);
+        sync_overlay(hwnd);
     }
 
     #[derive(Clone, Copy)]
@@ -1265,7 +2090,16 @@ mod win_impl {
             let right_alt_down = mods.right_alt;
             let shift_down = mods.shift;
 
-            // Local viewer hotkeys (also work when system-key grab is disabled or on Android).
+            // Escape closes the open Overlay Menu cleanly without leaking to remote desktop.
+            if self.overlay_menu_open && vk == VK_ESCAPE.0 {
+                return if pressed && !is_repeat {
+                    KeyAction::CloseOverlay
+                } else {
+                    KeyAction::Handled
+                };
+            }
+
+            // Local viewer hotkeys (also work when immersive system-key grab is disabled or on Android).
             if ctrl_down && alt_down && shift_down && vk == VK_Q.0 {
                 return if pressed && !is_repeat {
                     KeyAction::CloseViewer
@@ -1284,6 +2118,39 @@ mod win_impl {
                 } else {
                     KeyAction::Handled
                 };
+            }
+            if ctrl_down && shift_down && !alt_down {
+                match vk {
+                    VK_M_CODE => {
+                        return if pressed && !is_repeat {
+                            KeyAction::ToggleOverlay
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
+                    VK_D_CODE => {
+                        return if pressed && !is_repeat {
+                            KeyAction::CycleDisplay
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
+                    VK_R_CODE if self.host_platform == PlatformKind::Windows => {
+                        return if pressed && !is_repeat {
+                            KeyAction::ToggleRelativeMouse
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
+                    VK_I_CODE if self.host_platform == PlatformKind::Windows => {
+                        return if pressed && !is_repeat {
+                            KeyAction::ToggleSystemKeyGrab
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
+                    _ => {}
+                }
             }
             if self.host_platform == PlatformKind::Windows && ctrl_down && alt_down && vk == VK_END.0
             {
@@ -1346,8 +2213,6 @@ mod win_impl {
                         }
                         return KeyAction::Handled;
                     }
-                    // Forward non-shortcut key events as well so Android hosts that support
-                    // physical keycodes (Enter, Backspace, arrows, etc.) receive them.
                     let _ = self.session.send_input(InputEvent::Key {
                         scan_code,
                         extended,
@@ -1406,6 +2271,31 @@ mod win_impl {
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_MOVE => {
+                reposition_overlay_only(hwnd);
+                sync_relative_mouse(hwnd);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if lparam.0 != 0 {
+                    // SAFETY: Windows passes a valid `*const RECT` in `lparam` for `WM_DPICHANGED`.
+                    let suggested = unsafe { *(lparam.0 as *const RECT) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+                sync_overlay(hwnd);
+                sync_relative_mouse(hwnd);
+                LRESULT(0)
+            }
             WM_SIZE => {
                 let mut rc = RECT::default();
                 if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
@@ -1420,6 +2310,12 @@ mod win_impl {
                         let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
                     }
                 }
+                reposition_overlay_only(hwnd);
+                sync_relative_mouse(hwnd);
+                LRESULT(0)
+            }
+            WM_INPUT => {
+                handle_raw_mouse_input(hwnd, lparam);
                 LRESULT(0)
             }
             WM_APP_NEW_FRAME => {
@@ -1431,12 +2327,12 @@ mod win_impl {
                         .ok()
                         .and_then(|mut slot| slot.take());
                     if let Some(frame) = next_frame {
-                        let new_w = frame.width.min(u32::from(u16::MAX)) as u16;
-                        let new_h = frame.height.min(u32::from(u16::MAX)) as u16;
+                        let new_w = frame.width().min(u32::from(u16::MAX)) as u16;
+                        let new_h = frame.height().min(u32::from(u16::MAX)) as u16;
                         let dims_changed = new_w != state.video_w || new_h != state.video_h;
                         state.video_w = new_w;
                         state.video_h = new_h;
-                        state.current_frame = Some(Arc::new(frame));
+                        state.current_frame = Some(Rc::new(frame));
                         state.recompute_video_rect();
                         let title = if dims_changed {
                             Some(format_title_from_state(state))
@@ -1455,8 +2351,6 @@ mod win_impl {
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
                 }
 
-                // Present immediately via D3D11 (zero InvalidateRect -> WM_PAINT delay);
-                // only fall back to GDI invalidation when D3D11 is unavailable.
                 if has_frame && !present_with_d3d11(hwnd) {
                     let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
                 }
@@ -1473,6 +2367,11 @@ mod win_impl {
                     let wide = to_wide_nul(&title);
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
                 }
+                sync_overlay(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_SYNC_OVERLAY => {
+                sync_overlay(hwnd);
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
@@ -1480,6 +2379,7 @@ mod win_impl {
                     state.has_focus = false;
                     let _ = release_held_modifiers(state);
                 });
+                sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
@@ -1502,12 +2402,8 @@ mod win_impl {
             WM_APP_SEND_CTRL_ALT_DEL => {
                 let _ = with_state_mut(hwnd, |state| {
                     if state.host_platform == PlatformKind::Windows {
-                        // Release held modifiers (Ctrl+Alt from Ctrl+Alt+End) BEFORE SAS so the
-                        // remote Windows desktop never wakes with stuck modifiers.
                         let _ = release_held_modifiers(state);
-                        tracing::info!(
-                            "sending Ctrl+Alt+Del (SAS) to remote Windows host via Ctrl+Alt+End"
-                        );
+                        tracing::info!("sending Ctrl+Alt+Del (SAS) to remote Windows host");
                         let _ = state.session.send_input(InputEvent::SystemCommand {
                             command: SystemCommand::SendCtrlAltDel,
                         });
@@ -1517,6 +2413,24 @@ mod win_impl {
             }
             WM_APP_TOGGLE_GRAB => {
                 toggle_system_key_grab(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_TOGGLE_OVERLAY => {
+                toggle_overlay_menu(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_CYCLE_DISPLAY => {
+                cycle_display(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_TOGGLE_RELATIVE_MOUSE => {
+                toggle_relative_mouse(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_OVERLAY_ACTION => {
+                if let Some(action) = decode_overlay_action(wparam.0, lparam.0) {
+                    handle_overlay_action(hwnd, action);
+                }
                 LRESULT(0)
             }
             WM_APP_SET_PROFILE => {
@@ -1571,6 +2485,9 @@ mod win_impl {
             WM_MOUSEMOVE => {
                 let (px, py) = extract_lparam_point(lparam);
                 let _ = with_state(hwnd, |state| {
+                    if state.relative_mouse_captured {
+                        return;
+                    }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
                         PointerEventKind::Move {
@@ -1591,6 +2508,13 @@ mod win_impl {
                 });
                 let _ = unsafe { SetCapture(hwnd) };
                 let _ = with_state(hwnd, |state| {
+                    if state.relative_mouse_captured {
+                        let _ = state.session.send_input(InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            pressed: true,
+                        });
+                        return;
+                    }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
                         PointerEventKind::Button {
@@ -1617,6 +2541,13 @@ mod win_impl {
                     let _ = unsafe { ReleaseCapture() };
                 }
                 let _ = with_state(hwnd, |state| {
+                    if state.relative_mouse_captured {
+                        let _ = state.session.send_input(InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            pressed: false,
+                        });
+                        return;
+                    }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
                         PointerEventKind::Button {
@@ -1635,6 +2566,13 @@ mod win_impl {
                 let (px, py) = extract_lparam_point(lparam);
                 let pressed = msg == WM_RBUTTONDOWN;
                 let _ = with_state(hwnd, |state| {
+                    if state.relative_mouse_captured {
+                        let _ = state.session.send_input(InputEvent::MouseButton {
+                            button: MouseButton::Right,
+                            pressed,
+                        });
+                        return;
+                    }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
                         PointerEventKind::Button {
@@ -1653,6 +2591,13 @@ mod win_impl {
                 let (px, py) = extract_lparam_point(lparam);
                 let pressed = msg == WM_MBUTTONDOWN;
                 let _ = with_state(hwnd, |state| {
+                    if state.relative_mouse_captured {
+                        let _ = state.session.send_input(InputEvent::MouseButton {
+                            button: MouseButton::Middle,
+                            pressed,
+                        });
+                        return;
+                    }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
                         PointerEventKind::Button {
@@ -1680,6 +2625,12 @@ mod win_impl {
                 };
                 if let Some(button) = button {
                     let _ = with_state(hwnd, |state| {
+                        if state.relative_mouse_captured {
+                            let _ = state
+                                .session
+                                .send_input(InputEvent::MouseButton { button, pressed });
+                            return;
+                        }
                         let events = translate_win32_pointer_for_platform(
                             state.host_platform,
                             PointerEventKind::Button { button, pressed },
@@ -1753,6 +2704,22 @@ mod win_impl {
                         toggle_system_key_grab(hwnd);
                         LRESULT(0)
                     }
+                    KeyAction::ToggleOverlay => {
+                        toggle_overlay_menu(hwnd);
+                        LRESULT(0)
+                    }
+                    KeyAction::CloseOverlay => {
+                        set_overlay_menu_open(hwnd, false);
+                        LRESULT(0)
+                    }
+                    KeyAction::CycleDisplay => {
+                        cycle_display(hwnd);
+                        LRESULT(0)
+                    }
+                    KeyAction::ToggleRelativeMouse => {
+                        toggle_relative_mouse(hwnd);
+                        LRESULT(0)
+                    }
                     KeyAction::SetQualityProfile(profile) => {
                         let _ = unsafe {
                             PostMessageW(
@@ -1783,13 +2750,16 @@ mod win_impl {
                         let _ = release_held_modifiers(state);
                     }
                 });
+                sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
+                reposition_overlay_only(hwnd);
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_SETFOCUS => {
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = true;
                 });
+                sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 LRESULT(0)
             }
@@ -1805,6 +2775,7 @@ mod win_impl {
                     }
                 })
                 .flatten();
+                sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 if let Some((host_platform, session)) = cancel_ctx {
                     let _ = unsafe { ReleaseCapture() };
@@ -1855,10 +2826,9 @@ mod win_impl {
                     release_held_modifiers(state)
                 })
                 .unwrap_or(0);
+                sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 if released_count > 0 {
-                    // Allow the async QUIC Input writer to flush modifier KEYUP frames before
-                    // teardown (e.g. closing via `Ctrl+Alt+Shift+Q`).
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -1866,39 +2836,56 @@ mod win_impl {
             }
             WM_DESTROY => {
                 clear_grab_globals_if_owner(hwnd.0 as isize);
-                // Detach `GWLP_USERDATA` before calling any Win32 API or dropping the boxed
-                // `RefCell<WindowState>` so re-entrant messages cannot observe a dangling pointer.
+                let _ = unsafe { ClipCursor(None) };
                 let owned_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                     as *mut RefCell<WindowState>;
                 if !owned_ptr.is_null() {
-                    // SAFETY: `owned_ptr` is still live on the UI thread until reclaimed below.
                     if let Ok(state) = unsafe { &*owned_ptr }.try_borrow() {
                         state.shared.hwnd_raw.store(0, Ordering::SeqCst);
+                        if let Ok(mut slot) = state.shared.latest_frame.lock() {
+                            *slot = None;
+                        }
+                        state.shared.publish_d3d11_device(None);
                     }
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
                 if !owned_ptr.is_null() {
-                    // SAFETY: Extract and destroy keyboard hook, D3D11 swapchain, and GDI
-                    // backbuffer cleanly via `try_borrow_mut()` before `Box::from_raw`.
                     let resources = unsafe { &*owned_ptr }
                         .try_borrow_mut()
                         .ok()
                         .map(|mut state| {
+                            let hidden = state.cursor_hidden;
+                            state.cursor_hidden = false;
+                            let raw_reg = state.raw_mouse_registered;
+                            state.raw_mouse_registered = false;
+                            state.relative_mouse_captured = false;
                             (
+                                hidden,
+                                raw_reg,
+                                state.overlay.take(),
                                 state.keyboard_hook.take(),
+                                state.current_frame.take(),
                                 state.d3d11.take(),
                                 state.backbuffer.take(),
                             )
                         });
-                    if let Some((hook, d3d11, bb)) = resources {
+                    if let Some((hidden, raw_reg, overlay, hook, frame, d3d11, bb)) = resources {
+                        if hidden {
+                            unsafe {
+                                ShowCursor(true);
+                            }
+                        }
+                        if raw_reg {
+                            let _ = register_raw_mouse_device(hwnd, false);
+                        }
+                        drop(overlay);
                         drop(hook);
+                        drop(frame);
                         drop(d3d11);
                         if let Some(mut bb) = bb {
                             bb.destroy_all();
                         }
                     }
-                    // SAFETY: `owned_ptr` was allocated via `Box::into_raw(Box::new(RefCell::new(..)))`
-                    // in `run_viewer_window_impl` and detached from `GWLP_USERDATA` above.
                     drop(unsafe { Box::from_raw(owned_ptr) });
                 }
                 unsafe { PostQuitMessage(0) };
@@ -1912,6 +2899,11 @@ mod win_impl {
         config: ViewerWindowConfig,
         handle: WindowHandle,
     ) -> Result<(), WindowError> {
+        let mut cleanup_guard = ViewerSessionCleanupGuard {
+            hwnd_raw: 0,
+            shared: Arc::clone(&handle.shared),
+        };
+
         let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|err| {
             WindowError::Win32 {
                 op: "GetModuleHandleW",
@@ -1957,6 +2949,7 @@ mod win_impl {
             config.initial_video_width,
             config.initial_video_height,
         );
+        // Always create as a standard resizable window (`windowed` by default!).
         let style = WS_OVERLAPPEDWINDOW;
         let ex_style = WINDOW_EX_STYLE(0);
         let mut outer_rect = RECT {
@@ -1969,7 +2962,12 @@ mod win_impl {
         let win_w = (outer_rect.right - outer_rect.left).max(320);
         let win_h = (outer_rect.bottom - outer_rect.top).max(240);
 
-        let initial_title = format_hud_title(
+        handle
+            .shared
+            .show_stats_hud
+            .store(config.show_stats_hud, Ordering::Release);
+
+        let initial_title = format_hud_title_with_grab(
             config.host_platform,
             (
                 u32::from(config.initial_video_width),
@@ -1978,6 +2976,8 @@ mod win_impl {
             codec_hud_label(config.initial_codec),
             config.initial_profile,
             None,
+            config.initial_immersive,
+            handle.shared.telemetry_snapshot(),
         );
         let title_wide = to_wide_nul(&initial_title);
 
@@ -2020,7 +3020,7 @@ mod win_impl {
             }
         };
 
-        let _hwnd_cleanup_guard = ActiveHwndCleanupGuard(hwnd.0 as isize);
+        cleanup_guard.hwnd_raw = hwnd.0 as isize;
 
         let mut actual_rc = RECT::default();
         let (init_cw, init_ch) = if unsafe { GetClientRect(hwnd, &mut actual_rc) }.is_ok() {
@@ -2044,15 +3044,21 @@ mod win_impl {
             init_cw.max(1) as u32,
             init_ch.max(1) as u32,
         ) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                renderer.set_vsync(config.initial_vsync);
+                handle
+                    .shared
+                    .publish_d3d11_device(Some(renderer.d3d11_device().clone()));
                 tracing::info!(
                     width = init_cw.max(1),
                     height = init_ch.max(1),
-                    "D3D11 hardware NV12 video renderer initialized"
+                    vsync = config.initial_vsync,
+                    "D3D11 hardware NV12 zero-copy video renderer initialized"
                 );
                 Some(renderer)
             }
             Err(err) => {
+                handle.shared.publish_d3d11_device(None);
                 tracing::warn!(
                     error = %err,
                     "D3D11 video renderer unavailable; falling back to GDI COLORONCOLOR"
@@ -2061,25 +3067,72 @@ mod win_impl {
             }
         };
 
+        let initial_overlay_vm = OverlayRenderVm {
+            host_platform: config.host_platform,
+            show_button: config.show_overlay_button,
+            menu_open: false,
+            profile: config.initial_profile,
+            displays: handle
+                .shared
+                .displays
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            active_display: handle.shared.active_display.load(Ordering::Acquire),
+            resolution_choice: config.initial_resolution_choice,
+            vsync_enabled: config.initial_vsync,
+            relative_mouse_enabled: config.initial_relative_mouse,
+            immersive_keys_enabled: config.initial_immersive,
+            audio_muted: false,
+            is_fullscreen: false,
+            stats: None,
+            telemetry: handle.shared.telemetry_snapshot(),
+        };
+        let overlay = match NativeOverlay::new(
+            hwnd,
+            hinstance,
+            WM_APP_OVERLAY_ACTION,
+            initial_overlay_vm,
+        ) {
+            Ok(ov) => Some(ov),
+            Err(err) => {
+                tracing::warn!(error = %err, "native Direct2D overlay unavailable; hotkeys remain active");
+                None
+            }
+        };
+
+        let start_fullscreen = config.start_fullscreen;
         let state_ptr = Box::into_raw(Box::new(RefCell::new(WindowState {
             host_platform: config.host_platform,
             capabilities: config.capabilities,
             session: config.session,
             clipboard: config.clipboard,
             shared: Arc::clone(&handle.shared),
+            audio_mute_flag: config.audio_mute_flag,
             hinstance,
             current_frame: None,
             video_w: config.initial_video_width,
             video_h: config.initial_video_height,
             client_w: init_cw,
             client_h: init_ch,
+            screen_w: config.screen_width,
+            screen_h: config.screen_height,
             video_rect: initial_rect,
             left_button_down: false,
             pending_high_surrogate: None,
             is_fullscreen: false,
             saved_style: style,
             saved_placement: WINDOWPLACEMENT::default(),
-            system_key_grab_enabled: true,
+            system_key_grab_enabled: config.initial_immersive,
+            vsync_enabled: config.initial_vsync,
+            show_overlay_button: config.show_overlay_button,
+            overlay_menu_open: false,
+            relative_mouse_requested: config.initial_relative_mouse,
+            relative_mouse_captured: false,
+            cursor_hidden: false,
+            raw_mouse_registered: false,
+            audio_muted: false,
+            resolution_choice: config.initial_resolution_choice,
             has_focus: false,
             keyboard_hook: None,
             held_modifiers: RemoteModifierTracker::default(),
@@ -2088,6 +3141,7 @@ mod win_impl {
             d3d11_retry_after: None,
             d3d11_retry_attempts: 0,
             backbuffer: Some(Backbuffer::new()),
+            overlay,
         })));
 
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
@@ -2103,10 +3157,16 @@ mod win_impl {
 
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { UpdateWindow(hwnd) };
+        if start_fullscreen {
+            toggle_fullscreen(hwnd);
+        }
+        sync_overlay(hwnd);
+
         if unsafe { GetForegroundWindow() } == hwnd {
             let _ = with_state_mut(hwnd, |state| {
                 state.has_focus = true;
             });
+            sync_relative_mouse(hwnd);
             sync_keyboard_hook(hwnd);
         }
 
@@ -2137,7 +3197,6 @@ mod win_impl {
 
         let mut msg = MSG::default();
         loop {
-            // SAFETY: Pumps messages for the viewer window until `WM_QUIT` (`0`) or error (`-1`).
             let status = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
             if status.0 <= 0 {
                 break;
@@ -2150,26 +3209,41 @@ mod win_impl {
 
         if handle.shared.hwnd_raw.swap(0, Ordering::SeqCst) != 0 {
             clear_grab_globals_if_owner(hwnd.0 as isize);
-            // `GetMessageW` exited before `WM_DESTROY` ran: stop timer, detach `GWLP_USERDATA`,
-            // reclaim the boxed `RefCell<WindowState>`, and destroy the window cleanly.
+            let _ = unsafe { ClipCursor(None) };
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
             if !leftover_ptr.is_null() {
-                // SAFETY: `leftover_ptr` was detached from `GWLP_USERDATA` on the UI thread;
-                // drop keyboard hook, D3D11 swapchain, and GDI backbuffer before `DestroyWindow`.
                 let resources = unsafe { &*leftover_ptr }
                     .try_borrow_mut()
                     .ok()
                     .map(|mut state| {
+                        let hidden = state.cursor_hidden;
+                        state.cursor_hidden = false;
+                        let raw_reg = state.raw_mouse_registered;
+                        state.raw_mouse_registered = false;
                         (
+                            hidden,
+                            raw_reg,
+                            state.overlay.take(),
                             state.keyboard_hook.take(),
+                            state.current_frame.take(),
                             state.d3d11.take(),
                             state.backbuffer.take(),
                         )
                     });
-                if let Some((hook, d3d11, bb)) = resources {
+                if let Some((hidden, raw_reg, overlay, hook, frame, d3d11, bb)) = resources {
+                    if hidden {
+                        unsafe {
+                            ShowCursor(true);
+                        }
+                    }
+                    if raw_reg {
+                        let _ = register_raw_mouse_device(hwnd, false);
+                    }
+                    drop(overlay);
                     drop(hook);
+                    drop(frame);
                     drop(d3d11);
                     if let Some(mut bb) = bb {
                         bb.destroy_all();

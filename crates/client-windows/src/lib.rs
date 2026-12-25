@@ -2,6 +2,7 @@ mod audio;
 mod clipboard;
 mod decode;
 mod input_map;
+mod overlay_d2d;
 mod probe;
 mod render_d3d11;
 mod target;
@@ -24,10 +25,11 @@ use velox_core::abr::QualityProfile;
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
     decode_message, encode_message, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
-    InputEvent, MediaKind, PlatformKind, ProtocolError, SystemCommand, TouchPhase,
+    InputEvent, MediaKind, PlatformKind, ProtocolError, ResolutionRequestMode, SystemCommand,
+    TouchPhase,
 };
 use velox_core::security::{decode_pairing_uri, normalize_fingerprint, SecurityError};
-use velox_core::transport::{ClientEvent, QuicClientSession, TransportError};
+use velox_core::transport::{ClientConnectOptions, ClientEvent, QuicClientSession, TransportError};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::client::{punch_and_lookup_on_socket, register_peer};
 use velox_signaling::protocol::{
@@ -37,6 +39,7 @@ use velox_signaling::protocol::{
 use crate::audio::AudioPlayer;
 use crate::clipboard::ClipboardSync;
 use crate::decode::mf_hw::MfVideoDecoder;
+use crate::overlay_d2d::OverlayResolutionChoice;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::target::{parse_target, TargetEndpoint, TargetParseError};
 use crate::window::{run_viewer_window, ViewerWindowConfig, WindowError, WindowHandle};
@@ -69,9 +72,63 @@ OPTIONS:
     --codec <h264|hevc>           Preferred video codec (default: h264)
     --profile <auto|cellular|balanced|ultra>
                                   Adaptive bitrate & resolution profile (default: auto)
+    --fullscreen                  Start in borderless fullscreen (default: windowed; F11 toggles)
+    --vsync                       Enable D3D11 VSync presentation (default: off for lowest latency)
+    --no-immersive                Disable Windows system-key capture (Win/Alt+Tab) by default
+    --no-overlay                  Hide the discreet top-left V overlay button (Ctrl+Shift+M still opens menu)
+    --no-hud                      Disable live telemetry stats in the window titlebar
+    --relative-mouse              Enable Raw Input relative mouse mode for 3D/FPS apps by default
+    --no-fec                      Disable Reed-Solomon FEC video packet protection
+    --resolution-mode <keep|match|1080p|1440p>
+                                  Optional host display resolution mode requested upon connect (default: keep)
     --no-audio                    Disable WASAPI remote audio playback
     --dry-run                     Validate target/options and probe locally without connecting
     -h, --help                    Print this help message and exit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionCliMode {
+    Keep,
+    Match,
+    P1080,
+    P1440,
+}
+
+impl ResolutionCliMode {
+    fn to_protocol_mode(self, client_w: i32, client_h: i32) -> Option<ResolutionRequestMode> {
+        match self {
+            Self::Keep => None,
+            Self::Match => {
+                let width = if client_w > 0 {
+                    client_w.clamp(640, 7680) as u16
+                } else {
+                    1920
+                };
+                let height = if client_h > 0 {
+                    client_h.clamp(480, 4320) as u16
+                } else {
+                    1080
+                };
+                Some(ResolutionRequestMode::MatchClient { width, height })
+            }
+            Self::P1080 => Some(ResolutionRequestMode::Fixed {
+                width: 1920,
+                height: 1080,
+            }),
+            Self::P1440 => Some(ResolutionRequestMode::Fixed {
+                width: 2560,
+                height: 1440,
+            }),
+        }
+    }
+
+    const fn to_overlay_choice(self) -> OverlayResolutionChoice {
+        match self {
+            Self::Keep | Self::P1440 => OverlayResolutionChoice::KeepHost,
+            Self::Match => OverlayResolutionChoice::MatchClient,
+            Self::P1080 => OverlayResolutionChoice::Fixed1080p,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectOptions {
@@ -84,6 +141,15 @@ struct ConnectOptions {
     preferred_codec: CodecId,
     profile: QualityProfile,
     enable_audio: bool,
+    /// Must remain `false` by default (Velox opens windowed!).
+    fullscreen: bool,
+    vsync: bool,
+    immersive: bool,
+    show_overlay_button: bool,
+    show_stats_hud: bool,
+    relative_mouse: bool,
+    fec_enabled: bool,
+    resolution_mode: ResolutionCliMode,
     dry_run: bool,
 }
 
@@ -100,8 +166,20 @@ impl ConnectOptions {
             preferred_codec: CodecId::H264,
             profile: QualityProfile::Auto,
             enable_audio: true,
+            fullscreen: false,
+            vsync: false,
+            immersive: true,
+            show_overlay_button: true,
+            show_stats_hud: true,
+            relative_mouse: false,
+            fec_enabled: true,
+            resolution_mode: ResolutionCliMode::Keep,
             dry_run: false,
         }
+    }
+
+    const fn is_windowed_default(&self) -> bool {
+        !self.fullscreen
     }
 }
 
@@ -163,6 +241,8 @@ enum ClientError {
     InvalidCodec(String),
     #[error("invalid --profile value '{0}' (expected: auto, cellular, balanced, or ultra)")]
     InvalidProfile(String),
+    #[error("invalid --resolution-mode value '{0}' (expected: keep, match, 1080p, or 1440p)")]
+    InvalidResolutionMode(String),
     #[error("packetizer self-test failed: {0}")]
     Packetizer(#[from] PacketizerError),
     #[error("protocol self-test failed: {0}")]
@@ -206,6 +286,16 @@ fn parse_profile_arg(raw: &str) -> Result<QualityProfile, ClientError> {
         "balanced" => Ok(QualityProfile::Balanced),
         "ultra" | "lan-ultra" | "lan" => Ok(QualityProfile::LanUltra),
         _ => Err(ClientError::InvalidProfile(raw.to_owned())),
+    }
+}
+
+fn parse_resolution_mode_arg(raw: &str) -> Result<ResolutionCliMode, ClientError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" | "host" => Ok(ResolutionCliMode::Keep),
+        "match" | "client" | "adapt" => Ok(ResolutionCliMode::Match),
+        "1080p" | "1920x1080" => Ok(ResolutionCliMode::P1080),
+        "1440p" | "2560x1440" => Ok(ResolutionCliMode::P1440),
+        _ => Err(ClientError::InvalidResolutionMode(raw.to_owned())),
     }
 }
 
@@ -318,6 +408,14 @@ where
     let mut preferred_codec = CodecId::H264;
     let mut profile = QualityProfile::Auto;
     let mut enable_audio = true;
+    let mut fullscreen = false;
+    let mut vsync = false;
+    let mut immersive = true;
+    let mut show_overlay_button = true;
+    let mut show_stats_hud = true;
+    let mut relative_mouse = false;
+    let mut fec_enabled = true;
+    let mut resolution_mode = ResolutionCliMode::Keep;
     let mut dry_run = false;
 
     let mut current = Some(first);
@@ -433,6 +531,25 @@ where
             profile = parse_profile_arg(raw)?;
         } else if arg == "--no-audio" {
             enable_audio = false;
+        } else if arg == "--fullscreen" {
+            fullscreen = true;
+        } else if arg == "--vsync" {
+            vsync = true;
+        } else if arg == "--no-immersive" {
+            immersive = false;
+        } else if arg == "--no-overlay" {
+            show_overlay_button = false;
+        } else if arg == "--no-hud" {
+            show_stats_hud = false;
+        } else if arg == "--relative-mouse" {
+            relative_mouse = true;
+        } else if arg == "--no-fec" {
+            fec_enabled = false;
+        } else if arg == "--resolution-mode" {
+            let raw = take_opt_str(&mut iter, "--resolution-mode", false)?;
+            resolution_mode = parse_resolution_mode_arg(&raw)?;
+        } else if let Some(raw) = arg.strip_prefix("--resolution-mode=") {
+            resolution_mode = parse_resolution_mode_arg(raw)?;
         } else if arg == "--dry-run" {
             dry_run = true;
         } else {
@@ -456,6 +573,14 @@ where
         preferred_codec,
         profile,
         enable_audio,
+        fullscreen,
+        vsync,
+        immersive,
+        show_overlay_button,
+        show_stats_hud,
+        relative_mouse,
+        fec_enabled,
+        resolution_mode,
         dry_run,
     }))
 }
@@ -659,7 +784,31 @@ fn spawn_video_decoder_thread(
     let join = thread::Builder::new()
         .name("velox-mf-decoder".to_owned())
         .spawn(move || {
+            #[cfg(windows)]
+            let (mut active_d3d11_gen, initial_d3d11) =
+                window_handle.wait_d3d11_device(Duration::from_millis(1_500));
+
             let mut failed_codec: Option<CodecId> = None;
+            #[cfg(windows)]
+            let mut decoder = match MfVideoDecoder::new_with_d3d11(
+                initial_codec,
+                initial_width,
+                initial_height,
+                initial_d3d11.as_ref(),
+                active_d3d11_gen,
+            ) {
+                Ok(dec) => Some(dec),
+                Err(err) => {
+                    tracing::error!(
+                        codec = ?initial_codec,
+                        error = %err,
+                        "failed to initialize Media Foundation video decoder"
+                    );
+                    failed_codec = Some(initial_codec);
+                    None
+                }
+            };
+            #[cfg(not(windows))]
             let mut decoder = match MfVideoDecoder::new(initial_codec, initial_width, initial_height)
             {
                 Ok(dec) => Some(dec),
@@ -693,15 +842,44 @@ fn spawn_video_decoder_thread(
                     seen_keyframe = true;
                 }
 
-                let needs_reinit = decoder
-                    .as_ref()
-                    .is_none_or(|d| d.codec() != pkt.codec);
-                if needs_reinit && failed_codec != Some(pkt.codec) {
-                    match MfVideoDecoder::new(pkt.codec, initial_width, initial_height) {
+                #[cfg(windows)]
+                let d3d11_changed = {
+                    let (latest_gen, _) = window_handle.current_d3d11_device();
+                    latest_gen != active_d3d11_gen
+                };
+                #[cfg(not(windows))]
+                let d3d11_changed = false;
+
+                let needs_reinit =
+                    d3d11_changed || decoder.as_ref().is_none_or(|d| d.codec() != pkt.codec);
+                if needs_reinit && (d3d11_changed || failed_codec != Some(pkt.codec)) {
+                    #[cfg(windows)]
+                    let reinit_res = {
+                        let (latest_gen, dev) = window_handle.current_d3d11_device();
+                        active_d3d11_gen = latest_gen;
+                        MfVideoDecoder::new_with_d3d11(
+                            pkt.codec,
+                            initial_width,
+                            initial_height,
+                            dev.as_ref(),
+                            active_d3d11_gen,
+                        )
+                    };
+                    #[cfg(not(windows))]
+                    let reinit_res = MfVideoDecoder::new(pkt.codec, initial_width, initial_height);
+
+                    match reinit_res {
                         Ok(dec) => {
                             failed_codec = None;
                             decoder = Some(dec);
                             window_handle.set_codec(pkt.codec);
+                            if d3d11_changed {
+                                seen_keyframe = pkt.is_keyframe;
+                                if !seen_keyframe {
+                                    let _ = session.request_keyframe();
+                                    continue;
+                                }
+                            }
                         }
                         Err(err) => {
                             tracing::error!(
@@ -891,6 +1069,7 @@ async fn connect_via_p2p_signaling(
     cert_sha256: Option<&str>,
     hello: &ControlMessage,
     profile: QualityProfile,
+    fec_enabled: bool,
     tried_direct_addrs: &HashSet<SocketAddr>,
 ) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
     let signaling_addr = resolve_endpoint(signaling_ep).await?;
@@ -964,21 +1143,19 @@ async fn connect_via_p2p_signaling(
             reused_punched_socket,
             "attempting P2P QUIC connection to signaled peer"
         );
-        let attempt = match punched_for_attempt {
-            Some(sock) => {
-                QuicClientSession::connect_with_socket(
-                    sock,
-                    candidate,
-                    cert_sha256,
-                    hello.clone(),
-                    profile,
-                )
-                .await
-            }
-            None => {
-                QuicClientSession::connect(candidate, cert_sha256, hello.clone(), profile).await
-            }
+        let connect_cfg = ClientConnectOptions {
+            fec_enabled,
+            ..ClientConnectOptions::default()
         };
+        let attempt = QuicClientSession::connect_with_config(
+            punched_for_attempt,
+            candidate,
+            cert_sha256,
+            hello.clone(),
+            profile,
+            connect_cfg,
+        )
+        .await;
 
         match attempt {
             Ok(pair) => return Ok(pair),
@@ -1025,27 +1202,28 @@ async fn connect_with_fallbacks(
                     pinned_tls = opts.cert_sha256.is_some(),
                     "connecting to Velox host over LAN QUIC"
                 );
-                let attempt = if has_fallbacks {
+                let connect_cfg = if has_fallbacks {
                     // Bounds ONLY QUIC connect + Hello to 2.5s while preserving the full 35s
                     // interactive host approval window when the LAN host IS reachable.
-                    QuicClientSession::connect_with_options(
-                        None,
-                        addr,
-                        opts.cert_sha256.as_deref(),
-                        hello.clone(),
-                        opts.profile,
-                        LAN_FAST_TIMEOUT,
-                    )
-                    .await
+                    ClientConnectOptions {
+                        open_timeout: LAN_FAST_TIMEOUT,
+                        fec_enabled: opts.fec_enabled,
+                    }
                 } else {
-                    QuicClientSession::connect(
-                        addr,
-                        opts.cert_sha256.as_deref(),
-                        hello.clone(),
-                        opts.profile,
-                    )
-                    .await
+                    ClientConnectOptions {
+                        fec_enabled: opts.fec_enabled,
+                        ..ClientConnectOptions::default()
+                    }
                 };
+                let attempt = QuicClientSession::connect_with_config(
+                    None,
+                    addr,
+                    opts.cert_sha256.as_deref(),
+                    hello.clone(),
+                    opts.profile,
+                    connect_cfg,
+                )
+                .await;
 
                 match attempt {
                     Ok(pair) => return Ok(pair),
@@ -1087,6 +1265,7 @@ async fn connect_with_fallbacks(
             opts.cert_sha256.as_deref(),
             hello,
             opts.profile,
+            opts.fec_enabled,
             &tried_direct_addrs,
         )
         .await
@@ -1132,11 +1311,16 @@ async fn connect_with_fallbacks(
             pinned_tls = opts.cert_sha256.is_some(),
             "connecting to Velox host over QUIC"
         );
-        match QuicClientSession::connect(
+        match QuicClientSession::connect_with_config(
+            None,
             addr,
             opts.cert_sha256.as_deref(),
             hello.clone(),
             opts.profile,
+            ClientConnectOptions {
+                fec_enabled: opts.fec_enabled,
+                ..ClientConnectOptions::default()
+            },
         )
         .await
         {
@@ -1189,6 +1373,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             codec = ?opts.preferred_codec,
             profile = ?opts.profile,
             audio_enabled = opts.enable_audio,
+            windowed = !opts.fullscreen,
+            vsync = opts.vsync,
+            immersive = opts.immersive,
+            overlay_button = opts.show_overlay_button,
+            stats_hud = opts.show_stats_hud,
+            relative_mouse = opts.relative_mouse,
+            fec_enabled = opts.fec_enabled,
+            resolution_mode = ?opts.resolution_mode,
             has_pin = opts.pairing_code.is_some(),
             has_cert_pin = opts.cert_sha256.is_some(),
             resolution = %resolution,
@@ -1239,12 +1431,28 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     // Request an immediate keyframe so playback starts cleanly.
     let _ = session.request_keyframe();
 
+    // If the user explicitly requested a host display resolution mode (`match`/`1080p`/`1440p`),
+    // send it immediately after handshake.
+    if let Some(req_mode) = opts
+        .resolution_mode
+        .to_protocol_mode(caps.primary_width, caps.primary_height)
+    {
+        if let Err(err) = session.request_resolution_mode(req_mode) {
+            tracing::warn!(mode = ?req_mode, error = %err, "failed to send initial resolution mode");
+        } else {
+            tracing::info!(mode = ?req_mode, "sent initial host resolution mode");
+        }
+    }
+
     let window_handle = WindowHandle::new(
         welcome.host_platform,
         welcome.width,
         welcome.height,
         welcome.selected_codec,
         opts.profile,
+        opts.immersive,
+        opts.show_stats_hud,
+        opts.fec_enabled,
     );
     let (video_tx, video_drop_flag, video_thread) = spawn_video_decoder_thread(
         welcome.selected_codec,
@@ -1258,6 +1466,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     } else {
         None
     };
+    let audio_mute_flag = audio_player.as_ref().map(AudioPlayer::mute_flag);
     let clipboard = Arc::new(Mutex::new(ClipboardSync::new()));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1354,6 +1563,29 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                             pump_window.request_close();
                             break;
                         }
+                        ClientEvent::DisplayListUpdated {
+                            displays,
+                            active_index,
+                        } => {
+                            pump_window.update_displays(displays, active_index);
+                        }
+                        ClientEvent::HostTelemetryUpdated {
+                            capture_us,
+                            encode_us,
+                            active_display,
+                            display_count,
+                            zero_copy,
+                            fec_active,
+                        } => {
+                            pump_window.update_host_telemetry(
+                                capture_us,
+                                encode_us,
+                                active_display,
+                                display_count,
+                                zero_copy,
+                                fec_active,
+                            );
+                        }
                     }
                 }
             }
@@ -1374,6 +1606,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             initial_profile: opts.profile,
             screen_width: caps.primary_width,
             screen_height: caps.primary_height,
+            start_fullscreen: opts.fullscreen,
+            initial_vsync: opts.vsync,
+            initial_immersive: opts.immersive,
+            show_overlay_button: opts.show_overlay_button,
+            show_stats_hud: opts.show_stats_hud,
+            initial_relative_mouse: opts.relative_mouse,
+            initial_resolution_choice: opts.resolution_mode.to_overlay_choice(),
+            audio_mute_flag,
             session: Arc::clone(&session),
             clipboard: Arc::clone(&clipboard),
         },
@@ -1660,6 +1900,14 @@ mod tests {
                 preferred_codec: CodecId::Hevc,
                 profile: QualityProfile::LanUltra,
                 enable_audio: false,
+                fullscreen: false,
+                vsync: false,
+                immersive: true,
+                show_overlay_button: true,
+                show_stats_hud: true,
+                relative_mouse: false,
+                fec_enabled: true,
+                resolution_mode: ResolutionCliMode::Keep,
                 dry_run: true,
             })
         );
@@ -1689,6 +1937,14 @@ mod tests {
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::CellularLow,
                 enable_audio: true,
+                fullscreen: false,
+                vsync: false,
+                immersive: true,
+                show_overlay_button: true,
+                show_stats_hud: true,
+                relative_mouse: false,
+                fec_enabled: true,
+                resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
         );
@@ -1832,6 +2088,14 @@ mod tests {
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::Auto,
                 enable_audio: true,
+                fullscreen: false,
+                vsync: false,
+                immersive: true,
+                show_overlay_button: true,
+                show_stats_hud: true,
+                relative_mouse: false,
+                fec_enabled: true,
+                resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
         );
@@ -1858,6 +2122,14 @@ mod tests {
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::Auto,
                 enable_audio: true,
+                fullscreen: false,
+                vsync: false,
+                immersive: true,
+                show_overlay_button: true,
+                show_stats_hud: true,
+                relative_mouse: false,
+                fec_enabled: true,
+                resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
         );
@@ -2018,5 +2290,117 @@ mod tests {
         assert!(!is_non_retryable_auth_error(&TransportError::Connection(
             "timed out".to_owned()
         )));
+    }
+
+    #[test]
+    fn parse_args_v08_flags_keep_windowed_default_and_parse_all_options() {
+        // Default connect MUST open WINDOWED (`fullscreen == false`) with FEC, HUD, Overlay, Immersive ON
+        // and VSync/Relative Mouse OFF.
+        let RunMode::Connect(defaults) =
+            parse_args(["velox-client", "--connect", "192.168.1.50"]).expect("default connect")
+        else {
+            panic!("expected RunMode::Connect");
+        };
+        assert!(defaults.is_windowed_default());
+        assert!(!defaults.fullscreen);
+        assert!(!defaults.vsync);
+        assert!(defaults.immersive);
+        assert!(defaults.show_overlay_button);
+        assert!(defaults.show_stats_hud);
+        assert!(!defaults.relative_mouse);
+        assert!(defaults.fec_enabled);
+        assert_eq!(defaults.resolution_mode, ResolutionCliMode::Keep);
+        assert_eq!(
+            defaults.resolution_mode.to_protocol_mode(2560, 1440),
+            None
+        );
+
+        // Explicitly enabling/disabling every v0.8.0 flag.
+        let RunMode::Connect(custom) = parse_args([
+            "velox-client",
+            "--connect",
+            "192.168.1.50",
+            "--fullscreen",
+            "--vsync",
+            "--no-immersive",
+            "--no-overlay",
+            "--no-hud",
+            "--relative-mouse",
+            "--no-fec",
+            "--resolution-mode",
+            "1440p",
+        ])
+        .expect("parse all v0.8.0 flags") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert!(custom.fullscreen);
+        assert!(!custom.is_windowed_default());
+        assert!(custom.vsync);
+        assert!(!custom.immersive);
+        assert!(!custom.show_overlay_button);
+        assert!(!custom.show_stats_hud);
+        assert!(custom.relative_mouse);
+        assert!(!custom.fec_enabled);
+        assert_eq!(custom.resolution_mode, ResolutionCliMode::P1440);
+        assert_eq!(
+            custom.resolution_mode.to_protocol_mode(1920, 1080),
+            Some(ResolutionRequestMode::Fixed {
+                width: 2560,
+                height: 1440,
+            })
+        );
+
+        // Equals-form --resolution-mode variants.
+        let RunMode::Connect(res_match) = parse_args([
+            "velox-client",
+            "--connect=192.168.1.50",
+            "--resolution-mode=match",
+        ])
+        .expect("parse --resolution-mode=match") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            res_match.resolution_mode.to_protocol_mode(1920, 1200),
+            Some(ResolutionRequestMode::MatchClient {
+                width: 1920,
+                height: 1200,
+            })
+        );
+        let RunMode::Connect(res_1080) = parse_args([
+            "velox-client",
+            "--connect=192.168.1.50",
+            "--resolution-mode=1080p",
+        ])
+        .expect("parse --resolution-mode=1080p") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            res_1080.resolution_mode.to_protocol_mode(2560, 1440),
+            Some(ResolutionRequestMode::Fixed {
+                width: 1920,
+                height: 1080,
+            })
+        );
+
+        // Invalid resolution mode fails cleanly.
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--connect",
+                "192.168.1.50",
+                "--resolution-mode",
+                "8k"
+            ]),
+            Err(ClientError::InvalidResolutionMode(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--connect",
+                "192.168.1.50",
+                "--resolution-mode"
+            ]),
+            Err(ClientError::MissingOptionValue("--resolution-mode"))
+        ));
     }
 }

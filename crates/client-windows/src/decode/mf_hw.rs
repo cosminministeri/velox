@@ -1,24 +1,26 @@
 use thiserror::Error;
 use velox_core::protocol::CodecId;
 
-/// Decoded video frame in raw NV12 layout (Y plane followed by interleaved UV plane)
+/// Decoded video frame in CPU-accessible raw NV12 layout (Y plane followed by interleaved UV plane)
 /// with visible display aperture (`crop_x`, `crop_y`, `width`, `height`).
 ///
 /// The D3D11 GPU renderer uploads `nv12` directly for hardware BT.709 color conversion via
-/// `ID3D11VideoProcessor`. The GDI software fallback converts lazily via [`DecodedFrame::to_bgra`].
+/// `ID3D11VideoProcessor`. The GDI software fallback converts lazily via [`DecodedNv12Frame::to_bgra`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedFrame {
+pub struct DecodedNv12Frame {
     pub width: u32,
     pub height: u32,
     pub stride: usize,
     pub plane_height: usize,
     pub crop_x: usize,
     pub crop_y: usize,
+    /// Measured Media Foundation decode duration for this frame in microseconds.
+    pub decode_us: u32,
     /// Raw NV12 buffer (`stride * plane_height` Y bytes + `stride * plane_height.div_ceil(2)` UV bytes).
     pub nv12: Vec<u8>,
 }
 
-impl DecodedFrame {
+impl DecodedNv12Frame {
     /// Converts the visible cropped region into tightly-packed top-down BGRA32 bytes
     /// using BT.709 limited-range math (used only by the GDI software fallback path).
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -32,6 +34,80 @@ impl DecodedFrame {
             self.width,
             self.height,
         )
+    }
+}
+
+/// Decoded video frame returned by [`MfVideoDecoder`].
+///
+/// Prefers [`DecodedFrame::D3d11Nv12`] (zero-copy VRAM texture array slice directly from the
+/// Media Foundation DXVA/D3D11 decoder) and falls back cleanly to [`DecodedFrame::CpuNv12`]
+/// when D3D11 zero-copy is unavailable or a software MFT is active.
+#[derive(Debug)]
+pub enum DecodedFrame {
+    #[cfg(windows)]
+    D3d11Nv12 {
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        subresource_idx: u32,
+        device_generation: u64,
+        width: u32,
+        height: u32,
+        crop_x: usize,
+        crop_y: usize,
+        decode_us: u32,
+        /// Keeps the owning Media Foundation `IMFSample` alive so the decoder surface pool
+        /// does not recycle `subresource_idx` while this frame is queued or displayed.
+        _sample: windows::Win32::Media::MediaFoundation::IMFSample,
+    },
+    CpuNv12(DecodedNv12Frame),
+}
+
+// SAFETY: On Windows, `ID3D11Texture2D` and `IMFSample` are reference-counted COM objects
+// created on a `ID3D11Multithread::SetMultithreadProtected(TRUE)` device; `DecodedFrame` is
+// moved linearly from the decoder thread to the UI thread and never mutated concurrently.
+#[cfg(windows)]
+unsafe impl Send for DecodedFrame {}
+
+impl DecodedFrame {
+    pub const fn width(&self) -> u32 {
+        match self {
+            #[cfg(windows)]
+            Self::D3d11Nv12 { width, .. } => *width,
+            Self::CpuNv12(f) => f.width,
+        }
+    }
+
+    pub const fn height(&self) -> u32 {
+        match self {
+            #[cfg(windows)]
+            Self::D3d11Nv12 { height, .. } => *height,
+            Self::CpuNv12(f) => f.height,
+        }
+    }
+
+    pub const fn decode_us(&self) -> u32 {
+        match self {
+            #[cfg(windows)]
+            Self::D3d11Nv12 { decode_us, .. } => *decode_us,
+            Self::CpuNv12(f) => f.decode_us,
+        }
+    }
+
+    pub const fn is_zero_copy(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::D3d11Nv12 { .. } => true,
+            Self::CpuNv12(_) => false,
+        }
+    }
+
+    /// Converts CPU NV12 frames into BGRA32 for the GDI software fallback path.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn to_bgra(&self) -> Result<Vec<u8>, DecodeError> {
+        match self {
+            #[cfg(windows)]
+            Self::D3d11Nv12 { .. } => Err(DecodeError::ZeroCopySurfaceCpuFallback),
+            Self::CpuNv12(frame) => frame.to_bgra(),
+        }
     }
 }
 
@@ -53,6 +129,9 @@ pub enum DecodeError {
     #[cfg(windows)]
     #[error("no Media Foundation decoder MFT found for {0:?}")]
     NoDecoderFound(CodecId),
+    #[cfg(windows)]
+    #[error("zero-copy D3D11 NV12 texture cannot be converted on CPU GDI fallback")]
+    ZeroCopySurfaceCpuFallback,
     #[cfg(not(windows))]
     #[error("Media Foundation hardware video decoder is only supported on Windows")]
     UnsupportedPlatform,
@@ -221,29 +300,32 @@ pub fn nv12_region_to_bgra(
 #[cfg(windows)]
 mod win_impl {
     use std::mem::ManuallyDrop;
+    use std::time::Instant;
 
     use velox_core::protocol::CodecId;
-    use windows::core::{Interface, GUID};
+    use windows::core::{IUnknown, Interface, GUID};
     use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
     use windows::Win32::Media::MediaFoundation::{
-        IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-        MFStartup, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-        MFVideoFormat_NV12, MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_VERSION,
+        IMF2DBuffer, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
+        IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+        MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFSTARTUP_LITE,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+        MF_TRANSFORM_ASYNC, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
     };
 
-    use super::{validate_nv12_layout, DecodeError, DecodedFrame};
+    use super::{validate_nv12_layout, DecodeError, DecodedFrame, DecodedNv12Frame};
 
     const MAX_OUTPUT_DRAIN_ITERS: usize = 16;
 
@@ -460,11 +542,15 @@ mod win_impl {
         Err(DecodeError::NoDecoderFound(codec))
     }
 
-    /// Hardware-accelerated (with sync MFT fallback) Windows Media Foundation H.264/HEVC decoder.
+    /// Hardware-accelerated (with zero-copy D3D11 DXVA & CPU NV12 fallback) Windows Media
+    /// Foundation H.264/HEVC decoder.
     pub struct MfVideoDecoder {
         codec: CodecId,
         mft: Option<IMFTransform>,
         activate: Option<IMFActivate>,
+        dxgi_manager: Option<IMFDXGIDeviceManager>,
+        d3d11_zero_copy: bool,
+        d3d11_generation: u64,
         in_stream_id: u32,
         out_stream_id: u32,
         coded_width: u32,
@@ -482,16 +568,109 @@ mod win_impl {
     }
 
     impl MfVideoDecoder {
+        #[allow(dead_code)]
         pub fn new(
             codec: CodecId,
             initial_width: u16,
             initial_height: u16,
+        ) -> Result<Self, DecodeError> {
+            Self::new_with_d3d11(codec, initial_width, initial_height, None, 0)
+        }
+
+        /// Initializes the Media Foundation decoder, binding `d3d11_device` via
+        /// `IMFDXGIDeviceManager` + `MFT_MESSAGE_SET_D3D_MANAGER` when provided and supported by
+        /// the decoder MFT for true zero-copy GPU NV12 decoding.
+        pub fn new_with_d3d11(
+            codec: CodecId,
+            initial_width: u16,
+            initial_height: u16,
+            d3d11_device: Option<&ID3D11Device>,
+            d3d11_generation: u64,
         ) -> Result<Self, DecodeError> {
             let subtype = codec_to_mf_subtype(codec)?;
             let com = ComGuard::init()?;
             let mf = MfGuard::startup()?;
 
             let (mft, activate, is_hw) = activate_sync_compatible_mft(codec, subtype)?;
+
+            // Bind D3D11 device manager BEFORE setting input/output media types per MF DXVA spec.
+            let (dxgi_manager, d3d11_zero_copy) = if let Some(dev) = d3d11_device {
+                let d3d11_aware = unsafe { mft.GetAttributes() }
+                    .ok()
+                    .and_then(|attrs| unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.ok())
+                    .is_some_and(|v| v != 0);
+                if d3d11_aware {
+                    let mut reset_token = 0u32;
+                    let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+                    match unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt) } {
+                        Ok(()) => {
+                            if let Some(manager) = manager_opt {
+                                match unsafe { manager.ResetDevice(dev, reset_token) } {
+                                    Ok(()) => {
+                                        let unk: Result<IUnknown, _> = manager.cast();
+                                        match unk {
+                                            Ok(manager_unk) => {
+                                                // SAFETY: `manager_unk` is a live `IUnknown`
+                                                // pointing to `IMFDXGIDeviceManager`; `manager`
+                                                // remains alive on `Self` for the MFT lifetime.
+                                                match unsafe {
+                                                    mft.ProcessMessage(
+                                                        MFT_MESSAGE_SET_D3D_MANAGER,
+                                                        manager_unk.as_raw() as usize,
+                                                    )
+                                                } {
+                                                    Ok(()) => (Some(manager), true),
+                                                    Err(err) => {
+                                                        tracing::debug!(
+                                                            codec = ?codec,
+                                                            error = %err,
+                                                            "MFT_MESSAGE_SET_D3D_MANAGER rejected; using CPU NV12 path"
+                                                        );
+                                                        (None, false)
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::debug!(
+                                                    error = %err,
+                                                    "IMFDXGIDeviceManager cast to IUnknown failed"
+                                                );
+                                                (None, false)
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            codec = ?codec,
+                                            error = %err,
+                                            "IMFDXGIDeviceManager::ResetDevice failed; using CPU NV12 path"
+                                        );
+                                        (None, false)
+                                    }
+                                }
+                            } else {
+                                (None, false)
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                codec = ?codec,
+                                error = %err,
+                                "MFCreateDXGIDeviceManager failed; using CPU NV12 path"
+                            );
+                            (None, false)
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        codec = ?codec,
+                        "decoder MFT is not MF_SA_D3D11_AWARE; using CPU NV12 path"
+                    );
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
 
             // Enable low-latency decoding mode when supported by the MFT.
             if let Ok(attrs) = unsafe { mft.GetAttributes() } {
@@ -519,6 +698,9 @@ mod win_impl {
                 codec,
                 mft: Some(mft),
                 activate: Some(activate),
+                dxgi_manager,
+                d3d11_zero_copy,
+                d3d11_generation,
                 in_stream_id,
                 out_stream_id,
                 coded_width: u32::from(initial_width),
@@ -583,6 +765,8 @@ mod win_impl {
             tracing::info!(
                 codec = ?codec,
                 hardware_mft = is_hw,
+                d3d11_zero_copy,
+                d3d11_generation,
                 initial_width,
                 initial_height,
                 "Media Foundation video decoder initialized"
@@ -593,6 +777,11 @@ mod win_impl {
 
         pub const fn codec(&self) -> CodecId {
             self.codec
+        }
+
+        #[allow(dead_code)]
+        pub const fn is_zero_copy(&self) -> bool {
+            self.d3d11_zero_copy
         }
 
         pub fn flush(&mut self) {
@@ -791,20 +980,55 @@ mod win_impl {
             Ok(sample)
         }
 
-        fn extract_decoded_frame(&mut self, sample: &IMFSample) -> Result<DecodedFrame, DecodeError> {
-            let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|err| {
-                DecodeError::MediaFoundation {
-                    stage: "ConvertToContiguousBuffer",
-                    detail: err.to_string(),
-                }
-            })?;
-
+        fn extract_decoded_frame(
+            &mut self,
+            sample: &IMFSample,
+            decode_us: u32,
+        ) -> Result<DecodedFrame, DecodeError> {
             if self.visible_width == 0 || self.visible_height == 0 {
                 return Err(DecodeError::InvalidDimensions {
                     width: self.visible_width,
                     height: self.visible_height,
                 });
             }
+
+            // Fast zero-copy path: extract the GPU-resident D3D11 NV12 texture array slice
+            // directly from `IMFDXGIBuffer` without locking or touching CPU RAM.
+            if self.d3d11_zero_copy {
+                if let Ok(buf0) = unsafe { sample.GetBufferByIndex(0) } {
+                    if let Ok(dxgi_buf) = buf0.cast::<IMFDXGIBuffer>() {
+                        let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let got_tex = unsafe {
+                            dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                        };
+                        if got_tex.is_ok() && !raw_tex.is_null() {
+                            // SAFETY: `GetResource` succeeded with `ID3D11Texture2D::IID` and
+                            // returned an owned COM pointer (`AddRef`ed by Media Foundation).
+                            let texture = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+                            if let Ok(subresource_idx) = unsafe { dxgi_buf.GetSubresourceIndex() } {
+                                return Ok(DecodedFrame::D3d11Nv12 {
+                                    texture,
+                                    subresource_idx,
+                                    device_generation: self.d3d11_generation,
+                                    width: self.visible_width,
+                                    height: self.visible_height,
+                                    crop_x: self.crop_x,
+                                    crop_y: self.crop_y,
+                                    decode_us,
+                                    _sample: sample.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|err| {
+                DecodeError::MediaFoundation {
+                    stage: "ConvertToContiguousBuffer",
+                    detail: err.to_string(),
+                }
+            })?;
 
             // Handle non-contiguous 2D surfaces cleanly via IMF2DBuffer::ContiguousCopyTo.
             if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
@@ -827,15 +1051,16 @@ mod win_impl {
                                     self.visible_width,
                                     self.visible_height,
                                 )?;
-                                return Ok(DecodedFrame {
+                                return Ok(DecodedFrame::CpuNv12(DecodedNv12Frame {
                                     width: self.visible_width,
                                     height: self.visible_height,
                                     stride,
                                     plane_height: plane_h,
                                     crop_x: self.crop_x,
                                     crop_y: self.crop_y,
+                                    decode_us,
                                     nv12,
-                                });
+                                }));
                             }
                         }
                     }
@@ -896,18 +1121,23 @@ mod win_impl {
                 .saturating_mul(plane_h.saturating_add(plane_h.div_ceil(2)))
                 .min(slice.len());
 
-            Ok(DecodedFrame {
+            Ok(DecodedFrame::CpuNv12(DecodedNv12Frame {
                 width: self.visible_width,
                 height: self.visible_height,
                 stride,
                 plane_height: plane_h,
                 crop_x: self.crop_x,
                 crop_y: self.crop_y,
+                decode_us,
                 nv12: slice[..copy_len].to_vec(),
-            })
+            }))
         }
 
-        fn drain_outputs(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        fn drain_outputs(
+            &mut self,
+            out: &mut Vec<DecodedFrame>,
+            decode_start: Instant,
+        ) -> Result<(), DecodeError> {
             for _ in 0..MAX_OUTPUT_DRAIN_ITERS {
                 let sample_opt = if self.mft_provides_samples {
                     None
@@ -934,7 +1164,12 @@ mod win_impl {
                             self.select_nv12_output_type()?;
                         }
                         if let Some(out_sample) = output_buf.take_sample() {
-                            match self.extract_decoded_frame(&out_sample) {
+                            let decode_us = decode_start
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u32::MAX))
+                                as u32;
+                            match self.extract_decoded_frame(&out_sample, decode_us) {
                                 Ok(frame) => out.push(frame),
                                 Err(err) => {
                                     tracing::warn!(
@@ -963,7 +1198,7 @@ mod win_impl {
             Ok(())
         }
 
-        /// Feeds one Annex-B H.264/HEVC access unit and returns all newly decoded NV12 frames.
+        /// Feeds one Annex-B H.264/HEVC access unit and returns all newly decoded frames.
         pub fn decode_frame(
             &mut self,
             annex_b: &[u8],
@@ -973,6 +1208,7 @@ mod win_impl {
                 return Err(DecodeError::EmptyInput);
             }
 
+            let decode_start = Instant::now();
             let sample = Self::build_input_sample(annex_b, timestamp_us)?;
             let mut frames = Vec::new();
 
@@ -986,7 +1222,7 @@ mod win_impl {
 
             if let Err(err) = input_res {
                 if err.code() == MF_E_NOTACCEPTING {
-                    self.drain_outputs(&mut frames)?;
+                    self.drain_outputs(&mut frames, decode_start)?;
                     let mft = self.mft.as_ref().ok_or(DecodeError::MediaFoundation {
                         stage: "ProcessInput(retry)",
                         detail: "decoder MFT not initialized".to_owned(),
@@ -1005,14 +1241,21 @@ mod win_impl {
                 }
             }
 
-            self.drain_outputs(&mut frames)?;
+            self.drain_outputs(&mut frames, decode_start)?;
             Ok(frames)
         }
     }
 
     impl Drop for MfVideoDecoder {
         fn drop(&mut self) {
-            self.mft.take();
+            if let Some(mft) = self.mft.take() {
+                if self.d3d11_zero_copy {
+                    // Detach the DXGI device manager before tearing down the MFT.
+                    let _ = unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+                }
+                drop(mft);
+            }
+            self.dxgi_manager.take();
             if let Some(activate) = self.activate.take() {
                 // SAFETY: Shuts down the activated MFT before MFShutdown / CoUninitialize.
                 let _ = unsafe { activate.ShutdownObject() };
@@ -1154,15 +1397,20 @@ mod tests {
             .all(|&px| px == [255, 255, 255, 255]));
 
         // Lazy `DecodedFrame::to_bgra()` matches `nv12_region_to_bgra`.
-        let decoded = DecodedFrame {
+        let decoded = DecodedFrame::CpuNv12(DecodedNv12Frame {
             width: 6,
             height: 10,
             stride: 16,
             plane_height: 16,
             crop_x: 2,
             crop_y: 2,
+            decode_us: 850,
             nv12: padded,
-        };
+        });
+        assert_eq!(decoded.width(), 6);
+        assert_eq!(decoded.height(), 10);
+        assert_eq!(decoded.decode_us(), 850);
+        assert!(!decoded.is_zero_copy());
         assert_eq!(decoded.to_bgra().expect("lazy to_bgra"), cropped);
 
         // Error paths.
