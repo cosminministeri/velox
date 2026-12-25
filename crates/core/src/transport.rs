@@ -925,6 +925,7 @@ pub struct ConnectedPeerInfo {
     pub max_width: u16,
     pub max_height: u16,
     pub max_fps: u8,
+    pub view_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1681,6 +1682,37 @@ impl QuicHostServer {
         self.active_client.read().await.is_some()
     }
 
+    /// Immediately disconnects the currently connected remote client (e.g. from the controlled-PC
+    /// floating session badge "Disconnetti" button), sending a clean `ControlMessage::Disconnect`
+    /// and closing the QUIC connection. Returns `true` if an active client was disconnected.
+    pub async fn disconnect_active_client(&self, reason: &str) -> bool {
+        let clean_reason = sanitize_disconnect_reason(reason);
+        let active = {
+            let mut guard = self.active_client.write().await;
+            let taken = guard.take();
+            if taken.is_some() {
+                if let Ok(mut fec_guard) = self.active_client_fec.lock() {
+                    *fec_guard = None;
+                }
+                if let Ok(mut wan_guard) = self.mux_socket.authenticated_wan_ip.lock() {
+                    *wan_guard = None;
+                }
+            }
+            taken
+        };
+        let Some(active) = active else {
+            return false;
+        };
+        let _ = active
+            .control_tx
+            .try_send(ControlMessage::Disconnect {
+                reason: clean_reason.clone(),
+            });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        active.conn.close(0u32.into(), clean_reason.as_bytes());
+        true
+    }
+
     /// Synchronously signals shutdown and closes the QUIC endpoint without awaiting.
     pub fn shutdown_nonblocking(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -1771,6 +1803,7 @@ async fn handle_host_connection(
                         max_width,
                         max_height,
                         max_fps,
+                        view_only: false,
                     },
                     pairing_code,
                 )
@@ -1787,7 +1820,7 @@ async fn handle_host_connection(
     })
     .await;
 
-    let (conn, mut ctrl_send, mut ctrl_recv, peer_info, pairing_code) = hello_result
+    let (conn, mut ctrl_send, mut ctrl_recv, mut peer_info, pairing_code) = hello_result
         .map_err(|_| TransportError::Handshake("host handshake timed out".to_owned()))??;
 
     // Authorize outside the 5s network handshake timeout so interactive Parsec-style approval
@@ -1947,6 +1980,8 @@ async fn handle_host_connection(
             }
         }
     }
+
+    peer_info.view_only = !input_allowed;
 
     let selected_codec = if shared.host_cfg.host_platform == PlatformKind::Android {
         // Android MediaProjection phone host encodes H.264 only; advertise the real codec in Welcome.

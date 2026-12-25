@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.12.0";
+pub const APP_VERSION: &str = "0.13.0";
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.12.0";
+const USER_AGENT: &str = "Velox-Updater/0.13.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -37,7 +37,7 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 15;
+const DEFAULT_ANDROID_VERSION_CODE: u32 = 16;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -135,6 +135,161 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
         (Some(cur), Some(cand)) => cand > cur,
         _ => false,
     }
+}
+
+/// Returns `true` iff `candidate` is a Major version upgrade relative to `current`
+/// (e.g. `0.13.0` -> `1.0.0`, or `1.4.2` -> `2.0.0`).
+pub fn is_major_update(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some((cur_maj, _, _)), Some((cand_maj, _, _))) => cand_maj > cur_maj,
+        _ => false,
+    }
+}
+
+/// Returns `true` if a valid non-empty `github.token` is currently saved in `config_dir`.
+pub fn has_github_token(config_dir: &Path) -> bool {
+    read_optional_github_token(config_dir).is_some()
+}
+
+/// Atomically saves (or removes when empty) an optional GitHub Personal Access Token in
+/// `<config_dir>/github.token` locked strictly to `SYSTEM + Administrators`.
+pub fn save_github_token(config_dir: &Path, raw: Option<&str>) -> Result<bool, String> {
+    let token_path = config_dir.join("github.token");
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        match fs::remove_file(&token_path) {
+            Ok(()) => return Ok(false),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(format!("impossibile rimuovere github.token: {err}")),
+        }
+    }
+    if trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ' | b'\t') || b < 0x20 || b == 0x7F)
+    {
+        return Err("Token GitHub non valido (spazi o caratteri di controllo).".to_owned());
+    }
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("impossibile creare directory config: {e}"))?;
+    let tmp_path = config_dir.join(format!("github.token.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, format!("{trimmed}\n"))
+        .map_err(|e| format!("impossibile scrivere github.token: {e}"))?;
+    let _ = crate::service::restrict_file_to_system_and_admins(&tmp_path);
+    if let Err(err) = fs::rename(&tmp_path, &token_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("impossibile salvare github.token: {err}"));
+    }
+    let _ = crate::service::restrict_file_to_system_and_admins(&token_path);
+    Ok(true)
+}
+
+/// Immediately classifies local / Tailscale IP addresses into human-readable Italian locations
+/// with ZERO external network traffic. Returns `None` for public Internet (WAN) IPs.
+pub fn resolve_client_location_local(ip: IpAddr) -> Option<String> {
+    let canon = match ip {
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xFFFF {
+                let [a, b] = s6.to_be_bytes();
+                let [c, d] = s7.to_be_bytes();
+                IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+
+    match canon {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return Some("Questo PC (Localhost)".to_owned());
+            }
+            let o = v4.octets();
+            if o[0] == 100 && (o[1] & 0xC0) == 0x40 {
+                return Some("Rete privata Tailscale".to_owned());
+            }
+            if v4.is_private() || v4.is_link_local() {
+                return Some("Rete locale (LAN)".to_owned());
+            }
+            None
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return Some("Questo PC (Localhost)".to_owned());
+            }
+            let s = v6.segments();
+            if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                return Some("Rete privata Tailscale".to_owned());
+            }
+            if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+                return Some("Rete locale (LAN)".to_owned());
+            }
+            None
+        }
+    }
+}
+
+fn sanitize_location_part(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_len {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Resolves a remote client's human-readable location for the controlled-PC session badge.
+/// Never sends private/LAN/Tailscale IPs to any external service; queries `https://ipwho.is/<ip>`
+/// over TLS only for public routable WAN IPs (best-effort fallback: `"Rete esterna (WAN)"`).
+pub fn lookup_client_location(ip: IpAddr) -> String {
+    if let Some(local) = resolve_client_location_local(ip) {
+        return local;
+    }
+    #[cfg(windows)]
+    {
+        let url = format!("https://ipwho.is/{ip}");
+        let mut body = Vec::with_capacity(2048);
+        if https_get_to_sink(&url, &["Accept: application/json\r\n"], None, 16 * 1024, |c| {
+            body.extend_from_slice(c);
+            Ok(())
+        })
+        .is_ok()
+        {
+            if let Ok(text) = String::from_utf8(body) {
+                let city = json_get_string(&text, "city")
+                    .map(|s| sanitize_location_part(&s, 40))
+                    .filter(|s| !s.is_empty());
+                let country = json_get_string(&text, "country")
+                    .map(|s| sanitize_location_part(&s, 40))
+                    .filter(|s| !s.is_empty());
+                let isp = json_get_string(&text, "isp")
+                    .or_else(|| json_get_string(&text, "org"))
+                    .map(|s| sanitize_location_part(&s, 32))
+                    .filter(|s| !s.is_empty());
+
+                let place = match (city, country) {
+                    (Some(c), Some(co)) => Some(format!("{c}, {co}")),
+                    (None, Some(co)) => Some(co),
+                    (Some(c), None) => Some(c),
+                    (None, None) => None,
+                };
+                if let Some(p) = place {
+                    return match isp {
+                        Some(org) => format!("{p} ({org})"),
+                        None => p,
+                    };
+                }
+            }
+        }
+    }
+    "Rete esterna (WAN)".to_owned()
 }
 
 fn normalize_sha256_hex(raw: &str) -> Option<String> {
@@ -1639,6 +1794,9 @@ fn parse_peer_manifest_update(
 
     let host_port = format_host_port(peer_ip, peer_port);
     let download_url = format!("http://{host_port}{raw_url}");
+    let is_installer = raw_url
+        .to_ascii_lowercase()
+        .ends_with("/velox-setup.exe");
 
     Some(AvailableUpdate {
         version,
@@ -1647,7 +1805,7 @@ fn parse_peer_manifest_update(
         size,
         source_label: format!("Peer {peer_ip}"),
         use_github_auth: false,
-        is_installer: false,
+        is_installer,
     })
 }
 
@@ -2096,9 +2254,6 @@ pub fn download_and_launch_updater(
     let parsed_url = parse_url(&update.download_url)?;
 
     if update.is_installer {
-        if !parsed_url.is_https {
-            return Err("download installer consentito solo via HTTPS".to_owned());
-        }
         if update
             .sha256
             .as_deref()
@@ -2106,6 +2261,18 @@ pub fn download_and_launch_updater(
             .is_none()
         {
             return Err("SHA-256 obbligatorio per l'installer Velox-Setup.exe".to_owned());
+        }
+        if !parsed_url.is_https {
+            let peer_ip: IpAddr = parsed_url
+                .host
+                .parse()
+                .map_err(|_| "download installer consentito solo via HTTPS o peer Tailscale".to_owned())?;
+            if !is_tailscale_or_loopback_source(peer_ip) {
+                return Err("download installer HTTP bloccato per IP non Tailscale".to_owned());
+            }
+            if !is_safe_peer_update_path(&parsed_url.path_and_query) {
+                return Err("percorso installer peer non consentito".to_owned());
+            }
         }
     }
 
@@ -3208,14 +3375,40 @@ mod tests {
 
         // 5. Static manifest.json override advertises newer version cleanly to check_peer_addr_for_update.
         let override_manifest = format!(
-            r#"{{"version":"0.13.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            r#"{{"version":"0.14.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
             fake_exe_bytes.len()
         );
         fs::write(updates_dir.join("manifest.json"), override_manifest).expect("write override");
         let detected = check_peer_addr_for_update(addr).expect("check loopback peer");
-        assert_eq!(detected.version, "0.13.0");
+        assert_eq!(detected.version, "0.14.0");
         assert!(!detected.is_installer);
         assert!(is_newer_version(APP_VERSION, &detected.version));
+
+        // 6. Major version installer manifest over Tailscale/loopback peer sets is_installer=true.
+        let major_manifest = format!(
+            r#"{{"version":"1.0.0","windows_url":"/velox-update/Velox-Setup.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            fake_exe_bytes.len()
+        );
+        fs::write(updates_dir.join("manifest.json"), major_manifest).expect("write major override");
+        let major_upd = check_peer_addr_for_update(addr).expect("check major peer");
+        assert_eq!(major_upd.version, "1.0.0");
+        assert!(major_upd.is_installer);
+        assert!(is_major_update(APP_VERSION, &major_upd.version));
+        assert!(!is_major_update(APP_VERSION, "0.14.0"));
+
+        // 7. Local location classifier keeps private/Tailscale IPs strictly offline.
+        assert_eq!(
+            resolve_client_location_local("192.168.1.50".parse().unwrap()).as_deref(),
+            Some("Rete locale (LAN)")
+        );
+        assert_eq!(
+            resolve_client_location_local("100.70.188.79".parse().unwrap()).as_deref(),
+            Some("Rete privata Tailscale")
+        );
+        assert_eq!(
+            resolve_client_location_local("8.8.8.8".parse().unwrap()),
+            None
+        );
 
         handle.stop();
         let _ = fs::remove_dir_all(&base_dir);

@@ -88,6 +88,7 @@ pub const SETTINGS_ROW_START_Y: f32 = 122.0;
 pub const SETTINGS_ROW_H: f32 = 50.0;
 pub const SETTINGS_TRACK_X: f32 = 506.0;
 pub const SETTINGS_TRACK_W: f32 = 316.0;
+pub const SETTINGS_GITHUB_TOKEN_RECT: DipRect = DipRect::new(294.0, 494.0, 152.0, 34.0);
 pub const SETTINGS_RESET_RECT: DipRect = DipRect::new(668.0, 494.0, 170.0, 34.0);
 
 // ── Palette ("Midnight Obsidian + Electric Cyan + Aurora") ────────────────────────────────────
@@ -187,8 +188,10 @@ pub enum DashboardHit {
     SettingHostAudio(bool),
     SettingHostAudioExclude(u8), // 0 = None, 1 = discord.exe, 2 = ms-teams.exe
     SettingHostFec(bool),
+    SettingAutoStartWindows(bool),
     SettingStartMinimized(bool),
     SettingCloseToTray(bool),
+    ConfigureGitHubToken,
     SettingClientWindowed(bool),
     SettingClientVsync(bool),
     SettingClientImmersive(bool),
@@ -319,6 +322,9 @@ pub struct DashboardRenderVm {
     pub update_label: String,
     pub update_highlighted: bool,
     pub update_disabled: bool,
+    pub update_banner_label: Option<String>,
+    pub update_banner_is_major: bool,
+    pub has_github_token: bool,
     pub exit_label: String,
     pub devices_subtitle: String,
     pub signaling_badge: String,
@@ -618,6 +624,24 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
                 ],
             },
             SettingRowSpec {
+                title: "Avvio con Windows",
+                subtitle: "Accendi Velox come Admin senza UAC".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Attivo",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingAutoStartWindows(true),
+                        active: settings.auto_start_windows,
+                    },
+                    SettingOptionSpec {
+                        label: "Disattivato",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingAutoStartWindows(false),
+                        active: !settings.auto_start_windows,
+                    },
+                ],
+            },
+            SettingRowSpec {
                 title: "Avvio applicazione",
                 subtitle: "Comportamento all'apertura di Velox".to_owned(),
                 options: vec![
@@ -789,8 +813,10 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
 fn settings_row_metrics(row_count: usize) -> (f32, f32, f32) {
     if row_count <= 7 {
         (SETTINGS_ROW_START_Y, SETTINGS_ROW_H, 32.0)
-    } else {
+    } else if row_count == 8 {
         (117.0, 45.0, 30.0)
+    } else {
+        (115.0, 41.0, 30.0)
     }
 }
 
@@ -828,6 +854,10 @@ pub fn compute_settings_hit_regions(
             });
         }
     }
+    hits.push(HitRegion {
+        rect: SETTINGS_GITHUB_TOKEN_RECT,
+        hit: DashboardHit::ConfigureGitHubToken,
+    });
     hits.push(HitRegion {
         rect: SETTINGS_RESET_RECT,
         hit: DashboardHit::SettingsResetDefaults,
@@ -1421,12 +1451,53 @@ impl D2dUiRenderer {
             DipRect::new(294.0, 14.0, 248.0, 26.0),
             C_TEXT_PRIMARY,
         );
-        self.draw_text(
-            &vm.devices_subtitle,
-            &self.formats.small,
-            DipRect::new(294.0, 48.0, 410.0, 18.0),
-            C_TEXT_SECONDARY,
-        );
+        if let Some(ref banner_label) = vm.update_banner_label {
+            let banner_rc = DipRect::new(294.0, 44.0, 544.0, 24.0);
+            let banner_hov = vm.hovered == Some(DashboardHit::CheckOrApplyUpdate);
+            let (bg, border, text_col) = if vm.update_banner_is_major {
+                (
+                    if banner_hov { C_CYAN_BG_HOVER } else { C_CYAN_BG },
+                    C_CYAN,
+                    C_CYAN_BRIGHT,
+                )
+            } else {
+                (
+                    if banner_hov { C_CYAN_BG_HOVER } else { C_EMERALD_BG },
+                    C_EMERALD,
+                    C_EMERALD,
+                )
+            };
+            self.fill_and_stroke_rrect(banner_rc, 8.0, bg, border, 1.1);
+            self.draw_text(
+                banner_label,
+                &self.formats.small,
+                DipRect::new(banner_rc.x + 10.0, banner_rc.y + 4.0, banner_rc.w - 140.0, 16.0),
+                text_col,
+            );
+            self.draw_text(
+                if vm.update_disabled {
+                    "Download..."
+                } else {
+                    "Scarica e installa →"
+                },
+                &self.formats.small,
+                DipRect::new(banner_rc.x + banner_rc.w - 128.0, banner_rc.y + 4.0, 118.0, 16.0),
+                C_TEXT_PRIMARY,
+            );
+            if !vm.update_disabled {
+                hits.push(HitRegion {
+                    rect: banner_rc,
+                    hit: DashboardHit::CheckOrApplyUpdate,
+                });
+            }
+        } else {
+            self.draw_text(
+                &vm.devices_subtitle,
+                &self.formats.small,
+                DipRect::new(294.0, 48.0, 410.0, 18.0),
+                C_TEXT_SECONDARY,
+            );
+        }
 
         // Signaling / NAT status chip right-aligned beneath top action bar (y = 49..67 < GRID_Y 74)
         let sig_w = estimate_chip_width(&vm.signaling_badge).clamp(76.0, 124.0);
@@ -1766,8 +1837,20 @@ impl D2dUiRenderer {
         let rows = settings_rows_spec(vm.settings_tab, &vm.settings);
         let (start_y, row_h, track_h) = settings_row_metrics(rows.len());
         let track_offset = (row_h - track_h) * 0.5;
-        let title_offset = if row_h >= 49.0 { 7.0 } else { 5.0 };
-        let sub_offset = if row_h >= 49.0 { 26.0 } else { 23.0 };
+        let title_offset = if row_h >= 49.0 {
+            7.0
+        } else if row_h >= 44.0 {
+            5.0
+        } else {
+            3.0
+        };
+        let sub_offset = if row_h >= 49.0 {
+            26.0
+        } else if row_h >= 44.0 {
+            23.0
+        } else {
+            20.0
+        };
         let div_brush = solid(&self.rt, rgba(0x1E, 0x2D, 0x47, 0.55)).ok();
         for (row_idx, row) in rows.iter().enumerate() {
             let ry = start_y + (row_idx as f32) * row_h;
@@ -1809,10 +1892,27 @@ impl D2dUiRenderer {
             }
         }
 
-        // Bottom Footer: Live feedback + [Ripristina predefiniti]
+        // Bottom Footer: [GitHub Token] + Live feedback + [Ripristina predefiniti]
+        let gh_label = if vm.has_github_token {
+            "GitHub Token ✓"
+        } else {
+            "GitHub Token"
+        };
+        self.draw_secondary_button(
+            SETTINGS_GITHUB_TOKEN_RECT,
+            gh_label,
+            vm.hovered == Some(DashboardHit::ConfigureGitHubToken),
+            vm.pressed == Some(DashboardHit::ConfigureGitHubToken),
+            false,
+        );
+        hits.push(HitRegion {
+            rect: SETTINGS_GITHUB_TOKEN_RECT,
+            hit: DashboardHit::ConfigureGitHubToken,
+        });
+
         let (fb_text, fb_color) = if vm.settings_feedback.is_empty() {
             (
-                "Ogni modifica viene salvata subito in settings.json",
+                "Salvataggio immediato in settings.json",
                 C_TEXT_MUTED,
             )
         } else if vm.settings_feedback_is_err {
@@ -1823,7 +1923,7 @@ impl D2dUiRenderer {
         self.draw_text(
             fb_text,
             &self.formats.small_wrap,
-            DipRect::new(294.0, 496.0, 366.0, 34.0),
+            DipRect::new(454.0, 496.0, 206.0, 34.0),
             fb_color,
         );
 
@@ -3299,6 +3399,15 @@ mod tests {
         assert!(host_regions
             .iter()
             .any(|r| r.hit == DashboardHit::SettingHostFec(true)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingAutoStartWindows(true)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingAutoStartWindows(false)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::ConfigureGitHubToken));
         assert!(host_regions
             .iter()
             .any(|r| r.hit == DashboardHit::SettingStartMinimized(true)));

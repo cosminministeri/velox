@@ -59,6 +59,7 @@ pub struct VeloxSettings {
     pub host_audio_enabled: bool,
     pub host_audio_exclude_process: Option<String>,
     pub host_fec_enabled: bool,
+    pub auto_start_windows: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,
     pub host_allow_public_wan: bool,
@@ -83,6 +84,7 @@ impl Default for VeloxSettings {
             host_audio_enabled: true,
             host_audio_exclude_process: None,
             host_fec_enabled: false,
+            auto_start_windows: true,
             start_minimized: false,
             close_to_tray: false,
             host_allow_public_wan: false,
@@ -265,6 +267,11 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     }
     out.push_str(",\n");
     let _ = writeln!(&mut out, "  \"host_fec_enabled\": {},", s.host_fec_enabled);
+    let _ = writeln!(
+        &mut out,
+        "  \"auto_start_windows\": {},",
+        s.auto_start_windows
+    );
     let _ = writeln!(&mut out, "  \"start_minimized\": {},", s.start_minimized);
     let _ = writeln!(&mut out, "  \"close_to_tray\": {},", s.close_to_tray);
     let _ = writeln!(
@@ -595,6 +602,7 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
                 out.host_audio_exclude_process = None;
             }
             ("host_fec_enabled", JsonValue::Bool(b)) => out.host_fec_enabled = b,
+            ("auto_start_windows", JsonValue::Bool(b)) => out.auto_start_windows = b,
             ("start_minimized", JsonValue::Bool(b)) => out.start_minimized = b,
             ("close_to_tray", JsonValue::Bool(b)) => out.close_to_tray = b,
             ("host_allow_public_wan", JsonValue::Bool(b)) => out.host_allow_public_wan = b,
@@ -646,6 +654,7 @@ mod tests {
         assert!(def.host_audio_enabled);
         assert_eq!(def.host_audio_exclude_process, None);
         assert!(!def.host_fec_enabled);
+        assert!(def.auto_start_windows);
         assert!(!def.start_minimized);
     }
 
@@ -660,6 +669,7 @@ mod tests {
             host_audio_enabled: false,
             host_audio_exclude_process: Some("discord.exe".to_owned()),
             host_fec_enabled: true,
+            auto_start_windows: false,
             start_minimized: true,
             close_to_tray: true,
             host_allow_public_wan: true,

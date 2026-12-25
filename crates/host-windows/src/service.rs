@@ -22,6 +22,18 @@ pub const UI_ACTIVE_MUTEX: &str = "Global\\VeloxUiActive";
 /// Auto-reset wake event signaled when `Velox.exe` opens or closes so `VeloxService` starts/stops
 /// `--system-host` within milliseconds.
 pub const UI_WAKE_EVENT: &str = "Global\\VeloxUiWake";
+/// Auto-reset event signaled by a non-elevated `Velox.exe` click so `VeloxService` launches
+/// `C:\Program Files\Velox\Velox.exe` using the console Administrator's linked elevated token
+/// (zero UAC prompt; strictly denied for non-Administrator users).
+pub const UI_REQUEST_LAUNCH_EVENT: &str = "Global\\VeloxRequestUiLaunch";
+/// Auto-reset event signaled by `VeloxService` when an elevated `Velox.exe` Dashboard is already
+/// running and should be brought to the foreground (bypasses medium->high UIPI focus blocks).
+pub const UI_SHOW_EXISTING_EVENT: &str = "Global\\VeloxShowExistingUi";
+/// Auto-reset event signaled by the elevated Companion Dashboard (e.g. floating session badge
+/// "Disconnetti" button) so `--system-host` immediately disconnects the active remote client.
+pub const KICK_ACTIVE_CLIENT_EVENT: &str = "Global\\VeloxKickClient";
+/// Windows Task Scheduler name for automatic elevated login startup (`RunLevel=HighestAvailable`).
+pub const AUTOSTART_TASK_NAME: &str = "VeloxAutostart";
 /// Marker file placed in `%PROGRAMDATA%\Velox` when installed in Windows Service mode.
 pub const SERVICE_MODE_MARKER: &str = "service.mode";
 
@@ -56,6 +68,12 @@ pub struct ServiceLiveStatus {
     pub upnp_active: bool,
     pub signaling_status: String,
     pub running_as_system: bool,
+    pub active_client_name: Option<String>,
+    pub active_client_ip: Option<String>,
+    pub active_client_platform: Option<String>,
+    pub active_client_view_only: bool,
+    pub active_client_location: Option<String>,
+    pub active_client_since_unix: Option<u64>,
 }
 
 /// RAII guard owning the global `Global\VeloxSystemHostAlive` kernel event handle.
@@ -236,6 +254,98 @@ pub fn poll_system_host_stop_event() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Signals `VeloxService` (`Global\VeloxRequestUiLaunch`) to open (or focus) `Velox.exe`
+/// elevated as the console Administrator without triggering a UAC prompt.
+/// Returns `true` if `VeloxService` received the signal.
+pub fn request_elevated_ui_launch() -> bool {
+    #[cfg(windows)]
+    {
+        win::request_elevated_ui_launch()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Non-blocking poll (0ms) on `Global\VeloxShowExistingUi` (auto-reset).
+/// Returns `true` when `VeloxService` requested that the already-open elevated Dashboard
+/// restore itself and come to the foreground.
+pub fn poll_show_existing_ui_event() -> bool {
+    #[cfg(windows)]
+    {
+        win::poll_show_existing_ui_event()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Signals `--system-host` (`Global\VeloxKickClient`) to immediately disconnect the active client.
+pub fn signal_kick_active_client() -> bool {
+    #[cfg(windows)]
+    {
+        win::signal_kick_active_client()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Non-blocking poll (0ms) on `Global\VeloxKickClient` (auto-reset).
+pub fn poll_kick_active_client() -> bool {
+    #[cfg(windows)]
+    {
+        win::poll_kick_active_client()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Enables or disables automatic elevated startup at Windows logon via Scheduled Task
+/// `VeloxAutostart` (`RunLevel=HighestAvailable`, zero UAC prompt at boot).
+pub fn configure_windows_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::configure_windows_autostart_native(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+/// Returns `true` if the `VeloxAutostart` elevated logon task is currently registered.
+pub fn is_windows_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_windows_autostart_enabled_native()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Relaunches the current `Velox.exe` with Windows Administrator elevation (`runas`).
+/// Used only as fallback when `VeloxService` is not installed (portable execution).
+pub fn launch_current_exe_elevated_uac(extra_args: &[OsString]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::launch_current_exe_elevated_uac(extra_args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extra_args;
+        Err("elevation only supported on Windows".to_owned())
     }
 }
 
@@ -862,6 +972,31 @@ fn serialize_live_status_json(status: &ServiceLiveStatus) -> String {
         "false"
     });
 
+    push_json_key(&mut out, "active_client_name", false);
+    push_json_opt_str(&mut out, status.active_client_name.as_deref());
+
+    push_json_key(&mut out, "active_client_ip", false);
+    push_json_opt_str(&mut out, status.active_client_ip.as_deref());
+
+    push_json_key(&mut out, "active_client_platform", false);
+    push_json_opt_str(&mut out, status.active_client_platform.as_deref());
+
+    push_json_key(&mut out, "active_client_view_only", false);
+    out.push_str(if status.active_client_view_only {
+        "true"
+    } else {
+        "false"
+    });
+
+    push_json_key(&mut out, "active_client_location", false);
+    push_json_opt_str(&mut out, status.active_client_location.as_deref());
+
+    push_json_key(&mut out, "active_client_since_unix", false);
+    match status.active_client_since_unix {
+        Some(ts) => out.push_str(&ts.to_string()),
+        None => out.push_str("null"),
+    }
+
     out.push('}');
     out
 }
@@ -943,6 +1078,19 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
             "upnp_active" => status.upnp_active = parser.parse_bool()?,
             "signaling_status" => status.signaling_status = parser.parse_string()?,
             "running_as_system" => status.running_as_system = parser.parse_bool()?,
+            "active_client_name" => status.active_client_name = parser.parse_opt_string()?,
+            "active_client_ip" => status.active_client_ip = parser.parse_opt_string()?,
+            "active_client_platform" => status.active_client_platform = parser.parse_opt_string()?,
+            "active_client_view_only" => status.active_client_view_only = parser.parse_bool()?,
+            "active_client_location" => status.active_client_location = parser.parse_opt_string()?,
+            "active_client_since_unix" => {
+                if parser.peek_byte() == Some(b'n') {
+                    parser.skip_value(0)?;
+                    status.active_client_since_unix = None;
+                } else {
+                    status.active_client_since_unix = Some(parser.parse_u64()?);
+                }
+            }
             _ => parser.skip_value(0)?,
         }
 
@@ -1217,7 +1365,9 @@ mod win {
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
         UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_WAKE_EVENT,
+        AUTOSTART_TASK_NAME, KICK_ACTIVE_CLIENT_EVENT, SYSTEM_HOST_ALIVE_EVENT,
+        SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT,
+        UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -1248,14 +1398,16 @@ mod win {
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
-        EqualSid, GetSecurityDescriptorDacl, ImpersonateLoggedOnUser, LookupPrivilegeValueW,
-        RevertToSelf, SetTokenInformation, SecurityIdentification, TokenPrimary, TokenSessionId,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
-        LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME,
-        SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY,
-        WELL_KNOWN_SID_TYPE,
+        EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateLoggedOnUser,
+        LookupPrivilegeValueW, RevertToSelf, SetTokenInformation, SecurityIdentification,
+        TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited,
+        TokenLinkedToken, TokenPrimary, TokenSessionId, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
+        SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FindClose, FindFirstFileW, GetFileInformationByHandle,
@@ -1316,7 +1468,8 @@ mod win {
         IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+        MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, SW_SHOWNORMAL, WTS_CONSOLE_CONNECT,
+        WTS_CONSOLE_DISCONNECT,
     };
 
     /// Full Control for SYSTEM (`SY`) and Built-in Administrators (`BA`),
@@ -1878,6 +2031,261 @@ mod win {
         };
         // SAFETY: `guard.raw()` is a valid event handle opened with `SYNCHRONIZATION_SYNCHRONIZE`.
         unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn request_elevated_ui_launch() -> bool {
+        let name = to_wide_null(UI_REQUEST_LAUNCH_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) =
+            (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name.as_ptr())) })
+        else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: `guard.raw()` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+        unsafe { SetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn poll_show_existing_ui_event() -> bool {
+        let name = to_wide_null(UI_SHOW_EXISTING_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) = (unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR::from_raw(name.as_ptr()),
+            )
+        }) else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: Auto-reset event; `WaitForSingleObject(..., 0)` consumes the signal atomically.
+        unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn signal_kick_active_client() -> bool {
+        let name = to_wide_null(KICK_ACTIVE_CLIENT_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) =
+            (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name.as_ptr())) })
+        else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: `guard.raw()` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+        unsafe { SetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn poll_kick_active_client() -> bool {
+        let name = to_wide_null(KICK_ACTIVE_CLIENT_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) = (unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR::from_raw(name.as_ptr()),
+            )
+        }) else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: Auto-reset event; `WaitForSingleObject(..., 0)` consumes the signal atomically.
+        unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    fn xml_escape_attr(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn build_autostart_task_xml(exe_path: &Path) -> String {
+        let exe_escaped = xml_escape_attr(&exe_path.to_string_lossy());
+        let work_dir_escaped = xml_escape_attr(
+            &exe_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Avvia automaticamente Velox come Amministratore al login di Windows (senza UAC).</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <GroupId>S-1-5-32-544</GroupId>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{exe_escaped}</Command>\r\n\
+      <WorkingDirectory>{work_dir_escaped}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+        )
+    }
+
+    pub(super) fn configure_windows_autostart_native(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            let _ = run_system32_silent(
+                "schtasks.exe",
+                &[
+                    "/Delete".to_owned(),
+                    "/TN".to_owned(),
+                    AUTOSTART_TASK_NAME.to_owned(),
+                    "/F".to_owned(),
+                ],
+            );
+            return Ok(());
+        }
+        if !(is_running_as_admin() || is_running_as_system()) {
+            return Err("Privilegi Amministratore richiesti per configurare l'avvio automatico.".to_owned());
+        }
+        let installed = installed_service_exe_path();
+        let target_exe = if installed.is_file() {
+            installed
+        } else {
+            std::env::current_exe()
+                .map_err(|e| format!("impossibile determinare percorso Velox.exe: {e}"))?
+        };
+        let xml = build_autostart_task_xml(&target_exe);
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM for schtasks /XML
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let seq = super::LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let xml_path = std::env::temp_dir().join(format!(
+            "velox_autostart_{}_{seq}.xml",
+            std::process::id()
+        ));
+        fs::write(&xml_path, &utf16_bytes)
+            .map_err(|e| format!("scrittura XML Task Scheduler fallita: {e}"))?;
+        let _ = restrict_file_to_system_and_admins(&xml_path);
+
+        let code = run_system32_silent(
+            "schtasks.exe",
+            &[
+                "/Create".to_owned(),
+                "/TN".to_owned(),
+                AUTOSTART_TASK_NAME.to_owned(),
+                "/XML".to_owned(),
+                xml_path.to_string_lossy().into_owned(),
+                "/F".to_owned(),
+            ],
+        );
+        let _ = fs::remove_file(&xml_path);
+
+        match code {
+            Some(0) => {
+                tracing::info!(
+                    task = AUTOSTART_TASK_NAME,
+                    exe = %target_exe.display(),
+                    "Velox elevated Windows autostart enabled"
+                );
+                Ok(())
+            }
+            Some(c) => Err(format!("schtasks /Create VeloxAutostart fallito (exit {c})")),
+            None => Err("impossibile eseguire schtasks.exe".to_owned()),
+        }
+    }
+
+    pub(super) fn is_windows_autostart_enabled_native() -> bool {
+        matches!(
+            run_system32_silent(
+                "schtasks.exe",
+                &[
+                    "/Query".to_owned(),
+                    "/TN".to_owned(),
+                    AUTOSTART_TASK_NAME.to_owned(),
+                ],
+            ),
+            Some(0)
+        )
+    }
+
+    pub(super) fn launch_current_exe_elevated_uac(extra_args: &[OsString]) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("std::env::current_exe fallito: {e}"))?;
+        let verb_w = to_wide_null("runas");
+        let exe_w = to_wide_null_os(exe.as_os_str());
+        let mut params_str = Vec::new();
+        for (idx, arg) in extra_args.iter().enumerate() {
+            if idx > 0 {
+                params_str.push(b' ' as u16);
+            }
+            append_quoted_windows_arg(&mut params_str, arg, true);
+        }
+        params_str.push(0);
+        let params_pcwstr = if extra_args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR::from_raw(params_str.as_ptr())
+        };
+        let work_dir_w = exe.parent().map(|p| to_wide_null_os(p.as_os_str()));
+        let work_dir_pcwstr = work_dir_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |w| PCWSTR::from_raw(w.as_ptr()));
+
+        // SAFETY: All wide string buffers live until after `ShellExecuteW` returns.
+        let hinst = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR::from_raw(verb_w.as_ptr()),
+                PCWSTR::from_raw(exe_w.as_ptr()),
+                params_pcwstr,
+                work_dir_pcwstr,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (hinst.0 as isize) <= 32 {
+            return Err(format!(
+                "ShellExecuteW(runas) fallito o annullato (code {})",
+                hinst.0 as isize
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn sync_thread_to_active_input_desktop() -> DesktopSyncResult {
@@ -3703,8 +4111,9 @@ mod win {
         // 3. Stop (up to 10s) and delete `VeloxService` (succeeds cleanly if already absent).
         let deleted_service = stop_and_delete_velox_service(Duration::from_secs(10))?;
 
-        // 4. Remove legacy `VeloxHost` scheduled task and all Velox Windows Firewall rules.
+        // 4. Remove legacy `VeloxHost` scheduled task, `VeloxAutostart`, and all Velox Firewall rules.
         remove_legacy_scheduled_task();
+        let _ = configure_windows_autostart_native(false);
         let dest_exe = installed_service_exe_path();
         remove_velox_firewall_rules_native(Some(&dest_exe), existing_port);
 
@@ -3835,6 +4244,20 @@ mod win {
             configure_firewall_rules_native(&dest_exe, effective_port);
             register_or_update_velox_service(&dest_exe, &effective_args)?;
             start_velox_service(Duration::from_secs(10))?;
+
+            // Synchronize elevated Windows logon autostart (`VeloxAutostart`) with `settings.json`
+            // (enabled by default on fresh installs, preserved if the user toggled it off).
+            let autostart_desired = velox_core::settings::VeloxSettings::load(
+                &program_data_dir.join(velox_core::settings::SETTINGS_FILENAME),
+            )
+            .auto_start_windows;
+            if let Err(err) = configure_windows_autostart_native(autostart_desired) {
+                tracing::warn!(
+                    enabled = autostart_desired,
+                    error = %err,
+                    "configurazione VeloxAutostart non riuscita"
+                );
+            }
 
             // VeloxService now runs in on-demand standby (zero listening ports until Velox.exe opens).
             // Verify the service actually initialized its `Global\VeloxUiActive` presence mutex cleanly.
@@ -4223,6 +4646,33 @@ mod win {
             }
         };
 
+        let ui_launch_event = match create_named_auto_event(UI_REQUEST_LAUNCH_EVENT, UI_WAKE_EVENT_SDDL) {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxRequestUiLaunch");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
+        let ui_show_event = match create_named_auto_event(UI_SHOW_EXISTING_EVENT, SYSTEM_HOST_STOP_SDDL) {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxShowExistingUi");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
+        let _kick_client_event = match create_named_auto_event(KICK_ACTIVE_CLIENT_EVENT, SYSTEM_HOST_STOP_SDDL) {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxKickClient");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
             rt.status_handle = Some(SendServiceStatusHandle(status_handle));
@@ -4253,6 +4703,7 @@ mod win {
 
         let mut child: Option<ChildHostProcess> = None;
         let mut last_spawn_attempt: Option<Instant> = None;
+        let mut last_ui_launch_at: Option<Instant> = None;
 
         while !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
             if let Some(active_child) = child.as_ref() {
@@ -4349,9 +4800,35 @@ mod win {
                 break;
             }
 
-            // SAFETY: Both handles remain valid for the entire supervisor loop.
-            let wait_handles = [wake_event.raw(), ui_wake_event.raw()];
-            let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, SUPERVISOR_POLL_MS) };
+            // SAFETY: All 3 handles remain valid for the entire supervisor loop.
+            let wait_handles = [wake_event.raw(), ui_wake_event.raw(), ui_launch_event.raw()];
+            let wait_res =
+                unsafe { WaitForMultipleObjects(&wait_handles, false, SUPERVISOR_POLL_MS) };
+            if wait_res.0 == WAIT_OBJECT_0.0 + 2 && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+                let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+                if is_velox_ui_active(&ui_mutex) {
+                    // Elevated Dashboard is already open (possibly hidden in tray): ask it to show itself.
+                    let _ = unsafe { SetEvent(ui_show_event.raw()) };
+                } else if console_sid != NO_ACTIVE_CONSOLE_SESSION {
+                    let cooled_down = last_ui_launch_at
+                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(1_200));
+                    if cooled_down {
+                        last_ui_launch_at = Some(Instant::now());
+                        match spawn_elevated_ui_for_console_admin(console_sid) {
+                            Ok(pid) => tracing::info!(
+                                pid,
+                                session_id = console_sid,
+                                "launched elevated Velox UI via console Administrator linked token (zero UAC)"
+                            ),
+                            Err(err) => tracing::warn!(
+                                session_id = console_sid,
+                                error = %err,
+                                "elevated Velox UI launch skipped/denied"
+                            ),
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(active_child) = child.take() {
@@ -4477,17 +4954,167 @@ mod win {
     }
 
     fn create_ui_wake_event() -> Result<HandleGuard, String> {
-        let sd = SecurityDescriptorGuard::from_sddl(UI_WAKE_EVENT_SDDL)?;
-        let sa = sd.as_security_attributes();
-        let name = to_wide_null(UI_WAKE_EVENT);
+        create_named_auto_event(UI_WAKE_EVENT, UI_WAKE_EVENT_SDDL)
+    }
 
-        // SAFETY: Auto-reset event (`bManualReset = false`) so `WaitForMultipleObjects` clears it cleanly.
+    fn create_named_auto_event(event_name: &str, sddl: &str) -> Result<HandleGuard, String> {
+        let sd = SecurityDescriptorGuard::from_sddl(sddl)?;
+        let sa = sd.as_security_attributes();
+        let name = to_wide_null(event_name);
+
+        // SAFETY: Auto-reset event (`bManualReset = false`) so `WaitForMultipleObjects`/polls clear cleanly.
         let handle = unsafe {
             CreateEventW(Some(&sa), false, false, PCWSTR::from_raw(name.as_ptr()))
         }
-        .map_err(|e| format!("CreateEventW(VeloxUiWake) failed: {e}"))?;
+        .map_err(|e| format!("CreateEventW({event_name}) failed: {e}"))?;
         HandleGuard::new(handle)
-            .ok_or_else(|| "CreateEventW(VeloxUiWake) returned invalid handle".to_owned())
+            .ok_or_else(|| format!("CreateEventW({event_name}) returned invalid handle"))
+    }
+
+    /// Launches the hardened installed binary `C:\Program Files\Velox\Velox.exe` inside the
+    /// active interactive console session using ONLY the console Administrator's own linked
+    /// elevated token (never SYSTEM, never elevating non-Administrator Standard Users -> zero LPE).
+    fn spawn_elevated_ui_for_console_admin(session_id: u32) -> Result<u32, String> {
+        let exe_path = installed_service_exe_path();
+        if !exe_path.is_file() {
+            return Err(format!(
+                "installed Velox binary missing at '{}'",
+                exe_path.display()
+            ));
+        }
+
+        let mut user_token_raw = HANDLE::default();
+        // SAFETY: Queries the primary token of the logged-in user on the active physical console.
+        unsafe { WTSQueryUserToken(session_id, &mut user_token_raw) }
+            .map_err(|e| format!("WTSQueryUserToken(session={session_id}) failed: {e}"))?;
+        let user_token = HandleGuard::new(user_token_raw)
+            .ok_or_else(|| "WTSQueryUserToken returned invalid handle".to_owned())?;
+
+        // STRICT ANTI-LPE CHECK: verify the console user is genuinely a Windows Administrator
+        // (`TokenElevationTypeLimited` split-token admin or `TokenElevationTypeFull`).
+        // Standard non-admin users report `TokenElevationTypeDefault` and are strictly denied.
+        let mut elev_type = TOKEN_ELEVATION_TYPE(0);
+        let mut ret_len = 0u32;
+        unsafe {
+            GetTokenInformation(
+                user_token.raw(),
+                TokenElevationType,
+                Some((&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                &mut ret_len,
+            )
+        }
+        .map_err(|e| format!("GetTokenInformation(TokenElevationType) failed: {e}"))?;
+
+        let elevated_source_token = if elev_type == TokenElevationTypeLimited {
+            let mut linked = TOKEN_LINKED_TOKEN::default();
+            let mut linked_len = 0u32;
+            unsafe {
+                GetTokenInformation(
+                    user_token.raw(),
+                    TokenLinkedToken,
+                    Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast()),
+                    std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                    &mut linked_len,
+                )
+            }
+            .map_err(|e| format!("GetTokenInformation(TokenLinkedToken) failed: {e}"))?;
+            let linked_guard = HandleGuard::new(linked.LinkedToken)
+                .ok_or_else(|| "TokenLinkedToken returned invalid handle".to_owned())?;
+
+            // Defense-in-depth: confirm the linked token is actually elevated.
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut elev_len = 0u32;
+            unsafe {
+                GetTokenInformation(
+                    linked_guard.raw(),
+                    TokenElevation,
+                    Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut elev_len,
+                )
+            }
+            .map_err(|e| format!("GetTokenInformation(TokenElevation) failed: {e}"))?;
+            if elev.TokenIsElevated == 0 {
+                return Err("linked token is not elevated; refusing launch".to_owned());
+            }
+            linked_guard
+        } else if elev_type == TokenElevationTypeFull {
+            user_token
+        } else {
+            return Err(
+                "console user is not a Windows Administrator (TokenElevationTypeDefault); refusing elevated launch"
+                    .to_owned(),
+            );
+        };
+
+        let mut primary_raw = HANDLE::default();
+        unsafe {
+            DuplicateTokenEx(
+                elevated_source_token.raw(),
+                TOKEN_MAXIMUM_ALLOWED,
+                None,
+                SecurityIdentification,
+                TokenPrimary,
+                &mut primary_raw,
+            )
+        }
+        .map_err(|e| format!("DuplicateTokenEx(elevated user) failed: {e}"))?;
+        let primary_token = HandleGuard::new(primary_raw)
+            .ok_or_else(|| "DuplicateTokenEx returned invalid handle".to_owned())?;
+
+        let env_block = match EnvironmentBlockGuard::create_for_token(primary_token.raw()) {
+            Ok(block) => Some(block),
+            Err(err) => {
+                tracing::warn!(error = %err, "CreateEnvironmentBlock(user) failed; using inherited env");
+                None
+            }
+        };
+
+        // Fixed safe CLI arg (`--gui`) — zero caller-controlled command-line parameters!
+        let fixed_args = [OsString::from("--gui")];
+        let exe_wide = to_wide_null_os(exe_path.as_os_str());
+        let mut cmd_wide = build_windows_command_line(&exe_path, &fixed_args);
+        let mut desktop_wide = to_wide_null("winsta0\\default");
+        let work_dir_wide = exe_path.parent().map(|p| to_wide_null_os(p.as_os_str()));
+        let work_dir_pcwstr = work_dir_wide
+            .as_ref()
+            .map_or(PCWSTR::null(), |w| PCWSTR::from_raw(w.as_ptr()));
+        let creation_flags = if env_block.is_some() {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            Default::default()
+        };
+        let env_ptr = env_block.as_ref().map(EnvironmentBlockGuard::as_ptr);
+
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR::from_raw(desktop_wide.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut proc_info = PROCESS_INFORMATION::default();
+
+        // SAFETY: All wide buffers, `startup`, `env_block`, and `primary_token` outlive the call.
+        unsafe {
+            CreateProcessAsUserW(
+                primary_token.raw(),
+                PCWSTR::from_raw(exe_wide.as_ptr()),
+                PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+                None,
+                None,
+                false,
+                creation_flags,
+                env_ptr,
+                work_dir_pcwstr,
+                &startup,
+                &mut proc_info,
+            )
+        }
+        .map_err(|e| format!("CreateProcessAsUserW(elevated UI) failed: {e}"))?;
+
+        let _t = HandleGuard::new(proc_info.hThread);
+        let _p = HandleGuard::new(proc_info.hProcess);
+        Ok(proc_info.dwProcessId)
     }
 
     /// Probes whether the interactive `Velox.exe` UI/Tray currently holds `Global\VeloxUiActive`.
@@ -4712,6 +5339,12 @@ mod tests {
             upnp_active: true,
             signaling_status: "Connected \"peer\" \\ line1\nline2".to_owned(),
             running_as_system: true,
+            active_client_name: Some("LAPTOP-COSMIN".to_owned()),
+            active_client_ip: Some("100.95.240.45".to_owned()),
+            active_client_platform: Some("Windows".to_owned()),
+            active_client_view_only: true,
+            active_client_location: Some("Rete privata Tailscale".to_owned()),
+            active_client_since_unix: Some(1_735_130_000),
         };
 
         let json = serialize_live_status_json(&original);
@@ -4765,6 +5398,12 @@ mod tests {
             upnp_active: false,
             signaling_status: "ready".to_owned(),
             running_as_system: false,
+            active_client_name: None,
+            active_client_ip: None,
+            active_client_platform: None,
+            active_client_view_only: false,
+            active_client_location: None,
+            active_client_since_unix: None,
         };
 
         write_live_status(&dir, &status);

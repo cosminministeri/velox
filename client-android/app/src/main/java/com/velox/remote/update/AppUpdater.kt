@@ -175,6 +175,12 @@ object AppUpdater {
         return candCode != null && currentCode > 0L && candCode > currentCode
     }
 
+    fun isMajorUpdate(currentVer: String, candVer: String): Boolean {
+        val cur = parseSemver(currentVer) ?: return false
+        val cand = parseSemver(candVer) ?: return false
+        return cand.major > cur.major
+    }
+
     suspend fun checkForUpdate(
         context: Context,
         peerIps: List<String>,

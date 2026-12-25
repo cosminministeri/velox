@@ -1444,6 +1444,7 @@ fun ConnectScreen(
                     if (activeUpdate != null) {
                         UpdateBannerCard(
                             update = activeUpdate,
+                            isMajor = AppUpdater.isMajorUpdate(installedVersion, activeUpdate.versionName),
                             isDownloading = updateDownloading,
                             progress = updateDownloadProgress,
                             statusText = updateBannerStatus,
@@ -1886,6 +1887,7 @@ private fun UpdateNoticePill(
 @Composable
 private fun UpdateBannerCard(
     update: AvailableAppUpdate,
+    isMajor: Boolean,
     isDownloading: Boolean,
     progress: Int,
     statusText: String?,
@@ -1923,7 +1925,11 @@ private fun UpdateBannerCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = "Aggiornamento v${update.versionName} disponibile",
+                    text = if (isMajor) {
+                        "MAJOR UPDATE v${update.versionName} disponibile"
+                    } else {
+                        "Aggiornamento v${update.versionName} disponibile"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     color = VeloxColors.EmeraldOnContainer,
                     maxLines = 2,

@@ -8,6 +8,7 @@ pub mod file_sync_host;
 mod input;
 mod probe;
 pub mod service;
+mod session_badge;
 mod tray;
 #[cfg(windows)]
 mod ui_d2d;
@@ -2941,6 +2942,18 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             Arc::clone(&shutdown),
         );
 
+        let server_for_disconnect = Arc::clone(&server);
+        let rt_for_disconnect = tokio::runtime::Handle::current();
+        let on_disconnect_client: crate::tray::DisconnectClientCallback = Arc::new(move || {
+            let srv = Arc::clone(&server_for_disconnect);
+            rt_for_disconnect.spawn(async move {
+                let _ = srv.disconnect_active_client("Disconnesso dall'host").await;
+            });
+        });
+
+        let active_client_info: Arc<Mutex<Option<(session_badge::RemoteSessionBadgeInfo, u64)>>> =
+            Arc::new(Mutex::new(None));
+
         let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
                 host_name: host_name.clone(),
@@ -2966,6 +2979,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 network_snapshot: Arc::clone(&network_snapshot),
                 on_access_key_saved: Some(on_access_key_saved),
                 on_signaling_saved: Some(on_signaling_saved),
+                on_disconnect_client: Some(on_disconnect_client),
                 shutdown: Arc::clone(&shutdown),
             })
         } else {
@@ -3019,6 +3033,28 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let active_client_snap = active_client_info
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let (
+                active_client_name,
+                active_client_ip,
+                active_client_platform,
+                active_client_view_only,
+                active_client_location,
+                active_client_since_unix,
+            ) = match active_client_snap {
+                Some((info, since)) => (
+                    Some(info.client_name),
+                    Some(info.client_ip),
+                    Some(info.client_platform),
+                    info.view_only,
+                    Some(info.location),
+                    Some(since),
+                ),
+                None => (None, None, None, false, None, None),
+            };
             let status = ServiceLiveStatus {
                 pid: std::process::id(),
                 port: server.local_addr().port(),
@@ -3031,6 +3067,12 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 upnp_active: snap.upnp_active,
                 signaling_status: snap.signaling_status,
                 running_as_system,
+                active_client_name,
+                active_client_ip,
+                active_client_platform,
+                active_client_view_only,
+                active_client_location,
+                active_client_since_unix,
             };
             service::write_live_status(&id_dir, &status);
         };
@@ -3392,6 +3434,12 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     }
 
                     if opts.system_host_mode {
+                        if service::poll_kick_active_client() {
+                            tracing::info!("disconnecting active remote client per controlled-PC badge request");
+                            let _ = server
+                                .disconnect_active_client("Disconnesso dall'host")
+                                .await;
+                        }
                         let dirty = live_status_dirty.swap(false, Ordering::AcqRel);
                         let periodic = last_live_sync.elapsed() >= LIVE_STATUS_SYNC_INTERVAL;
                         if periodic {
@@ -3584,12 +3632,66 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             if let Some(ref clip) = clipboard_handle {
                                 clip.sync_baseline();
                             }
+                            let peer_ip = peer.remote_addr.ip();
+                            let peer_ip_str = peer_ip.to_string();
+                            let plat_label = match peer.client_platform {
+                                PlatformKind::Windows => "Windows",
+                                PlatformKind::Android => "Android",
+                            };
+                            let initial_loc = updater::resolve_client_location_local(peer_ip)
+                                .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
+                            let badge_info = session_badge::RemoteSessionBadgeInfo {
+                                client_name: peer.client_name.clone(),
+                                client_ip: peer_ip_str.clone(),
+                                client_platform: plat_label.to_owned(),
+                                view_only: peer.view_only,
+                                location: initial_loc,
+                            };
+                            let since_unix = SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            if let Ok(mut guard) = active_client_info.lock() {
+                                *guard = Some((badge_info.clone(), since_unix));
+                            }
+                            live_status_dirty.store(true, Ordering::Release);
+                            if opts.system_host_mode {
+                                publish_live_status();
+                                live_status_dirty.store(false, Ordering::Release);
+                            }
                             if let Some(ref tray) = tray_handle {
-                                tray.set_connected_client(Some(format!(
-                                    "{} ({})",
-                                    peer.client_name,
-                                    peer.remote_addr.ip()
-                                )));
+                                tray.set_connected_session(Some(badge_info.clone()));
+                            }
+                            // Only for public WAN IPs: resolve city/country asynchronously without blocking QUIC.
+                            if updater::resolve_client_location_local(peer_ip).is_none() {
+                                let info_slot = Arc::clone(&active_client_info);
+                                let dirty_flag = Arc::clone(&live_status_dirty);
+                                let ui_notify = Arc::clone(&notify_ui);
+                                let expected_ip = peer_ip_str;
+                                let tray_session_slot = tray_handle.as_ref().map(|t| t.connected_session_slot());
+                                let _ = std::thread::Builder::new()
+                                    .name("velox-geoip".to_owned())
+                                    .spawn(move || {
+                                        let resolved = updater::lookup_client_location(peer_ip);
+                                        let mut updated_info = None;
+                                        if let Ok(mut guard) = info_slot.lock() {
+                                            if let Some((ref mut cur, _)) = *guard {
+                                                if cur.client_ip == expected_ip {
+                                                    cur.location = resolved;
+                                                    updated_info = Some(cur.clone());
+                                                }
+                                            }
+                                        }
+                                        if let Some(info) = updated_info {
+                                            if let Some(ref slot) = tray_session_slot {
+                                                if let Ok(mut g) = slot.lock() {
+                                                    *g = Some(info);
+                                                }
+                                            }
+                                            dirty_flag.store(true, Ordering::Release);
+                                            ui_notify();
+                                        }
+                                    });
                             }
                         }
                         HostEvent::Input(ev) => {
@@ -3653,8 +3755,16 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     &displays_cache,
                                 );
                                 active_display_rect = display_rect_for_index(cur_disp);
+                                if let Ok(mut guard) = active_client_info.lock() {
+                                    *guard = None;
+                                }
+                                live_status_dirty.store(true, Ordering::Release);
+                                if opts.system_host_mode {
+                                    publish_live_status();
+                                    live_status_dirty.store(false, Ordering::Release);
+                                }
                                 if let Some(ref tray) = tray_handle {
-                                    tray.set_connected_client(None);
+                                    tray.set_connected_session(None);
                                 }
                             }
                         }
@@ -4038,6 +4148,9 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         network_snapshot,
         on_access_key_saved: Some(on_access_key_saved),
         on_signaling_saved: Some(on_signaling_saved),
+        on_disconnect_client: Some(Arc::new(|| {
+            let _ = service::signal_kick_active_client();
+        })),
         shutdown,
     }) else {
         tracing::error!("failed to start Companion Dashboard window thread");
@@ -4169,14 +4282,41 @@ pub fn run_gui_app() -> ExitCode {
     let starts_minimized = raw_args
         .iter()
         .any(|a| a.to_str() == Some("--minimized"));
+    let no_elevate = raw_args
+        .iter()
+        .any(|a| a.to_str() == Some("--no-elevate"));
+
+    let in_service_mode = service::is_system_host_running()
+        || (service::shared_service_config_dir().is_some()
+            && service::is_velox_service_installed());
+
+    // Always open Velox as Administrator by default:
+    // 1. When VeloxService is installed, ask VeloxService via `Global\VeloxRequestUiLaunch` to
+    //    spawn (or focus) the installed `Velox.exe` using the console Administrator's linked
+    //    elevated token -> ZERO UAC prompt every time!
+    // 2. When running portable (no service), request elevation once via `runas` (unless `--no-elevate`).
+    if !is_current_process_elevated() && !service::is_running_as_system() && !no_elevate {
+        if in_service_mode {
+            if service::request_elevated_ui_launch() {
+                tracing::info!(
+                    "delegated elevated Velox UI launch/focus to VeloxService (zero UAC)"
+                );
+                return ExitCode::SUCCESS;
+            }
+        } else {
+            let mut forward = Vec::with_capacity(raw_args.len() + 1);
+            forward.extend(raw_args.iter().cloned());
+            forward.push(OsString::from("--no-elevate"));
+            if service::launch_current_exe_elevated_uac(&forward).is_ok() {
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
 
     if !starts_minimized && activate_existing_dashboard() {
         return ExitCode::SUCCESS;
     }
 
-    let in_service_mode = service::is_system_host_running()
-        || (service::shared_service_config_dir().is_some()
-            && service::is_velox_service_installed());
     if in_service_mode {
         // Acquire `Global\VeloxUiActive` BEFORE waiting for `--system-host` so `VeloxService`
         // wakes from dormant standby and starts hosting strictly while this app is open.

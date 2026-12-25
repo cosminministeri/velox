@@ -140,6 +140,7 @@ pub(crate) type AccessKeySaveCallback =
     Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync>;
 pub(crate) type SignalingSaveCallback =
     Arc<dyn Fn(Option<String>) -> Result<Option<String>, String> + Send + Sync>;
+pub(crate) type DisconnectClientCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Lightweight thread-safe notifier that asks the live Dashboard window to repaint on status changes.
 #[derive(Clone)]
@@ -196,6 +197,7 @@ pub(crate) struct TrayConfig {
     pub network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
     pub on_access_key_saved: Option<AccessKeySaveCallback>,
     pub on_signaling_saved: Option<SignalingSaveCallback>,
+    pub on_disconnect_client: Option<DisconnectClientCallback>,
     pub shutdown: Arc<AtomicBool>,
 }
 
@@ -203,6 +205,7 @@ pub(crate) struct TrayConfig {
 pub(crate) struct TrayHandle {
     hwnd_raw: Arc<AtomicIsize>,
     connected_client: Arc<Mutex<Option<String>>>,
+    connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -214,10 +217,25 @@ impl TrayHandle {
         }
     }
 
-    /// Updates the live connected-client banner in the Dashboard and triggers a UI repaint.
-    pub(crate) fn set_connected_client(&self, peer_label: Option<String>) {
+    pub(crate) fn connected_session_slot(
+        &self,
+    ) -> Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>> {
+        Arc::clone(&self.connected_session)
+    }
+
+    /// Updates the live connected-client session (Dashboard banner + controlled-PC floating badge).
+    pub(crate) fn set_connected_session(
+        &self,
+        session: Option<crate::session_badge::RemoteSessionBadgeInfo>,
+    ) {
+        let label = session
+            .as_ref()
+            .map(|s| format!("{} ({})", s.client_name, s.client_ip));
         if let Ok(mut guard) = self.connected_client.lock() {
-            *guard = peer_label;
+            *guard = label;
+        }
+        if let Ok(mut guard) = self.connected_session.lock() {
+            *guard = session;
         }
         self.status_notifier().notify_status_changed();
     }
@@ -301,18 +319,26 @@ pub(crate) fn activate_existing_dashboard() -> bool {
 pub(crate) fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
     let connected_client: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>> =
+        Arc::new(Mutex::new(None));
     let hwnd_for_thread = Arc::clone(&hwnd_raw);
     let client_for_thread = Arc::clone(&connected_client);
+    let session_for_thread = Arc::clone(&connected_session);
     let shutdown = Arc::clone(&config.shutdown);
 
     let thread = std::thread::Builder::new()
         .name("velox-ui".to_owned())
         .spawn(move || {
             #[cfg(windows)]
-            platform::run_dashboard_loop(config, hwnd_for_thread, client_for_thread);
+            platform::run_dashboard_loop(
+                config,
+                hwnd_for_thread,
+                client_for_thread,
+                session_for_thread,
+            );
             #[cfg(not(windows))]
             {
-                let _ = (config, hwnd_for_thread, client_for_thread);
+                let _ = (config, hwnd_for_thread, client_for_thread, session_for_thread);
             }
         })
         .ok()?;
@@ -320,6 +346,7 @@ pub(crate) fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
     Some(TrayHandle {
         hwnd_raw,
         connected_client,
+        connected_session,
         shutdown,
         thread: Some(thread),
     })
@@ -411,8 +438,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.12.0";
-    const WINDOW_TITLE: &str = "Velox v0.12.0";
+    const APP_VERSION_TAG: &str = "v0.13.0";
+    const WINDOW_TITLE: &str = "Velox v0.13.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -425,7 +452,7 @@ mod platform {
 
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
-    const LIVE_STATUS_POLL_MS: u32 = 2_000;
+    const LIVE_STATUS_POLL_MS: u32 = 500;
 
     // Tray context-menu command IDs
     const CMD_OPEN_DASHBOARD: usize = 1000;
@@ -879,6 +906,7 @@ mod platform {
         dst.host_audio_enabled = src.host_audio_enabled;
         dst.host_audio_exclude_process = src.host_audio_exclude_process.clone();
         dst.host_fec_enabled = src.host_fec_enabled;
+        dst.auto_start_windows = src.auto_start_windows;
         dst.host_allow_public_wan = src.host_allow_public_wan;
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
@@ -1489,6 +1517,7 @@ mod platform {
         tailscale_uri: Option<String>,
         running_as_system: bool,
         service_online: bool,
+        active_client: Option<crate::session_badge::RemoteSessionBadgeInfo>,
     }
 
     impl LiveDisplayInfo {
@@ -1519,6 +1548,7 @@ mod platform {
                 tailscale_uri: config.tailscale_uri.clone(),
                 running_as_system: config.running_as_system,
                 service_online: config.companion_service_mode,
+                active_client: None,
             }
         }
     }
@@ -1558,6 +1588,8 @@ mod platform {
         edit_pin: HWND,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
+        connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
+        session_badge: RefCell<Option<crate::session_badge::HostSessionBadgeWindow>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
         update_ui: Arc<Mutex<UpdateUiState>>,
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
@@ -1744,6 +1776,26 @@ mod platform {
                     live.upnp_active = status.upnp_active;
                     live.signaling_status = status.signaling_status;
                     live.running_as_system = status.running_as_system;
+                    live.active_client = if live.service_online {
+                        match (status.active_client_name, status.active_client_ip) {
+                            (Some(name), Some(ip)) if !name.is_empty() && !ip.is_empty() => {
+                                Some(crate::session_badge::RemoteSessionBadgeInfo {
+                                    client_name: name,
+                                    client_ip: ip,
+                                    client_platform: status
+                                        .active_client_platform
+                                        .unwrap_or_else(|| "Dispositivo".to_owned()),
+                                    view_only: status.active_client_view_only,
+                                    location: status
+                                        .active_client_location
+                                        .unwrap_or_else(|| "Rete locale".to_owned()),
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
 
                     if !live.cert_sha256.is_empty() && live.pairing_code != "----" {
                         if let Ok(uri) = encode_pairing_uri(&PairingPayload {
@@ -1780,7 +1832,16 @@ mod platform {
             live.signaling_server = snap.signaling_server.clone();
         }
 
-        ctx.state.borrow_mut().live = live;
+        ctx.state.borrow_mut().live = live.clone();
+
+        let effective_badge = if ctx.config.companion_service_mode {
+            live.active_client
+        } else {
+            ctx.connected_session.lock().ok().and_then(|g| g.clone())
+        };
+        if let Some(ref mut badge) = *ctx.session_badge.borrow_mut() {
+            badge.update(effective_badge);
+        }
     }
 
     fn resolve_viewer_command(args: Vec<String>) -> Option<(PathBuf, Vec<String>)> {
@@ -2200,13 +2261,18 @@ mod platform {
                         Ok(Some(upd)) => {
                             let clean_ver =
                                 upd.version.trim_start_matches(['v', 'V']).to_owned();
+                            let is_major =
+                                crate::updater::is_major_update(APP_VERSION, &upd.version);
+                            let src = upd.source_label.clone();
                             guard.available_update = Some(upd);
-                            if show_feedback {
-                                guard.pending_feedback = Some((
-                                    format!("Disponibile v{clean_ver} · clicca per installare"),
-                                    false,
-                                ));
-                            }
+                            guard.pending_feedback = Some((
+                                if is_major {
+                                    format!("Major Update v{clean_ver} ({src}) · clicca per installare")
+                                } else {
+                                    format!("Disponibile v{clean_ver} ({src}) · clicca per installare")
+                                },
+                                false,
+                            ));
                         }
                         Ok(None) => {
                             guard.available_update = None;
@@ -3234,6 +3300,7 @@ mod platform {
         config: TrayConfig,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
+        connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
     ) {
         let Ok(hmodule) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
             return;
@@ -3427,6 +3494,13 @@ mod platform {
         let peer_refresh_state = Arc::new(Mutex::new(PeerRefreshState::default()));
         let peer_refresh_in_flight = Arc::new(AtomicBool::new(false));
 
+        let badge_disconnect_cb: crate::session_badge::BadgeDisconnectCallback = config
+            .on_disconnect_client
+            .clone()
+            .unwrap_or_else(|| Arc::new(|| {}));
+        let session_badge =
+            crate::session_badge::HostSessionBadgeWindow::create(badge_disconnect_cb);
+
         let ctx_box = Box::new(DashboardContext {
             config,
             dpi,
@@ -3436,6 +3510,8 @@ mod platform {
             edit_pin,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
+            connected_session,
+            session_badge: RefCell::new(session_badge),
             client_feedback,
             update_ui,
             peer_refresh_state,
@@ -3736,13 +3812,42 @@ mod platform {
             .lock()
             .map(|g| (g.message.clone(), g.is_err))
             .unwrap_or_else(|_| (String::new(), false));
-        let connected_peer = ctx.connected_client.lock().ok().and_then(|g| g.clone());
-        let (upd_busy, upd_ver) = ctx
+        let connected_peer = ctx
+            .connected_client
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                ctx.state
+                    .borrow()
+                    .live
+                    .active_client
+                    .as_ref()
+                    .map(|c| format!("{} ({})", c.client_name, c.client_ip))
+            });
+        let (upd_busy, upd_ver, upd_banner_label, upd_banner_is_major) = ctx
             .update_ui
             .lock()
             .ok()
-            .map(|u| (u.busy, u.available_update.as_ref().map(|a| a.version.clone())))
-            .unwrap_or((UpdateBusy::Idle, None));
+            .map(|u| {
+                let ver = u.available_update.as_ref().map(|a| a.version.clone());
+                let (banner, major) = match u.available_update.as_ref() {
+                    Some(upd) => {
+                        let clean = upd.version.trim_start_matches(['v', 'V']);
+                        let is_maj = crate::updater::is_major_update(APP_VERSION, &upd.version);
+                        let label = if is_maj {
+                            format!("⬆ MAJOR UPDATE Velox v{clean} disponibile ({})", upd.source_label)
+                        } else {
+                            format!("⬆ Aggiornamento Velox v{clean} disponibile ({})", upd.source_label)
+                        };
+                        (Some(label), is_maj)
+                    }
+                    None => (None, false),
+                };
+                (u.busy, ver, banner, major)
+            })
+            .unwrap_or((UpdateBusy::Idle, None, None, false));
+        let has_gh_token = crate::updater::has_github_token(&ctx.config.config_dir);
 
         let vm = {
             let st = ctx.state.borrow();
@@ -3858,6 +3963,9 @@ mod platform {
                 update_label: format_update_pill_label(upd_busy, upd_ver.as_deref()),
                 update_highlighted: upd_busy == UpdateBusy::Idle && upd_ver.is_some(),
                 update_disabled: upd_busy != UpdateBusy::Idle,
+                update_banner_label: upd_banner_label,
+                update_banner_is_major: upd_banner_is_major,
+                has_github_token: has_gh_token,
                 exit_label: if ctx.config.companion_service_mode {
                     "Chiudi".to_owned()
                 } else {
@@ -4520,6 +4628,77 @@ mod platform {
             DashboardHit::SettingHostFec(enabled) => {
                 apply_and_save_setting(hwnd, ctx, true, |s| s.host_fec_enabled = enabled);
             }
+            DashboardHit::SettingAutoStartWindows(enabled) => {
+                match crate::service::configure_windows_autostart(enabled) {
+                    Ok(()) => {
+                        apply_and_save_setting(hwnd, ctx, true, |s| s.auto_start_windows = enabled);
+                        let mut st = ctx.state.borrow_mut();
+                        st.settings_feedback = if enabled {
+                            "Avvio automatico Windows (Admin, zero UAC) attivo!".to_owned()
+                        } else {
+                            "Avvio automatico con Windows disattivato.".to_owned()
+                        };
+                        st.settings_feedback_is_err = false;
+                    }
+                    Err(err) => {
+                        let mut st = ctx.state.borrow_mut();
+                        st.settings_feedback = format!("Avvio automatico non modificato: {err}");
+                        st.settings_feedback_is_err = true;
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ConfigureGitHubToken => {
+                let clip_text = read_clipboard_text().unwrap_or_default();
+                let trimmed = clip_text.trim();
+                let looks_like_token = trimmed.len() >= 12
+                    && trimmed.len() <= 256
+                    && !trimmed.chars().any(char::is_whitespace)
+                    && (trimmed.starts_with("ghp_")
+                        || trimmed.starts_with("github_pat_")
+                        || trimmed.starts_with("gho_"));
+
+                if looks_like_token {
+                    match crate::updater::save_github_token(&ctx.config.config_dir, Some(trimmed)) {
+                        Ok(true) => {
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.settings_feedback =
+                                    "GitHub Token salvato! Controllo aggiornamenti...".to_owned();
+                                st.settings_feedback_is_err = false;
+                            }
+                            spawn_background_update_check(hwnd, ctx, true, Duration::ZERO);
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.settings_feedback = format!("Errore token: {err}");
+                            st.settings_feedback_is_err = true;
+                        }
+                    }
+                } else if crate::updater::has_github_token(&ctx.config.config_dir) {
+                    match crate::updater::save_github_token(&ctx.config.config_dir, None) {
+                        Ok(_) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.settings_feedback =
+                                "GitHub Token rimosso. Copia un nuovo PAT per reinserirlo.".to_owned();
+                            st.settings_feedback_is_err = false;
+                        }
+                        Err(err) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.settings_feedback = format!("Errore rimozione token: {err}");
+                            st.settings_feedback_is_err = true;
+                        }
+                    }
+                } else {
+                    let mut st = ctx.state.borrow_mut();
+                    st.settings_feedback =
+                        "Copia prima un PAT GitHub (ghp_/github_pat_) negli appunti e riclicca qui."
+                            .to_owned();
+                    st.settings_feedback_is_err = true;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::SettingStartMinimized(minimized) => {
                 // `start_minimized` controls the user's own Dashboard GUI startup, so allow
                 // saving it via the per-user fallback even in non-elevated Companion Mode.
@@ -4557,6 +4736,9 @@ mod platform {
             DashboardHit::SettingsResetDefaults => {
                 let is_host_tab = ctx.state.borrow().settings_tab == 0;
                 let defaults = VeloxSettings::default();
+                if is_host_tab {
+                    let _ = crate::service::configure_windows_autostart(defaults.auto_start_windows);
+                }
                 apply_and_save_setting(hwnd, ctx, is_host_tab, |s| {
                     if is_host_tab {
                         overlay_host_settings(s, &defaults);
@@ -4773,7 +4955,11 @@ mod platform {
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_LIVE_STATUS_ID && !ptr.is_null() {
-                    sync_live_status_from_sources(&*ptr);
+                    let ctx = &*ptr;
+                    if crate::service::poll_show_existing_ui_event() && !ctx.modal_open.get() {
+                        show_dashboard_window(hwnd);
+                    }
+                    sync_live_status_from_sources(ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
@@ -5073,6 +5259,7 @@ mod platform {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    ctx.session_badge.borrow_mut().take();
                     ctx.hwnd_slot.store(0, Ordering::SeqCst);
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -5754,18 +5941,19 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.9.1"), (0, 9, 1));
             assert_eq!(parse_velox_window_version("Velox v0.10.0"), (0, 10, 0));
             assert_eq!(parse_velox_window_version("Velox v0.11.0"), (0, 11, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 12, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.12.0"), (0, 12, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 13, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.12.0")
-                    > parse_velox_window_version("Velox v0.11.0")
+                parse_velox_window_version("Velox v0.13.0")
+                    > parse_velox_window_version("Velox v0.12.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.12.1")
+                parse_velox_window_version("Velox v0.13.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.13")
+                parse_velox_window_version("Velox v1.0.0")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 
