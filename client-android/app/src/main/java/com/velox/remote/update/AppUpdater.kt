@@ -82,8 +82,8 @@ object AppUpdater {
     private const val PC_UPDATE_PORT = 47987
     private const val PC_UPDATE_PATH_PREFIX = "/velox-update/"
     private const val PC_MANIFEST_PATH = "/velox-update/manifest.json"
-    private const val PC_CONNECT_TIMEOUT_MS = 1_200
-    private const val PC_READ_TIMEOUT_MS = 1_500
+    private const val PC_CONNECT_TIMEOUT_MS = 2_500
+    private const val PC_READ_TIMEOUT_MS = 3_000
     private const val MAX_PEER_PROBES = 8
 
     private const val GITHUB_LATEST_RELEASE_URL =
@@ -239,7 +239,7 @@ object AppUpdater {
             }
             ghCode == 429 -> "Limite richieste GitHub raggiunto (HTTP 429): riprova più tardi."
             ghCode == 404 -> if (normalizedToken == null) {
-                "Nessun PC Velox raggiungibile e GitHub privato richiede un token."
+                "Nessun PC Velox raggiungibile su LAN/Tailscale (apri Velox sul PC o imposta un GitHub Token)."
             } else {
                 "Nessun PC Velox raggiungibile e nessuna release trovata su GitHub."
             }

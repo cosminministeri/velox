@@ -390,8 +390,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.7.1";
-    const WINDOW_TITLE: &str = "Velox v0.7.1";
+    const APP_VERSION_TAG: &str = "v0.7.2";
+    const WINDOW_TITLE: &str = "Velox v0.7.2";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -4862,14 +4862,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.6.0"), (0, 6, 0));
             assert_eq!(parse_velox_window_version("Velox v0.6.1"), (0, 6, 1));
             assert_eq!(parse_velox_window_version("Velox v0.7.0"), (0, 7, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 1));
+            assert_eq!(parse_velox_window_version("Velox v0.7.1"), (0, 7, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 7, 2));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.7.1")
-                    > parse_velox_window_version("Velox v0.7.0")
+                parse_velox_window_version("Velox v0.7.2")
+                    > parse_velox_window_version("Velox v0.7.1")
             );
             assert!(
-                parse_velox_window_version("Velox v0.7.2")
+                parse_velox_window_version("Velox v0.7.3")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

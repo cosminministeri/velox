@@ -307,14 +307,25 @@ fun ConnectScreen(
         extraHostIp: String? = null,
     ): List<String> {
         val ips = LinkedHashSet<String>()
+        // Prioritize explicitly selected/known hosts and trusted friends before general scan results
+        // so MAX_PEER_PROBES never drops the user's primary PC.
+        extraHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+        extractHostAndPort(hostInput, portText)?.first?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            ips.add(it)
+        }
+        lastSavedHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+        for (friend in friends) {
+            friend.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+            friend.lanIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
+            friend.publicEndpoint?.trim()?.takeIf { it.isNotEmpty() }?.let { ep ->
+                extractHostAndPort(ep, friend.port.toString())?.first?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { ips.add(it) }
+            }
+        }
         for (peer in peerList) {
             if (peer.ip.isNotBlank()) ips.add(peer.ip.trim())
             peer.lanIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
-        }
-        extraHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
-        lastSavedHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
-        extractHostAndPort(hostInput, portText)?.first?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            ips.add(it)
         }
         return ips.toList()
     }
@@ -365,7 +376,7 @@ fun ConnectScreen(
                                     availableUpdate = null
                                 }
                                 updateCheckIsError = false
-                                updateCheckNotice = "App già aggiornata"
+                                updateCheckNotice = "App già aggiornata (v$installedVersion)"
                             }
                         }
 
@@ -488,6 +499,10 @@ fun ConnectScreen(
         val seeds = buildSet {
             lastSavedHostIp?.let { add(it) }
             currentHostSeed?.let { add(it) }
+            for (friend in friends) {
+                friend.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                friend.lanIp?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            }
             addAll(extraSeeds)
         }
         peerScanJob = scope.launch {
@@ -1399,14 +1414,25 @@ fun ConnectScreen(
                         .widthIn(max = 520.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Flagship brand header with Canvas emblem, version tag and live core badge
+                    // Flagship brand header with Canvas emblem, version tag and always-visible Update CTA
+                    val activeUpdate = availableUpdate
                     MinimalHeader(
                         diagState = diagState,
                         installedVersion = installedVersion,
+                        availableUpdateVersion = activeUpdate?.versionName,
+                        updateChecking = updateChecking,
+                        updateDownloading = updateDownloading,
+                        updateDownloadProgress = updateDownloadProgress,
                         onRetry = { retryCounter += 1 },
+                        onUpdatePillClick = {
+                            if (activeUpdate != null) {
+                                triggerUpdateInstall()
+                            } else {
+                                checkForAppUpdates(manual = true)
+                            }
+                        },
                     )
 
-                    val activeUpdate = availableUpdate
                     if (activeUpdate != null) {
                         UpdateBannerCard(
                             update = activeUpdate,
@@ -1416,6 +1442,15 @@ fun ConnectScreen(
                             errorText = updateBannerError,
                             onUpdateClick = { triggerUpdateInstall() },
                         )
+                    } else {
+                        val notice = updateCheckNotice
+                        if (notice != null) {
+                            UpdateNoticePill(
+                                message = notice,
+                                isError = updateCheckIsError,
+                                onDismiss = { updateCheckNotice = null },
+                            )
+                        }
                     }
 
                     // Modern segmented 2-tab switch
@@ -1612,8 +1647,19 @@ fun ConnectScreen(
 private fun MinimalHeader(
     diagState: DiagnosticsState,
     installedVersion: String,
+    availableUpdateVersion: String?,
+    updateChecking: Boolean,
+    updateDownloading: Boolean,
+    updateDownloadProgress: Int,
     onRetry: () -> Unit,
+    onUpdatePillClick: () -> Unit,
 ) {
+    val coreDotColor = when (diagState) {
+        is DiagnosticsState.Ready -> VeloxColors.Emerald
+        DiagnosticsState.Loading -> VeloxColors.Cyan
+        is DiagnosticsState.Error -> VeloxColors.Rose
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1635,6 +1681,7 @@ private fun MinimalHeader(
                 ) {
                     Text(
                         text = "Velox",
+                        modifier = Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.headlineMedium.copy(
                             fontSize = 24.sp,
                             lineHeight = 28.sp,
@@ -1650,14 +1697,25 @@ private fun MinimalHeader(
                         color = VeloxColors.SlateContainer,
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                     ) {
-                        Text(
-                            text = "v$installedVersion",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 1,
-                            softWrap = false,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(coreDotColor),
+                            )
+                            Text(
+                                text = "v$installedVersion",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
                 Text(
@@ -1670,50 +1728,143 @@ private fun MinimalHeader(
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(8.dp))
 
-        when (diagState) {
-            DiagnosticsState.Loading -> {
-                SmallPill(
-                    text = "Avvio...",
-                    dotColor = VeloxColors.Cyan,
-                    bg = VeloxColors.CyanContainer,
-                    border = VeloxColors.CyanBorder,
-                    textColor = VeloxColors.Cyan,
-                )
-            }
-
-            is DiagnosticsState.Ready -> {
-                SmallPill(
-                    text = "QUIC",
-                    dotColor = VeloxColors.Emerald,
-                    bg = VeloxColors.EmeraldContainer,
-                    border = VeloxColors.EmeraldBorder,
-                    textColor = VeloxColors.Emerald,
-                )
-            }
-
-            is DiagnosticsState.Error -> {
-                Surface(
-                    onClick = onRetry,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    color = VeloxColors.RoseContainer,
-                    border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+        if (diagState is DiagnosticsState.Error) {
+            Surface(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = RoundedCornerShape(999.dp),
+                color = VeloxColors.RoseContainer,
+                border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = "Riprova",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.Rose,
-                            maxLines = 1,
-                            softWrap = false,
+                    Text(
+                        text = "Riprova",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.Rose,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        } else {
+            val hasUpdate = availableUpdateVersion != null && !updateDownloading
+            val pillEnabled = !updateChecking && !updateDownloading
+            val pillBg = when {
+                hasUpdate -> VeloxColors.Emerald
+                else -> VeloxColors.CyanContainer
+            }
+            val pillBorder = when {
+                hasUpdate -> VeloxColors.Emerald
+                else -> VeloxColors.CyanBorder
+            }
+            val pillTextColor = when {
+                hasUpdate -> VeloxColors.Obsidian
+                else -> VeloxColors.Cyan
+            }
+            val pillLabel = when {
+                updateDownloading -> "$updateDownloadProgress%"
+                updateChecking -> "Controllo..."
+                availableUpdateVersion != null -> "⬆ v$availableUpdateVersion"
+                else -> "↻ Aggiorna"
+            }
+            val pillDesc = when {
+                availableUpdateVersion != null -> "Installa aggiornamento Velox $availableUpdateVersion"
+                else -> "Controlla aggiornamenti app Velox"
+            }
+
+            Surface(
+                onClick = onUpdatePillClick,
+                enabled = pillEnabled,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .semantics { contentDescription = pillDesc },
+                shape = RoundedCornerShape(999.dp),
+                color = pillBg,
+                border = BorderStroke(1.dp, pillBorder),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    if (updateChecking || updateDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 2.dp,
+                            color = VeloxColors.Cyan,
                         )
                     }
+                    Text(
+                        text = pillLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (hasUpdate) FontWeight.Bold else FontWeight.SemiBold,
+                        ),
+                        color = pillTextColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateNoticePill(
+    message: String,
+    isError: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val bg = if (isError) VeloxColors.RoseContainer else VeloxColors.EmeraldContainer
+    val border = if (isError) VeloxColors.RoseBorder else VeloxColors.EmeraldBorder
+    val textColor = if (isError) VeloxColors.RoseOnContainer else VeloxColors.EmeraldOnContainer
+    val accentColor = if (isError) VeloxColors.Rose else VeloxColors.Emerald
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(accentColor),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = textColor,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .widthIn(min = 44.dp)
+                    .semantics { contentDescription = "Chiudi notifica aggiornamento" },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "×",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = accentColor,
+                )
             }
         }
     }
