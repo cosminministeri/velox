@@ -807,17 +807,29 @@ fn finish_client_session(
         })));
     }
 
+    let session_for_events = Arc::clone(&session);
     rt.spawn(async move {
+        let mut last_drop_idr: Option<Instant> = None;
         while let Some(ev) = events.recv().await {
             match ev {
                 ClientEvent::VideoFrame(frame) => {
-                    let _ = cb_tx.try_send(ClientCallbackMsg::VideoFrame(FfiVideoFrame {
-                        frame_id: frame.frame_id,
-                        timestamp_us: frame.timestamp_us,
-                        codec: frame.codec.into(),
-                        is_keyframe: frame.is_keyframe,
-                        data: frame.payload,
-                    }));
+                    if cb_tx
+                        .try_send(ClientCallbackMsg::VideoFrame(FfiVideoFrame {
+                            frame_id: frame.frame_id,
+                            timestamp_us: frame.timestamp_us,
+                            codec: frame.codec.into(),
+                            is_keyframe: frame.is_keyframe,
+                            data: frame.payload,
+                        }))
+                        .is_err()
+                    {
+                        let should_req = last_drop_idr
+                            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(750));
+                        if should_req {
+                            last_drop_idr = Some(Instant::now());
+                            let _ = session_for_events.request_keyframe();
+                        }
+                    }
                 }
                 ClientEvent::AudioFrame(frame) => {
                     let _ = cb_tx.try_send(ClientCallbackMsg::AudioOpus(frame.payload));

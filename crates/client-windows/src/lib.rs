@@ -91,7 +91,8 @@ OPTIONS:
     --no-overlay                  Hide the discreet top-left V overlay button (Ctrl+Shift+M still opens menu)
     --no-hud                      Disable live telemetry stats in the window titlebar
     --relative-mouse              Enable Raw Input relative mouse mode for 3D/FPS apps by default
-    --no-fec                      Disable Reed-Solomon FEC video packet protection
+    --fec                         Enable opt-in Reed-Solomon FEC video datagrams (default: off, pure MoQ)
+    --no-fec                      Disable Reed-Solomon FEC video packet protection (default)
     --resolution-mode <keep|match|1080p|1440p>
                                   Optional host display resolution mode requested upon connect (default: keep)
     --no-audio                    Disable WASAPI remote audio playback
@@ -185,7 +186,7 @@ impl ConnectOptions {
             show_overlay_button: true,
             show_stats_hud: true,
             relative_mouse: false,
-            fec_enabled: true,
+            fec_enabled: false,
             resolution_mode: ResolutionCliMode::Keep,
             dry_run: false,
         }
@@ -427,7 +428,7 @@ where
     let mut show_overlay_button = true;
     let mut show_stats_hud = true;
     let mut relative_mouse = false;
-    let mut fec_enabled = true;
+    let mut fec_enabled = false;
     let mut resolution_mode = ResolutionCliMode::Keep;
     let mut dry_run = false;
 
@@ -556,6 +557,8 @@ where
             show_stats_hud = false;
         } else if arg == "--relative-mouse" {
             relative_mouse = true;
+        } else if arg == "--fec" {
+            fec_enabled = true;
         } else if arg == "--no-fec" {
             fec_enabled = false;
         } else if arg == "--resolution-mode" {
@@ -2401,7 +2404,7 @@ mod tests {
                 show_overlay_button: true,
                 show_stats_hud: true,
                 relative_mouse: false,
-                fec_enabled: true,
+                fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: true,
             })
@@ -2438,7 +2441,7 @@ mod tests {
                 show_overlay_button: true,
                 show_stats_hud: true,
                 relative_mouse: false,
-                fec_enabled: true,
+                fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
@@ -2589,7 +2592,7 @@ mod tests {
                 show_overlay_button: true,
                 show_stats_hud: true,
                 relative_mouse: false,
-                fec_enabled: true,
+                fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
@@ -2623,7 +2626,7 @@ mod tests {
                 show_overlay_button: true,
                 show_stats_hud: true,
                 relative_mouse: false,
-                fec_enabled: true,
+                fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
             })
@@ -2803,14 +2806,14 @@ mod tests {
         assert!(defaults.show_overlay_button);
         assert!(defaults.show_stats_hud);
         assert!(!defaults.relative_mouse);
-        assert!(defaults.fec_enabled);
+        assert!(!defaults.fec_enabled);
         assert_eq!(defaults.resolution_mode, ResolutionCliMode::Keep);
         assert_eq!(
             defaults.resolution_mode.to_protocol_mode(2560, 1440),
             None
         );
 
-        // Explicitly enabling/disabling every v0.8.0 flag.
+        // Explicitly enabling/disabling every v0.8.0+ flag.
         let RunMode::Connect(custom) = parse_args([
             "velox-client",
             "--connect",
@@ -2821,7 +2824,7 @@ mod tests {
             "--no-overlay",
             "--no-hud",
             "--relative-mouse",
-            "--no-fec",
+            "--fec",
             "--resolution-mode",
             "1440p",
         ])
@@ -2835,7 +2838,7 @@ mod tests {
         assert!(!custom.show_overlay_button);
         assert!(!custom.show_stats_hud);
         assert!(custom.relative_mouse);
-        assert!(!custom.fec_enabled);
+        assert!(custom.fec_enabled);
         assert_eq!(custom.resolution_mode, ResolutionCliMode::P1440);
         assert_eq!(
             custom.resolution_mode.to_protocol_mode(1920, 1080),

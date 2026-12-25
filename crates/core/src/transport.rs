@@ -52,15 +52,20 @@ const VIDEO_STREAM_OPEN_TIMEOUT: Duration = Duration::from_millis(200);
 const VIDEO_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(280);
 const FEC_DEFAULT_PARITY_PERCENT: u8 = 15;
 const FEC_MIN_DATAGRAM_BYTES: usize = FEC_HEADER_LEN + 256;
-const VIDEO_REORDER_MAX_BUFFERED: usize = 4;
-const VIDEO_REORDER_MAX_HOLD: Duration = Duration::from_millis(15);
-const VIDEO_REORDER_STREAM_MAX_HOLD: Duration = Duration::from_millis(250);
+/// Cap hybrid FEC datagram P-frames at 16 KiB (~15 shards) so unpaced UDP bursts cannot
+/// saturate Wi-Fi/4G/Tailscale queues or starve Media-over-QUIC streams.
+const FEC_HYBRID_MAX_FRAME_BYTES: usize = 16 * 1024;
+const FEC_STREAM_BARRIER_MIN_RTT: Duration = Duration::from_millis(10);
+const FEC_STREAM_BARRIER_MAX: Duration = Duration::from_millis(250);
+const VIDEO_REORDER_MAX_BUFFERED: usize = 12;
+const VIDEO_REORDER_MAX_HOLD: Duration = Duration::from_millis(45);
+const VIDEO_REORDER_STREAM_MAX_HOLD: Duration = Duration::from_millis(300);
 const VIDEO_REORDER_STREAM_POLL: Duration = Duration::from_millis(5);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
-const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(400);
+const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(750);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
@@ -657,6 +662,7 @@ struct ActiveClient {
     video_stream: Arc<tokio::sync::Mutex<Option<ActiveVideoStream>>>,
     next_gop_id: Arc<AtomicU32>,
     has_active_gop: Arc<AtomicBool>,
+    last_stream_frame_at: Arc<Mutex<Option<Instant>>>,
     supports_fec: Arc<AtomicBool>,
     input_allowed: bool,
 }
@@ -855,7 +861,7 @@ impl QuicHostServer {
             Arc::new(Mutex::new(None));
         let file_transfer_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
-        let fec_enabled = Arc::new(AtomicBool::new(true));
+        let fec_enabled = Arc::new(AtomicBool::new(false));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
@@ -1231,13 +1237,30 @@ impl QuicHostServer {
                     )));
                 }
 
-                // Hybrid fast-path: non-keyframe P-frames <= 48 KiB go over zero-RTT Reed-Solomon
-                // FEC QUIC Datagrams when both host and client support FEC and a GOP is active.
+                // Hybrid opt-in fast-path: small P-frames <= 16 KiB may use zero-RTT Reed-Solomon
+                // FEC QUIC Datagrams when BOTH host and client explicitly enable FEC, a GOP is
+                // active, and no recent MoQ Uni-Stream frame (IDR or >16 KiB P-frame) is still in
+                // flight on WAN/4G/Tailscale links (preventing datagrams from overtaking streams).
+                let stream_barrier_clear = {
+                    let rtt = active.conn.rtt();
+                    if rtt < FEC_STREAM_BARRIER_MIN_RTT {
+                        true
+                    } else {
+                        let barrier = rtt.saturating_mul(2).min(FEC_STREAM_BARRIER_MAX);
+                        active
+                            .last_stream_frame_at
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .is_none_or(|ts| ts.elapsed() >= barrier)
+                    }
+                };
                 if !is_keyframe
-                    && payload.len() <= FEC_MAX_FRAME_BYTES
+                    && payload.len() <= FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
                     && self.fec_enabled.load(Ordering::Relaxed)
                     && active.supports_fec.load(Ordering::Acquire)
                     && active.has_active_gop.load(Ordering::Acquire)
+                    && stream_barrier_clear
                 {
                     let max_dgram = active.conn.max_datagram_size().unwrap_or(0);
                     if max_dgram >= FEC_MIN_DATAGRAM_BYTES {
@@ -1347,6 +1370,14 @@ impl QuicHostServer {
 
                 match write_res {
                     Ok(Ok(())) => {
+                        if is_keyframe
+                            || payload.len()
+                                > FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
+                        {
+                            if let Ok(mut last_ts) = active.last_stream_frame_at.lock() {
+                                *last_ts = Some(Instant::now());
+                            }
+                        }
                         if is_keyframe {
                             active.has_active_gop.store(true, Ordering::Release);
                         }
@@ -1660,6 +1691,7 @@ async fn handle_host_connection(
             video_stream: Arc::new(tokio::sync::Mutex::new(None)),
             next_gop_id: Arc::new(AtomicU32::new(1)),
             has_active_gop: Arc::new(AtomicBool::new(false)),
+            last_stream_frame_at: Arc::new(Mutex::new(None)),
             supports_fec: Arc::clone(&client_supports_fec),
             input_allowed,
         }) {
@@ -1955,7 +1987,7 @@ impl Default for ClientConnectOptions {
     fn default() -> Self {
         Self {
             open_timeout: HANDSHAKE_TIMEOUT,
-            fec_enabled: true,
+            fec_enabled: false,
         }
     }
 }
@@ -2053,7 +2085,7 @@ impl QuicClientSession {
             profile,
             ClientConnectOptions {
                 open_timeout,
-                fec_enabled: true,
+                fec_enabled: false,
             },
         )
         .await
@@ -4073,23 +4105,28 @@ mod tests {
         );
         assert!(buf.next_deadline().is_none());
 
-        // Missing frame 5 causes frame 6 to expire after 15ms and request a keyframe.
-        let r6 = buf.push(make_frame(6, false), t0 + Duration::from_millis(10));
+        // Missing frame 5 causes frame 6 to expire after `VIDEO_REORDER_MAX_HOLD` and request a keyframe.
+        let arrived_6 = t0 + Duration::from_millis(10);
+        let r6 = buf.push(make_frame(6, false), arrived_6);
         assert!(r6.ready.is_empty());
-        let not_yet = buf.flush_expired(t0 + Duration::from_millis(20), None);
+        let not_yet = buf.flush_expired(arrived_6 + Duration::from_millis(20), None);
         assert!(!not_yet.request_keyframe);
+        let past_hold = arrived_6 + VIDEO_REORDER_MAX_HOLD + Duration::from_millis(1);
         // If frame 5 is actively streaming over a reliable MoQ uni-stream, frame 6 is deferred.
-        let deferred = buf.flush_expired(t0 + Duration::from_millis(26), Some(5));
+        let deferred = buf.flush_expired(past_hold, Some(5));
         assert!(!deferred.request_keyframe);
         assert_eq!(deferred.dropped, 0);
         // Once frame 5 is no longer in flight (lost datagram), frame 6 expires immediately.
-        let expired = buf.flush_expired(t0 + Duration::from_millis(26), None);
+        let expired = buf.flush_expired(past_hold, None);
         assert_eq!(expired.dropped, 1);
         assert!(expired.request_keyframe);
         assert!(buf.next_deadline().is_none());
 
         // Recovery IDR frame 8 supersedes the gap immediately without waiting.
-        let r8 = buf.push(make_frame(8, true), t0 + Duration::from_millis(30));
+        let r8 = buf.push(
+            make_frame(8, true),
+            past_hold + Duration::from_millis(4),
+        );
         assert_eq!(
             r8.ready.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
             vec![8]
@@ -4133,11 +4170,17 @@ mod tests {
             pairing_code: None,
         };
 
-        let (client, mut client_events) = QuicClientSession::connect(
+        server.set_fec_enabled(true);
+        let (client, mut client_events) = QuicClientSession::connect_with_config(
+            None,
             addr,
             Some(&valid_fp),
             hello.clone(),
             QualityProfile::LanUltra,
+            ClientConnectOptions {
+                open_timeout: Duration::from_secs(2),
+                fec_enabled: true,
+            },
         )
         .await
         .expect("connect fec client");

@@ -80,7 +80,7 @@ impl Default for VeloxSettings {
             host_display_index: 0,
             host_audio_enabled: true,
             host_audio_exclude_process: None,
-            host_fec_enabled: true,
+            host_fec_enabled: false,
             start_minimized: false,
             client_windowed_default: true,
             client_vsync: false,
@@ -88,7 +88,7 @@ impl Default for VeloxSettings {
             client_show_overlay_button: true,
             client_show_stats_hud: true,
             client_relative_mouse_default: false,
-            client_fec_enabled: true,
+            client_fec_enabled: false,
         }
     }
 }
@@ -624,14 +624,14 @@ mod tests {
         assert!(def.client_show_overlay_button);
         assert!(def.client_show_stats_hud);
         assert!(!def.client_relative_mouse_default);
-        assert!(def.client_fec_enabled);
+        assert!(!def.client_fec_enabled);
         assert_eq!(def.host_fps, 60);
         assert_eq!(def.host_max_bitrate_kbps, 25_000);
         assert_eq!(def.host_resolution_mode, ResolutionMode::KeepHost);
         assert_eq!(def.host_display_index, 0);
         assert!(def.host_audio_enabled);
         assert_eq!(def.host_audio_exclude_process, None);
-        assert!(def.host_fec_enabled);
+        assert!(!def.host_fec_enabled);
         assert!(!def.start_minimized);
     }
 
@@ -645,7 +645,7 @@ mod tests {
             host_display_index: 2,
             host_audio_enabled: false,
             host_audio_exclude_process: Some("discord.exe".to_owned()),
-            host_fec_enabled: false,
+            host_fec_enabled: true,
             start_minimized: true,
             client_windowed_default: false,
             client_vsync: true,
@@ -653,7 +653,7 @@ mod tests {
             client_show_overlay_button: false,
             client_show_stats_hud: false,
             client_relative_mouse_default: true,
-            client_fec_enabled: false,
+            client_fec_enabled: true,
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);

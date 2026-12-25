@@ -411,8 +411,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.9.0";
-    const WINDOW_TITLE: &str = "Velox v0.9.0";
+    const APP_VERSION_TAG: &str = "v0.9.1";
+    const WINDOW_TITLE: &str = "Velox v0.9.1";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -695,8 +695,8 @@ mod platform {
         if settings.client_relative_mouse_default {
             args.push("--relative-mouse".to_owned());
         }
-        if !settings.client_fec_enabled {
-            args.push("--no-fec".to_owned());
+        if settings.client_fec_enabled {
+            args.push("--fec".to_owned());
         }
     }
 
@@ -5027,6 +5027,7 @@ mod platform {
                 "--no-overlay",
                 "--no-hud",
                 "--relative-mouse",
+                "--fec",
                 "--no-fec",
             ] {
                 assert!(
@@ -5042,7 +5043,7 @@ mod platform {
                 client_show_overlay_button: false,
                 client_show_stats_hud: false,
                 client_relative_mouse_default: true,
-                client_fec_enabled: false,
+                client_fec_enabled: true,
                 ..VeloxSettings::default()
             };
             let custom_args = build_client_launch_args(
@@ -5060,7 +5061,7 @@ mod platform {
                 "--no-overlay",
                 "--no-hud",
                 "--relative-mouse",
-                "--no-fec",
+                "--fec",
             ] {
                 assert!(
                     custom_args.contains(&required.to_owned()),
@@ -5091,7 +5092,7 @@ mod platform {
                 "--no-overlay",
                 "--no-hud",
                 "--relative-mouse",
-                "--no-fec",
+                "--fec",
             ] {
                 assert!(
                     friend_args.contains(&required.to_owned()),
@@ -5436,15 +5437,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.7.0"), (0, 7, 0));
             assert_eq!(parse_velox_window_version("Velox v0.7.1"), (0, 7, 1));
             assert_eq!(parse_velox_window_version("Velox v0.7.2"), (0, 7, 2));
-            assert_eq!(parse_velox_window_version("Velox v0.8.0"), (0, 8, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 9, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.9.0"), (0, 9, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 9, 1));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.9.0")
-                    > parse_velox_window_version("Velox v0.8.0")
+                parse_velox_window_version("Velox v0.9.1")
+                    > parse_velox_window_version("Velox v0.9.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.9.1")
+                parse_velox_window_version("Velox v0.9.2")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

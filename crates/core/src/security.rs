@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::protocol::{PairingPayload, ProtocolError};
 
 pub const VELOX_ALPN: &[u8] = b"velox/1";
-pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 128 * 1024;
+pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
 pub const QUIC_INITIAL_MTU: u16 = 1250;
 pub const QUIC_MIN_MTU: u16 = 1200;
 /// Cap PMTU discovery at 1250 bytes so Tailscale/WireGuard (MTU 1280) and 4G/5G tunnels

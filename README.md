@@ -27,7 +27,7 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.9.0** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.9.1** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Runtime & UX Finestra** | **100% nativo** (`Velox.exe` singolo ~11.5 MB GPU Direct2D+DirectWrite, zero DLL esterne), **si apre sempre in finestra di default** (non invasivo!) + **pannello `⚙ Impostazioni`** + **Overlay `Ctrl+Shift+M` / `Ctrl+Shift+F`** | 150–400 MB RAM + browser Chromium, spesso invasivo a schermo intero |
 | **Ag-Sync Integrato (File & Progetti)** | **Trasferimento file & interi progetti PC ↔ PC e Android ↔ PC** sullo stesso tunnel QUIC cifrato (`0x05`): **Drag & Drop** sulla finestra, **Browser remoto** (`Desktop`/`Documenti`/`Download`), **Smart Exclude** (`node_modules`/`target`/`.gradle`/`dist`/`.venv` mantenendo `.git`/`.agent`/`.env`/`.sqlite`), **SHA-256** + **backup `.velox-backups/`** | Limiti dimensione, niente smart exclude progetti o upload su cloud terzi |
@@ -105,7 +105,7 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.9.0 — Ag-Sync & Rich Clipboard Edition)
+### Scelte tecniche chiave (Velox v0.9.1 — Ag-Sync, Rich Clipboard & Mobile FPS Stability)
 - **Ag-Sync Integrato (File & Interi Progetti PC ↔ PC e Android ↔ PC):** sullo stream QUIC dedicato `STREAM_TAG_FILE_TRANSFER (0x05)` (`Semaphore(4)`, zero blocchi sul video) puoi trascinare file/cartelle direttamente nella finestra Viewer (`WM_DROPFILES`), aprire **`Ctrl+Shift+F`** (Windows) o **`File`** (Android) per inviare file/foto o **interi progetti con Smart Exclude Ag-Sync** (salta automaticamente `node_modules`, `target`, `.gradle`, `dist`, `build`, `.next`, `.venv` preservando `.git`, `.agent`, `PROJECT_GRAPH.md`, `.env` e `.sqlite`), oppure **sfogliare e scaricare** da `Desktop`/`Documenti`/`Download` del PC remoto. Ogni file è verificato **SHA-256** in streaming 64 KiB con staging RAII e **backup preventivo automatico** in `.velox-backups/`. In modalità `VeloxService` (`SYSTEM`), l'Host usa **`ImpersonateLoggedOnUser` + `RevertToSelf` RAII** (`WTSQueryUserToken`), bloccando junction NTFS/symlink e salvando nel vero profilo utente (`Desktop\Velox Received`).
 - **Appunti Ricchi Istantanei (`Ctrl+C` ↔ `Ctrl+V` — Testo, Screenshot PNG & File `CF_HDROP`):** `HostClipboardDaemon` dedicato su `WinSta0\Default` (`OpenClipboard(Some(hwnd))` reale + `AddClipboardFormatListener` `WM_CLIPBOARDUPDATE` < 1 ms + `apply_remote_sync(180ms)`), apertura eager dello stream `0x03`, Sync-on-Focus + pre-paste flush su `Ctrl+V` (barriera 40 ms a caldo), **Testo 2 MiB**, **Immagini PNG/DIB 8 MiB** via Windows WIC nativo (offload asincrono) e **File `CF_HDROP`** (copi file/cartelle con `Ctrl+C` su PC A → trasferimento automatico + `CF_HDROP` pronto per `Ctrl+V` in Esplora File su PC B!). Su Android: sync su `onWindowFocusChanged(true)` (Android 10–15), pill 1-tap **`Appunti`** in `QuickKeyBar` e immagini PNG via `FileProvider`.
 - **Zero-Copy VRAM End-to-End (Host & Client):** lato Host, `DxgiCapturer` (`DuplicateOutput1` con skip automatico del 1° frame warmup FP16 su Windows 11 HDR) scrive direttamente in un **ring pool VRAM a 8 slot NV12** tramite `ID3D11VideoProcessor` e consegna la texture GPU a **NVENC MFT** via `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` (**zero copie PCIe**, **`3.23 ms`** encode e **`5.75 ms`** totali su RTX 3090 HDR). Lato Client Windows, il decoder Media Foundation decodifica direttamente in VRAM D3D11 con guardia `device_generation` anti-TDR e consegna la texture a `IDXGISwapChain1` (`< 1 ms`, VSync ON/OFF).
@@ -129,7 +129,7 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (D3D11 Zero-Copy → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`), VSync configurabile ON/OFF |
 | **Dimensione `Velox.exe` (All-in-One Host + Service + Viewer + Ag-Sync + Updater)** | **`~11.47 MB`** | Singolo file portatile, 0 DLL esterne (solo Windows OS), zero PowerShell |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~20.27 MB` (`v0.9.0` / `versionCode 11`) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~20.27 MB` (`v0.9.1` / `versionCode 12`) |
 | **Qualità & Verifica automatica** | **`220/220` test OK** | `0` warning `clippy -D warnings` · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
@@ -162,7 +162,7 @@ Scarica i binari pronti all'uso dalla pagina **[Releases](https://github.com/cos
 2. Clicca **`Avvia ▶`** direttamente sulla card del tuo PC nella griglia dispositivi (o inserisci IP + **Chiave Personale** in *Connessione Rapida*).
 
 ### 3. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.9.0`, `versionCode 11`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.9.1`, `versionCode 12`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 

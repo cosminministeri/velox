@@ -82,9 +82,16 @@ class HardwareDecoder(
                 drainOutputLocked(activeCodec, submitStartNs)
 
                 var inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
-                if (inputIndex < 0 && isKeyframe) {
+                if (inputIndex < 0) {
+                    // Drain newly completed output surfaces and retry once for BOTH P-frames and
+                    // keyframes so brief mobile GPU spikes do not reset the entire GOP to 0 FPS.
                     drainOutputLocked(activeCodec, submitStartNs)
-                    inputIndex = activeCodec.dequeueInputBuffer(KEYFRAME_DEQUEUE_TIMEOUT_US)
+                    val retryTimeoutUs = if (isKeyframe) {
+                        KEYFRAME_DEQUEUE_TIMEOUT_US
+                    } else {
+                        INPUT_DEQUEUE_TIMEOUT_US
+                    }
+                    inputIndex = activeCodec.dequeueInputBuffer(retryTimeoutUs)
                 }
 
                 if (inputIndex < 0) {
@@ -427,8 +434,8 @@ class HardwareDecoder(
     private companion object {
         private const val MIN_DIMENSION = 16
         private const val MAX_INPUT_BUFFER_BYTES = 2 * 1024 * 1024
-        private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
-        private const val KEYFRAME_DEQUEUE_TIMEOUT_US = 5_000L
+        private const val INPUT_DEQUEUE_TIMEOUT_US = 12_000L
+        private const val KEYFRAME_DEQUEUE_TIMEOUT_US = 25_000L
         private const val MAX_DRAIN_ITERATIONS = 32
         private const val TIMING_RING_SIZE = 16
         private const val TIMING_RING_MASK = TIMING_RING_SIZE - 1

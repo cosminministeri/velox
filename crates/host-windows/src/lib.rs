@@ -80,7 +80,7 @@ const MIN_BITRATE_KBPS: u32 = 300;
 const MAX_BITRATE_KBPS: u32 = 150_000;
 const ENCODE_TEST_FRAMES: usize = 5;
 const DXGI_CAPTURE_TIMEOUT_MS: u32 = 8;
-const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(300);
+const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(800);
 const UPNP_LEASE_SECS: u32 = 3_600;
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(1_800);
 const SIGNALING_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
@@ -2965,8 +2965,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             }
         });
 
-        // Video capture + hardware encode -> QUIC video transport (capacity 2 = ultra-low latency).
-        let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(2);
+        // Video capture + hardware encode -> QUIC video transport (capacity 4 = ~66ms burst cushion
+        // for mobile/WAN BBR pacing without adding latency on uncongested links).
+        let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(4);
         let video_state = VideoPipelineState {
             shutdown: Arc::clone(&shutdown),
             client_active: Arc::clone(&client_active),
