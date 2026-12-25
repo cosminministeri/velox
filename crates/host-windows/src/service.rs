@@ -2827,6 +2827,8 @@ mod win {
             "friends.json",
             "live_pin.secret",
             "github.token",
+            "security_audit.log",
+            "security_audit.log.1",
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -2958,6 +2960,8 @@ mod win {
     fn remove_velox_firewall_rules_native(dest_exe: Option<&Path>, port: Option<u16>) {
         let mut rule_names: Vec<String> = vec![
             "Velox Service (UDP 47984)".to_owned(),
+            "Velox Service LAN (UDP 47984)".to_owned(),
+            "Velox Service Tailscale (UDP 47984)".to_owned(),
             "Velox Service Discovery LAN (UDP 47986)".to_owned(),
             "Velox Service Discovery Tailscale (UDP 47986)".to_owned(),
             "Velox Service Updates Tailscale (TCP 47987)".to_owned(),
@@ -2970,6 +2974,8 @@ mod win {
         ];
         if let Some(custom_port) = port.filter(|&p| p != velox_core::DEFAULT_PORT) {
             rule_names.push(format!("Velox Service (UDP {custom_port})"));
+            rule_names.push(format!("Velox Service LAN (UDP {custom_port})"));
+            rule_names.push(format!("Velox Service Tailscale (UDP {custom_port})"));
             rule_names.push(format!("Velox Host (UDP {custom_port})"));
         }
         for rule in &rule_names {
@@ -3010,7 +3016,8 @@ mod win {
 
     fn configure_firewall_rules_native(dest_exe: &Path, port: u16) {
         let exe_str = dest_exe.to_string_lossy().into_owned();
-        let main_rule = format!("Velox Service (UDP {port})");
+        let lan_rule = format!("Velox Service LAN (UDP {port})");
+        let ts_rule = format!("Velox Service Tailscale (UDP {port})");
         remove_velox_firewall_rules_native(Some(dest_exe), Some(port));
 
         let add_rule = |name: &str,
@@ -3043,14 +3050,17 @@ mod win {
             }
         };
 
-        add_rule(&main_rule, "UDP", port, "any", None);
+        // Fortress Firewall Policy: ZERO wide-open Public/WAN inbound rules.
+        // QUIC host port is strictly scoped to trusted Private/Domain LocalSubnet + Tailscale CGNAT.
+        add_rule(&lan_rule, "UDP", port, "private,domain", Some("LocalSubnet"));
+        add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"));
         if port != DISCOVERY_PORT {
             add_rule(
                 "Velox Service Discovery LAN (UDP 47986)",
                 "UDP",
                 DISCOVERY_PORT,
                 "private,domain",
-                None,
+                Some("LocalSubnet"),
             );
             add_rule(
                 "Velox Service Discovery Tailscale (UDP 47986)",
@@ -3060,19 +3070,13 @@ mod win {
                 Some("100.64.0.0/10"),
             );
         }
+        // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on LAN/Public Wi-Fi).
         add_rule(
             "Velox Service Updates Tailscale (TCP 47987)",
             "TCP",
             UPDATES_HTTP_PORT,
             "any",
             Some("100.64.0.0/10"),
-        );
-        add_rule(
-            "Velox Service Updates LAN (TCP 47987)",
-            "TCP",
-            UPDATES_HTTP_PORT,
-            "private,domain",
-            None,
         );
     }
 

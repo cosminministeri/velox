@@ -13,19 +13,19 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
+use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.11.0";
+pub const APP_VERSION: &str = "0.12.0";
 
-/// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
+/// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
 
 #[cfg(windows)]
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.11.0";
+const USER_AGENT: &str = "Velox-Updater/0.12.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -37,7 +37,7 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 14;
+const DEFAULT_ANDROID_VERSION_CODE: u32 = 15;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -674,15 +674,27 @@ fn compute_or_get_cached_sha256(cache: &DigestCache, path: &Path) -> std::io::Re
     Ok((hashed_bytes, sha256))
 }
 
-/// Starts the built-in local LAN/Tailscale peer-to-peer HTTP update server on `0.0.0.0:47987`.
+/// Starts the built-in Tailscale-only peer-to-peer HTTP update server bound exclusively to
+/// `<tailscale_ip>:47987` (NEVER `0.0.0.0:47987`).
 ///
-/// Binding failure is non-fatal (logs a warning and returns `None`).
+/// If Tailscale is not active on this host, returns `None` so zero TCP ports are exposed on
+/// LAN or Public Wi-Fi.
 pub fn start_update_server(
     updates_dir: PathBuf,
+    tailscale_ip: Option<&str>,
     shutdown: Arc<AtomicBool>,
 ) -> Option<UpdateServerHandle> {
+    let bind_ip = match tailscale_ip.and_then(|s| s.trim().parse::<std::net::IpAddr>().ok()) {
+        Some(ip) if is_tailscale_or_loopback_source(ip) && !ip.is_loopback() => ip,
+        _ => {
+            tracing::info!(
+                "Tailscale interface not active; disabling P2P update HTTP server (TCP 47987) to keep LAN/Public interfaces closed"
+            );
+            return None;
+        }
+    };
     start_update_server_inner(
-        SocketAddr::from(([0, 0, 0, 0], UPDATE_HTTP_PORT)),
+        SocketAddr::new(bind_ip, UPDATE_HTTP_PORT),
         updates_dir,
         shutdown,
         None,
@@ -731,8 +743,8 @@ fn start_update_server_inner(
             while !shutdown_for_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
-                        // STRICT SECURITY: never serve updates to public Internet IPs.
-                        if !is_allowed_discovery_source(peer_addr.ip()) {
+                        // STRICT SECURITY: serve peer updates ONLY to Tailscale CGNAT peers (or loopback in tests).
+                        if !is_tailscale_or_loopback_source(peer_addr.ip()) {
                             drop(stream);
                             continue;
                         }
@@ -3196,12 +3208,12 @@ mod tests {
 
         // 5. Static manifest.json override advertises newer version cleanly to check_peer_addr_for_update.
         let override_manifest = format!(
-            r#"{{"version":"0.12.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            r#"{{"version":"0.13.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
             fake_exe_bytes.len()
         );
         fs::write(updates_dir.join("manifest.json"), override_manifest).expect("write override");
         let detected = check_peer_addr_for_update(addr).expect("check loopback peer");
-        assert_eq!(detected.version, "0.12.0");
+        assert_eq!(detected.version, "0.13.0");
         assert!(!detected.is_installer);
         assert!(is_newer_version(APP_VERSION, &detected.version));
 

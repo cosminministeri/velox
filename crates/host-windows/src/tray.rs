@@ -411,8 +411,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.11.0";
-    const WINDOW_TITLE: &str = "Velox v0.11.0";
+    const APP_VERSION_TAG: &str = "v0.12.0";
+    const WINDOW_TITLE: &str = "Velox v0.12.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -879,6 +879,7 @@ mod platform {
         dst.host_audio_enabled = src.host_audio_enabled;
         dst.host_audio_exclude_process = src.host_audio_exclude_process.clone();
         dst.host_fec_enabled = src.host_fec_enabled;
+        dst.host_allow_public_wan = src.host_allow_public_wan;
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
     }
@@ -1538,6 +1539,7 @@ mod platform {
         mouse_tracked: bool,
         suppress_target_change: bool,
         live: LiveDisplayInfo,
+        access_key_weak: bool,
         host_feedback: String,
         host_feedback_is_err: bool,
         show_settings_view: bool,
@@ -3342,6 +3344,8 @@ mod platform {
         // Only 3 dark borderless EDIT boxes live as native Win32 child windows; every card,
         // button, pill, segmented control, icon, and glow is Direct2D GPU-rendered.
         let initial_key_text = config.initial_access_key.as_deref().unwrap_or("");
+        let initial_access_key_weak =
+            !initial_key_text.trim().is_empty() && initial_key_text.trim().len() < 8;
         let edit_access_key = create_dark_edit(
             hwnd,
             hinstance,
@@ -3456,6 +3460,7 @@ mod platform {
                 mouse_tracked: false,
                 suppress_target_change: false,
                 live,
+                access_key_weak: initial_access_key_weak,
                 host_feedback: initial_feedback,
                 host_feedback_is_err: initial_feedback_err,
                 show_settings_view: false,
@@ -3847,6 +3852,7 @@ mod platform {
                 primary_addr,
                 secondary_ep,
                 pairing_pin: live.pairing_code.clone(),
+                access_key_weak: st.access_key_weak,
                 host_feedback: st.host_feedback.clone(),
                 host_feedback_is_err: st.host_feedback_is_err,
                 update_label: format_update_pill_label(upd_busy, upd_ver.as_deref()),
@@ -4323,6 +4329,57 @@ mod platform {
                     _ => {}
                 }
             }
+            DashboardHit::GenerateStrongAccessKey => {
+                match velox_core::friends::generate_friend_secret() {
+                    Ok(strong_key) => {
+                        set_window_text(ctx.edit_access_key, &strong_key);
+                        let copied = write_clipboard_text(&strong_key);
+                        if let Some(ref cb) = ctx.config.on_access_key_saved {
+                            match cb(Some(strong_key.clone())) {
+                                Ok(true) => {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.access_key_weak = false;
+                                    st.host_feedback = if copied {
+                                        "Chiave forte 80-bit salvata e copiata!".to_owned()
+                                    } else {
+                                        "Chiave forte 80-bit salvata!".to_owned()
+                                    };
+                                    st.host_feedback_is_err = false;
+                                }
+                                Ok(false) => {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.access_key_weak = false;
+                                    st.host_feedback = "Chiave rimossa (solo PIN).".to_owned();
+                                    st.host_feedback_is_err = false;
+                                }
+                                Err(err) => {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.host_feedback = if err.starts_with("Servizio protetto:") {
+                                        err
+                                    } else {
+                                        format!("Errore: {err}")
+                                    };
+                                    st.host_feedback_is_err = true;
+                                }
+                            }
+                        } else {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = if copied {
+                                "Chiave forte 80-bit generata e copiata (premi Salva).".to_owned()
+                            } else {
+                                "Chiave forte 80-bit generata (premi Salva).".to_owned()
+                            };
+                            st.host_feedback_is_err = false;
+                        }
+                    }
+                    Err(err) => {
+                        let mut st = ctx.state.borrow_mut();
+                        st.host_feedback = format!("Errore generazione chiave: {err}");
+                        st.host_feedback_is_err = true;
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::SaveAccessKey => {
                 let raw_key = read_window_text(ctx.edit_access_key);
                 let trimmed = raw_key.trim().to_owned();
@@ -4341,13 +4398,20 @@ mod platform {
                             if read_window_text(ctx.edit_pin).trim().is_empty() {
                                 set_window_text(ctx.edit_pin, &trimmed);
                             }
+                            let is_weak = trimmed.len() < 8;
                             let mut st = ctx.state.borrow_mut();
-                            st.host_feedback =
-                                "Chiave salvata! Impostala uguale sui tuoi device.".to_owned();
-                            st.host_feedback_is_err = false;
+                            st.access_key_weak = is_weak;
+                            st.host_feedback = if is_weak {
+                                "Salvata (corta: usa Gen per 80-bit). Solo LAN/Tailscale."
+                                    .to_owned()
+                            } else {
+                                "Chiave salvata! Impostala uguale sui tuoi device.".to_owned()
+                            };
+                            st.host_feedback_is_err = is_weak;
                         }
                         Ok(false) => {
                             let mut st = ctx.state.borrow_mut();
+                            st.access_key_weak = false;
                             st.host_feedback = "Chiave rimossa (solo PIN).".to_owned();
                             st.host_feedback_is_err = false;
                         }
@@ -5689,18 +5753,19 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.9.0"), (0, 9, 0));
             assert_eq!(parse_velox_window_version("Velox v0.9.1"), (0, 9, 1));
             assert_eq!(parse_velox_window_version("Velox v0.10.0"), (0, 10, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 11, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.11.0"), (0, 11, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 12, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.11.0")
-                    > parse_velox_window_version("Velox v0.10.0")
+                parse_velox_window_version("Velox v0.12.0")
+                    > parse_velox_window_version("Velox v0.11.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.11.1")
+                parse_velox_window_version("Velox v0.12.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.12")
+                parse_velox_window_version("Velox v0.13")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 

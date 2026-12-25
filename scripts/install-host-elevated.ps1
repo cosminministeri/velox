@@ -183,18 +183,31 @@ function Register-VeloxFirewallRules {
         [string]$ProgramPath
     )
 
-    Write-Host "Configuring Windows Firewall inbound rules for '$ProgramPath'..." -ForegroundColor Cyan
+    Write-Host "Configuring Fortress Windows Firewall inbound rules for '$ProgramPath'..." -ForegroundColor Cyan
     Remove-NetFirewallRule -DisplayName "Velox Host*" -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName "Velox Service*" -ErrorAction SilentlyContinue
 
     New-NetFirewallRule `
-        -DisplayName $fwRuleName `
+        -DisplayName "Velox Host LAN (UDP $Port)" `
         -Direction Inbound `
         -Action Allow `
         -Protocol UDP `
         -LocalPort "$Port" `
+        -RemoteAddress "LocalSubnet" `
+        -Program $ProgramPath `
+        -Profile Private,Domain `
+        -Description "Allow Velox native QUIC remote desktop traffic strictly on Private/Domain LAN (UDP $Port)." | Out-Null
+
+    New-NetFirewallRule `
+        -DisplayName "Velox Host Tailscale (UDP $Port)" `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol UDP `
+        -LocalPort "$Port" `
+        -RemoteAddress "100.64.0.0/10" `
         -Program $ProgramPath `
         -Profile Any `
-        -Description "Allow Velox native QUIC remote desktop traffic on UDP $Port." | Out-Null
+        -Description "Allow Velox native QUIC remote desktop traffic exclusively from Tailscale CGNAT (UDP $Port)." | Out-Null
 
     if ($Port -ne $discoveryPort) {
         New-NetFirewallRule `
@@ -203,9 +216,10 @@ function Register-VeloxFirewallRules {
             -Action Allow `
             -Protocol UDP `
             -LocalPort "$discoveryPort" `
+            -RemoteAddress "LocalSubnet" `
             -Program $ProgramPath `
             -Profile Private,Domain `
-            -Description "Allow Velox LAN peer discovery on Private/Domain networks (UDP $discoveryPort)." | Out-Null
+            -Description "Allow Velox LAN peer discovery strictly on Private/Domain LocalSubnet (UDP $discoveryPort)." | Out-Null
 
         New-NetFirewallRule `
             -DisplayName "Velox Host Discovery Tailscale (UDP $discoveryPort)" `
@@ -218,16 +232,6 @@ function Register-VeloxFirewallRules {
             -Profile Any `
             -Description "Allow Velox Tailscale peer discovery exclusively from Tailscale CGNAT (UDP $discoveryPort)." | Out-Null
     }
-
-    New-NetFirewallRule `
-        -DisplayName "Velox Host Updater LAN (TCP $updatePort)" `
-        -Direction Inbound `
-        -Action Allow `
-        -Protocol TCP `
-        -LocalPort "$updatePort" `
-        -Program $ProgramPath `
-        -Profile Private,Domain `
-        -Description "Allow Velox LAN peer-to-peer update server on Private/Domain networks (TCP $updatePort)." | Out-Null
 
     New-NetFirewallRule `
         -DisplayName "Velox Host Updater Tailscale (TCP $updatePort)" `
@@ -324,7 +328,9 @@ function Set-SharedConfigAcls {
         "access.key",
         "friends.json",
         "live_pin.secret",
-        "github.token"
+        "github.token",
+        "security_audit.log",
+        "security_audit.log.1"
     )
     foreach ($name in $secretFiles) {
         $filePath = Join-Path $sharedConfigDir $name

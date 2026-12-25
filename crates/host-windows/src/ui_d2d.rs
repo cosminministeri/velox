@@ -50,7 +50,7 @@ pub const DASHBOARD_H: i32 = 550;
 pub const SIDEBAR_W: f32 = 272.0;
 
 /// Single-source-of-truth DIP rects for the 3 native dark `EDIT` boxes on the Dashboard.
-pub const RECT_EDIT_ACCESS_KEY: (i32, i32, i32, i32) = (32, 398, 142, 30);
+pub const RECT_EDIT_ACCESS_KEY: (i32, i32, i32, i32) = (32, 398, 108, 30);
 pub const RECT_EDIT_TARGET: (i32, i32, i32, i32) = (310, 434, 250, 34);
 pub const RECT_EDIT_PIN: (i32, i32, i32, i32) = (570, 434, 124, 34);
 
@@ -166,6 +166,7 @@ pub enum DashboardHit {
     CopyPin,
     InviteFriend,
     CopyPrimaryLink,
+    GenerateStrongAccessKey,
     SaveAccessKey,
     CheckOrApplyUpdate,
     HideToTray,
@@ -312,6 +313,7 @@ pub struct DashboardRenderVm {
     pub primary_addr: String,
     pub secondary_ep: String,
     pub pairing_pin: String,
+    pub access_key_weak: bool,
     pub host_feedback: String,
     pub host_feedback_is_err: bool,
     pub update_label: String,
@@ -1297,10 +1299,18 @@ impl D2dUiRenderer {
             C_TEXT_SECONDARY,
         );
         self.draw_text(
-            "Accesso fisso senza PIN",
+            if vm.access_key_weak {
+                "⚠ Chiave corta (<8 car.) · clicca Gen"
+            } else {
+                "Accesso fisso senza PIN (LAN/Tailscale)"
+            },
             &self.formats.small,
             DipRect::new(32.0, 379.0, 208.0, 15.0),
-            C_TEXT_MUTED,
+            if vm.access_key_weak {
+                C_AMBER
+            } else {
+                C_TEXT_MUTED
+            },
         );
         self.draw_input_box(
             DipRect::new(
@@ -1311,7 +1321,19 @@ impl D2dUiRenderer {
             ),
             vm.focused_edit == 1,
         );
-        let save_rc = DipRect::new(180.0, 398.0, 60.0, 30.0);
+        let gen_rc = DipRect::new(145.0, 398.0, 40.0, 30.0);
+        self.draw_secondary_button(
+            gen_rc,
+            "Gen",
+            vm.hovered == Some(DashboardHit::GenerateStrongAccessKey),
+            vm.pressed == Some(DashboardHit::GenerateStrongAccessKey),
+            false,
+        );
+        hits.push(HitRegion {
+            rect: gen_rc,
+            hit: DashboardHit::GenerateStrongAccessKey,
+        });
+        let save_rc = DipRect::new(190.0, 398.0, 50.0, 30.0);
         self.draw_secondary_button(
             save_rc,
             "Salva",
@@ -3325,6 +3347,25 @@ mod tests {
             assert!(btns[i].x >= 294.0 && btns[i].x + btns[i].w <= 838.5);
             for j in (i + 1)..btns.len() {
                 assert!(intersect_rects(btns[i], btns[j]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn access_key_row_controls_do_not_overlap() {
+        let edit_rc = DipRect::new(
+            RECT_EDIT_ACCESS_KEY.0 as f32,
+            RECT_EDIT_ACCESS_KEY.1 as f32,
+            RECT_EDIT_ACCESS_KEY.2 as f32,
+            RECT_EDIT_ACCESS_KEY.3 as f32,
+        );
+        let gen_rc = DipRect::new(145.0, 398.0, 40.0, 30.0);
+        let save_rc = DipRect::new(190.0, 398.0, 50.0, 30.0);
+        let items = [edit_rc, gen_rc, save_rc];
+        for i in 0..items.len() {
+            assert!(items[i].x >= 32.0 && items[i].x + items[i].w <= 240.5);
+            for j in (i + 1)..items.len() {
+                assert!(intersect_rects(items[i], items[j]).is_none());
             }
         }
     }

@@ -37,7 +37,7 @@ use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 use velox_core::transport::{
     normalize_persistent_access_key, HostAuthDecision, HostAuthHook, HostEvent, HostSessionConfig,
-    IncomingAuthRequest, QuicHostServer,
+    IncomingAuthRequest, QuicHostServer, SecurityAuditEvent, SecurityAuditKind,
 };
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::protocol::{
@@ -1281,6 +1281,106 @@ struct NatUpnpTaskConfig {
     live_status_dirty: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+}
+
+const SECURITY_AUDIT_LOG_FILENAME: &str = "security_audit.log";
+const SECURITY_AUDIT_LOG_BACKUP: &str = "security_audit.log.1";
+const MAX_SECURITY_AUDIT_LOG_BYTES: u64 = 512 * 1024;
+
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn sanitize_audit_field(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '"' || ch == '\r' || ch == '\n' {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "-".to_owned()
+    } else {
+        out
+    }
+}
+
+fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
+    use std::io::Write;
+    let log_path = id_dir.join(SECURITY_AUDIT_LOG_FILENAME);
+    let backup_path = id_dir.join(SECURITY_AUDIT_LOG_BACKUP);
+    if is_symlink_or_reparse_point(id_dir)
+        || is_symlink_or_reparse_point(&log_path)
+        || is_symlink_or_reparse_point(&backup_path)
+    {
+        tracing::warn!(
+            path = %log_path.display(),
+            "refusing to write security_audit.log through symlink/reparse point"
+        );
+        return;
+    }
+
+    let mut existed = false;
+    if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+        if meta.len() >= MAX_SECURITY_AUDIT_LOG_BYTES {
+            let _ = std::fs::remove_file(&backup_path);
+            if std::fs::rename(&log_path, &backup_path).is_err() {
+                let _ = std::fs::remove_file(&log_path);
+            } else {
+                let _ = service::restrict_file_to_system_and_admins(&backup_path);
+            }
+        } else {
+            existed = true;
+        }
+    }
+
+    let kind_str = match ev.kind {
+        SecurityAuditKind::AuthAllowed => "AUTH_ALLOW",
+        SecurityAuditKind::AuthDenied => "AUTH_DENY",
+        SecurityAuditKind::RateLimited => "RATE_LIMIT",
+        SecurityAuditKind::LoopbackRejected => "LOOPBACK_REJECT",
+    };
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let client = sanitize_audit_field(&ev.client_name, 64);
+    let method = sanitize_audit_field(&ev.method, 32);
+    let detail = sanitize_audit_field(&ev.detail, 128);
+    let line = format!(
+        "[{ts}] {kind_str} remote={} client=\"{client}\" method={method} detail=\"{detail}\"\n",
+        ev.remote_addr
+    );
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = file.write_all(line.as_bytes());
+        if !existed {
+            let _ = service::restrict_file_to_system_and_admins(&log_path);
+        }
+    }
 }
 
 fn spawn_nat_upnp_thread(cfg: NatUpnpTaskConfig) -> Option<std::thread::JoinHandle<()>> {
@@ -2637,6 +2737,14 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
         server.set_fec_enabled(current_settings.host_fec_enabled);
+        server.set_allow_public_wan(current_settings.host_allow_public_wan);
+
+        let audit_log_dir = id_dir.clone();
+        let audit_log_lock = Arc::new(Mutex::new(()));
+        server.set_security_audit_callback(Some(Arc::new(move |ev: SecurityAuditEvent| {
+            let _guard = audit_log_lock.lock().ok();
+            append_security_audit_log(&audit_log_dir, &ev);
+        })));
 
         let running_as_system = service::is_running_as_system();
         if running_as_system {
@@ -2827,8 +2935,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             shutdown: Arc::clone(&shutdown),
         });
 
-        let update_server_handle =
-            updater::start_update_server(id_dir.join("updates"), Arc::clone(&shutdown));
+        let update_server_handle = updater::start_update_server(
+            id_dir.join("updates"),
+            tailscale_ip.as_deref(),
+            Arc::clone(&shutdown),
+        );
 
         let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
@@ -2871,15 +2982,24 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             }
         });
 
-        let nat_upnp_thread = spawn_nat_upnp_thread(NatUpnpTaskConfig {
-            host_port: server.local_addr().port(),
-            initial_lan_ip: primary_lan_ip.clone(),
-            network_snapshot: Arc::clone(&network_snapshot),
-            upnp_active: Arc::clone(&upnp_active),
-            live_status_dirty: Arc::clone(&live_status_dirty),
-            shutdown: Arc::clone(&shutdown),
-            notify_ui: Arc::clone(&notify_ui),
-        });
+        // Fortress Stealth Policy: NEVER ask the home router via UPnP to open a public WAN port
+        // automatically unless `host_allow_public_wan` is explicitly enabled in settings.json.
+        let nat_upnp_thread = if current_settings.host_allow_public_wan {
+            spawn_nat_upnp_thread(NatUpnpTaskConfig {
+                host_port: server.local_addr().port(),
+                initial_lan_ip: primary_lan_ip.clone(),
+                network_snapshot: Arc::clone(&network_snapshot),
+                upnp_active: Arc::clone(&upnp_active),
+                live_status_dirty: Arc::clone(&live_status_dirty),
+                shutdown: Arc::clone(&shutdown),
+                notify_ui: Arc::clone(&notify_ui),
+            })
+        } else {
+            tracing::info!(
+                "Fortress stealth mode active: UPnP port forwarding disabled; unsolicited public WAN UDP packets are silently dropped pre-QUIC"
+            );
+            None
+        };
 
         let signaling_rx = server.take_signaling_rx();
         let signaling_task = spawn_signaling_task(SignalingTaskConfig {
@@ -3139,6 +3259,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             last_settings_stamp = settings_stamp;
                             let new_settings = VeloxSettings::load(&settings_path);
                             server.set_fec_enabled(new_settings.host_fec_enabled);
+                            server.set_allow_public_wan(new_settings.host_allow_public_wan);
 
                             host_max_fps = new_settings.host_fps.max(1);
                             host_max_bitrate_kbps = new_settings

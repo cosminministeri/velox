@@ -72,10 +72,17 @@ const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
 const MAX_PENDING_PINGS: usize = 32;
 const PAIRING_MAX_FAILURES: u32 = 5;
 const PAIRING_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+const PAIRING_GLOBAL_WINDOW: Duration = Duration::from_secs(300);
+const PAIRING_GLOBAL_MAX_FAILURES: u32 = 15;
+const PAIRING_GLOBAL_LOCKOUT_DURATION: Duration = Duration::from_secs(300);
+const PAIRING_STRIKE_RETENTION: Duration = Duration::from_secs(7200);
+const PAIRING_INVALID_CODE_DELAY: Duration = Duration::from_millis(150);
 const MAX_PAIRING_LIMITER_IPS: usize = 4096;
 const MUX_PUNCH_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
 const MUX_SIGNALING_RX_CAP: usize = 128;
 const MUX_MAX_DRAIN_ITERS: usize = 32;
+const PUNCHED_WAN_PEER_TTL: Duration = Duration::from_secs(120);
+const MAX_PUNCHED_WAN_PEERS: usize = 64;
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -93,6 +100,27 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Returns `true` iff `ip` belongs to loopback, RFC1918 LAN, link-local, ULA IPv6,
+/// or Tailscale CGNAT (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`).
+///
+/// Any public routable Internet (WAN) address returns `false` and is silently
+/// blackholed before QUIC/TLS processing unless `allow_public_wan` is enabled.
+pub fn is_trusted_local_or_tailscale_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 0x40; // 100.64.0.0/10 (Tailscale)
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let is_ula = (s[0] & 0xfe00) == 0xfc00; // fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback() || is_ula || is_link_local
+        }
+    }
+}
+
 fn matches_signaling_peer(src: SocketAddr, peer: SocketAddr) -> bool {
     if peer.ip().is_unspecified() {
         src.port() == peer.port()
@@ -104,12 +132,59 @@ fn matches_signaling_peer(src: SocketAddr, peer: SocketAddr) -> bool {
 /// Multiplexes Quinn QUIC traffic with Signaling & UDP hole-punching datagrams on the exact
 /// same local UDP port (e.g. `47984`) while delegating all ECN/GSO/GRO/Mio I/O to Quinn's
 /// wrapped `TokioRuntime` socket.
+///
+/// Also enforces a pre-QUIC stealth blackhole filter: when `allow_public_wan` is `false`
+/// (default), unsolicited UDP datagrams from public WAN IP addresses are silently dropped
+/// with zero response bytes before Quinn/TLS 1.3 ever inspects them.
 #[derive(Debug)]
 struct VeloxMuxUdpSocket {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     raw_send_socket: std::net::UdpSocket,
     signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
+    allow_public_wan: Arc<AtomicBool>,
+    punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
+    authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
+    wan_dropped_packets: Arc<AtomicU64>,
     raw_rx_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+}
+
+impl VeloxMuxUdpSocket {
+    fn allow_punched_wan_peer(&self, ip: IpAddr, now: Instant) {
+        let canon = canonical_ip(ip);
+        if is_trusted_local_or_tailscale_ip(canon) {
+            return;
+        }
+        if let Ok(mut map) = self.punched_wan_peers.lock() {
+            map.retain(|_, exp| *exp > now);
+            if map.len() >= MAX_PUNCHED_WAN_PEERS && !map.contains_key(&canon) {
+                if let Some(&oldest_ip) = map.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k) {
+                    map.remove(&oldest_ip);
+                }
+            }
+            map.insert(canon, now + PUNCHED_WAN_PEER_TTL);
+        }
+    }
+
+    fn is_punched_or_authenticated_wan_ip(&self, ip: IpAddr, now: Instant) -> bool {
+        let canon = canonical_ip(ip);
+        if self
+            .authenticated_wan_ip
+            .lock()
+            .ok()
+            .is_some_and(|g| *g == Some(canon))
+        {
+            return true;
+        }
+        if let Ok(mut map) = self.punched_wan_peers.lock() {
+            if let Some(&expiry) = map.get(&canon) {
+                if now < expiry {
+                    return true;
+                }
+                map.remove(&canon);
+            }
+        }
+        false
+    }
 }
 
 impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
@@ -135,6 +210,8 @@ impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
             };
 
             let sig_peer = self.signaling_peer.lock().ok().and_then(|g| *g);
+            let allow_wan = self.allow_public_wan.load(Ordering::Relaxed);
+            let now = Instant::now();
             let mut keep = 0usize;
             let limit = count.min(bufs.len()).min(meta.len());
 
@@ -145,6 +222,19 @@ impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
 
                 let from_signaling =
                     sig_peer.is_some_and(|peer| matches_signaling_peer(pkt_meta.addr, peer));
+
+                // Pre-QUIC stealth blackhole: silently drop unsolicited public WAN UDP packets
+                // (zero reply bytes, zero TLS/QUIC fingerprint) unless public WAN is explicitly
+                // enabled OR we actively hole-punched/authenticated that exact peer IP.
+                if !from_signaling
+                    && !allow_wan
+                    && !is_trusted_local_or_tailscale_ip(pkt_meta.addr.ip())
+                    && !self.is_punched_or_authenticated_wan_ip(pkt_meta.addr.ip(), now)
+                {
+                    self.wan_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
                 let is_punch = data.starts_with(MUX_PUNCH_MAGIC);
 
                 if from_signaling || is_punch {
@@ -170,7 +260,7 @@ impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
             }
         }
 
-        // All drained batches contained only signaling/punch packets; yield cooperatively.
+        // All drained batches contained only signaling/punch/blackholed packets; yield cooperatively.
         cx.waker().wake_by_ref();
         Poll::Pending
     }
@@ -579,6 +669,7 @@ impl VideoReorderBuffer {
 #[derive(Debug, Clone, Copy)]
 struct PairingFailureState {
     consecutive_failures: u32,
+    lockout_strikes: u32,
     locked_until: Option<Instant>,
     last_attempt: Instant,
 }
@@ -586,33 +677,80 @@ struct PairingFailureState {
 #[derive(Debug, Default)]
 struct PairingRateLimiter {
     entries: HashMap<IpAddr, PairingFailureState>,
+    global_window_start: Option<Instant>,
+    global_failures: u32,
+    global_locked_until: Option<Instant>,
 }
 
 impl PairingRateLimiter {
+    fn lockout_duration_for_strike(strike: u32) -> Duration {
+        match strike {
+            0 | 1 => PAIRING_LOCKOUT_DURATION, // 30s
+            2 => Duration::from_secs(120),     // 2m
+            3 => Duration::from_secs(600),     // 10m
+            4 => Duration::from_secs(1800),    // 30m
+            _ => Duration::from_secs(3600),    // 60m
+        }
+    }
+
     fn prune(&mut self, now: Instant) {
         let stale_window = PAIRING_LOCKOUT_DURATION * 4;
         self.entries.retain(|_, state| {
             if let Some(until) = state.locked_until {
-                now < until
-            } else {
-                now.saturating_duration_since(state.last_attempt) < stale_window
+                if now < until {
+                    return true;
+                }
             }
+            let retention = if state.lockout_strikes > 0 {
+                PAIRING_STRIKE_RETENTION
+            } else {
+                stale_window
+            };
+            now.saturating_duration_since(state.last_attempt) < retention
         });
     }
 
     fn is_locked_out(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if let Some(state) = self.entries.get(&ip) {
+        if let Some(until) = self.global_locked_until {
+            if now < until {
+                return true;
+            }
+            self.global_locked_until = None;
+            self.global_failures = 0;
+            self.global_window_start = None;
+        }
+        let ip = canonical_ip(ip);
+        if let Some(state) = self.entries.get_mut(&ip) {
             if let Some(until) = state.locked_until {
                 if now < until {
                     return true;
                 }
-                self.entries.remove(&ip);
+                // Lockout expired: reset attempt counter but keep `lockout_strikes` so
+                // repeated brute-force waves escalate exponentially.
+                state.consecutive_failures = 0;
+                state.locked_until = None;
             }
         }
         false
     }
 
-    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) -> Duration {
+        // Global anti-botnet sliding window across all source IPs.
+        let window_expired = self
+            .global_window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= PAIRING_GLOBAL_WINDOW);
+        if window_expired {
+            self.global_window_start = Some(now);
+            self.global_failures = 0;
+        }
+        self.global_failures = self.global_failures.saturating_add(1);
+        let mut applied_lockout = Duration::ZERO;
+        if self.global_failures >= PAIRING_GLOBAL_MAX_FAILURES {
+            self.global_locked_until = Some(now + PAIRING_GLOBAL_LOCKOUT_DURATION);
+            applied_lockout = PAIRING_GLOBAL_LOCKOUT_DURATION;
+        }
+
+        let ip = canonical_ip(ip);
         if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
             self.prune(now);
             if self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
@@ -630,6 +768,7 @@ impl PairingRateLimiter {
         }
         let state = self.entries.entry(ip).or_insert(PairingFailureState {
             consecutive_failures: 0,
+            lockout_strikes: 0,
             locked_until: None,
             last_attempt: now,
         });
@@ -640,12 +779,19 @@ impl PairingRateLimiter {
         }
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         if state.consecutive_failures >= PAIRING_MAX_FAILURES {
-            state.locked_until = Some(now + PAIRING_LOCKOUT_DURATION);
+            state.lockout_strikes = state.lockout_strikes.saturating_add(1);
+            state.consecutive_failures = 0;
+            let dur = Self::lockout_duration_for_strike(state.lockout_strikes);
+            state.locked_until = Some(now + dur);
+            if dur > applied_lockout {
+                applied_lockout = dur;
+            }
         }
+        applied_lockout
     }
 
     fn record_success(&mut self, ip: IpAddr) {
-        self.entries.remove(&ip);
+        self.entries.remove(&canonical_ip(ip));
     }
 }
 
@@ -684,6 +830,45 @@ pub struct IncomingAuthRequest {
 
 pub type HostAuthHook = Arc<dyn Fn(IncomingAuthRequest) -> HostAuthDecision + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityAuditKind {
+    AuthAllowed,
+    AuthDenied,
+    RateLimited,
+    LoopbackRejected,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityAuditEvent {
+    pub kind: SecurityAuditKind,
+    pub remote_addr: SocketAddr,
+    pub client_name: String,
+    pub method: String,
+    pub detail: String,
+}
+
+pub type SecurityAuditCallback = Arc<dyn Fn(SecurityAuditEvent) + Send + Sync>;
+
+fn emit_security_audit(
+    shared: &HostSharedState,
+    kind: SecurityAuditKind,
+    remote_addr: SocketAddr,
+    client_name: impl Into<String>,
+    method: impl Into<String>,
+    detail: impl Into<String>,
+) {
+    let cb = shared.security_audit.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb(SecurityAuditEvent {
+            kind,
+            remote_addr,
+            client_name: client_name.into(),
+            method: method.into(),
+            detail: detail.into(),
+        });
+    }
+}
+
 fn sanitize_disconnect_reason(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
@@ -708,11 +893,13 @@ struct HostSharedState {
     expected_pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    security_audit: Arc<Mutex<Option<SecurityAuditCallback>>>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     file_transfer_sem: Arc<Semaphore>,
     reject_loopback_clients: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
 }
@@ -767,6 +954,7 @@ pub struct QuicHostServer {
     pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    security_audit: Arc<Mutex<Option<SecurityAuditCallback>>>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     reject_loopback_clients: Arc<AtomicBool>,
     fec_enabled: Arc<AtomicBool>,
@@ -817,11 +1005,20 @@ impl QuicHostServer {
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let inner = runtime.wrap_udp_socket(socket)?;
         let signaling_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let allow_public_wan = Arc::new(AtomicBool::new(false));
+        let punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
+        let wan_dropped_packets = Arc::new(AtomicU64::new(0));
         let (raw_rx_tx, raw_rx_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(MUX_SIGNALING_RX_CAP);
         let mux_socket = Arc::new(VeloxMuxUdpSocket {
             inner,
             raw_send_socket,
             signaling_peer: Arc::clone(&signaling_peer),
+            allow_public_wan,
+            punched_wan_peers,
+            authenticated_wan_ip,
+            wan_dropped_packets,
             raw_rx_tx,
         });
         let abstract_socket: Arc<dyn quinn::AsyncUdpSocket> = mux_socket.clone();
@@ -857,6 +1054,7 @@ impl QuicHostServer {
         let active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
+        let security_audit: Arc<Mutex<Option<SecurityAuditCallback>>> = Arc::new(Mutex::new(None));
         let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
             Arc::new(Mutex::new(None));
         let file_transfer_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
@@ -873,11 +1071,13 @@ impl QuicHostServer {
             expected_pairing_code: pairing_code.clone(),
             persistent_access_key: Arc::clone(&persistent_access_key),
             auth_hook: Arc::clone(&auth_hook),
+            security_audit: Arc::clone(&security_audit),
             file_sync_handler: Arc::clone(&file_sync_handler),
             file_transfer_sem,
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             active_client: Arc::clone(&active_client),
             active_client_fec: Arc::clone(&active_client_fec),
+            authenticated_wan_ip: Arc::clone(&mux_socket.authenticated_wan_ip),
             pairing_limiter,
             event_tx,
         };
@@ -895,15 +1095,25 @@ impl QuicHostServer {
                         if shared.reject_loopback_clients.load(Ordering::Relaxed)
                             && canonical_ip(connecting.remote_address().ip()).is_loopback()
                         {
+                            let remote_addr = connecting.remote_address();
                             tracing::warn!(
-                                remote = %connecting.remote_address(),
+                                remote = %remote_addr,
                                 "dropping loopback QUIC connection while running as privileged SYSTEM service"
+                            );
+                            emit_security_audit(
+                                &shared,
+                                SecurityAuditKind::LoopbackRejected,
+                                remote_addr,
+                                "-",
+                                "loopback",
+                                "rejected while running as SYSTEM service",
                             );
                             drop(connecting);
                             continue;
                         }
                         if shared.host_cfg.require_pairing_code {
-                            let remote_ip = connecting.remote_address().ip();
+                            let remote_addr = connecting.remote_address();
+                            let remote_ip = remote_addr.ip();
                             let locked = shared
                                 .pairing_limiter
                                 .lock()
@@ -911,8 +1121,16 @@ impl QuicHostServer {
                                 .is_some_and(|mut lim| lim.is_locked_out(remote_ip, Instant::now()));
                             if locked {
                                 tracing::warn!(
-                                    remote = %connecting.remote_address(),
+                                    remote = %remote_addr,
                                     "dropping incoming QUIC connection from pairing-locked IP"
+                                );
+                                emit_security_audit(
+                                    &shared,
+                                    SecurityAuditKind::RateLimited,
+                                    remote_addr,
+                                    "-",
+                                    "pre_accept",
+                                    "source or global pairing lockout active",
                                 );
                                 drop(connecting);
                                 continue;
@@ -952,6 +1170,7 @@ impl QuicHostServer {
                 pairing_code,
                 persistent_access_key,
                 auth_hook,
+                security_audit,
                 file_sync_handler,
                 reject_loopback_clients,
                 fec_enabled,
@@ -974,12 +1193,20 @@ impl QuicHostServer {
 
     /// Sends a raw UDP datagram (e.g. Signaling `Register` or `VELOX_PUNCH_V1` hole-punch)
     /// directly from this host's bound QUIC UDP socket so the NAT mapping matches port 47984.
+    ///
+    /// When sending an outbound `VELOX_PUNCH_V1` datagram to a public WAN peer, temporarily
+    /// allowlists ONLY that peer IP for `PUNCHED_WAN_PEER_TTL` so authorized signaling P2P
+    /// hole-punching works while all other public Internet traffic stays blackholed.
     pub fn send_raw_udp(&self, target: SocketAddr, data: &[u8]) -> Result<(), TransportError> {
         if target.port() == 0 {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "target UDP port must be non-zero",
             )));
+        }
+        if data.starts_with(MUX_PUNCH_MAGIC) {
+            self.mux_socket
+                .allow_punched_wan_peer(target.ip(), Instant::now());
         }
         for attempt in 0..4 {
             match self.mux_socket.raw_send_socket.send_to(data, target) {
@@ -1051,6 +1278,31 @@ impl QuicHostServer {
     pub fn set_reject_loopback_clients(&self, reject: bool) {
         self.reject_loopback_clients
             .store(reject, Ordering::Relaxed);
+    }
+
+    /// Controls whether unsolicited UDP datagrams from public Internet (WAN) IP addresses are
+    /// accepted by the QUIC endpoint (`false` by default = silent pre-QUIC blackhole stealth).
+    pub fn set_allow_public_wan(&self, allow: bool) {
+        self.mux_socket
+            .allow_public_wan
+            .store(allow, Ordering::Relaxed);
+    }
+
+    /// Returns whether public WAN UDP packets are currently permitted (`false` = stealth LAN/Tailscale only).
+    pub fn allow_public_wan(&self) -> bool {
+        self.mux_socket.allow_public_wan.load(Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative number of unsolicited public WAN UDP packets silently dropped before QUIC.
+    pub fn wan_dropped_packets(&self) -> u64 {
+        self.mux_socket.wan_dropped_packets.load(Ordering::Relaxed)
+    }
+
+    /// Registers a structured security audit callback invoked on auth allow/deny, rate-limit, and loopback rejections.
+    pub fn set_security_audit_callback(&self, cb: Option<SecurityAuditCallback>) {
+        if let Ok(mut guard) = self.security_audit.lock() {
+            *guard = cb;
+        }
     }
 
     /// Enables or disables host-side Reed-Solomon FEC video datagram streaming (enabled by default).
@@ -1550,6 +1802,14 @@ async fn handle_host_connection(
             .ok()
             .is_some_and(|mut lim| lim.is_locked_out(remote_ip, now));
         if locked {
+            emit_security_audit(
+                &shared,
+                SecurityAuditKind::RateLimited,
+                peer_info.remote_addr,
+                peer_info.client_name.clone(),
+                "handshake",
+                "too many failed pairing attempts",
+            );
             let reject = encode_message(&ControlMessage::Disconnect {
                 reason: "too many failed pairing attempts".to_owned(),
             })?;
@@ -1560,6 +1820,7 @@ async fn handle_host_connection(
             return Err(TransportError::PairingRejected);
         }
 
+        let from_trusted_network = is_trusted_local_or_tailscale_ip(remote_ip);
         let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
         let normalized_provided = provided_trimmed.to_ascii_uppercase();
         let normalized_expected = shared.expected_pairing_code.trim().to_ascii_uppercase();
@@ -1567,18 +1828,23 @@ async fn handle_host_connection(
             normalized_provided.as_bytes(),
             normalized_expected.as_bytes(),
         );
-        let matches_access_key = shared
-            .persistent_access_key
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some_and(|expected_key| {
-                !provided_trimmed.is_empty()
-                    && constant_time_eq(provided_trimmed.as_bytes(), expected_key.as_bytes())
-            });
+        // SECURITY: Persistent personal access keys are NEVER accepted from public WAN IPs.
+        // Public WAN clients must authenticate via an 80-bit Friend secret or ephemeral session PIN.
+        let matches_access_key = from_trusted_network
+            && shared
+                .persistent_access_key
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|expected_key| {
+                    !provided_trimmed.is_empty()
+                        && constant_time_eq(provided_trimmed.as_bytes(), expected_key.as_bytes())
+                });
 
-        let decision = if matches_pin || matches_access_key {
-            HostAuthDecision::AllowFullControl
+        let (decision, auth_method) = if matches_pin {
+            (HostAuthDecision::AllowFullControl, "session_pin")
+        } else if matches_access_key {
+            (HostAuthDecision::AllowFullControl, "personal_key")
         } else {
             let maybe_hook = shared.auth_hook.lock().ok().and_then(|g| g.clone());
             if let Some(hook) = maybe_hook {
@@ -1600,13 +1866,17 @@ async fn handle_host_connection(
                         tokio::task::spawn_blocking(move || hook(req)),
                     ) => res,
                 };
-                match hook_res {
+                let dec = match hook_res {
                     Ok(Ok(dec)) => dec,
                     Ok(Err(_)) => HostAuthDecision::Deny("host authorization error".to_owned()),
                     Err(_) => HostAuthDecision::Deny("host approval timed out".to_owned()),
-                }
+                };
+                (dec, "friend_or_approval")
             } else {
-                HostAuthDecision::Deny("invalid pairing code".to_owned())
+                (
+                    HostAuthDecision::Deny("invalid pairing code".to_owned()),
+                    "invalid_code",
+                )
             }
         };
 
@@ -1615,22 +1885,53 @@ async fn handle_host_connection(
                 if let Ok(mut lim) = shared.pairing_limiter.lock() {
                     lim.record_success(remote_ip);
                 }
+                emit_security_audit(
+                    &shared,
+                    SecurityAuditKind::AuthAllowed,
+                    peer_info.remote_addr,
+                    peer_info.client_name.clone(),
+                    auth_method,
+                    "full_control",
+                );
                 input_allowed = true;
             }
             HostAuthDecision::AllowViewOnly => {
                 if let Ok(mut lim) = shared.pairing_limiter.lock() {
                     lim.record_success(remote_ip);
                 }
+                emit_security_audit(
+                    &shared,
+                    SecurityAuditKind::AuthAllowed,
+                    peer_info.remote_addr,
+                    peer_info.client_name.clone(),
+                    auth_method,
+                    "view_only",
+                );
                 input_allowed = false;
             }
             HostAuthDecision::Deny(raw_reason) => {
                 let clean_reason = sanitize_disconnect_reason(&raw_reason);
                 let is_invalid_code = clean_reason.eq_ignore_ascii_case("invalid pairing code");
+                let mut lockout_applied = Duration::ZERO;
                 if is_invalid_code {
                     if let Ok(mut lim) = shared.pairing_limiter.lock() {
-                        lim.record_failure(remote_ip, Instant::now());
+                        lockout_applied = lim.record_failure(remote_ip, Instant::now());
                     }
+                    tokio::time::sleep(PAIRING_INVALID_CODE_DELAY).await;
                 }
+                let detail = if !lockout_applied.is_zero() {
+                    format!("{clean_reason} (lockout={}s)", lockout_applied.as_secs())
+                } else {
+                    clean_reason.clone()
+                };
+                emit_security_audit(
+                    &shared,
+                    SecurityAuditKind::AuthDenied,
+                    peer_info.remote_addr,
+                    peer_info.client_name.clone(),
+                    auth_method,
+                    detail,
+                );
                 let reject = encode_message(&ControlMessage::Disconnect {
                     reason: clean_reason.clone(),
                 })?;
@@ -1683,6 +1984,14 @@ async fn handle_host_connection(
         let mut guard = shared.active_client.write().await;
         if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
             *fec_guard = Some(Arc::clone(&client_supports_fec));
+        }
+        if let Ok(mut wan_guard) = shared.authenticated_wan_ip.lock() {
+            let canon_ip = canonical_ip(peer_info.remote_addr.ip());
+            *wan_guard = if is_trusted_local_or_tailscale_ip(canon_ip) {
+                None
+            } else {
+                Some(canon_ip)
+            };
         }
         if let Some(prev) = guard.replace(ActiveClient {
             conn: conn.clone(),
@@ -1949,6 +2258,9 @@ async fn handle_host_connection(
             *guard = None;
             if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
                 *fec_guard = None;
+            }
+            if let Ok(mut wan_guard) = shared.authenticated_wan_ip.lock() {
+                *wan_guard = None;
             }
             true
         } else {
@@ -5039,5 +5351,68 @@ mod tests {
         client.disconnect("done");
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trusted_ip_classifier_separates_lan_tailscale_from_public_wan() {
+        assert!(is_trusted_local_or_tailscale_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("192.168.1.42".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("10.0.0.9".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("172.16.5.2".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("100.70.188.79".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("::1".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("::ffff:100.70.188.79".parse().unwrap()));
+
+        // Public WAN addresses must NEVER be trusted.
+        assert!(!is_trusted_local_or_tailscale_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("100.63.255.255".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("172.32.0.1".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_trusted_local_or_tailscale_ip("::ffff:8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn pairing_rate_limiter_escalates_exponentially_and_triggers_global_antibotnet_lockout() {
+        let mut limiter = PairingRateLimiter::default();
+        let ip_a: IpAddr = "203.0.113.10".parse().unwrap();
+        let base = Instant::now();
+
+        // Strike 1: 5 failures -> 30s lockout
+        for _ in 0..4 {
+            assert_eq!(limiter.record_failure(ip_a, base), Duration::ZERO);
+            assert!(!limiter.is_locked_out(ip_a, base));
+        }
+        assert_eq!(limiter.record_failure(ip_a, base), Duration::from_secs(30));
+        assert!(limiter.is_locked_out(ip_a, base + Duration::from_secs(29)));
+        assert!(!limiter.is_locked_out(ip_a, base + Duration::from_secs(31)));
+
+        // Strike 2 (after 30s expires): next 5 failures -> 120s lockout
+        let t2 = base + Duration::from_secs(32);
+        for _ in 0..4 {
+            assert_eq!(limiter.record_failure(ip_a, t2), Duration::ZERO);
+        }
+        assert_eq!(limiter.record_failure(ip_a, t2), Duration::from_secs(120));
+        assert!(limiter.is_locked_out(ip_a, t2 + Duration::from_secs(119)));
+
+        // Distributed botnet: 15 distinct IPs each failing ONCE within 5 minutes -> global 300s lockout!
+        let mut botnet_limiter = PairingRateLimiter::default();
+        let t3 = Instant::now();
+        for i in 1..=14u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+            assert_eq!(botnet_limiter.record_failure(ip, t3), Duration::ZERO);
+        }
+        let ip_15 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 15));
+        assert_eq!(
+            botnet_limiter.record_failure(ip_15, t3),
+            PAIRING_GLOBAL_LOCKOUT_DURATION
+        );
+        // Even a brand-new unseen IP is now locked out globally for 5 minutes.
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        assert!(botnet_limiter.is_locked_out(fresh_ip, t3 + Duration::from_secs(10)));
+        assert!(!botnet_limiter.is_locked_out(fresh_ip, t3 + PAIRING_GLOBAL_LOCKOUT_DURATION + Duration::from_secs(1)));
     }
 }

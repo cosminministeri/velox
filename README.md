@@ -27,9 +27,10 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.11.0** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.12.0 (Fortress Security)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **Installazione & Privacy Opt-In** | **1 solo Wizard Windows (`Velox-Setup.exe`, ~4.9 MB)** + **1 APK Android (`Velox-Android.apk`)** · **Hosting attivo SOLO quando Velox è aperto** (a programma chiuso 0 porte aperte e 0 connessioni accettate) · scelta in `⚙ Impostazioni` tra **Chiudi del tutto** (default) o **Rimani nel Tray** · lista dispositivi pulita (1 sola card per PC/telefono) | Servizi sempre esposti in background o Electron 150–400 MB RAM |
+| **Sicurezza Fortress & Stealth** | **Invisibile su Internet pubblico (Blackhole pre-QUIC 0-byte)** · **Zero UPnP automatico sul router** · **Windows Firewall blindato solo LAN `LocalSubnet` + Tailscale `100.64.0.0/10`** (zero regole `Any/Any`) · **P2P Updater bindato SOLO su IP Tailscale** (mai `0.0.0.0`) · **Backoff esponenziale `30s→60m` + blocco globale anti-botnet** · **Chiave Personale vietata su WAN** + generatore **80-bit `Gen`** + `security_audit.log` blindato | Porte pubbliche esposte, account cloud centralizzati o UPnP silenzioso |
+| **Installazione & Privacy Opt-In** | **1 solo Wizard Windows (`Velox-Setup.exe`, ~5.1 MB)** + **1 APK Android (`Velox-Android.apk`)** · **Hosting attivo SOLO quando Velox è aperto** (a programma chiuso 0 porte aperte e 0 connessioni accettate) · scelta in `⚙ Impostazioni` tra **Chiudi del tutto** (default) o **Rimani nel Tray** · lista dispositivi pulita (1 sola card per PC/telefono) | Servizi sempre esposti in background o Electron 150–400 MB RAM |
 | **Ag-Sync Integrato Bidirezionale (PC ↔ PC · Android ↔ PC)** | **Sposta file & interi progetti in ENTRAMBE le direzioni** sul tunnel QUIC `0x05`: **Controllore → Controllato** (Drag & Drop, `Ctrl+C`/`Ctrl+V`, `Invia File/Progetto`) e **Controllato → Controllore** (`Ctrl+C` sul PC controllato → `Ctrl+V` sul PC controllore con toast live, oppure click 1-tap su pillola **`⇄ File` → `SCARICA ← PC CONTROLLATO`** su `Desktop`, **`OneDrive / Desktop`**, `Documenti`, `Download`, **dischi `D:\`..`Z:\`** con auto-copia `CF_HDROP`!) · **Smart Exclude**, **SHA-256** + **backup `.velox-backups/`** | Limiti dimensione, monodirezionali o upload su cloud terzi |
 | **Appunti Istantanei (`Ctrl+C` ↔ `Ctrl+V`)** | **Bidirezionali PC ↔ PC e Android ↔ PC** via `WM_CLIPBOARDUPDATE` + flush pre-`Ctrl+V` + `apply_remote_sync`: **Testo (2 MiB)**, **Immagini/Screenshot PNG & DIB (8 MiB, WIC nativo)** e **File `CF_HDROP`** (copi file in Esplora File su PC A e li incolli realmente su PC B!) | Spesso solo testo con ritardi o rotto con servizio Admin |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
@@ -105,7 +106,12 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.11.0 — Hosting Opt-In, Chiusura/Tray, Lista Pulita & Android ↔ Android)
+### Scelte tecniche chiave (Velox v0.12.0 — Fortress Security, Hosting Opt-In & Ag-Sync Bidirezionale)
+- **Architettura Fortress Security (`v0.12.0` — Superficie d'Attacco Zero su Internet):**
+  - **Pre-QUIC Stealth Blackhole (`VeloxMuxUdpSocket`):** con `host_allow_public_wan = false` (default), ogni pacchetto UDP non richiesto da IP Internet pubblici (WAN) viene scartato silenziosamente con **0 byte di risposta** prima ancora che QUIC/TLS 1.3 lo veda — rendendo sia l'host Windows sia Android `Share Phone` completamente muti e invisibili agli scanner globali (`zmap`, `masscan`, Shodan). Con Signaling P2P attivo, consente esclusivamente il singolo IP dell'amico autenticato durante l'hole-punching (`punched_wan_peers` TTL 120s).
+  - **Zero UPnP Automatico & Windows Firewall Zero-Exposure:** UPnP IGD è **disattivato di default** (nessun buco silenzioso aperto sul router di casa). Le regole Windows Firewall autorizzano `UDP 47984/47986` esclusivamente su **`LocalSubnet` (`Private,Domain`)** e **`100.64.0.0/10` (Tailscale)** — zero regole `Profile=Any / Remote=Any`. Il server aggiornamenti P2P `TCP 47987` binda **esclusivamente `<tailscale_ip>:47987`** (mai `0.0.0.0`, spento se Tailscale non è attivo, nessuna regola LAN TCP).
+  - **Anti-Brute-Force Militare & Chiavi Crittografiche 80-bit:** backoff esponenziale per-IP (`30s → 2m → 10m → 30m → 60m`) + **lockout globale anti-botnet** (`≥ 15` errori su tutti gli IP in 5 minuti → 5 minuti di blocco globale) + `150 ms` anti-timing delay. La **Chiave Personale** è **bloccata a livello di codice da qualsiasi IP WAN pubblico** (su WAN funzionano solo segreti Amico da 80 bit o PIN effimero di sessione). Nella sidebar è presente il pulsante 1-click **`Gen`** (genera e copia una chiave CSPRNG 80-bit `XXXX-XXXX-XXXX-XXXX`) e un avviso ambra su chiavi corte `< 8` caratteri.
+  - **Audit Log Tamper-Protected:** ogni accesso riuscito, rifiutato, rate-limit o loopback bloccato viene registrato in `C:\ProgramData\Velox\security_audit.log` (rotazione automatica a `512 KiB`, anti-symlink/reparse, DACL stretta `SYSTEM + Administrators` only).
 - **Hosting Rigorosamente Opt-In ("Solo a Velox aperto") + Scelta `Chiusura (X)`:** `VeloxService` (`SYSTEM`, necessario per UAC/Admin/Lock Screen/`Ctrl+Alt+Del`) resta **dormiente a 0 porte aperte** finché non apri `Velox.exe` (`Global\VeloxUiActive`). Da **`⚙ Impostazioni → Host → Chiusura finestra (X)`** puoi scegliere **`Chiudi del tutto`** (default: chiudendo la finestra si spegne subito anche l'hosting remoto) oppure **`Rimani nel Tray`**.
 - **Lista Dispositivi Pulita & Deduplicata (Windows + Android):** ogni dispositivo fisico compare **una sola volta** (se hai accesso **`Libero`**, eventuali vecchie voci **`Ospite`**, duplicati a privilegio inferiore o duplicati Tailscale/LAN vengono nascosti automaticamente mantenendo lo stato `Online` unificato).
 - **Android ↔ Android Completo:** oltre a PC ↔ PC e Android ↔ PC, puoi controllare uno smartphone Android da un altro smartphone Android con Direct Touch, **Tastiera IME (`TextInput`)**, barra navigazione nativa (`Back`/`Home`/`Recents`/`Notifications`/`Lock Screen`), File Ag-Sync e Clipboard.
@@ -135,9 +141,9 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Encoding Hardware NVENC H.264 High Zero-Copy (1080p60 CBR)** | **`3.23 ms`** *(3.10–3.49 ms steady)* | Media Foundation Async MFT via `IMFDXGIDeviceManager`, High Profile, `QvS=50`, 0 B-frames |
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (D3D11 Zero-Copy → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`), VSync configurabile ON/OFF |
-| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~4.88 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `11.60 MB` compresso LZMA2 + Servizio opt-in + Firewall + Disinstallazione) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~15.5 MB` (`v0.11.0` / `versionCode 14`) |
-| **Qualità & Verifica automatica** | **`232/232` test OK** | `0` warning `clippy -D warnings` · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~5.12 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `12.23 MB` compresso LZMA2 + Servizio opt-in + Firewall Fortress + Disinstallazione) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.81 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Fortress Blackhole), Debug firmato `~16.25 MB` (`v0.12.0` / `versionCode 15`) |
+| **Qualità & Verifica automatica** | **`235/235` test OK** | `0` warning `clippy -D warnings` · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -172,7 +178,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**). Dal secondo PC clicca **`Avvia ▶`** sulla card del tuo PC!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.11.0`, `versionCode 14`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.12.0`, `versionCode 15`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -213,13 +219,13 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 
 ---
 
-## Sicurezza & Privacy
+## Sicurezza & Privacy (Fortress v0.12.0)
 
-- **Crittografia End-to-End obbligatoria:** tutto il traffico video, audio, input e clipboard passa su **QUIC + TLS 1.3** (`rustls` + `ring`) con identità host **ECDSA P-256** generata localmente.
-- **Certificate Pinning SHA-256:** il link `velox://pair?...` include il fingerprint SHA-256 del certificato host verificato in tempo costante (`subtle::ConstantTimeEq`), prevenendo attacchi MITM.
-- **Protezione brute-force:** rate limiter per-IP lato host (blocco automatico di 30 secondi dopo 5 codici errati consecutivi).
-- **Zero server di terze parti & Hardening Windows `SYSTEM`:** nessuna telemetria, nessun login cloud. In modalità Servizio Windows (`VeloxService`), chiavi e segreti risiedono in `C:\ProgramData\Velox` con Owner `Administrators`/`SYSTEM` e DACL protette (`SetSecurityInfo` anti-TOCTOU su `host_key.der`, `access.key`, `friends.json`, `live_pin.secret`, `updates\`), con blocco connessioni loopback QUIC anti-LPE; su Android le preferenze usano `SharedPreferences` `MODE_PRIVATE` e `AppUpdater` valida SHA-256 + firma certificato prima dell'installazione.
-- **Privacy su Android:** le app protette da `FLAG_SECURE` (banking, password manager) restano schermate a livello di sistema operativo Android.
+- **Invisibilità totale su Internet (Pre-QUIC Stealth Blackhole + Zero UPnP):** UPnP è disattivato di default (`host_allow_public_wan = false`) così Velox non apre mai porte sul router; a livello socket `VeloxMuxUdpSocket` droppa silenziosamente (0 byte di risposta) qualsiasi datagramma UDP proveniente da IP WAN pubblici prima ancora del layer QUIC/TLS 1.3 (proteggendo sia Windows sia Android `Share Phone`).
+- **Windows Firewall Zero-Exposure & Updater Tailscale-Only:** le regole Windows Firewall limitano `UDP 47984/47986` solo a `LocalSubnet` (`Private,Domain`) e `100.64.0.0/10` (`Tailscale`), eliminando qualsiasi regola `Profile=Any / Remote=Any`. Il server aggiornamenti P2P `TCP 47987` binda esclusivamente `<tailscale_ip>:47987` (mai `0.0.0.0`, chiuso su localhost e LAN).
+- **Crittografia End-to-End obbligatoria & Certificate Pinning SHA-256:** tutto il traffico video, audio, input, file Ag-Sync e clipboard passa su **QUIC + TLS 1.3** (`rustls` + `ring`) con identità host **ECDSA P-256** generata localmente e pinning SHA-256 verificato in tempo costante (`subtle::ConstantTimeEq`).
+- **Anti-Brute-Force Esponenziale + Anti-Botnet Globale + Blocco Chiave Personale da WAN:** lockout esponenziale per-IP (`30s → 2m → 10m → 30m → 60m`), blocco globale anti-botnet (`≥15` errori distribuiti in 5 min → 5 min lockout), delay anti-timing `150 ms`, divieto assoluto di usare la Chiave Personale da IP WAN pubblici e generatore 1-click **`Gen`** CSPRNG da **80 bit** (`XXXX-XXXX-XXXX-XXXX`).
+- **Zero Account Cloud, Hardening `SYSTEM` & Audit Log:** nessuna telemetria, nessun server di terze parti. In modalità `VeloxService`, chiavi, segreti e `security_audit.log` risiedono in `C:\ProgramData\Velox` con Owner `Administrators`/`SYSTEM` e DACL blindate (`SetSecurityInfo` anti-TOCTOU su `host_key.der`, `access.key`, `friends.json`, `live_pin.secret`, `security_audit.log`, `updates\`), con blocco connessioni loopback QUIC anti-LPE e hosting opt-in attivo solo a Velox aperto. Su Android le app protette da `FLAG_SECURE` restano schermate dall'OS e `AppUpdater` valida SHA-256 + firma APK prima dell'installazione.
 
 ---
 
@@ -257,12 +263,12 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (232 test)
+# 1. Lint rigoroso & suite completa test Rust (235 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.11.0
+.\scripts\build-installer.ps1 -Version 0.12.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service
