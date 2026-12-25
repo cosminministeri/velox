@@ -156,6 +156,8 @@ class ClipboardSync(
             pendingRemoteSeq.incrementAndGet()
         }
 
+        ClipboardHistoryStore.record(text, fromRemote = true)
+
         runOnMain {
             if (!running.get() || seq != pendingRemoteSeq.get()) return@runOnMain
 
@@ -392,6 +394,8 @@ class ClipboardSync(
         if (shouldEmit) {
             try {
                 onLocalClipboardChanged(rawText)
+                // Reached only after isSensitiveClip(clip) returned false and dispatch succeeded.
+                ClipboardHistoryStore.record(rawText, fromRemote = false)
                 return true
             } catch (e: CancellationException) {
                 throw e

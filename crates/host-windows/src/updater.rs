@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.17.0";
+pub const APP_VERSION: &str = "0.18.0";
+
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.18.0` -> `24`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 24;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +28,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.17.0";
+const USER_AGENT: &str = "Velox-Updater/0.18.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -1110,17 +1113,21 @@ fn resolve_windows_serve_binary(
     updates_dir: &Path,
     override_current_exe: Option<&Path>,
 ) -> Option<(PathBuf, bool)> {
+    // Always serve the running executable first (guaranteed 100% identical to `APP_VERSION`),
+    // so a stale `updates/Velox.exe` left over from a previous release can NEVER hijack P2P
+    // updates and be advertised under the new `APP_VERSION`.
+    if let Some(p) = override_current_exe {
+        if is_readable_file(p) {
+            return Some((p.to_path_buf(), false));
+        }
+    } else if let Some(p) = std::env::current_exe().ok().filter(|p| is_readable_file(p)) {
+        return Some((p, false));
+    }
     let staged_in_updates = updates_dir.join("Velox.exe");
     if is_safe_non_reparse_dir(updates_dir) && is_safe_non_reparse_file(&staged_in_updates) {
         return Some((staged_in_updates, true));
     }
-    if let Some(p) = override_current_exe.filter(|p| is_readable_file(p)) {
-        return Some((p.to_path_buf(), false));
-    }
-    std::env::current_exe()
-        .ok()
-        .filter(|p| is_readable_file(p))
-        .map(|p| (p, false))
+    None
 }
 
 fn read_static_manifest(updates_dir: &Path) -> Option<Vec<u8>> {
@@ -3457,7 +3464,7 @@ mod tests {
         assert_eq!(json_get_u64(&manifest_no_meta_str, "android_size"), None);
 
         // 3b. Writing android_meta.json with a MISMATCHED SHA-256 must ALSO omit android_* fields.
-        write_staged_android_meta(&updates_dir, "0.17.0", 23, &"0".repeat(64))
+        write_staged_android_meta(&updates_dir, APP_VERSION, DEFAULT_ANDROID_VERSION_CODE, &"0".repeat(64))
             .expect("write mismatched android_meta");
         let mut manifest_bad_sha = Vec::new();
         http_peer_get_to_sink(
@@ -3517,9 +3524,9 @@ mod tests {
         );
 
         // Validation guards on write_staged_android_meta reject bad version, version_code=0, bad sha.
-        assert!(write_staged_android_meta(&updates_dir, "not-semver", 23, &apk_sha256).is_err());
-        assert!(write_staged_android_meta(&updates_dir, "0.17.0", 0, &apk_sha256).is_err());
-        assert!(write_staged_android_meta(&updates_dir, "0.17.0", 23, "short-sha").is_err());
+        assert!(write_staged_android_meta(&updates_dir, "not-semver", DEFAULT_ANDROID_VERSION_CODE, &apk_sha256).is_err());
+        assert!(write_staged_android_meta(&updates_dir, APP_VERSION, 0, &apk_sha256).is_err());
+        assert!(write_staged_android_meta(&updates_dir, APP_VERSION, DEFAULT_ANDROID_VERSION_CODE, "short-sha").is_err());
 
         let mut dl_apk = Vec::new();
         http_peer_get_to_sink(
@@ -3568,7 +3575,52 @@ mod tests {
         assert_eq!(major_upd.version, "1.0.0");
         assert!(major_upd.is_installer);
         assert!(is_major_update(APP_VERSION, &major_upd.version));
-        assert!(!is_major_update(APP_VERSION, "0.17.0"));
+        assert!(!is_major_update(APP_VERSION, APP_VERSION));
+
+        // 6b. Dropping a stale updates/Velox.exe MUST NOT hijack manifest/binary serving when
+        //     the running executable (`override_current_exe`) is readable.
+        let _ = fs::remove_file(updates_dir.join("manifest.json"));
+        let mut stale_exe_bytes = vec![0x99u8; (MIN_UPDATE_EXE_BYTES as usize) + 64];
+        stale_exe_bytes[0] = b'M';
+        stale_exe_bytes[1] = b'Z';
+        fs::write(updates_dir.join("Velox.exe"), &stale_exe_bytes).expect("write stale exe");
+        let mut manifest_after_stale = Vec::new();
+        http_peer_get_to_sink(
+            addr,
+            "/velox-update/manifest.json",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            MAX_MANIFEST_BYTES as u64,
+            |c| {
+                manifest_after_stale.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .expect("fetch manifest despite stale updates/Velox.exe");
+        let manifest_after_stale_str =
+            String::from_utf8(manifest_after_stale).expect("utf-8 manifest");
+        assert_eq!(
+            json_get_string(&manifest_after_stale_str, "windows_sha256").as_deref(),
+            Some(expected_exe_sha.as_str()),
+            "P2P manifest must serve running exe digest, never stale updates/Velox.exe"
+        );
+        let mut dl_after_stale = Vec::new();
+        http_peer_get_to_sink(
+            addr,
+            "/velox-update/Velox.exe",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            MAX_UPDATE_EXE_BYTES,
+            |c| {
+                dl_after_stale.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .expect("download Velox.exe despite stale copy");
+        assert_eq!(
+            dl_after_stale, fake_exe_bytes,
+            "P2P download must serve running exe bytes, never stale updates/Velox.exe"
+        );
 
         // 7. Local location classifier keeps private/Tailscale IPs strictly offline.
         assert_eq!(
@@ -3585,6 +3637,38 @@ mod tests {
         );
 
         handle.stop();
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_windows_serve_binary_prefers_running_exe_over_stale_updates_copy() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "velox-resolve-bin-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let updates_dir = base_dir.join("updates");
+        fs::create_dir_all(&updates_dir).expect("create updates dir");
+
+        let running_exe = base_dir.join("Velox-running.exe");
+        let stale_updates_exe = updates_dir.join("Velox.exe");
+        fs::write(&running_exe, b"MZ-running-0.18.0").expect("write running exe");
+        fs::write(&stale_updates_exe, b"MZ-stale-0.16.0").expect("write stale exe");
+
+        // Running executable MUST always win over stale updates/Velox.exe.
+        let resolved = resolve_windows_serve_binary(&updates_dir, Some(&running_exe))
+            .expect("resolve running exe");
+        assert_eq!(resolved, (running_exe.clone(), false));
+
+        // Only when running exe is unavailable does updates/Velox.exe act as last-resort fallback.
+        let missing_exe = base_dir.join("nonexistent.exe");
+        let fallback = resolve_windows_serve_binary(&updates_dir, Some(&missing_exe))
+            .expect("fallback to staged updates/Velox.exe");
+        assert_eq!(fallback, (stale_updates_exe, true));
+
         let _ = fs::remove_dir_all(&base_dir);
     }
 

@@ -9,7 +9,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import com.velox.remote.ffi.FfiMouseButton
 import com.velox.remote.ffi.FfiPlatform
@@ -103,6 +108,7 @@ class TouchControllerState(
 
     internal var lastSingleTapUpMs: Long = 0L
     internal var lastSingleTapPos: Offset = Offset.Zero
+    internal var lastStylusUpMs: Long = Long.MIN_VALUE
 
     val isZoomed: Boolean
         get() = scale > ZOOM_RESET_THRESHOLD
@@ -207,6 +213,8 @@ private enum class GesturePhase {
     TRACKPAD_MOVE,
     TRACKPAD_LEFT_DRAG,
     DIRECT_ONE_FINGER,
+    STYLUS_ACTIVE,
+    PALM_REJECTED,
     TWO_FINGER_DECIDING,
     TWO_FINGER_SCROLL,
     TWO_FINGER_PINCH_PAN,
@@ -214,7 +222,8 @@ private enum class GesturePhase {
 }
 
 /**
- * Multi-touch remote control gesture handler supporting both Trackpad and Direct Touch modes,
+ * Multi-touch remote control gesture handler supporting Trackpad and Direct Touch modes,
+ * native Stylus / S-Pen 1:1 sub-pixel input with barrel-button right-click and palm rejection,
  * focal-point pinch-to-zoom & pan, 2-finger scroll/right-click, double-tap-and-hold drag,
  * and 3-finger Alt+Tab / Win+Tab swipes.
  */
@@ -225,7 +234,38 @@ fun Modifier.veloxTouchInput(
     geometryProvider: () -> VideoViewportGeometry,
     density: Float,
     onAltReleased: () -> Unit = {},
-): Modifier = pointerInput(state, session, hostPlatform, density) {
+): Modifier = pointerInput(state, session, hostPlatform) {
+    // Non-consuming Stylus / S-Pen air-hover cursor tracking (1:1 sub-pixel precision).
+    var lastHoverX: UShort? = null
+    var lastHoverY: UShort? = null
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Main)
+            if (event.changes.any { it.pressed } || event.type == PointerEventType.Exit) {
+                lastHoverX = null
+                lastHoverY = null
+                continue
+            }
+            if (event.type == PointerEventType.Move || event.type == PointerEventType.Enter) {
+                val stylusHover = event.changes.firstOrNull { it.type.isStylusOrEraser() }
+                if (stylusHover != null) {
+                    val geom = geometryProvider()
+                    val norm = state.screenToVideoNorm(stylusHover.position, geom)
+                    state.updateCursorNorm(norm.x, norm.y)
+                    if (hostPlatform != FfiPlatform.ANDROID) {
+                        val xU16 = normToUShort(norm.x)
+                        val yU16 = normToUShort(norm.y)
+                        if (xU16 != lastHoverX || yU16 != lastHoverY) {
+                            safeSendMouseAbs(session, xU16, yU16)
+                            lastHoverX = xU16
+                            lastHoverY = yU16
+                        }
+                    }
+                }
+            }
+        }
+    }
+}.pointerInput(state, session, hostPlatform, density) {
     val safeDensity = density.coerceAtLeast(1f)
     val tapSlopPx = 12f * safeDensity
     val directDragSlopPx = 8f * safeDensity
@@ -267,28 +307,50 @@ fun Modifier.veloxTouchInput(
         try {
             awaitEachGesture {
         val firstDown = awaitFirstDown(requireUnconsumed = false)
-        firstDown.consume()
-        flushPendingRelease()
+        val initialEvent = currentEvent
+        initialEvent.changes.forEach { it.consume() }
 
-        val startTimeMs = firstDown.uptimeMillis
-        val firstDownPos = firstDown.position
+        val initialStylus = initialEvent.changes.firstOrNull {
+            it.pressed && it.type.isStylusOrEraser()
+        }
+        val initialPrimary = initialStylus ?: firstDown
+
+        val startTimeMs = initialPrimary.uptimeMillis
+        val firstDownPos = initialPrimary.position
         var lastMoveTimeMs = startTimeMs
         var lastSinglePos = firstDownPos
 
+        val isRejectedPalmDown =
+            initialStylus == null &&
+                firstDown.type == PointerType.Touch &&
+                isWithinPalmRejectionWindow(firstDown.uptimeMillis, state.lastStylusUpMs)
+
+        if (!isRejectedPalmDown) {
+            flushPendingRelease()
+        }
+
         val isPotentialDoubleTapDrag =
-            state.inputMode == InputMode.TRACKPAD &&
+            initialStylus == null &&
+                !isRejectedPalmDown &&
+                state.inputMode == InputMode.TRACKPAD &&
                 (startTimeMs - state.lastSingleTapUpMs) in 1L..DOUBLE_TAP_TIMEOUT_MS &&
                 (firstDownPos - state.lastSingleTapPos).getDistance() <= doubleTapSlopPx
 
-        var phase = if (state.inputMode == InputMode.DIRECT_TOUCH) {
-            GesturePhase.DIRECT_ONE_FINGER
-        } else {
-            GesturePhase.PENDING_ONE_FINGER
+        var phase = when {
+            initialStylus != null -> GesturePhase.STYLUS_ACTIVE
+            isRejectedPalmDown -> GesturePhase.PALM_REJECTED
+            state.inputMode == InputMode.DIRECT_TOUCH -> GesturePhase.DIRECT_ONE_FINGER
+            else -> GesturePhase.PENDING_ONE_FINGER
         }
 
         var directMousePressed = false
         var directTouchSentDown = false
         var directDownNorm = Offset.Zero
+
+        var activeStylusPointerId: PointerId? = initialStylus?.id
+        var stylusMousePressed = false
+        var stylusPressedButton: FfiMouseButton? = null
+        var stylusTouchSentDown = false
 
         var twoFingerStartDist = 0f
         var twoFingerStartCentroid = Offset.Zero
@@ -300,9 +362,57 @@ fun Modifier.veloxTouchInput(
 
         var threeFingerStartCentroid = Offset.Zero
         var threeFingerFired = false
-        var prevActiveCount = 1
+        var prevActiveCount = initialEvent.changes.count { it.pressed }.coerceAtLeast(1)
 
-        if (phase == GesturePhase.DIRECT_ONE_FINGER) {
+        fun beginStylusStroke(stylusChange: PointerInputChange, secondaryPressed: Boolean) {
+            val geom = geometryProvider()
+            val norm = state.screenToVideoNorm(stylusChange.position, geom)
+            state.updateCursorNorm(norm.x, norm.y)
+            val xU16 = normToUShort(norm.x)
+            val yU16 = normToUShort(norm.y)
+            activeStylusPointerId = stylusChange.id
+            lastSinglePos = stylusChange.position
+            lastMoveTimeMs = stylusChange.uptimeMillis
+            if (hostPlatform == FfiPlatform.ANDROID && !secondaryPressed) {
+                safeSendTouch(session, 0.toUByte(), FfiTouchPhase.DOWN, xU16, yU16)
+                stylusTouchSentDown = true
+                stylusMousePressed = false
+                stylusPressedButton = null
+            } else {
+                val btn = if (secondaryPressed) FfiMouseButton.RIGHT else FfiMouseButton.LEFT
+                safeSendMouseAbs(session, xU16, yU16)
+                safeSendMouseButton(session, btn, true)
+                stylusMousePressed = true
+                stylusPressedButton = btn
+                stylusTouchSentDown = false
+            }
+        }
+
+        fun finishStylusStroke(upPos: Offset, upTimeMs: Long) {
+            val geom = geometryProvider()
+            val norm = state.screenToVideoNorm(upPos, geom)
+            state.updateCursorNorm(norm.x, norm.y)
+            val xU16 = normToUShort(norm.x)
+            val yU16 = normToUShort(norm.y)
+            if (stylusTouchSentDown) {
+                safeSendTouch(session, 0.toUByte(), FfiTouchPhase.UP, xU16, yU16)
+                stylusTouchSentDown = false
+            }
+            if (stylusMousePressed) {
+                val btn = stylusPressedButton ?: FfiMouseButton.LEFT
+                safeSendMouseAbs(session, xU16, yU16)
+                safeSendMouseButton(session, btn, false)
+                stylusMousePressed = false
+                stylusPressedButton = null
+            }
+            activeStylusPointerId = null
+            lastMoveTimeMs = upTimeMs
+            state.lastStylusUpMs = upTimeMs
+        }
+
+        if (phase == GesturePhase.STYLUS_ACTIVE && initialStylus != null) {
+            beginStylusStroke(initialStylus, initialEvent.buttons.isSecondaryPressed)
+        } else if (phase == GesturePhase.DIRECT_ONE_FINGER) {
             val geom = geometryProvider()
             val norm = state.screenToVideoNorm(firstDownPos, geom)
             directDownNorm = norm
@@ -322,6 +432,75 @@ fun Modifier.veloxTouchInput(
                 val event = awaitPointerEvent()
                 val pressed = event.changes.filter { it.pressed }
                 val activeCount = pressed.size
+
+                // Stylus stroke owns the stream exclusively and rejects all concurrent palm touches.
+                if (phase == GesturePhase.STYLUS_ACTIVE) {
+                    val trackedStylus =
+                        event.changes.firstOrNull { it.id == activeStylusPointerId }
+                            ?: event.changes.firstOrNull { it.type.isStylusOrEraser() }
+
+                    if (trackedStylus != null && trackedStylus.pressed) {
+                        activeStylusPointerId = trackedStylus.id
+                        val geom = geometryProvider()
+                        val norm = state.screenToVideoNorm(trackedStylus.position, geom)
+                        state.updateCursorNorm(norm.x, norm.y)
+                        val xU16 = normToUShort(norm.x)
+                        val yU16 = normToUShort(norm.y)
+                        if (stylusTouchSentDown) {
+                            safeSendTouch(session, 0.toUByte(), FfiTouchPhase.MOVE, xU16, yU16)
+                        } else {
+                            safeSendMouseAbs(session, xU16, yU16)
+                        }
+                        lastSinglePos = trackedStylus.position
+                        lastMoveTimeMs = trackedStylus.uptimeMillis
+                        prevActiveCount = activeCount
+                        event.changes.forEach { it.consume() }
+                        continue
+                    } else {
+                        val upPos = trackedStylus?.position ?: lastSinglePos
+                        val upTimeMs = trackedStylus?.uptimeMillis
+                            ?: event.changes.firstOrNull()?.uptimeMillis
+                            ?: lastMoveTimeMs
+                        finishStylusStroke(upPos, upTimeMs)
+                        prevActiveCount = activeCount
+                        event.changes.forEach { it.consume() }
+                        if (activeCount == 0) {
+                            break
+                        }
+                        // A palm is still resting on screen: suppress it until lift or next stylus touch.
+                        phase = GesturePhase.PALM_REJECTED
+                        continue
+                    }
+                }
+
+                // If a stylus touches down while a palm or finger gesture is active, stylus wins immediately.
+                val pressedStylus = pressed.firstOrNull { it.type.isStylusOrEraser() }
+                if (pressedStylus != null) {
+                    cancelActiveOneFingerDrag(
+                        state = state,
+                        session = session,
+                        hostPlatform = hostPlatform,
+                        directMousePressed = directMousePressed,
+                        directTouchSentDown = directTouchSentDown,
+                    )
+                    directMousePressed = false
+                    directTouchSentDown = false
+                    flushPendingRelease()
+                    phase = GesturePhase.STYLUS_ACTIVE
+                    beginStylusStroke(pressedStylus, event.buttons.isSecondaryPressed)
+                    prevActiveCount = activeCount
+                    event.changes.forEach { it.consume() }
+                    continue
+                }
+
+                if (phase == GesturePhase.PALM_REJECTED) {
+                    prevActiveCount = activeCount
+                    event.changes.forEach { it.consume() }
+                    if (activeCount == 0) {
+                        break
+                    }
+                    continue
+                }
 
                 if (activeCount == 0) {
                     val lastUp = event.changes.firstOrNull()
@@ -649,18 +828,31 @@ fun Modifier.veloxTouchInput(
                             }
                         }
                     }
+
+                    GesturePhase.STYLUS_ACTIVE,
+                    GesturePhase.PALM_REJECTED -> Unit
                 }
 
                 prevActiveCount = activeCount
                 event.changes.forEach { it.consume() }
             }
         } finally {
-            // Guarantee left mouse button or Android touch is never stuck down if gesture cancels.
+            // Guarantee mouse buttons or Android touch are never stuck down if gesture cancels.
             if (state.isDraggingLeftButton || directMousePressed) {
                 safeSendMouseButton(session, FfiMouseButton.LEFT, false)
                 state.isDraggingLeftButton = false
             }
-            if (directTouchSentDown) {
+            val cancelledActiveStylus = stylusMousePressed || stylusTouchSentDown
+            if (stylusMousePressed) {
+                val btn = stylusPressedButton ?: FfiMouseButton.LEFT
+                safeSendMouseButton(session, btn, false)
+                stylusMousePressed = false
+                stylusPressedButton = null
+            }
+            if (cancelledActiveStylus) {
+                state.lastStylusUpMs = lastMoveTimeMs
+            }
+            if (directTouchSentDown || stylusTouchSentDown) {
                 safeSendTouch(
                     session = session,
                     pointerId = 0.toUByte(),
@@ -808,8 +1000,18 @@ private fun safeSendTouch(
     }
 }
 
+private fun PointerType.isStylusOrEraser(): Boolean =
+    this == PointerType.Stylus || this == PointerType.Eraser
+
+private fun isWithinPalmRejectionWindow(eventUptimeMs: Long, lastStylusUpMs: Long): Boolean {
+    if (lastStylusUpMs == Long.MIN_VALUE) return false
+    val delta = eventUptimeMs - lastStylusUpMs
+    return delta in 0L until STYLUS_PALM_REJECT_WINDOW_MS
+}
+
 private const val TAP_TIMEOUT_MS = 320L
 private const val DOUBLE_TAP_TIMEOUT_MS = 300L
 private const val TWO_FINGER_TAP_TIMEOUT_MS = 320L
 private const val SYNTHETIC_CLICK_HOLD_MS = 18L
 private const val SCROLL_UNIT_PER_STEP = 28
+private const val STYLUS_PALM_REJECT_WINDOW_MS = 220L

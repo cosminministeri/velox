@@ -141,6 +141,33 @@ pub fn is_running_as_system() -> bool {
     }
 }
 
+/// Fail-closed variant of [`is_running_as_system`]: returns `true` when running as
+/// `NT AUTHORITY\SYSTEM` **or** if SID/token membership verification fails, so security-sensitive
+/// paths (such as remote `OpenUrl`) never accidentally execute under a `SYSTEM` token.
+pub fn is_running_as_system_or_uncertain() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_running_as_system_or_uncertain()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Fail-closed check returning `true` when the current process runs with an elevated
+/// (Administrator) token or when token elevation cannot be determined.
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_process_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Resolves the real interactive user profile directory (e.g. `C:\Users\<User>`).
 ///
 /// When running as `NT AUTHORITY\SYSTEM` (`VeloxService`), queries the active physical console
@@ -1880,6 +1907,38 @@ mod win {
         is_member_of_well_known_sid(WinLocalSystemSid)
     }
 
+    pub(super) fn is_running_as_system_or_uncertain() -> bool {
+        check_member_of_well_known_sid(WinLocalSystemSid).unwrap_or(true)
+    }
+
+    pub(super) fn is_process_elevated() -> bool {
+        fn query_current_token_elevated() -> Option<bool> {
+            let mut raw_token = HANDLE::default();
+            // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `OpenProcessToken` yields
+            // an owned token handle wrapped immediately in `HandleGuard`.
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.ok()?;
+            let token = HandleGuard::new(raw_token)?;
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            // SAFETY: `elevation` is valid writable storage for `TokenElevation`.
+            unsafe {
+                GetTokenInformation(
+                    token.raw(),
+                    TokenElevation,
+                    Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret_len,
+                )
+            }
+            .ok()?;
+            Some(elevation.TokenIsElevated != 0)
+        }
+
+        // Fail-closed: if token elevation cannot be queried, treat as elevated so callers
+        // such as `OpenUrl` never launch an elevated browser directly via `ShellExecuteW`.
+        query_current_token_elevated().unwrap_or(true) || is_running_as_admin()
+    }
+
     pub(super) fn resolve_active_user_profile_dir() -> Option<PathBuf> {
         if !is_running_as_system() {
             return std::env::var_os("USERPROFILE")
@@ -2007,23 +2066,23 @@ mod win {
         is_member_of_well_known_sid(WinBuiltinAdministratorsSid)
     }
 
-    fn is_member_of_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> bool {
+    fn check_member_of_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> Option<bool> {
         // 4-byte aligned stack buffer large enough for any Windows SID (`SECURITY_MAX_SID_SIZE` = 68).
         let mut sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
         let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
         let sid = PSID(sid_buf.as_mut_ptr().cast());
 
         // SAFETY: `sid_buf` is valid writable memory of size `sid_len` bytes.
-        if unsafe { CreateWellKnownSid(sid_type, PSID::default(), sid, &mut sid_len) }.is_err() {
-            return false;
-        }
+        unsafe { CreateWellKnownSid(sid_type, PSID::default(), sid, &mut sid_len) }.ok()?;
 
         let mut is_member = FALSE;
         // SAFETY: `HANDLE::default()` (NULL) checks the calling thread/process effective token.
-        if unsafe { CheckTokenMembership(HANDLE::default(), sid, &mut is_member) }.is_err() {
-            return false;
-        }
-        is_member.as_bool()
+        unsafe { CheckTokenMembership(HANDLE::default(), sid, &mut is_member) }.ok()?;
+        Some(is_member.as_bool())
+    }
+
+    fn is_member_of_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> bool {
+        check_member_of_well_known_sid(sid_type).unwrap_or(false)
     }
 
     pub(super) fn shared_service_config_dir() -> Option<PathBuf> {
@@ -5842,7 +5901,10 @@ mod tests {
     #[test]
     fn system_privilege_and_event_probes_execute_safely() {
         // Must never panic or leak handles regardless of whether running as user, Admin, or SYSTEM.
-        let _as_system = is_running_as_system();
+        let as_system = is_running_as_system();
+        let as_system_or_uncertain = is_running_as_system_or_uncertain();
+        assert_eq!(as_system, as_system_or_uncertain);
+        let _elevated = is_process_elevated();
         let _running = is_system_host_running();
         let _stop = poll_system_host_stop_event();
         let _shared = shared_service_config_dir();

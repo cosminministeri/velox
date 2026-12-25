@@ -1,5 +1,6 @@
 pub mod abr;
 pub mod audio;
+pub mod clipboard_history;
 pub mod fec;
 pub mod file_sync;
 pub mod friends;

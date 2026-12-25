@@ -4,11 +4,12 @@ use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use velox_core::abr::QualityProfile;
+use velox_core::clipboard_history::ClipboardHistory;
 use velox_core::file_sync::{FileTransferProgress, ListDirResp};
 use velox_core::protocol::{CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
@@ -24,8 +25,8 @@ use crate::input_map::{
     quality_profile_to_wparam, HudTelemetry,
 };
 use crate::overlay_d2d::{
-    OverlayResolutionChoice, OverlayTransferStatus, OverlayView, RemoteDirListing,
-    REMOTE_LIST_VISIBLE_ROWS,
+    OverlayClipboardItem, OverlayClipboardList, OverlayResolutionChoice, OverlayTransferStatus,
+    OverlayView, RemoteDirListing, CLIPBOARD_LIST_VISIBLE_ROWS, REMOTE_LIST_VISIBLE_ROWS,
 };
 
 const MAX_PENDING_REMOTE_CLIPBOARD: usize = 8;
@@ -161,6 +162,8 @@ struct SharedWindowState {
     remote_dir: Mutex<RemoteDirListing>,
     remote_dir_loaded_once: AtomicBool,
     pending_clipboard: Mutex<VecDeque<PreparedRemoteClipboard>>,
+    clipboard_history: Mutex<ClipboardHistory>,
+    clipboard_scroll_offset: AtomicUsize,
     last_async_sent_clip_hash: AtomicU64,
     #[cfg(windows)]
     d3d11_device_slot: Mutex<D3d11DeviceSlot>,
@@ -168,7 +171,83 @@ struct SharedWindowState {
     d3d11_device_cv: Condvar,
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl SharedWindowState {
+    fn record_clipboard_history(&self, text: &str, from_remote: bool) -> Option<u64> {
+        let id = self
+            .clipboard_history
+            .lock()
+            .ok()?
+            .push_text(text, from_remote, now_unix_secs());
+        if id.is_some() {
+            // Keep scroll offset clamped within valid bounds.
+            let len = self
+                .clipboard_history
+                .lock()
+                .map(|h| h.len())
+                .unwrap_or(0);
+            let max_scroll = len.saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
+            let cur = self.clipboard_scroll_offset.load(Ordering::Acquire);
+            if cur > max_scroll {
+                self.clipboard_scroll_offset
+                    .store(max_scroll, Ordering::Release);
+            }
+        }
+        id
+    }
+
+    fn clear_clipboard_history(&self) -> bool {
+        self.clipboard_scroll_offset.store(0, Ordering::Release);
+        if let Ok(mut hist) = self.clipboard_history.lock() {
+            let had = !hist.is_empty();
+            hist.clear();
+            had
+        } else {
+            false
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn clipboard_overlay_list(&self) -> OverlayClipboardList {
+        let entries: Vec<OverlayClipboardItem> = self
+            .clipboard_history
+            .lock()
+            .map(|hist| {
+                hist.entries()
+                    .iter()
+                    .map(OverlayClipboardItem::from_entry)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_scroll = entries.len().saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
+        let scroll_offset = self
+            .clipboard_scroll_offset
+            .load(Ordering::Acquire)
+            .min(max_scroll);
+        OverlayClipboardList {
+            entries,
+            scroll_offset,
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn set_toast(&self, message: impl Into<String>) {
+        if let Ok(mut slot) = self.transfer_status.lock() {
+            if !slot.status.active {
+                slot.status.finished = false;
+                slot.status.success = false;
+                slot.status.error = None;
+            }
+            slot.status.toast_text = Some(message.into());
+            slot.sync_toast_deadline(Instant::now());
+        }
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     fn telemetry_snapshot(&self) -> HudTelemetry {
         HudTelemetry {
@@ -267,6 +346,8 @@ impl WindowHandle {
                 remote_dir: Mutex::new(RemoteDirListing::default()),
                 remote_dir_loaded_once: AtomicBool::new(false),
                 pending_clipboard: Mutex::new(VecDeque::new()),
+                clipboard_history: Mutex::new(ClipboardHistory::new()),
+                clipboard_scroll_offset: AtomicUsize::new(0),
                 last_async_sent_clip_hash: AtomicU64::new(0),
                 #[cfg(windows)]
                 d3d11_device_slot: Mutex::new(D3d11DeviceSlot::default()),
@@ -458,20 +539,24 @@ impl WindowHandle {
     /// Displays a lightweight informational toast inside the Ag-Sync Overlay status box and
     /// collapsed toast pill (auto-dismissed cleanly after 6 seconds).
     pub fn set_file_transfer_toast(&self, message: impl Into<String>) {
-        if let Ok(mut slot) = self.shared.transfer_status.lock() {
-            if !slot.status.active {
-                slot.status.finished = false;
-                slot.status.success = false;
-                slot.status.error = None;
-            }
-            slot.status.toast_text = Some(message.into());
-            slot.sync_toast_deadline(Instant::now());
-        }
+        self.shared.set_toast(message);
         #[cfg(windows)]
         win_impl::post_to_hwnd(
             self.shared.hwnd_raw.load(Ordering::SeqCst),
             win_impl::WM_APP_SYNC_OVERLAY,
         );
+    }
+
+    /// Records a non-sensitive synced clipboard text entry into the 20-item secure ring buffer.
+    #[cfg(test)]
+    pub(crate) fn record_clipboard_history(&self, text: &str, from_remote: bool) -> Option<u64> {
+        self.shared.record_clipboard_history(text, from_remote)
+    }
+
+    /// Clears all stored clipboard history entries and resets scroll offset.
+    #[cfg(test)]
+    pub(crate) fn clear_clipboard_history(&self) -> bool {
+        self.shared.clear_clipboard_history()
     }
 
     /// Marks the latest Ag-Sync transfer as completed successfully with verified SHA-256.
@@ -697,8 +782,9 @@ mod win_impl {
 
     use super::{
         default_client_receive_dir, open_folder_in_explorer, FileSyncCommand,
-        LocalClipboardChange, OverlayView, SharedWindowState, ViewerWindowConfig, WindowError,
-        WindowHandle, REMOTE_LIST_VISIBLE_ROWS,
+        LocalClipboardChange, OverlayView, PreparedRemoteClipboard, SharedWindowState,
+        ViewerWindowConfig, WindowError, WindowHandle, CLIPBOARD_LIST_VISIBLE_ROWS,
+        REMOTE_LIST_VISIBLE_ROWS,
     };
     use crate::clipboard::ClipboardSync;
     use crate::decode::mf_hw::DecodedFrame;
@@ -1653,6 +1739,7 @@ mod win_impl {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let clipboard_history = state.shared.clipboard_overlay_list();
         OverlayRenderVm {
             host_platform: state.host_platform,
             // Hide the clickable floating badge while Relative Mouse is captured inside
@@ -1673,6 +1760,7 @@ mod win_impl {
             smart_exclude: state.smart_exclude.load(Ordering::Acquire),
             transfer,
             remote_dir,
+            clipboard_history,
             stats,
             telemetry: state.shared.telemetry_snapshot(),
         }
@@ -1832,9 +1920,30 @@ mod win_impl {
         shared: &SharedWindowState,
     ) -> ClipboardFlushOutcome {
         match change {
-            LocalClipboardChange::Text(payload) | LocalClipboardChange::Image(payload) => {
+            LocalClipboardChange::Text(payload) => {
+                let text_for_history = match &payload {
+                    velox_core::protocol::ClipboardPayload::Text { content, .. } => {
+                        Some(content.clone())
+                    }
+                    _ => None,
+                };
                 if let Err(err) = session.send_clipboard(payload) {
-                    tracing::debug!(error = %err, "failed to send local clipboard to host");
+                    tracing::debug!(error = %err, "failed to send local clipboard text to host");
+                    ClipboardFlushOutcome::NoChange
+                } else {
+                    if let Some(text) = text_for_history {
+                        if shared.record_clipboard_history(&text, false).is_some()
+                            && with_state(hwnd, |state| state.overlay_menu_open).unwrap_or(false)
+                        {
+                            sync_overlay(hwnd);
+                        }
+                    }
+                    ClipboardFlushOutcome::SentTextOrImage
+                }
+            }
+            LocalClipboardChange::Image(payload) => {
+                if let Err(err) = session.send_clipboard(payload) {
+                    tracing::debug!(error = %err, "failed to send local clipboard image to host");
                     ClipboardFlushOutcome::NoChange
                 } else {
                     ClipboardFlushOutcome::SentTextOrImage
@@ -1957,25 +2066,48 @@ mod win_impl {
                 .shared
                 .last_async_sent_clip_hash
                 .load(Ordering::Acquire);
-            Some((clipboard, items, last_async_hash))
+            Some((clipboard, items, last_async_hash, Arc::clone(&state.shared)))
         })
         .flatten();
-        let Some((mut clipboard, items, last_async_hash)) = ctx else {
+        let Some((mut clipboard, items, last_async_hash, shared)) = ctx else {
             return;
         };
+        let mut history_updated = false;
         for item in items {
             if last_async_hash != 0 && item.hash() == last_async_hash {
                 continue;
             }
-            if let Err(err) = clipboard.apply_prepared_remote(&item) {
-                tracing::debug!(error = %err, "failed to apply remote clipboard on UI thread");
+            match clipboard.apply_prepared_remote(&item) {
+                Ok(true) => {
+                    if let PreparedRemoteClipboard::Text { ref content, .. } = item {
+                        if shared.record_clipboard_history(content, true).is_some() {
+                            history_updated = true;
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to apply remote clipboard on UI thread");
+                    // `apply_prepared_remote` only errors after confirming the item hash is new;
+                    // record text in history so the user can still inspect or re-send it.
+                    if let PreparedRemoteClipboard::Text { ref content, .. } = item {
+                        if shared.record_clipboard_history(content, true).is_some() {
+                            history_updated = true;
+                        }
+                    }
+                }
             }
         }
-        let _ = with_state_mut(hwnd, |state| {
+        let menu_open = with_state_mut(hwnd, |state| {
             if state.clipboard.is_none() {
                 state.clipboard = Some(clipboard);
             }
-        });
+            state.overlay_menu_open
+        })
+        .unwrap_or(false);
+        if history_updated && menu_open {
+            sync_overlay(hwnd);
+        }
     }
 
     /// RAII guard guaranteeing `DragFinish(hdrop)` always runs for `WM_DROPFILES`.
@@ -2428,6 +2560,188 @@ mod win_impl {
                         });
                     }
                 });
+            }
+            OverlayAction::OpenClipboardView => {
+                set_overlay_menu_open(hwnd, true, Some(OverlayView::Clipboard));
+            }
+            OverlayAction::ClearClipboardHistory => {
+                let cleared = with_state(hwnd, |state| {
+                    let had = state.shared.clear_clipboard_history();
+                    if had {
+                        state.shared.set_toast("Cronologia appunti svuotata");
+                    }
+                    had
+                })
+                .unwrap_or(false);
+                if cleared {
+                    sync_overlay(hwnd);
+                }
+            }
+            OverlayAction::ClipboardScrollUp => {
+                let changed = with_state(hwnd, |state| {
+                    let prev = state
+                        .shared
+                        .clipboard_scroll_offset
+                        .load(Ordering::Acquire);
+                    let next = prev.saturating_sub(1);
+                    if next != prev {
+                        state
+                            .shared
+                            .clipboard_scroll_offset
+                            .store(next, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if changed {
+                    sync_overlay(hwnd);
+                }
+            }
+            OverlayAction::ClipboardScrollDown => {
+                let changed = with_state(hwnd, |state| {
+                    let len = state
+                        .shared
+                        .clipboard_history
+                        .lock()
+                        .map(|h| h.len())
+                        .unwrap_or(0);
+                    let max_scroll = len.saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
+                    let prev = state
+                        .shared
+                        .clipboard_scroll_offset
+                        .load(Ordering::Acquire);
+                    let next = (prev + 1).min(max_scroll);
+                    if next != prev {
+                        state
+                            .shared
+                            .clipboard_scroll_offset
+                            .store(next, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if changed {
+                    sync_overlay(hwnd);
+                }
+            }
+            OverlayAction::SendHistoryClip(id) => {
+                let ctx = with_state_mut(hwnd, |state| {
+                    let text = state
+                        .shared
+                        .clipboard_history
+                        .lock()
+                        .ok()
+                        .and_then(|hist| hist.get_by_id(id).map(|e| e.text.clone()))?;
+                    let clipboard = state.clipboard.take();
+                    Some((
+                        text,
+                        state.capabilities.supports_clipboard,
+                        Arc::clone(&state.session),
+                        Arc::clone(&state.shared),
+                        clipboard,
+                    ))
+                })
+                .flatten();
+
+                if let Some((text, supports_clipboard, session, shared, mut clipboard_opt)) = ctx {
+                    if !supports_clipboard {
+                        if let Some(cb) = clipboard_opt.take() {
+                            let _ = with_state_mut(hwnd, |state| {
+                                if state.clipboard.is_none() {
+                                    state.clipboard = Some(cb);
+                                }
+                            });
+                        }
+                        shared.set_toast("Appunti remoti non supportati");
+                        sync_overlay(hwnd);
+                    } else {
+                        let hash = velox_core::audio::clipboard_hash(&text);
+                        let payload = velox_core::protocol::ClipboardPayload::Text {
+                            hash,
+                            content: text.clone(),
+                        };
+                        let send_res = payload
+                            .validate()
+                            .map_err(|err| err.to_string())
+                            .and_then(|()| {
+                                session.send_clipboard(payload).map_err(|err| err.to_string())
+                            });
+
+                        if let Some(mut cb) = clipboard_opt.take() {
+                            if send_res.is_ok() {
+                                let prepared = PreparedRemoteClipboard::Text {
+                                    hash,
+                                    content: text.clone(),
+                                };
+                                let _ = cb.apply_prepared_remote(&prepared);
+                            }
+                            let _ = with_state_mut(hwnd, |state| {
+                                if state.clipboard.is_none() {
+                                    state.clipboard = Some(cb);
+                                }
+                            });
+                        }
+
+                        match send_res {
+                            Ok(()) => {
+                                let _ = shared.record_clipboard_history(&text, false);
+                                shared.set_toast("Appunto inviato al PC");
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to send clipboard history entry to remote PC"
+                                );
+                                shared.set_toast("Errore invio appunto");
+                            }
+                        }
+                        sync_overlay(hwnd);
+                    }
+                }
+            }
+            OverlayAction::OpenHistoryUrl(id) => {
+                let ctx = with_state(hwnd, |state| {
+                    if state.host_platform == PlatformKind::Android {
+                        return None;
+                    }
+                    let text = state
+                        .shared
+                        .clipboard_history
+                        .lock()
+                        .ok()
+                        .and_then(|hist| hist.get_by_id(id).map(|e| e.text.clone()))?;
+                    Some((text, Arc::clone(&state.session), Arc::clone(&state.shared)))
+                })
+                .flatten();
+
+                if let Some((text, session, shared)) = ctx {
+                    match velox_core::protocol::validate_safe_http_url(&text) {
+                        Ok(clean_url) => match session.send_open_url(clean_url) {
+                            Ok(()) => {
+                                shared.set_toast("Link aperto sul PC");
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to send OpenUrl command to remote PC"
+                                );
+                                shared.set_toast("Impossibile aprire link sul PC");
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "blocked unsafe URL from clipboard history"
+                            );
+                            shared.set_toast("URL non sicuro bloccato");
+                        }
+                    }
+                    sync_overlay(hwnd);
+                }
             }
         }
     }
@@ -3472,21 +3786,38 @@ mod win_impl {
             WM_MOUSEWHEEL => {
                 let dy = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                 let (sx, sy) = extract_lparam_point(lparam);
-                let over_files_overlay = with_state(hwnd, |state| {
-                    state.overlay_menu_open
-                        && state.overlay_view == OverlayView::Files
+                let scroll_overlay_view = with_state(hwnd, |state| {
+                    if state.overlay_menu_open
+                        && matches!(state.overlay_view, OverlayView::Files | OverlayView::Clipboard)
                         && state
                             .overlay
                             .as_ref()
                             .is_some_and(|ov| ov.contains_screen_point(sx, sy))
+                    {
+                        Some(state.overlay_view)
+                    } else {
+                        None
+                    }
                 })
-                .unwrap_or(false);
-                if over_files_overlay {
+                .flatten();
+                if let Some(view) = scroll_overlay_view {
                     if dy != 0 {
-                        let action = if dy > 0 {
-                            OverlayAction::BrowseScrollUp
-                        } else {
-                            OverlayAction::BrowseScrollDown
+                        let action = match view {
+                            OverlayView::Files => {
+                                if dy > 0 {
+                                    OverlayAction::BrowseScrollUp
+                                } else {
+                                    OverlayAction::BrowseScrollDown
+                                }
+                            }
+                            OverlayView::Clipboard => {
+                                if dy > 0 {
+                                    OverlayAction::ClipboardScrollUp
+                                } else {
+                                    OverlayAction::ClipboardScrollDown
+                                }
+                            }
+                            OverlayView::Main => unreachable!(),
                         };
                         handle_overlay_action(hwnd, action);
                     }
@@ -3976,6 +4307,7 @@ mod win_impl {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default(),
+            clipboard_history: handle.shared.clipboard_overlay_list(),
             stats: None,
             telemetry: handle.shared.telemetry_snapshot(),
         };
@@ -4292,5 +4624,56 @@ mod tests {
         // Subsequent error resets it back to false.
         wh.set_remote_dir_error("stream closed");
         assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn clipboard_history_tracks_synced_entries_urls_scroll_and_clear() {
+        let wh = test_window_handle();
+        let id_local = wh
+            .record_clipboard_history("https://github.com/velox/remote", false)
+            .expect("record local url");
+        let id_remote = wh
+            .record_clipboard_history("Nota dal PC controllato", true)
+            .expect("record remote text");
+        let id_bad_url = wh
+            .record_clipboard_history("javascript:alert(1)", true)
+            .expect("record non-http string");
+        assert!(id_bad_url > id_remote && id_remote > id_local);
+
+        let list = wh.shared.clipboard_overlay_list();
+        assert_eq!(list.entries.len(), 3);
+        // Most recent first.
+        assert_eq!(list.entries[0].id, id_bad_url);
+        assert!(!list.entries[0].is_safe_url);
+        assert!(list.entries[0].from_remote);
+        assert_eq!(list.entries[1].id, id_remote);
+        assert!(!list.entries[1].is_safe_url);
+        assert!(list.entries[1].from_remote);
+        assert_eq!(list.entries[2].id, id_local);
+        assert!(list.entries[2].is_safe_url);
+        assert!(!list.entries[2].from_remote);
+
+        // Push 22 more entries -> cap stays at 20, scroll offset clamps safely.
+        for i in 0..22 {
+            assert!(wh
+                .record_clipboard_history(&format!("clip #{i}"), i % 2 == 0)
+                .is_some());
+        }
+        wh.shared
+            .clipboard_scroll_offset
+            .store(99, Ordering::Release);
+        let capped = wh.shared.clipboard_overlay_list();
+        assert_eq!(capped.entries.len(), 20);
+        assert_eq!(
+            capped.scroll_offset,
+            20usize.saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS)
+        );
+
+        // Clear wipes all entries and resets scroll offset.
+        assert!(wh.clear_clipboard_history());
+        assert!(!wh.clear_clipboard_history());
+        let empty = wh.shared.clipboard_overlay_list();
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.scroll_offset, 0);
     }
 }

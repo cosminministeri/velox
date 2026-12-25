@@ -16,8 +16,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.bridge.ClipboardHistoryStore
+import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
+import com.velox.remote.tile.ACTION_SEND_CLIPBOARD_QUICK
+import com.velox.remote.tile.VeloxTileBridge
 import com.velox.remote.ui.ConnectScreen
 import com.velox.remote.ui.IncomingConnectionApprovalDialog
 import com.velox.remote.ui.IncomingFriendRequestDialog
@@ -38,27 +42,46 @@ import kotlinx.coroutines.launch
 object PendingShareBridge {
     val pendingUris = MutableStateFlow<List<Uri>>(emptyList())
     val pendingText = MutableStateFlow<String?>(null)
+    val pendingIsUrl = MutableStateFlow(false)
 
+    @Synchronized
     fun setPendingFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         pendingText.value = null
+        pendingIsUrl.value = false
         pendingUris.value = uris
     }
 
-    fun setPendingText(text: String) {
+    @Synchronized
+    fun setPendingText(text: String, isUrl: Boolean = false) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         pendingUris.value = emptyList()
         pendingText.value = clean
+        pendingIsUrl.value = isUrl
     }
 
+    @Synchronized
     fun consumePendingUris(): List<Uri> = pendingUris.getAndUpdate { emptyList() }
 
-    fun consumePendingText(): String? = pendingText.getAndUpdate { null }
+    @Synchronized
+    fun consumePendingText(): String? {
+        pendingIsUrl.value = false
+        return pendingText.getAndUpdate { null }
+    }
 
+    @Synchronized
+    fun consumePendingTextWithFlag(): Pair<String, Boolean>? {
+        val text = pendingText.getAndUpdate { null } ?: return null
+        val isUrl = pendingIsUrl.getAndUpdate { false }
+        return text to isUrl
+    }
+
+    @Synchronized
     fun clearAll() {
         pendingUris.value = emptyList()
         pendingText.value = null
+        pendingIsUrl.value = false
     }
 
     fun hasPendingShare(): Boolean =
@@ -68,6 +91,7 @@ object PendingShareBridge {
 class MainActivity : ComponentActivity() {
 
     private var activeSession by mutableStateOf<ActiveClientSession?>(null)
+    private var pendingQuickClipboardSend: Boolean = false
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,12 +104,14 @@ class MainActivity : ComponentActivity() {
         activeSession?.let {
             it.initializeContext(applicationContext)
             liveSessionRef = it
+            syncQuickSettingsTile(it)
         }
         val launchedFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (savedInstanceState == null && !launchedFromHistory) {
-            handleShareIntent(intent)
+            handleIncomingIntent(intent)
         }
+        if (isFinishing) return
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -101,12 +127,14 @@ class MainActivity : ComponentActivity() {
                         onSessionConnected = { newSession ->
                             newSession.initializeContext(applicationContext)
                             val previous = activeSession
-                            activeSession = newSession
-                            liveSessionRef = newSession
-                            dispatchPendingShareToSession(newSession)
                             if (previous != null && previous !== newSession) {
+                                activeSession = null
                                 closeSessionAsync(previous)
                             }
+                            activeSession = newSession
+                            liveSessionRef = newSession
+                            syncQuickSettingsTile(newSession)
+                            dispatchPendingShareToSession(newSession)
                         },
                     )
                 } else {
@@ -170,7 +198,7 @@ class MainActivity : ComponentActivity() {
         val launchedFromHistory =
             (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (!launchedFromHistory) {
-            handleShareIntent(intent)
+            handleIncomingIntent(intent)
         }
     }
 
@@ -192,7 +220,10 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            (activeSession ?: retainedSession)?.syncClipboardOnFocus()
+            val handledQuickSend = consumePendingQuickClipboardSend()
+            if (!handledQuickSend) {
+                (activeSession ?: retainedSession)?.syncClipboardOnFocus()
+            }
             VeloxScreenHostService.syncClipboardOnFocus()
         }
     }
@@ -213,6 +244,50 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.action == ACTION_SEND_CLIPBOARD_QUICK) {
+            // Clear processed action so recreation never re-triggers clipboard push.
+            setIntent(Intent(Intent.ACTION_MAIN))
+            val token = incoming.getStringExtra(VeloxTileBridge.EXTRA_QUICK_CLIPBOARD_TOKEN)
+            if (!VeloxTileBridge.consumeQuickClipboardToken(token)) {
+                return
+            }
+            pendingQuickClipboardSend = true
+            if (hasWindowFocus()) {
+                consumePendingQuickClipboardSend()
+            }
+            return
+        }
+        handleShareIntent(incoming)
+    }
+
+    private fun consumePendingQuickClipboardSend(): Boolean {
+        if (!pendingQuickClipboardSend) return false
+        pendingQuickClipboardSend = false
+
+        val sameActivitySession = (activeSession ?: retainedSession)
+            ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        val crossTaskSession = if (sameActivitySession == null) {
+            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        } else {
+            null
+        }
+        val targetSession = sameActivitySession ?: crossTaskSession ?: return false
+
+        val sent = targetSession.sendClipboardNow(applicationContext)
+        val toastText = when {
+            sent -> "Appunti inviati al PC"
+            !sessionSupportsClipboard(targetSession) -> "Appunti non supportati dall'host"
+            else -> "Appunti vuoti"
+        }
+        Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
+        if (crossTaskSession != null && !isFinishing && !isDestroyed) {
+            finish()
+        }
+        return true
+    }
+
     private fun handleShareIntent(incoming: Intent?) {
         if (incoming == null) return
         val action = incoming.action ?: return
@@ -228,8 +303,13 @@ class MainActivity : ComponentActivity() {
         // Clear processed share intent so activity recreation never re-dispatches the same payload.
         setIntent(Intent(Intent.ACTION_MAIN))
 
-        val sameActivitySession = activeSession ?: retainedSession
-        val crossTaskSession = if (sameActivitySession == null) liveSessionRef else null
+        val sameActivitySession = (activeSession ?: retainedSession)
+            ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        val crossTaskSession = if (sameActivitySession == null) {
+            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        } else {
+            null
+        }
         val targetSession = sameActivitySession ?: crossTaskSession
         if (uris.isNotEmpty()) {
             if (targetSession != null) {
@@ -260,18 +340,41 @@ class MainActivity : ComponentActivity() {
         }
 
         if (sharedText != null) {
+            val validUrl = ActiveClientSession.validateHttpUrlSafe(sharedText)
             if (targetSession != null) {
-                val sent = sendSharedTextToSession(targetSession, sharedText)
-                if (crossTaskSession != null) {
-                    Toast.makeText(
-                        applicationContext,
-                        if (sent) "Testo inviato alla sessione Velox attiva" else "Appunti non supportati dall'host",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    finish()
+                if (validUrl != null && !isAndroidHost(targetSession)) {
+                    val opened = targetSession.sendOpenUrl(validUrl)
+                    if (crossTaskSession != null) {
+                        if (opened) {
+                            Toast.makeText(
+                                applicationContext,
+                                "Link aperto nel browser del PC",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        if (!isFinishing && !isDestroyed) {
+                            finish()
+                        }
+                    }
+                } else {
+                    val sent = sendSharedTextToSession(targetSession, sharedText)
+                    if (crossTaskSession != null) {
+                        Toast.makeText(
+                            applicationContext,
+                            if (sent) "Testo inviato alla sessione Velox attiva" else "Appunti non supportati dall'host",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        if (!isFinishing && !isDestroyed) {
+                            finish()
+                        }
+                    }
                 }
             } else {
-                PendingShareBridge.setPendingText(sharedText)
+                if (validUrl != null) {
+                    PendingShareBridge.setPendingText(validUrl, isUrl = true)
+                } else {
+                    PendingShareBridge.setPendingText(sharedText, isUrl = false)
+                }
             }
         }
     }
@@ -281,25 +384,48 @@ class MainActivity : ComponentActivity() {
         if (uris.isNotEmpty()) {
             session.sendFilesFromUris(uris, smartExclude = true)
         }
-        val text = PendingShareBridge.consumePendingText()
-        if (text != null) {
-            sendSharedTextToSession(session, text)
+        val pending = PendingShareBridge.consumePendingTextWithFlag()
+        if (pending != null) {
+            val (text, isUrl) = pending
+            val validUrl = if (isUrl) ActiveClientSession.validateHttpUrlSafe(text) else null
+            if (validUrl != null && !isAndroidHost(session)) {
+                session.sendOpenUrl(validUrl)
+            } else {
+                sendSharedTextToSession(session, text)
+            }
         }
     }
 
     private fun sendSharedTextToSession(session: ActiveClientSession, text: String): Boolean {
-        val supportsClipboard = try {
-            session.welcome.supportsClipboard
-        } catch (_: UninitializedPropertyAccessException) {
-            false
-        }
-        if (!supportsClipboard) {
+        if (!sessionSupportsClipboard(session)) {
             session.showNotice("Appunti non supportati dall'host")
             return false
         }
         session.sendClipboardSafe(text)
+        ClipboardHistoryStore.record(text, fromRemote = false)
         session.showNotice("Testo condiviso inviato al PC")
         return true
+    }
+
+    private fun sessionSupportsClipboard(session: ActiveClientSession): Boolean = try {
+        session.welcome.supportsClipboard
+    } catch (_: UninitializedPropertyAccessException) {
+        false
+    }
+
+    private fun isAndroidHost(session: ActiveClientSession): Boolean = try {
+        session.welcome.hostPlatform == FfiPlatform.ANDROID
+    } catch (_: UninitializedPropertyAccessException) {
+        false
+    }
+
+    private fun syncQuickSettingsTile(session: ActiveClientSession?) {
+        val live = session?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        if (live != null) {
+            VeloxTileBridge.setActiveSession(live.sessionId, live.hostLabel, applicationContext)
+        } else {
+            VeloxTileBridge.clearActiveSession(applicationContext)
+        }
     }
 
     private fun extractSafeSharedUris(intent: Intent, action: String): List<Uri> {
@@ -371,6 +497,10 @@ class MainActivity : ComponentActivity() {
     private fun closeSessionAsync(session: ActiveClientSession) {
         if (liveSessionRef === session) {
             liveSessionRef = null
+        }
+        if (activeSession == null && liveSessionRef == null) {
+            syncQuickSettingsTile(null)
+            ClipboardHistoryStore.clear()
         }
         // Release hardware decoder/audio synchronously on caller thread if needed,
         // then complete native QUIC disconnect off the main thread.

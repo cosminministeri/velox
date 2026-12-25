@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 
 use velox_core::qr::QrCode;
-use velox_core::settings::{GraphicsEngine, ResolutionMode, VeloxSettings};
+use velox_core::settings::{GraphicsEngine, KvmEdge, ResolutionMode, VeloxSettings};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -90,7 +90,7 @@ const SETTINGS_VIDEO_ROW_COUNT: usize = 13;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
-const SETTINGS_NET_BASE_H: f32 = 38.0 + 5.0 * SETTINGS_NET_ROW_H;
+const SETTINGS_NET_BASE_H: f32 = 38.0 + 7.0 * SETTINGS_NET_ROW_H;
 const SETTINGS_GUEST_EXTRA_H: f32 = 64.0;
 const SETTINGS_RESET_GAP_H: f32 = 52.0;
 
@@ -296,7 +296,7 @@ pub enum DashboardHit {
     SettingClientRelativeMouse(bool),
     SettingHostAudioExclude(u8), // 0 = None, 1 = discord.exe, 2 = ms-teams.exe
     SettingHostAllowPublicWan(bool),
-    // Settings — Advanced (Manual & Network)
+    // Settings — Advanced (Manual, KVM & Network)
     OpenManualConnectModal,
     CopyVeloxId,
     EditUsername,
@@ -305,6 +305,8 @@ pub enum DashboardHit {
     InviteFriend,
     OpenSignalingModal,
     ConfigureGitHubToken,
+    CycleKvmEdge,
+    CycleKvmTarget,
     SettingsResetDefaults,
     ExitApp,
 }
@@ -434,6 +436,8 @@ pub struct DashboardRenderVm {
     pub has_personal_key: bool,
     pub signaling_display: String,
     pub has_github_token: bool,
+    pub kvm_target_label: String,
+    pub kvm_status_subtitle: String,
     pub hovered: Option<DashboardHit>,
     pub pressed: Option<DashboardHit>,
 }
@@ -1388,9 +1392,23 @@ impl D2dUiRenderer {
             self.draw_text(
                 "Cerca un dispositivo per nome...",
                 &self.formats.small,
-                DipRect::new(search_rc.x + 40.0, search_rc.y, search_rc.w - 84.0, search_rc.h),
+                DipRect::new(
+                    search_rc.x + 40.0,
+                    search_rc.y,
+                    search_rc.w - 116.0,
+                    search_rc.h,
+                ),
                 C_TEXT_MUTED,
             );
+            // Discreet `Ctrl+K` shortcut keycap hint on the right inside the empty search bar.
+            let hint_rc = DipRect::new(
+                search_rc.x + search_rc.w - 64.0,
+                search_rc.y + (search_rc.h - 22.0) * 0.5,
+                52.0,
+                22.0,
+            );
+            self.fill_and_stroke_rrect(hint_rc, 6.0, C_BG_MAIN, C_CARD_BORDER, 0.9);
+            self.draw_text("Ctrl+K", &self.formats.micro_center, hint_rc, C_TEXT_MUTED);
         }
         hits.push(HitRegion {
             rect: search_rc,
@@ -2193,7 +2211,7 @@ impl D2dUiRenderer {
             },
         );
         self.draw_text(
-            "Video, codec, prestazioni, connessione manuale, Tag e rete",
+            "Video, codec, KVM bordo schermo, connessione manuale, Tag e rete",
             &self.formats.small,
             DipRect::new(adv_bar.x + 18.0, adv_bar.y + 25.0, 560.0, 16.0),
             C_TEXT_MUTED,
@@ -2439,9 +2457,69 @@ impl D2dUiRenderer {
                 });
             }
 
+            // Net Row 5: Bordo KVM (Mouse condiviso)
+            self.draw_settings_row_header(
+                vp.x,
+                net_row_y(5),
+                SETTINGS_NET_ROW_H,
+                true,
+                &div_brush,
+                "Bordo KVM (Mouse condiviso)",
+                "Passa mouse, tastiera e appunti al bordo schermo (Ctrl+Alt+S / Esc×3)",
+            );
+            let kvm_edge_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(5) + 11.0, 160.0, 32.0);
+            if vm.settings.kvm_edge != KvmEdge::Off {
+                self.draw_accent_outline_button(
+                    kvm_edge_btn,
+                    vm.settings.kvm_edge.label_it(),
+                    vm.hovered == Some(DashboardHit::CycleKvmEdge),
+                    vm.pressed == Some(DashboardHit::CycleKvmEdge),
+                );
+            } else {
+                self.draw_secondary_button(
+                    kvm_edge_btn,
+                    vm.settings.kvm_edge.label_it(),
+                    vm.hovered == Some(DashboardHit::CycleKvmEdge),
+                    vm.pressed == Some(DashboardHit::CycleKvmEdge),
+                    false,
+                );
+            }
+            if let Some(c) = intersect_rects(kvm_edge_btn, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::CycleKvmEdge,
+                });
+            }
+
+            // Net Row 6: Dispositivo KVM
+            self.draw_settings_row_header(
+                vp.x,
+                net_row_y(6),
+                SETTINGS_NET_ROW_H,
+                true,
+                &div_brush,
+                "Dispositivo KVM",
+                &vm.kvm_status_subtitle,
+            );
+            let kvm_target_btn =
+                DipRect::new(vp.x + vp.w - 206.0, net_row_y(6) + 11.0, 190.0, 32.0);
+            self.draw_secondary_button(
+                kvm_target_btn,
+                &vm.kvm_target_label,
+                vm.hovered == Some(DashboardHit::CycleKvmTarget),
+                vm.pressed == Some(DashboardHit::CycleKvmTarget),
+                false,
+            );
+            if let Some(c) = intersect_rects(kvm_target_btn, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::CycleKvmTarget,
+                });
+            }
+
             // Optional active guest invites strip inside Net Card (revocable with ×)
             if has_guests {
-                let gy = net_row_y(5) + 4.0;
+                let gy = net_row_y(7) + 4.0;
                 if let Some(ref db) = div_brush {
                     rt.DrawLine(
                         D2D_POINT_2F {

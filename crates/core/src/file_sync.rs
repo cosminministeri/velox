@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,7 +21,12 @@ pub const MAX_SAVED_PATHS_ACK: usize = 256;
 pub const MAX_PATH_SEGMENT_BYTES: usize = 255;
 pub const MAX_REL_PATH_BYTES: usize = 4_096;
 pub const VELOX_BACKUPS_DIR: &str = ".velox-backups";
+pub const VELOX_RESUME_DIR: &str = ".velox-resume";
 pub const VELOX_STAGING_PREFIX: &str = ".velox-staging-";
+pub const RESUME_MIN_FILE_BYTES: u64 = 256 * 1024; // 256 KiB
+pub const MAX_RESUME_PARTIAL_FILES: usize = 8;
+pub const RESUME_TTL_SECS: u64 = 24 * 60 * 60; // 24 hours
+pub const MAX_RESUME_CANDIDATES: usize = 128;
 
 const IO_PIPELINE_CAPACITY: usize = 8;
 const PROGRESS_THROTTLE_MS: u64 = 80;
@@ -47,6 +52,7 @@ pub const EXCLUDED_PROJECT_DIRS: &[&str] = &[
     ".dart_tool",
     ".ag-sync-backups",
     ".velox-backups",
+    ".velox-resume",
     ".mypy_cache",
     ".ruff_cache",
     ".turbo",
@@ -62,6 +68,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 static NEXT_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 static COMMIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RESUME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Optional RAII OS-thread security scope (e.g. Win32 `ImpersonateLoggedOnUser` +
 /// `RevertToSelf` on `Drop`) entered inside every `spawn_blocking` filesystem closure
@@ -465,6 +472,8 @@ pub enum FileSyncError {
     Protocol(String),
     #[error("remote error: {0}")]
     Remote(String),
+    #[error("remote peer does not support resumable file sync handshake")]
+    ResumeHandshakeUnsupported,
     #[error("QUIC stream read error: {0}")]
     StreamRead(#[from] quinn::ReadExactError),
     #[error("QUIC stream write error: {0}")]
@@ -503,9 +512,467 @@ pub fn is_excluded_project_dir(name: &str) -> bool {
 
 fn is_reserved_velox_internal_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(VELOX_BACKUPS_DIR)
+        || name.eq_ignore_ascii_case(VELOX_RESUME_DIR)
         || name
             .to_ascii_lowercase()
             .starts_with(VELOX_STAGING_PREFIX)
+}
+
+/// Computes the deterministic 64-char lowercase hex resume key `sha256(rel_path + "|" + total_size)`.
+pub fn compute_resume_key(rel_path: &str, total_size: u64) -> String {
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(rel_path.as_bytes());
+    hasher.update(b"|");
+    hasher.update(total_size.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn is_valid_resume_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_resume_part_filename(name: &str) -> bool {
+    name.strip_suffix(".part").is_some_and(is_valid_resume_key)
+}
+
+fn ensure_safe_resume_dir(
+    dest_root: &Path,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, FileSyncError> {
+    if let Some(parent) = dest_root.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_no_reparse_or_symlink(parent)?;
+        }
+    }
+    ensure_no_reparse_or_symlink(dest_root)?;
+    let resume_dir = dest_root.join(VELOX_RESUME_DIR);
+    match fs::symlink_metadata(&resume_dir) {
+        Ok(meta) => {
+            if is_disallowed_reparse_or_symlink(&resume_dir, &meta) || !meta.is_dir() {
+                return Err(FileSyncError::InvalidPath {
+                    path: resume_dir.to_string_lossy().into_owned(),
+                    reason: "resume directory is symlink, reparse point, or not a directory",
+                });
+            }
+            Ok(Some(resume_dir))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            fs::create_dir_all(&resume_dir)?;
+            ensure_no_reparse_or_symlink(&resume_dir)?;
+            Ok(Some(resume_dir))
+        }
+        Err(e) => Err(FileSyncError::Io(e)),
+    }
+}
+
+fn cleanup_resume_dir_unlocked(
+    dest_root: &Path,
+    max_files: usize,
+    ttl: Duration,
+) -> Result<(), FileSyncError> {
+    let Some(resume_dir) = ensure_safe_resume_dir(dest_root, false)? else {
+        return Ok(());
+    };
+    let now = SystemTime::now();
+    let mut valid_parts: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry_res in fs::read_dir(&resume_dir)? {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_disallowed_reparse_or_symlink(&path, &meta) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_str().unwrap_or("");
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or_default();
+        // Protect freshly-written in-flight atomic temp files from cross-process cleanup.
+        if name_str.starts_with(".part.") && name_str.ends_with(".tmp") && age < Duration::from_secs(60)
+        {
+            continue;
+        }
+        let expired = age > ttl;
+        if !is_valid_resume_part_filename(name_str) || expired || meta.len() == 0 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        valid_parts.push((modified, path));
+    }
+
+    // Keep the most recently modified `max_files` partial files; evict oldest excess.
+    valid_parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, stale_path) in valid_parts.into_iter().skip(max_files) {
+        let _ = fs::remove_file(stale_path);
+    }
+
+    // Remove `.velox-resume` cleanly if now empty.
+    let _ = fs::remove_dir(&resume_dir);
+    Ok(())
+}
+
+fn cleanup_resume_dir_with_policy(
+    dest_root: &Path,
+    max_files: usize,
+    ttl: Duration,
+) -> Result<(), FileSyncError> {
+    let _guard = RESUME_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cleanup_resume_dir_unlocked(dest_root, max_files, ttl)
+}
+
+/// Cleans expired (> 24h), invalid, and excess (> 8) partial files inside
+/// `<dest_root>/.velox-resume/` with strict anti-symlink/reparse protection.
+pub fn cleanup_resume_dir(dest_root: &Path) -> Result<(), FileSyncError> {
+    cleanup_resume_dir_with_policy(
+        dest_root,
+        MAX_RESUME_PARTIAL_FILES,
+        Duration::from_secs(RESUME_TTL_SECS),
+    )
+}
+
+fn has_any_resume_partials(dest_root: &Path) -> bool {
+    let _ = cleanup_resume_dir(dest_root);
+    let Ok(Some(resume_dir)) = ensure_safe_resume_dir(dest_root, false) else {
+        return false;
+    };
+    let Ok(rd) = fs::read_dir(&resume_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_disallowed_reparse_or_symlink(&path, &meta)
+            && meta.is_file()
+            && meta.len() > 0
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_valid_resume_part_filename)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_non_reparse_file(path: &Path, meta: &fs::Metadata) -> bool {
+    !is_disallowed_reparse_or_symlink(path, meta) && meta.is_file()
+}
+
+/// Opens a `.velox-resume/<key>.part` file while holding `RESUME_LOCK`, verifying both
+/// pre-open and post-open metadata so a symlink/reparse swap cannot race `File::open`.
+fn open_verified_resume_part_unlocked(
+    part_path: &Path,
+    expected_total_size: u64,
+) -> Option<(File, u64)> {
+    let meta_before = fs::symlink_metadata(part_path).ok()?;
+    if !is_safe_non_reparse_file(part_path, &meta_before) {
+        return None;
+    }
+    let partial_len = meta_before.len();
+    if partial_len == 0 || partial_len >= expected_total_size {
+        let _ = fs::remove_file(part_path);
+        return None;
+    }
+
+    let file = File::open(part_path).ok()?;
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.len() != partial_len {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if handle_meta.dev() != meta_before.dev() || handle_meta.ino() != meta_before.ino() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (handle_meta.file_attributes() & win_reparse::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && !win_reparse::query_reparse_tag(part_path)
+                .is_some_and(is_allowed_windows_reparse_tag)
+        {
+            return None;
+        }
+        let meta_after = fs::symlink_metadata(part_path).ok()?;
+        if !is_safe_non_reparse_file(part_path, &meta_after) || meta_after.len() != partial_len {
+            return None;
+        }
+    }
+
+    Some((file, partial_len))
+}
+
+fn hash_open_file_exact_bytes(file: &mut File, expected_len: u64) -> Result<[u8; 32], FileSyncError> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut remaining = expected_len;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(FileSyncError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "partial resume file truncated while hashing",
+            )));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(hasher.finalize().into())
+}
+
+#[derive(Debug)]
+struct VerifiedLocalResume {
+    total_size: u64,
+    offset: u64,
+    prefix_sha256: [u8; 32],
+    part_path: PathBuf,
+    /// Open, anti-reparse/symlink-verified handle retained across the resume RTT so
+    /// `BeginFile` reads from the exact same inode/handle without path-based TOCTOU races.
+    part_file: File,
+}
+
+fn collect_resume_hints(
+    dest_root: &Path,
+    candidates: &[FileResumeCandidate],
+) -> Result<(Vec<FileResumeHint>, HashMap<String, VerifiedLocalResume>), FileSyncError> {
+    // Atomically clean expired partials and open verified file handles under `RESUME_LOCK`,
+    // then release the lock before performing streaming SHA-256 hashing on the open handles.
+    let opened: Vec<(FileResumeCandidate, String, PathBuf, File, u64)> = {
+        let _guard = RESUME_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cleanup_resume_dir_unlocked(
+            dest_root,
+            MAX_RESUME_PARTIAL_FILES,
+            Duration::from_secs(RESUME_TTL_SECS),
+        )?;
+        let Some(resume_dir) = ensure_safe_resume_dir(dest_root, false)? else {
+            return Ok((Vec::new(), HashMap::new()));
+        };
+
+        let mut seen_lower = HashSet::new();
+        let mut opened = Vec::new();
+        for cand in candidates.iter().take(MAX_RESUME_CANDIDATES) {
+            if opened.len() >= MAX_RESUME_PARTIAL_FILES {
+                break;
+            }
+            if cand.size < RESUME_MIN_FILE_BYTES || sanitize_rel_path(&cand.rel_path).is_err() {
+                continue;
+            }
+            let lower_rel = cand.rel_path.to_ascii_lowercase();
+            if !seen_lower.insert(lower_rel.clone()) {
+                continue;
+            }
+            let key = compute_resume_key(&cand.rel_path, cand.size);
+            let part_path = resume_dir.join(format!("{key}.part"));
+            let Some((part_file, partial_len)) =
+                open_verified_resume_part_unlocked(&part_path, cand.size)
+            else {
+                continue;
+            };
+            opened.push((cand.clone(), lower_rel, part_path, part_file, partial_len));
+        }
+        opened
+    };
+
+    let mut hints = Vec::with_capacity(opened.len());
+    let mut verified: HashMap<String, VerifiedLocalResume> = HashMap::with_capacity(opened.len());
+
+    for (cand, lower_rel, part_path, mut part_file, partial_len) in opened {
+        let Ok(prefix_sha256) = hash_open_file_exact_bytes(&mut part_file, partial_len) else {
+            continue;
+        };
+        hints.push(FileResumeHint {
+            rel_path: cand.rel_path,
+            offset: partial_len,
+            prefix_sha256,
+        });
+        verified.insert(
+            lower_rel,
+            VerifiedLocalResume {
+                total_size: cand.size,
+                offset: partial_len,
+                prefix_sha256,
+                part_path,
+                part_file,
+            },
+        );
+    }
+
+    Ok((hints, verified))
+}
+
+fn save_partial_for_resume(
+    dest_root: &Path,
+    rel_path: &str,
+    total_size: u64,
+    staging_file_path: &Path,
+    written_bytes: u64,
+) -> Result<(), FileSyncError> {
+    if total_size < RESUME_MIN_FILE_BYTES || written_bytes == 0 || written_bytes >= total_size {
+        return Ok(());
+    }
+    sanitize_rel_path(rel_path)?;
+    ensure_no_reparse_or_symlink(staging_file_path)?;
+
+    let _guard = RESUME_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let Some(resume_dir) = ensure_safe_resume_dir(dest_root, true)? else {
+        return Ok(());
+    };
+    let key = compute_resume_key(rel_path, total_size);
+    if !is_valid_resume_key(&key) {
+        return Ok(());
+    }
+    let dest_part = resume_dir.join(format!("{key}.part"));
+    ensure_no_reparse_or_symlink(&dest_part)?;
+
+    // Never regress an existing larger valid partial file for the same key.
+    if let Ok(existing_meta) = fs::symlink_metadata(&dest_part) {
+        if !is_disallowed_reparse_or_symlink(&dest_part, &existing_meta)
+            && existing_meta.is_file()
+            && existing_meta.len() > written_bytes
+            && existing_meta.len() < total_size
+        {
+            return Ok(());
+        }
+    } else {
+        // Evict oldest excess so adding this file never exceeds MAX_RESUME_PARTIAL_FILES (8).
+        let _ = cleanup_resume_dir_unlocked(
+            dest_root,
+            MAX_RESUME_PARTIAL_FILES.saturating_sub(1),
+            Duration::from_secs(RESUME_TTL_SECS),
+        );
+        let _ = ensure_safe_resume_dir(dest_root, true)?;
+    }
+
+    let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_part = resume_dir.join(format!(".part.{}.{seq}.tmp", std::process::id()));
+    ensure_no_reparse_or_symlink(&tmp_part)?;
+
+    let move_res = match fs::rename(staging_file_path, &tmp_part) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            fs::copy(staging_file_path, &tmp_part)?;
+            let _ = fs::remove_file(staging_file_path);
+            Ok(())
+        }
+        Err(err) => Err(FileSyncError::Io(err)),
+    };
+    if let Err(err) = move_res {
+        let _ = fs::remove_file(&tmp_part);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_part, &dest_part) {
+        // Fallback when target exists on platforms where rename doesn't replace.
+        let _ = fs::remove_file(&dest_part);
+        if fs::rename(&tmp_part, &dest_part).is_err() {
+            let _ = fs::remove_file(&tmp_part);
+            return Err(FileSyncError::Io(err));
+        }
+    }
+
+    let _ = cleanup_resume_dir_unlocked(
+        dest_root,
+        MAX_RESUME_PARTIAL_FILES,
+        Duration::from_secs(RESUME_TTL_SECS),
+    );
+    Ok(())
+}
+
+fn remove_verified_resume_part(dest_root: &Path, part_path: &Path) {
+    let _guard = RESUME_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(Some(resume_dir)) = ensure_safe_resume_dir(dest_root, false) else {
+        return;
+    };
+    let is_valid_child = part_path.parent() == Some(resume_dir.as_path())
+        && part_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_valid_resume_part_filename);
+    if !is_valid_child {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(part_path) {
+        if is_safe_non_reparse_file(part_path, &meta) {
+            let _ = fs::remove_file(part_path);
+        }
+    }
+    let _ = fs::remove_dir(&resume_dir);
+}
+
+fn remove_resume_part(dest_root: &Path, rel_path: &str, total_size: u64) {
+    let _guard = RESUME_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(Some(resume_dir)) = ensure_safe_resume_dir(dest_root, false) else {
+        return;
+    };
+    let key = compute_resume_key(rel_path, total_size);
+    let part_path = resume_dir.join(format!("{key}.part"));
+    if let Ok(meta) = fs::symlink_metadata(&part_path) {
+        if is_safe_non_reparse_file(&part_path, &meta) {
+            let _ = fs::remove_file(&part_path);
+        }
+    }
+    let _ = fs::remove_dir(&resume_dir);
+}
+
+fn build_resume_candidates(bundle: &ScannedBundle) -> Vec<FileResumeCandidate> {
+    let mut candidates: Vec<FileResumeCandidate> = bundle
+        .files
+        .iter()
+        .filter(|f| f.size >= RESUME_MIN_FILE_BYTES)
+        .take(MAX_RESUME_CANDIDATES)
+        .map(|f| FileResumeCandidate {
+            rel_path: f.rel_path.clone(),
+            size: f.size,
+        })
+        .collect();
+    // Deterministic ordering is preserved from bundle scan.
+    candidates.shrink_to_fit();
+    candidates
 }
 
 fn is_windows_reserved_name(segment: &str) -> bool {
@@ -1272,6 +1739,49 @@ impl Drop for StagingCommitter {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResumeCandidate {
+    pub rel_path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResumeHint {
+    pub rel_path: String,
+    pub offset: u64,
+    pub prefix_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PushResumeResponse {
+    Ready { hints: Vec<FileResumeHint> },
+    Rejected(PushAck),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullMetaResumable {
+    pub ok: bool,
+    pub root_name: String,
+    pub is_project: bool,
+    pub total_files: u32,
+    pub total_bytes: u64,
+    pub excluded_dirs_count: u32,
+    pub error: Option<String>,
+    pub resume_candidates: Vec<FileResumeCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeOffer {
+    pub hints: Vec<FileResumeHint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableFileRecordHeader {
+    pub rel_path: String,
+    pub total_size: u64,
+    pub resume_offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileStreamHeader {
     PushStart {
         transfer_id: u64,
@@ -1287,6 +1797,22 @@ pub enum FileStreamHeader {
         path: String,
     },
     PullStart {
+        transfer_id: u64,
+        remote_path: String,
+        smart_exclude: bool,
+    },
+    PushStartResumable {
+        transfer_id: u64,
+        root_name: String,
+        is_project: bool,
+        smart_exclude: bool,
+        place_in_clipboard: bool,
+        total_files: u32,
+        total_bytes: u64,
+        excluded_dirs_count: u32,
+        resume_candidates: Vec<FileResumeCandidate>,
+    },
+    PullStartResumable {
         transfer_id: u64,
         remote_path: String,
         smart_exclude: bool,
@@ -1463,9 +1989,15 @@ fn compute_bps(bytes_done: u64, started: Instant) -> u64 {
 // ---------------------------------------------------------------------------
 
 enum ReadPipeEvent {
-    FileStart { rel_path: String, size: u64 },
+    FileStart {
+        rel_path: String,
+        size: u64,
+        resume_offset: u64,
+    },
     Chunk(Vec<u8>),
-    FileEnd { sha256: [u8; 32] },
+    FileEnd {
+        sha256: [u8; 32],
+    },
 }
 
 /// Streams all files in `bundle` over `send` as `FileRecordHeader` + raw 64 KiB chunks +
@@ -1501,6 +2033,33 @@ pub async fn send_scanned_on_stream_with_scope(
     on_progress: Option<ProgressCallback>,
     fs_scope: Option<Arc<dyn FsSecurityScope>>,
 ) -> Result<(), FileSyncError> {
+    send_scanned_on_stream_inner(
+        send,
+        transfer_id,
+        direction,
+        bundle,
+        cancel,
+        on_progress,
+        fs_scope,
+        false,
+        HashMap::new(),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_scanned_on_stream_inner(
+    send: &mut quinn::SendStream,
+    transfer_id: u64,
+    direction: FileTransferDirection,
+    bundle: &ScannedBundle,
+    cancel: Option<FileTransferCancelToken>,
+    on_progress: Option<ProgressCallback>,
+    fs_scope: Option<Arc<dyn FsSecurityScope>>,
+    resumable: bool,
+    resume_hints: HashMap<String, (u64, u64, [u8; 32])>,
+) -> Result<u64, FileSyncError> {
     if bundle.files.len() > MAX_TRANSFER_FILES {
         return Err(FileSyncError::LimitExceeded(format!(
             "file count exceeds limit of {MAX_TRANSFER_FILES}"
@@ -1559,19 +2118,61 @@ pub async fn send_scanned_on_stream_with_scope(
                 let _ = tx.blocking_send(Err(FileSyncError::LimitExceeded(msg.clone())));
                 return Err(FileSyncError::LimitExceeded(msg));
             }
+
+            let mut file = File::open(&entry.abs_path)?;
+            let mut hasher = Sha256::new();
+            let mut actual_resume_offset = 0u64;
+
+            if resumable {
+                let lower_rel = entry.rel_path.to_ascii_lowercase();
+                if let Some(&(expected_size, offset, expected_prefix_sha256)) =
+                    resume_hints.get(&lower_rel)
+                {
+                    if expected_size == exact_size && offset > 0 && offset < exact_size {
+                        let mut prefix_rem = offset;
+                        let mut prefix_ok = true;
+                        while prefix_rem > 0 {
+                            if is_cancelled(&cancel_reader) {
+                                let _ = tx.blocking_send(Err(FileSyncError::Cancelled));
+                                return Err(FileSyncError::Cancelled);
+                            }
+                            let to_read = (prefix_rem as usize).min(buf.len());
+                            let n = file.read(&mut buf[..to_read])?;
+                            if n == 0 {
+                                prefix_ok = false;
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            prefix_rem -= n as u64;
+                        }
+                        if prefix_ok {
+                            let prefix_digest: [u8; 32] = hasher.clone().finalize().into();
+                            if prefix_digest == expected_prefix_sha256 {
+                                actual_resume_offset = offset;
+                            } else {
+                                file.seek(SeekFrom::Start(0))?;
+                                hasher = Sha256::new();
+                            }
+                        } else {
+                            file.seek(SeekFrom::Start(0))?;
+                            hasher = Sha256::new();
+                        }
+                    }
+                }
+            }
+
             if tx
                 .blocking_send(Ok(ReadPipeEvent::FileStart {
                     rel_path: entry.rel_path.clone(),
                     size: exact_size,
+                    resume_offset: actual_resume_offset,
                 }))
                 .is_err()
             {
                 return Ok(());
             }
 
-            let mut file = File::open(&entry.abs_path)?;
-            let mut hasher = Sha256::new();
-            let mut remaining = exact_size;
+            let mut remaining = exact_size - actual_resume_offset;
 
             while remaining > 0 {
                 if is_cancelled(&cancel_reader) {
@@ -1616,6 +2217,7 @@ pub async fn send_scanned_on_stream_with_scope(
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut files_done = 0u32;
     let mut bytes_done = 0u64;
+    let mut wire_bytes_sent = 0u64;
     let mut current_file = String::new();
 
     while let Some(ev_res) = rx.recv().await {
@@ -1636,13 +2238,31 @@ pub async fn send_scanned_on_stream_with_scope(
         };
 
         match ev {
-            ReadPipeEvent::FileStart { rel_path, size } => {
+            ReadPipeEvent::FileStart {
+                rel_path,
+                size,
+                resume_offset,
+            } => {
                 current_file = rel_path.clone();
-                write_sync_msg(send, &FileRecordHeader { rel_path, size }).await?;
+                bytes_done = bytes_done.saturating_add(resume_offset);
+                if resumable {
+                    write_sync_msg(
+                        send,
+                        &ResumableFileRecordHeader {
+                            rel_path,
+                            total_size: size,
+                            resume_offset,
+                        },
+                    )
+                    .await?;
+                } else {
+                    write_sync_msg(send, &FileRecordHeader { rel_path, size }).await?;
+                }
             }
             ReadPipeEvent::Chunk(chunk) => {
                 send.write_all(&chunk).await?;
                 bytes_done = bytes_done.saturating_add(chunk.len() as u64);
+                wire_bytes_sent = wire_bytes_sent.saturating_add(chunk.len() as u64);
                 if let Some(ref cb) = on_progress {
                     if last_emit.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS) {
                         last_emit = Instant::now();
@@ -1655,7 +2275,7 @@ pub async fn send_scanned_on_stream_with_scope(
                             total_files,
                             bytes_done,
                             total_bytes,
-                            bytes_per_sec: compute_bps(bytes_done, started),
+                            bytes_per_sec: compute_bps(wire_bytes_sent, started),
                             excluded_dirs,
                             finished: false,
                             success: false,
@@ -1682,7 +2302,7 @@ pub async fn send_scanned_on_stream_with_scope(
                             total_files,
                             bytes_done,
                             total_bytes,
-                            bytes_per_sec: compute_bps(bytes_done, started),
+                            bytes_per_sec: compute_bps(wire_bytes_sent, started),
                             excluded_dirs,
                             finished: false,
                             success: false,
@@ -1702,11 +2322,47 @@ pub async fn send_scanned_on_stream_with_scope(
     write_sync_msg(send, &PushComplete { transfer_id }).await?;
     send.finish()
         .map_err(|e| FileSyncError::Protocol(format!("failed to finish send stream: {e}")))?;
-    Ok(())
+    Ok(wire_bytes_sent)
 }
 
-/// Executes a full `PushStart` -> file records -> `PushComplete` -> `PushAck` transfer on a
-/// `0x05` QUIC bi-stream (tag byte `0x05` must already have been written by the caller).
+fn is_stream_eof_or_reset(err: &FileSyncError) -> bool {
+    match err {
+        FileSyncError::StreamRead(_) => true,
+        FileSyncError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
+    }
+}
+
+fn build_sender_resume_map(
+    candidates: &[FileResumeCandidate],
+    hints: Vec<FileResumeHint>,
+) -> HashMap<String, (u64, u64, [u8; 32])> {
+    let mut cand_sizes: HashMap<String, u64> = HashMap::with_capacity(candidates.len());
+    for c in candidates {
+        cand_sizes.insert(c.rel_path.to_ascii_lowercase(), c.size);
+    }
+    let mut map = HashMap::new();
+    for hint in hints.into_iter().take(MAX_RESUME_PARTIAL_FILES) {
+        let lower = hint.rel_path.to_ascii_lowercase();
+        if let Some(&expected_size) = cand_sizes.get(&lower) {
+            if hint.offset > 0 && hint.offset < expected_size {
+                map.insert(lower, (expected_size, hint.offset, hint.prefix_sha256));
+            }
+        }
+    }
+    map
+}
+
+/// Executes a full `PushStart` / `PushStartResumable` -> file records -> `PushComplete` ->
+/// `PushAck` transfer on a `0x05` QUIC bi-stream (tag byte `0x05` must already have been written).
+/// Automatically uses `PushStartResumable` when any file in `bundle` is >= 256 KiB, and classic
+/// `PushStart` (zero extra RTT, 100% v0.17 wire-compatible) otherwise.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_push_stream(
     send: quinn::SendStream,
@@ -1732,9 +2388,72 @@ pub async fn send_push_stream(
     .await
 }
 
+/// Legacy v0.17-wire `PushStart` fallback (never emits `PushStartResumable`).
+/// Callers talking to a `v0.17` peer can invoke this on a fresh `0x05` stream if
+/// [`send_push_stream`] returns [`FileSyncError::ResumeHandshakeUnsupported`].
+#[allow(clippy::too_many_arguments)]
+pub async fn send_push_stream_legacy(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    transfer_id: u64,
+    bundle: &ScannedBundle,
+    smart_exclude: bool,
+    place_in_clipboard: bool,
+    cancel: Option<FileTransferCancelToken>,
+    on_progress: Option<ProgressCallback>,
+    fs_scope: Option<Arc<dyn FsSecurityScope>>,
+) -> Result<PushAck, FileSyncError> {
+    send_push_stream_inner(
+        send,
+        recv,
+        transfer_id,
+        bundle,
+        smart_exclude,
+        place_in_clipboard,
+        cancel,
+        on_progress,
+        fs_scope,
+        false,
+    )
+    .await
+    .map(|(ack, _)| ack)
+}
+
 /// Variant of [`send_push_stream`] entering an optional [`FsSecurityScope`] inside the disk-reader thread.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_push_stream_with_scope(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    transfer_id: u64,
+    bundle: &ScannedBundle,
+    smart_exclude: bool,
+    place_in_clipboard: bool,
+    cancel: Option<FileTransferCancelToken>,
+    on_progress: Option<ProgressCallback>,
+    fs_scope: Option<Arc<dyn FsSecurityScope>>,
+) -> Result<PushAck, FileSyncError> {
+    let use_resumable = bundle
+        .files
+        .iter()
+        .any(|f| f.size >= RESUME_MIN_FILE_BYTES);
+    send_push_stream_inner(
+        send,
+        recv,
+        transfer_id,
+        bundle,
+        smart_exclude,
+        place_in_clipboard,
+        cancel,
+        on_progress,
+        fs_scope,
+        use_resumable,
+    )
+    .await
+    .map(|(ack, _)| ack)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_push_stream_inner(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     transfer_id: u64,
@@ -1744,7 +2463,8 @@ pub async fn send_push_stream_with_scope(
     cancel: Option<FileTransferCancelToken>,
     on_progress: Option<ProgressCallback>,
     fs_scope: Option<Arc<dyn FsSecurityScope>>,
-) -> Result<PushAck, FileSyncError> {
+    resumable: bool,
+) -> Result<(PushAck, u64), FileSyncError> {
     if transfer_id == 0 {
         return Err(FileSyncError::Protocol(
             "transfer_id must be non-zero".to_owned(),
@@ -1755,39 +2475,33 @@ pub async fn send_push_stream_with_scope(
         .map_err(|_| FileSyncError::LimitExceeded("file count overflow".to_owned()))?;
 
     let started = Instant::now();
-    let header = FileStreamHeader::PushStart {
-        transfer_id,
-        root_name: valid_root.clone(),
-        is_project: bundle.is_project,
-        smart_exclude,
-        place_in_clipboard,
-        total_files,
-        total_bytes: bundle.total_bytes,
-        excluded_dirs_count: bundle.excluded_dirs_count,
-    };
+    let resume_hints = if resumable {
+        let resume_candidates = build_resume_candidates(bundle);
+        let header = FileStreamHeader::PushStartResumable {
+            transfer_id,
+            root_name: valid_root.clone(),
+            is_project: bundle.is_project,
+            smart_exclude,
+            place_in_clipboard,
+            total_files,
+            total_bytes: bundle.total_bytes,
+            excluded_dirs_count: bundle.excluded_dirs_count,
+            resume_candidates: resume_candidates.clone(),
+        };
+        write_sync_msg(&mut send, &header).await?;
 
-    write_sync_msg(&mut send, &header).await?;
-    let stream_res = send_scanned_on_stream_with_scope(
-        &mut send,
-        transfer_id,
-        FileTransferDirection::Upload,
-        bundle,
-        cancel,
-        on_progress.clone(),
-        fs_scope,
-    )
-    .await;
-
-    if let Err(send_err) = stream_res {
-        // Peer may have rejected PushStart or aborted early (e.g. receive_dir unconfigured,
-        // SHA-256 mismatch, invalid path) and sent a PushAck before stopping our send stream.
-        if let Ok(Ok(ack)) = tokio::time::timeout(
-            Duration::from_millis(500),
-            read_sync_msg::<_, PushAck>(&mut recv),
-        )
-        .await
-        {
-            if ack.transfer_id == transfer_id && !ack.ok {
+        let resp: PushResumeResponse = match read_sync_msg(&mut recv).await {
+            Ok(resp) => resp,
+            Err(ref err) if is_stream_eof_or_reset(err) => {
+                return Err(FileSyncError::ResumeHandshakeUnsupported);
+            }
+            Err(err) => return Err(err),
+        };
+        match resp {
+            PushResumeResponse::Ready { hints } => {
+                build_sender_resume_map(&resume_candidates, hints)
+            }
+            PushResumeResponse::Rejected(ack) => {
                 let err_msg = ack
                     .error
                     .unwrap_or_else(|| "remote rejected transfer".to_owned());
@@ -1812,8 +2526,73 @@ pub async fn send_push_stream_with_scope(
                 return Err(FileSyncError::Remote(err_msg));
             }
         }
-        return Err(send_err);
-    }
+    } else {
+        let header = FileStreamHeader::PushStart {
+            transfer_id,
+            root_name: valid_root.clone(),
+            is_project: bundle.is_project,
+            smart_exclude,
+            place_in_clipboard,
+            total_files,
+            total_bytes: bundle.total_bytes,
+            excluded_dirs_count: bundle.excluded_dirs_count,
+        };
+        write_sync_msg(&mut send, &header).await?;
+        HashMap::new()
+    };
+
+    let stream_res = send_scanned_on_stream_inner(
+        &mut send,
+        transfer_id,
+        FileTransferDirection::Upload,
+        bundle,
+        cancel,
+        on_progress.clone(),
+        fs_scope,
+        resumable,
+        resume_hints,
+    )
+    .await;
+
+    let wire_bytes_sent = match stream_res {
+        Ok(wire_bytes) => wire_bytes,
+        Err(send_err) => {
+            // Peer may have rejected PushStart or aborted early (e.g. receive_dir unconfigured,
+            // SHA-256 mismatch, invalid path) and sent a PushAck before stopping our send stream.
+            if let Ok(Ok(ack)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                read_sync_msg::<_, PushAck>(&mut recv),
+            )
+            .await
+            {
+                if ack.transfer_id == transfer_id && !ack.ok {
+                    let err_msg = ack
+                        .error
+                        .unwrap_or_else(|| "remote rejected transfer".to_owned());
+                    if let Some(ref cb) = on_progress {
+                        cb(FileTransferProgress {
+                            transfer_id,
+                            direction: FileTransferDirection::Upload,
+                            root_name: valid_root,
+                            current_file: String::new(),
+                            files_done: 0,
+                            total_files,
+                            bytes_done: 0,
+                            total_bytes: bundle.total_bytes,
+                            bytes_per_sec: compute_bps(0, started),
+                            excluded_dirs: bundle.excluded_dirs_count,
+                            finished: true,
+                            success: false,
+                            saved_path: None,
+                            error: Some(err_msg.clone()),
+                        });
+                    }
+                    return Err(FileSyncError::Remote(err_msg));
+                }
+            }
+            return Err(send_err);
+        }
+    };
 
     let ack: PushAck = read_sync_msg(&mut recv).await?;
     if ack.transfer_id != transfer_id {
@@ -1837,7 +2616,7 @@ pub async fn send_push_stream_with_scope(
                 total_files,
                 bytes_done: bundle.total_bytes,
                 total_bytes: bundle.total_bytes,
-                bytes_per_sec: compute_bps(bundle.total_bytes, started),
+                bytes_per_sec: compute_bps(wire_bytes_sent, started),
                 excluded_dirs: bundle.excluded_dirs_count,
                 finished: true,
                 success: false,
@@ -1858,7 +2637,7 @@ pub async fn send_push_stream_with_scope(
             total_files,
             bytes_done: bundle.total_bytes,
             total_bytes: bundle.total_bytes,
-            bytes_per_sec: compute_bps(bundle.total_bytes, started),
+            bytes_per_sec: compute_bps(wire_bytes_sent, started),
             excluded_dirs: bundle.excluded_dirs_count,
             finished: true,
             success: true,
@@ -1867,7 +2646,7 @@ pub async fn send_push_stream_with_scope(
         });
     }
 
-    Ok(ack)
+    Ok((ack, wire_bytes_sent))
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,10 +2654,32 @@ pub async fn send_push_stream_with_scope(
 // ---------------------------------------------------------------------------
 
 enum WritePipeCmd {
-    BeginFile { rel_path: String },
+    BeginFile {
+        rel_path: String,
+        total_size: u64,
+        resume: Option<VerifiedLocalResume>,
+        stale_part_path: Option<PathBuf>,
+    },
     Chunk(Vec<u8>),
-    FinishFile { expected_sha256: [u8; 32] },
+    FinishFile {
+        expected_sha256: [u8; 32],
+    },
     Commit,
+}
+
+enum CompletedResumeCleanup {
+    VerifiedPath(PathBuf),
+    ByRelPath { rel_path: String, total_size: u64 },
+}
+
+struct ActiveReceiveFile {
+    rel_path: String,
+    staging_path: PathBuf,
+    total_size: u64,
+    written_bytes: u64,
+    file: File,
+    hasher: Sha256,
+    resume_part_path: Option<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1894,6 +2695,8 @@ async fn receive_records_into_staging(
     cancel: Option<FileTransferCancelToken>,
     on_progress: Option<ProgressCallback>,
     fs_scope: Option<Arc<dyn FsSecurityScope>>,
+    resumable: bool,
+    mut verified_hints: HashMap<String, VerifiedLocalResume>,
 ) -> Result<(CommitResult, u64), FileSyncError> {
     if transfer_id == 0 {
         return Err(FileSyncError::Protocol(
@@ -1918,6 +2721,8 @@ async fn receive_records_into_staging(
     }
 
     let (tx, mut rx) = mpsc::channel::<WritePipeCmd>(IO_PIPELINE_CAPACITY);
+    let allow_save_partial = Arc::new(AtomicBool::new(true));
+    let allow_save_partial_writer = Arc::clone(&allow_save_partial);
     let dest_owned = dest_dir.to_path_buf();
     let root_owned = valid_root.clone();
 
@@ -1926,43 +2731,123 @@ async fn receive_records_into_staging(
             let _scope_guard = enter_fs_scope(&fs_scope)?;
             let committer =
                 StagingCommitter::new(&dest_owned, transfer_id, &root_owned, is_project)?;
-            let mut active_file: Option<(String, File, Sha256)> = None;
+            let mut active_file: Option<ActiveReceiveFile> = None;
+            let mut completed_resume_files: Vec<CompletedResumeCleanup> = Vec::new();
+            let mut copy_buf = vec![0u8; FILE_CHUNK_SIZE];
 
             while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
-                    WritePipeCmd::BeginFile { rel_path } => {
+                    WritePipeCmd::BeginFile {
+                        rel_path,
+                        total_size,
+                        resume,
+                        stale_part_path,
+                    } => {
                         if active_file.is_some() {
                             return Err(FileSyncError::Protocol(
                                 "unexpected BeginFile while previous file still open".to_owned(),
                             ));
                         }
                         let dest_path = committer.prepare_file_path(&rel_path)?;
-                        let file = OpenOptions::new()
+                        let mut file = OpenOptions::new()
                             .write(true)
                             .create_new(true)
                             .open(&dest_path)?;
-                        active_file = Some((rel_path, file, Sha256::new()));
+                        let mut hasher = Sha256::new();
+                        let mut written_bytes = 0u64;
+                        let mut resume_part_path = stale_part_path;
+
+                        if let Some(info) = resume {
+                            let VerifiedLocalResume {
+                                offset,
+                                prefix_sha256,
+                                part_path,
+                                mut part_file,
+                                ..
+                            } = info;
+                            if part_file.seek(SeekFrom::Start(0)).is_err() {
+                                drop(part_file);
+                                drop(file);
+                                remove_verified_resume_part(&dest_owned, &part_path);
+                                return Err(FileSyncError::Sha256Mismatch { rel_path });
+                            }
+                            let mut to_copy = offset;
+                            while to_copy > 0 {
+                                let step = (to_copy as usize).min(copy_buf.len());
+                                let n = match part_file.read(&mut copy_buf[..step]) {
+                                    Ok(0) | Err(_) => {
+                                        drop(part_file);
+                                        drop(file);
+                                        remove_verified_resume_part(&dest_owned, &part_path);
+                                        return Err(FileSyncError::Sha256Mismatch { rel_path });
+                                    }
+                                    Ok(n) => n,
+                                };
+                                file.write_all(&copy_buf[..n])?;
+                                hasher.update(&copy_buf[..n]);
+                                written_bytes += n as u64;
+                                to_copy -= n as u64;
+                            }
+                            // Close verified `.part` handle immediately so later cleanup/rename
+                            // cannot hit Windows delete-pending / sharing conflicts.
+                            drop(part_file);
+                            let prefix_actual: [u8; 32] = hasher.clone().finalize().into();
+                            if written_bytes != offset || prefix_actual != prefix_sha256 {
+                                drop(file);
+                                remove_verified_resume_part(&dest_owned, &part_path);
+                                return Err(FileSyncError::Sha256Mismatch { rel_path });
+                            }
+                            resume_part_path = Some(part_path);
+                        }
+
+                        active_file = Some(ActiveReceiveFile {
+                            rel_path,
+                            staging_path: dest_path,
+                            total_size,
+                            written_bytes,
+                            file,
+                            hasher,
+                            resume_part_path,
+                        });
                     }
                     WritePipeCmd::Chunk(bytes) => {
-                        let Some((_, ref mut file, ref mut hasher)) = active_file else {
+                        let Some(ref mut af) = active_file else {
                             return Err(FileSyncError::Protocol(
                                 "received file chunk with no open file".to_owned(),
                             ));
                         };
-                        file.write_all(&bytes)?;
-                        hasher.update(&bytes);
+                        af.file.write_all(&bytes)?;
+                        af.hasher.update(&bytes);
+                        af.written_bytes = af.written_bytes.saturating_add(bytes.len() as u64);
                     }
                     WritePipeCmd::FinishFile { expected_sha256 } => {
-                        let Some((rel_path, mut file, hasher)) = active_file.take() else {
+                        let Some(mut af) = active_file.take() else {
                             return Err(FileSyncError::Protocol(
                                 "received FinishFile with no open file".to_owned(),
                             ));
                         };
-                        file.flush()?;
-                        drop(file);
-                        let actual: [u8; 32] = hasher.finalize().into();
-                        if actual != expected_sha256 {
-                            return Err(FileSyncError::Sha256Mismatch { rel_path });
+                        af.file.flush()?;
+                        drop(af.file);
+                        let actual: [u8; 32] = af.hasher.finalize().into();
+                        if af.written_bytes != af.total_size || actual != expected_sha256 {
+                            if let Some(part_path) = af.resume_part_path {
+                                remove_verified_resume_part(&dest_owned, &part_path);
+                            } else if af.total_size >= RESUME_MIN_FILE_BYTES {
+                                remove_resume_part(&dest_owned, &af.rel_path, af.total_size);
+                            }
+                            return Err(FileSyncError::Sha256Mismatch {
+                                rel_path: af.rel_path,
+                            });
+                        }
+                        if let Some(part_path) = af.resume_part_path {
+                            completed_resume_files.push(CompletedResumeCleanup::VerifiedPath(
+                                part_path,
+                            ));
+                        } else if af.total_size >= RESUME_MIN_FILE_BYTES {
+                            completed_resume_files.push(CompletedResumeCleanup::ByRelPath {
+                                rel_path: af.rel_path,
+                                total_size: af.total_size,
+                            });
                         }
                     }
                     WritePipeCmd::Commit => {
@@ -1971,12 +2856,46 @@ async fn receive_records_into_staging(
                                 "Commit arrived while file still open".to_owned(),
                             ));
                         }
-                        return committer.commit().map(Some);
+                        let res = committer.commit()?;
+                        for cleanup in completed_resume_files {
+                            match cleanup {
+                                CompletedResumeCleanup::VerifiedPath(part_path) => {
+                                    remove_verified_resume_part(&dest_owned, &part_path);
+                                }
+                                CompletedResumeCleanup::ByRelPath {
+                                    rel_path,
+                                    total_size,
+                                } => {
+                                    remove_resume_part(&dest_owned, &rel_path, total_size);
+                                }
+                            }
+                        }
+                        return Ok(Some(res));
                     }
                 }
             }
 
-            // Channel closed before Commit -> Drop of `committer` cleans up staging dir automatically.
+            // Channel closed before Commit (network drop / disconnect / cancel):
+            // preserve any in-progress partial file >= 256 KiB inside `.velox-resume/`.
+            if allow_save_partial_writer.load(Ordering::Acquire) {
+                if let Some(mut af) = active_file.take() {
+                    let _ = af.file.flush();
+                    drop(af.file);
+                    if af.total_size >= RESUME_MIN_FILE_BYTES
+                        && af.written_bytes > 0
+                        && af.written_bytes < af.total_size
+                    {
+                        let _ = save_partial_for_resume(
+                            &dest_owned,
+                            &af.rel_path,
+                            af.total_size,
+                            &af.staging_path,
+                            af.written_bytes,
+                        );
+                    }
+                }
+            }
+            // Drop of `committer` cleans up staging dir automatically.
             Ok(None)
         });
 
@@ -1984,6 +2903,7 @@ async fn receive_records_into_staging(
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut seen_lower: HashSet<String> = HashSet::new();
     let mut cumulative_bytes = 0u64;
+    let mut wire_bytes_received = 0u64;
     let mut files_done = 0u32;
 
     let stream_loop_res: Result<(), FileSyncError> = async {
@@ -1991,18 +2911,49 @@ async fn receive_records_into_staging(
             if is_cancelled(&cancel) {
                 return Err(FileSyncError::Cancelled);
             }
-            let rec: FileRecordHeader = read_sync_msg(recv).await?;
-            sanitize_rel_path(&rec.rel_path)?;
+            let (rel_path, total_size, resume_offset) = if resumable {
+                let rec: ResumableFileRecordHeader = read_sync_msg(recv).await?;
+                (rec.rel_path, rec.total_size, rec.resume_offset)
+            } else {
+                let rec: FileRecordHeader = read_sync_msg(recv).await?;
+                (rec.rel_path, rec.size, 0u64)
+            };
+            sanitize_rel_path(&rel_path)?;
 
-            let lower = rec.rel_path.to_ascii_lowercase();
-            if !seen_lower.insert(lower) {
+            let lower = rel_path.to_ascii_lowercase();
+            if !seen_lower.insert(lower.clone()) {
                 return Err(FileSyncError::InvalidPath {
-                    path: rec.rel_path,
+                    path: rel_path,
                     reason: "duplicate relative path in transfer",
                 });
             }
 
-            let next_cum = cumulative_bytes.checked_add(rec.size).ok_or_else(|| {
+            if resume_offset > total_size || (resume_offset > 0 && resume_offset == total_size) {
+                return Err(FileSyncError::Protocol(
+                    "invalid resume_offset in file record header".to_owned(),
+                ));
+            }
+
+            let (resume_info, stale_part_path) = if resume_offset > 0 {
+                let Some(info) = verified_hints.remove(&lower) else {
+                    return Err(FileSyncError::Protocol(
+                        "unsolicited resume_offset from sender".to_owned(),
+                    ));
+                };
+                if info.total_size != total_size || info.offset != resume_offset {
+                    return Err(FileSyncError::Protocol(
+                        "resume_offset does not match advertised hint".to_owned(),
+                    ));
+                }
+                (Some(info), None)
+            } else {
+                // Drop any unused open `.part` handle immediately while retaining its verified
+                // path so final Commit / Sha256Mismatch cleans up the exact `.part` file.
+                let stale = verified_hints.remove(&lower).map(|info| info.part_path);
+                (None, stale)
+            };
+
+            let next_cum = cumulative_bytes.checked_add(total_size).ok_or_else(|| {
                 FileSyncError::LimitExceeded("cumulative transfer bytes overflow".to_owned())
             })?;
             if next_cum > MAX_TRANSFER_TOTAL_BYTES {
@@ -2013,7 +2964,10 @@ async fn receive_records_into_staging(
 
             if tx
                 .send(WritePipeCmd::BeginFile {
-                    rel_path: rec.rel_path.clone(),
+                    rel_path: rel_path.clone(),
+                    total_size,
+                    resume: resume_info,
+                    stale_part_path,
                 })
                 .await
                 .is_err()
@@ -2023,18 +2977,39 @@ async fn receive_records_into_staging(
                 ));
             }
 
-            let mut remaining = rec.size;
+            cumulative_bytes += resume_offset;
+            let mut remaining = total_size - resume_offset;
+            let mut read_buf = vec![0u8; FILE_CHUNK_SIZE];
             while remaining > 0 {
                 if is_cancelled(&cancel) {
                     return Err(FileSyncError::Cancelled);
                 }
-                let chunk_len = (remaining as usize).min(FILE_CHUNK_SIZE);
-                let mut chunk = vec![0u8; chunk_len];
-                recv.read_exact(&mut chunk).await?;
-                remaining -= chunk_len as u64;
-                cumulative_bytes += chunk_len as u64;
+                let to_read = (remaining as usize).min(read_buf.len());
+                let n = match recv.read(&mut read_buf[..to_read]).await {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        return Err(FileSyncError::StreamRead(
+                            quinn::ReadExactError::FinishedEarly(0),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(FileSyncError::StreamRead(
+                            quinn::ReadExactError::ReadError(err),
+                        ));
+                    }
+                };
+                if n == 0 {
+                    continue;
+                }
+                remaining -= n as u64;
+                cumulative_bytes += n as u64;
+                wire_bytes_received += n as u64;
 
-                if tx.send(WritePipeCmd::Chunk(chunk)).await.is_err() {
+                if tx
+                    .send(WritePipeCmd::Chunk(read_buf[..n].to_vec()))
+                    .await
+                    .is_err()
+                {
                     return Err(FileSyncError::Protocol(
                         "staging writer terminated during write".to_owned(),
                     ));
@@ -2047,12 +3022,12 @@ async fn receive_records_into_staging(
                             transfer_id,
                             direction: FileTransferDirection::Download,
                             root_name: valid_root.clone(),
-                            current_file: rec.rel_path.clone(),
+                            current_file: rel_path.clone(),
                             files_done,
                             total_files,
                             bytes_done: cumulative_bytes,
                             total_bytes: declared_total_bytes.max(cumulative_bytes),
-                            bytes_per_sec: compute_bps(cumulative_bytes, started),
+                            bytes_per_sec: compute_bps(wire_bytes_received, started),
                             excluded_dirs: excluded_dirs_count,
                             finished: false,
                             success: false,
@@ -2086,12 +3061,12 @@ async fn receive_records_into_staging(
                         transfer_id,
                         direction: FileTransferDirection::Download,
                         root_name: valid_root.clone(),
-                        current_file: rec.rel_path,
+                        current_file: rel_path,
                         files_done,
                         total_files,
                         bytes_done: cumulative_bytes,
                         total_bytes: declared_total_bytes.max(cumulative_bytes),
-                        bytes_per_sec: compute_bps(cumulative_bytes, started),
+                        bytes_per_sec: compute_bps(wire_bytes_received, started),
                         excluded_dirs: excluded_dirs_count,
                         finished: false,
                         success: false,
@@ -2110,6 +3085,9 @@ async fn receive_records_into_staging(
             )));
         }
 
+        // Release any unused open `.part` handles before Commit cleans up `.velox-resume/`.
+        verified_hints.clear();
+
         if tx.send(WritePipeCmd::Commit).await.is_err() {
             return Err(FileSyncError::Protocol(
                 "staging writer failed before commit".to_owned(),
@@ -2118,6 +3096,22 @@ async fn receive_records_into_staging(
         Ok(())
     }
     .await;
+
+    // Ensure every remaining `.part` handle is closed before `writer_task` runs
+    // `save_partial_for_resume` on error/cancel (prevents Windows sharing conflicts).
+    drop(verified_hints);
+
+    if let Err(ref err) = stream_loop_res {
+        if matches!(
+            err,
+            FileSyncError::InvalidPath { .. }
+                | FileSyncError::LimitExceeded(_)
+                | FileSyncError::Protocol(_)
+                | FileSyncError::Sha256Mismatch { .. }
+        ) {
+            allow_save_partial.store(false, Ordering::Release);
+        }
+    }
 
     drop(tx);
     let writer_res = writer_task
@@ -2136,7 +3130,7 @@ async fn receive_records_into_staging(
                     total_files,
                     bytes_done: cumulative_bytes,
                     total_bytes: declared_total_bytes.max(cumulative_bytes),
-                    bytes_per_sec: compute_bps(cumulative_bytes, started),
+                    bytes_per_sec: compute_bps(wire_bytes_received, started),
                     excluded_dirs: excluded_dirs_count,
                     finished: true,
                     success: true,
@@ -2161,7 +3155,7 @@ async fn receive_records_into_staging(
                     total_files,
                     bytes_done: cumulative_bytes,
                     total_bytes: declared_total_bytes.max(cumulative_bytes),
-                    bytes_per_sec: compute_bps(cumulative_bytes, started),
+                    bytes_per_sec: compute_bps(wire_bytes_received, started),
                     excluded_dirs: excluded_dirs_count,
                     finished: true,
                     success: false,
@@ -2184,7 +3178,7 @@ async fn receive_records_into_staging(
                     total_files,
                     bytes_done: cumulative_bytes,
                     total_bytes: declared_total_bytes.max(cumulative_bytes),
-                    bytes_per_sec: compute_bps(cumulative_bytes, started),
+                    bytes_per_sec: compute_bps(wire_bytes_received, started),
                     excluded_dirs: excluded_dirs_count,
                     finished: true,
                     success: false,
@@ -2206,7 +3200,7 @@ async fn receive_records_into_staging(
                     total_files,
                     bytes_done: cumulative_bytes,
                     total_bytes: declared_total_bytes.max(cumulative_bytes),
-                    bytes_per_sec: compute_bps(cumulative_bytes, started),
+                    bytes_per_sec: compute_bps(wire_bytes_received, started),
                     excluded_dirs: excluded_dirs_count,
                     finished: true,
                     success: false,
@@ -2229,7 +3223,7 @@ async fn receive_records_into_staging(
                     total_files,
                     bytes_done: cumulative_bytes,
                     total_bytes: declared_total_bytes.max(cumulative_bytes),
-                    bytes_per_sec: compute_bps(cumulative_bytes, started),
+                    bytes_per_sec: compute_bps(wire_bytes_received, started),
                     excluded_dirs: excluded_dirs_count,
                     finished: true,
                     success: false,
@@ -2272,6 +3266,8 @@ pub async fn receive_push_stream_with_header(
         cancel,
         on_progress,
         None,
+        false,
+        HashMap::new(),
     )
     .await
 }
@@ -2291,6 +3287,8 @@ async fn receive_push_stream_with_header_and_scope(
     cancel: Option<FileTransferCancelToken>,
     on_progress: Option<ProgressCallback>,
     fs_scope: Option<Arc<dyn FsSecurityScope>>,
+    resumable: bool,
+    verified_hints: HashMap<String, VerifiedLocalResume>,
 ) -> Result<ReceivedPushResult, FileSyncError> {
     match receive_records_into_staging(
         &mut recv,
@@ -2304,6 +3302,8 @@ async fn receive_push_stream_with_header_and_scope(
         cancel,
         on_progress,
         fs_scope,
+        resumable,
+        verified_hints,
     )
     .await
     {
@@ -2390,6 +3390,59 @@ pub async fn receive_push_stream(
             )
             .await
         }
+        FileStreamHeader::PushStartResumable {
+            transfer_id,
+            root_name,
+            is_project,
+            place_in_clipboard,
+            total_files,
+            total_bytes,
+            excluded_dirs_count,
+            resume_candidates,
+            ..
+        } => {
+            let mut send = send;
+            let dest_owned = dest_dir.to_path_buf();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                collect_resume_hints(&dest_owned, &resume_candidates)
+            })
+            .await
+            .map_err(|e| FileSyncError::Protocol(format!("resume scan failed: {e}")))?;
+            let (hints, verified_hints) = match scan_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let ack = PushAck {
+                        transfer_id,
+                        ok: false,
+                        saved_paths: Vec::new(),
+                        backup_dir: None,
+                        error: Some(err.to_string()),
+                    };
+                    let _ = write_sync_msg(&mut send, &PushResumeResponse::Rejected(ack)).await;
+                    let _ = send.finish();
+                    return Err(err);
+                }
+            };
+            write_sync_msg(&mut send, &PushResumeResponse::Ready { hints }).await?;
+            receive_push_stream_with_header_and_scope(
+                send,
+                recv,
+                transfer_id,
+                root_name,
+                is_project,
+                place_in_clipboard,
+                total_files,
+                total_bytes,
+                excluded_dirs_count,
+                dest_dir,
+                cancel,
+                on_progress,
+                None,
+                true,
+                verified_hints,
+            )
+            .await
+        }
         other => Err(FileSyncError::Protocol(format!(
             "expected PushStart header, got {other:?}"
         ))),
@@ -2424,6 +3477,8 @@ pub async fn receive_pull_stream(
         cancel,
         on_progress,
         None,
+        false,
+        HashMap::new(),
     )
     .await?;
 
@@ -2446,10 +3501,54 @@ pub async fn receive_pull_stream(
     })
 }
 
-/// Sends `FileStreamHeader::PullStart` on a `0x05` bi-stream and downloads the resulting bundle
-/// into `dest_dir` with atomic staging, SHA-256 verification, and `.velox-backups/` backup.
+/// Sends `FileStreamHeader::PullStart` (or `PullStartResumable` when local `.velox-resume/`
+/// partial files exist) on a `0x05` bi-stream and downloads the resulting bundle into `dest_dir`
+/// with atomic staging, SHA-256 verification, and `.velox-backups/` backup.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_pull_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    transfer_id: u64,
+    remote_path: &str,
+    smart_exclude: bool,
+    dest_dir: &Path,
+    cancel: Option<FileTransferCancelToken>,
+    on_progress: Option<ProgressCallback>,
+) -> Result<ReceivedPullResult, FileSyncError> {
+    let dest_check = dest_dir.to_path_buf();
+    let has_partials = tokio::task::spawn_blocking(move || has_any_resume_partials(&dest_check))
+        .await
+        .unwrap_or(false);
+    if has_partials {
+        request_pull_stream_resumable(
+            send,
+            recv,
+            transfer_id,
+            remote_path,
+            smart_exclude,
+            dest_dir,
+            cancel,
+            on_progress,
+        )
+        .await
+    } else {
+        request_pull_stream_legacy(
+            send,
+            recv,
+            transfer_id,
+            remote_path,
+            smart_exclude,
+            dest_dir,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+}
+
+/// Legacy v0.17-wire `PullStart` request (never emits `PullStartResumable`).
+#[allow(clippy::too_many_arguments)]
+pub async fn request_pull_stream_legacy(
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
     transfer_id: u64,
@@ -2483,6 +3582,103 @@ pub async fn request_pull_stream(
         .map_err(|e| FileSyncError::Protocol(format!("failed to finish PullStart stream: {e}")))?;
 
     receive_pull_stream(recv, transfer_id, dest_dir, cancel, on_progress).await
+}
+
+/// Resumable `PullStartResumable` request: negotiates verified `.velox-resume/` prefix hashes
+/// before the host transmits only the missing suffix bytes.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_pull_stream_resumable(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    transfer_id: u64,
+    remote_path: &str,
+    smart_exclude: bool,
+    dest_dir: &Path,
+    cancel: Option<FileTransferCancelToken>,
+    on_progress: Option<ProgressCallback>,
+) -> Result<ReceivedPullResult, FileSyncError> {
+    if transfer_id == 0 {
+        return Err(FileSyncError::Protocol(
+            "transfer_id must be non-zero".to_owned(),
+        ));
+    }
+    if remote_path.trim().is_empty() {
+        return Err(FileSyncError::InvalidPath {
+            path: remote_path.to_owned(),
+            reason: "empty remote path",
+        });
+    }
+    write_sync_msg(
+        &mut send,
+        &FileStreamHeader::PullStartResumable {
+            transfer_id,
+            remote_path: remote_path.to_owned(),
+            smart_exclude,
+        },
+    )
+    .await?;
+
+    let meta: PullMetaResumable = match read_sync_msg(&mut recv).await {
+        Ok(m) => m,
+        Err(ref err) if is_stream_eof_or_reset(err) => {
+            return Err(FileSyncError::ResumeHandshakeUnsupported);
+        }
+        Err(err) => return Err(err),
+    };
+    if !meta.ok {
+        let err_msg = meta
+            .error
+            .unwrap_or_else(|| "remote pull request failed".to_owned());
+        let _ = send.finish();
+        return Err(FileSyncError::Remote(err_msg));
+    }
+
+    let dest_owned = dest_dir.to_path_buf();
+    let candidates = meta.resume_candidates;
+    let (hints, verified_hints) =
+        tokio::task::spawn_blocking(move || collect_resume_hints(&dest_owned, &candidates))
+            .await
+            .map_err(|e| FileSyncError::Protocol(format!("resume scan failed: {e}")))??;
+
+    write_sync_msg(&mut send, &ResumeOffer { hints }).await?;
+    send.finish().map_err(|e| {
+        FileSyncError::Protocol(format!("failed to finish PullStartResumable stream: {e}"))
+    })?;
+
+    let (commit, actual_bytes) = receive_records_into_staging(
+        &mut recv,
+        transfer_id,
+        &meta.root_name,
+        meta.is_project,
+        meta.total_files,
+        meta.total_bytes,
+        meta.excluded_dirs_count,
+        dest_dir,
+        cancel,
+        on_progress,
+        None,
+        true,
+        verified_hints,
+    )
+    .await?;
+
+    Ok(ReceivedPullResult {
+        transfer_id,
+        root_name: meta.root_name,
+        is_project: meta.is_project,
+        files_count: meta.total_files,
+        total_bytes: actual_bytes,
+        excluded_dirs_count: meta.excluded_dirs_count,
+        saved_paths: commit
+            .saved_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        backup_dir: commit
+            .backup_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
 }
 
 /// Sends `FileStreamHeader::ListDir` on a `0x05` bi-stream and reads `ListDirResp`.
@@ -2996,6 +4192,92 @@ pub async fn handle_incoming_file_sync_stream(
                 cfg.cancel,
                 cfg.on_progress,
                 cfg.fs_scope,
+                false,
+                HashMap::new(),
+            )
+            .await?;
+
+            if let Some(cb) = cfg.on_push_received {
+                cb(result);
+            }
+            Ok(())
+        }
+        FileStreamHeader::PushStartResumable {
+            transfer_id,
+            root_name,
+            is_project,
+            place_in_clipboard,
+            total_files,
+            total_bytes,
+            excluded_dirs_count,
+            resume_candidates,
+            ..
+        } => {
+            if cfg.receive_dir.is_none() || !cfg.allow_push {
+                let err_msg = if cfg.receive_dir.is_none() {
+                    "file receive directory not configured"
+                } else {
+                    "incoming file push disabled"
+                };
+                let ack = PushAck {
+                    transfer_id,
+                    ok: false,
+                    saved_paths: Vec::new(),
+                    backup_dir: None,
+                    error: Some(err_msg.to_owned()),
+                };
+                let _ = write_sync_msg(&mut send, &PushResumeResponse::Rejected(ack)).await;
+                let _ = send.finish();
+                return Err(FileSyncError::Remote(err_msg.to_owned()));
+            }
+            let Some(dest_dir) = cfg.receive_dir else {
+                return Err(FileSyncError::Remote(
+                    "file receive directory not configured".to_owned(),
+                ));
+            };
+
+            let dest_for_scan = dest_dir.clone();
+            let fs_scope_scan = cfg.fs_scope.clone();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                let _scope_guard = enter_fs_scope(&fs_scope_scan)?;
+                collect_resume_hints(&dest_for_scan, &resume_candidates)
+            })
+            .await
+            .map_err(|e| FileSyncError::Protocol(format!("resume scan task failed: {e}")))?;
+            let (hints, verified_hints) = match scan_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let ack = PushAck {
+                        transfer_id,
+                        ok: false,
+                        saved_paths: Vec::new(),
+                        backup_dir: None,
+                        error: Some(err.to_string()),
+                    };
+                    let _ = write_sync_msg(&mut send, &PushResumeResponse::Rejected(ack)).await;
+                    let _ = send.finish();
+                    return Err(err);
+                }
+            };
+
+            write_sync_msg(&mut send, &PushResumeResponse::Ready { hints }).await?;
+
+            let result = receive_push_stream_with_header_and_scope(
+                send,
+                recv,
+                transfer_id,
+                root_name,
+                is_project,
+                place_in_clipboard,
+                total_files,
+                total_bytes,
+                excluded_dirs_count,
+                &dest_dir,
+                cfg.cancel,
+                cfg.on_progress,
+                cfg.fs_scope,
+                true,
+                verified_hints,
             )
             .await?;
 
@@ -3171,6 +4453,122 @@ pub async fn handle_incoming_file_sync_stream(
                 cfg.fs_scope,
             )
             .await
+        }
+        FileStreamHeader::PullStartResumable {
+            transfer_id,
+            remote_path,
+            smart_exclude,
+        } => {
+            let send_err_meta = |err_msg: String| PullMetaResumable {
+                ok: false,
+                root_name: String::new(),
+                is_project: false,
+                total_files: 0,
+                total_bytes: 0,
+                excluded_dirs_count: 0,
+                error: Some(err_msg),
+                resume_candidates: Vec::new(),
+            };
+            if !cfg.allow_browse_and_pull {
+                write_sync_msg(&mut send, &send_err_meta("remote pull disabled".to_owned())).await?;
+                let _ = send.finish();
+                return Err(FileSyncError::Remote("remote pull disabled".to_owned()));
+            }
+            if transfer_id == 0 {
+                write_sync_msg(
+                    &mut send,
+                    &send_err_meta("transfer_id must be non-zero".to_owned()),
+                )
+                .await?;
+                let _ = send.finish();
+                return Err(FileSyncError::Protocol(
+                    "transfer_id must be non-zero".to_owned(),
+                ));
+            }
+
+            let target = match validate_host_browse_path_lexical(remote_path.trim()) {
+                Ok(p) => p,
+                Err(err) => {
+                    write_sync_msg(&mut send, &send_err_meta(err.to_string())).await?;
+                    let _ = send.finish();
+                    return Err(err);
+                }
+            };
+            let allowed = cfg.allowed_browse_roots;
+            let path_filter = cfg.path_filter;
+            let fs_scope_scan = cfg.fs_scope.clone();
+            let scan_res = tokio::task::spawn_blocking(move || -> Result<ScannedBundle, FileSyncError> {
+                let _scope_guard = enter_fs_scope(&fs_scope_scan)?;
+                if !is_path_allowed_by_filter(&target, path_filter.as_ref()) {
+                    return Err(FileSyncError::InvalidPath {
+                        path: target.to_string_lossy().into_owned(),
+                        reason: "sensitive path denied",
+                    });
+                }
+                if let Some(ref roots) = allowed {
+                    if !is_path_within_allowed_roots(&target, roots) {
+                        return Err(FileSyncError::InvalidPath {
+                            path: target.to_string_lossy().into_owned(),
+                            reason: "path outside allowed directory",
+                        });
+                    }
+                } else {
+                    ensure_no_reparse_or_symlink(&target)?;
+                }
+                if path_filter.is_some() {
+                    let canon_target = fs::canonicalize(&target)?;
+                    if !is_path_allowed_by_filter(&canon_target, path_filter.as_ref()) {
+                        return Err(FileSyncError::InvalidPath {
+                            path: target.to_string_lossy().into_owned(),
+                            reason: "sensitive path denied",
+                        });
+                    }
+                }
+                scan_paths_for_transfer_with_filter(&[target], smart_exclude, path_filter.as_ref())
+            })
+            .await
+            .map_err(|e| FileSyncError::Protocol(format!("scan task failed: {e}")))?;
+
+            let bundle = match scan_res {
+                Ok(b) => b,
+                Err(err) => {
+                    write_sync_msg(&mut send, &send_err_meta(err.to_string())).await?;
+                    let _ = send.finish();
+                    return Err(err);
+                }
+            };
+
+            let total_files = u32::try_from(bundle.files.len())
+                .map_err(|_| FileSyncError::LimitExceeded("file count overflow".to_owned()))?;
+            let resume_candidates = build_resume_candidates(&bundle);
+            let meta = PullMetaResumable {
+                ok: true,
+                root_name: bundle.root_name.clone(),
+                is_project: bundle.is_project,
+                total_files,
+                total_bytes: bundle.total_bytes,
+                excluded_dirs_count: bundle.excluded_dirs_count,
+                error: None,
+                resume_candidates: resume_candidates.clone(),
+            };
+            write_sync_msg(&mut send, &meta).await?;
+
+            let offer: ResumeOffer = read_sync_msg(&mut recv).await?;
+            let resume_map = build_sender_resume_map(&resume_candidates, offer.hints);
+
+            send_scanned_on_stream_inner(
+                &mut send,
+                transfer_id,
+                FileTransferDirection::Upload,
+                &bundle,
+                cfg.cancel,
+                cfg.on_progress,
+                cfg.fs_scope,
+                true,
+                resume_map,
+            )
+            .await
+            .map(|_| ())
         }
     }
 }
@@ -4092,5 +5490,507 @@ mod tests {
         assert!(!full_rels.iter().any(|p| p.contains("ProgramData/Velox")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_staging_policy_enforces_max_8_files_ttl_and_excluded_dir() {
+        assert!(is_excluded_project_dir(VELOX_RESUME_DIR));
+        assert!(is_reserved_velox_internal_name(VELOX_RESUME_DIR));
+
+        let k1 = compute_resume_key("video.mp4", 1_048_576);
+        let k2 = compute_resume_key("video.mp4", 1_048_577);
+        assert_eq!(k1.len(), 64);
+        assert_ne!(k1, k2);
+        assert!(is_valid_resume_key(&k1));
+
+        let dest = unique_temp_dir("resume_policy");
+        let resume_dir = dest.join(VELOX_RESUME_DIR);
+        fs::create_dir_all(&resume_dir).expect("create resume dir");
+
+        // Create 12 valid .part files plus an invalid filename and a zero-byte file.
+        for i in 0..12u64 {
+            let key = compute_resume_key(&format!("file_{i}.bin"), 512 * 1024);
+            fs::write(resume_dir.join(format!("{key}.part")), vec![0xABu8; 1024])
+                .expect("write part");
+        }
+        fs::write(resume_dir.join("junk.tmp"), b"garbage").expect("write junk");
+        let zero_key = compute_resume_key("empty.bin", 512 * 1024);
+        fs::write(resume_dir.join(format!("{zero_key}.part")), b"").expect("write zero");
+
+        cleanup_resume_dir(&dest).expect("cleanup resume dir");
+
+        let remaining: Vec<String> = fs::read_dir(&resume_dir)
+            .expect("read resume dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), MAX_RESUME_PARTIAL_FILES);
+        assert!(remaining.iter().all(|name| is_valid_resume_part_filename(name)));
+
+        // Zero TTL expires all remaining .part files and removes empty `.velox-resume`.
+        std::thread::sleep(Duration::from_millis(15));
+        cleanup_resume_dir_with_policy(&dest, MAX_RESUME_PARTIAL_FILES, Duration::from_millis(1))
+            .expect("expire all");
+        assert!(
+            !resume_dir.exists(),
+            "empty .velox-resume directory must be removed after expiry"
+        );
+
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn resumable_1mib_transfer_interrupted_at_512kib_resumes_and_verifies_sha256() {
+        use crate::abr::QualityProfile;
+        use crate::protocol::{CodecId, ControlMessage, DeviceCapabilities, PlatformKind};
+        use crate::security::HostIdentity;
+        use crate::transport::{HostSessionConfig, QuicClientSession, QuicHostServer};
+        use crate::PROTOCOL_VERSION;
+
+        let src_dir = unique_temp_dir("resume_1mib_src");
+        let dst_dir = unique_temp_dir("resume_1mib_dst");
+        let pull_dst_dir = unique_temp_dir("resume_1mib_pull_dst");
+
+        // Build deterministic 1 MiB payload and compute exact SHA-256.
+        const TOTAL_BYTES: usize = 1024 * 1024;
+        const HALF_BYTES: usize = 512 * 1024;
+        let mut payload = vec![0u8; TOTAL_BYTES];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31) ^ (i >> 7) ^ 0xA5) & 0xFF) as u8;
+        }
+        let expected_sha256: [u8; 32] = Sha256::digest(&payload).into();
+        let src_file = src_dir.join("big_asset.bin");
+        fs::write(&src_file, &payload).expect("write 1 MiB source");
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("generate identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, _host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind host");
+
+        let dst_h = dst_dir.clone();
+        let src_h = src_dir.clone();
+        server.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+            let receive_dir = dst_h.clone();
+            let browse_root = src_h.clone();
+            Box::pin(async move {
+                let _ = handle_incoming_file_sync_stream(
+                    send,
+                    recv,
+                    IncomingFileSyncConfig {
+                        receive_dir: Some(receive_dir),
+                        allow_push: true,
+                        allow_browse_and_pull: true,
+                        allowed_browse_roots: Some(vec![browse_root]),
+                        path_filter: None,
+                        cancel: None,
+                        on_progress: None,
+                        on_push_received: None,
+                        fs_scope: None,
+                    },
+                )
+                .await;
+            })
+        })));
+
+        let (client, _client_events) = QuicClientSession::connect(
+            server.local_addr(),
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "Resume-Client".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: None,
+            },
+            QualityProfile::LanUltra,
+        )
+        .await
+        .expect("connect client");
+
+        // --- Attempt 1: Push 1 MiB file, abruptly drop stream at exactly 512 KiB ---
+        let tid1 = generate_transfer_id();
+        let (mut s1, mut r1) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open attempt 1 stream");
+        write_sync_msg(
+            &mut s1,
+            &FileStreamHeader::PushStartResumable {
+                transfer_id: tid1,
+                root_name: "big_asset.bin".to_owned(),
+                is_project: false,
+                smart_exclude: false,
+                place_in_clipboard: false,
+                total_files: 1,
+                total_bytes: TOTAL_BYTES as u64,
+                excluded_dirs_count: 0,
+                resume_candidates: vec![FileResumeCandidate {
+                    rel_path: "big_asset.bin".to_owned(),
+                    size: TOTAL_BYTES as u64,
+                }],
+            },
+        )
+        .await
+        .expect("write PushStartResumable");
+        let resp1: PushResumeResponse = read_sync_msg(&mut r1).await.expect("read Ready");
+        assert_eq!(resp1, PushResumeResponse::Ready { hints: Vec::new() });
+
+        write_sync_msg(
+            &mut s1,
+            &ResumableFileRecordHeader {
+                rel_path: "big_asset.bin".to_owned(),
+                total_size: TOTAL_BYTES as u64,
+                resume_offset: 0,
+            },
+        )
+        .await
+        .expect("write record header");
+        s1.write_all(&payload[..HALF_BYTES])
+            .await
+            .expect("write first 512 KiB");
+        s1.finish().expect("simulate drop after 512 KiB");
+
+        let ack1: PushAck = read_sync_msg(&mut r1).await.expect("read error PushAck");
+        assert!(!ack1.ok, "interrupted transfer must fail PushAck");
+        assert!(
+            !dst_dir.join("big_asset.bin").exists(),
+            "incomplete file must never be committed to dest_dir"
+        );
+
+        let resume_key = compute_resume_key("big_asset.bin", TOTAL_BYTES as u64);
+        let part_path = dst_dir
+            .join(VELOX_RESUME_DIR)
+            .join(format!("{resume_key}.part"));
+        assert!(
+            part_path.is_file(),
+            "receiver must preserve partial file in .velox-resume/<key>.part"
+        );
+        assert_eq!(
+            fs::metadata(&part_path).expect("part meta").len(),
+            HALF_BYTES as u64,
+            "preserved partial file must hold exactly 512 KiB"
+        );
+
+        // --- Attempt 2: Retry full 1 MiB bundle -> must transmit ONLY ~512 KiB over QUIC ---
+        let bundle = scan_paths_for_transfer(std::slice::from_ref(&src_file), false)
+            .expect("scan 1 MiB file");
+        let tid2 = generate_transfer_id();
+        let udp_tx_before_resume = client.quic_udp_tx_bytes();
+        let (s2, r2) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open attempt 2 stream");
+        let (ack2, wire_bytes_sent) = send_push_stream_inner(
+            s2,
+            r2,
+            tid2,
+            &bundle,
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("resumed push succeeds");
+        let udp_tx_delta_resume = client
+            .quic_udp_tx_bytes()
+            .saturating_sub(udp_tx_before_resume);
+        assert!(ack2.ok);
+        assert_eq!(
+            wire_bytes_sent,
+            (TOTAL_BYTES - HALF_BYTES) as u64,
+            "second attempt must transmit ONLY remaining 512 KiB over the wire, not 1 MiB"
+        );
+        assert!(
+            udp_tx_delta_resume >= (TOTAL_BYTES - HALF_BYTES) as u64
+                && udp_tx_delta_resume < 650 * 1024,
+            "QUIC UDP TX bytes on resume must be ~512 KiB (got {udp_tx_delta_resume} bytes)"
+        );
+
+        let received_bytes = fs::read(dst_dir.join("big_asset.bin")).expect("read final file");
+        assert_eq!(received_bytes.len(), TOTAL_BYTES);
+        let actual_sha256: [u8; 32] = Sha256::digest(&received_bytes).into();
+        assert_eq!(actual_sha256, expected_sha256, "resumed file SHA-256 must match 100%");
+        assert!(
+            !part_path.exists(),
+            ".part file must be removed after verified commit"
+        );
+
+        // --- Attempt 3: Source changed (same name & size) -> prefix mismatch -> full 1 MiB resend ---
+        let mut modified_payload = payload.clone();
+        modified_payload[0] ^= 0xFF;
+        let modified_sha256: [u8; 32] = Sha256::digest(&modified_payload).into();
+        fs::write(&src_file, &modified_payload).expect("write modified 1 MiB");
+        fs::create_dir_all(dst_dir.join(VELOX_RESUME_DIR)).expect("recreate resume dir");
+        fs::write(&part_path, &payload[..HALF_BYTES]).expect("seed stale v1 part");
+
+        let bundle_v2 = scan_paths_for_transfer(std::slice::from_ref(&src_file), false)
+            .expect("scan modified 1 MiB");
+        let (s3, r3) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open attempt 3 stream");
+        let (ack3, wire_bytes_v2) = send_push_stream_inner(
+            s3,
+            r3,
+            generate_transfer_id(),
+            &bundle_v2,
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("prefix mismatch fallback succeeds");
+        assert!(ack3.ok);
+        assert_eq!(
+            wire_bytes_v2, TOTAL_BYTES as u64,
+            "prefix SHA-256 mismatch must safely re-transmit full 1 MiB"
+        );
+        let final_v2 = fs::read(dst_dir.join("big_asset.bin")).expect("read v2 file");
+        assert_eq!(Sha256::digest(&final_v2).as_slice(), &modified_sha256);
+
+        // --- Attempt 4: Resumable Pull (request_pull_stream auto-detects .velox-resume/) ---
+        fs::create_dir_all(pull_dst_dir.join(VELOX_RESUME_DIR)).expect("create pull resume dir");
+        let pull_part = pull_dst_dir
+            .join(VELOX_RESUME_DIR)
+            .join(format!("{resume_key}.part"));
+        fs::write(&pull_part, &modified_payload[..HALF_BYTES]).expect("seed pull 512 KiB part");
+
+        let udp_rx_before_pull = client.quic_udp_rx_bytes();
+        let (ps, pr) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open pull stream");
+        let pulled = request_pull_stream(
+            ps,
+            pr,
+            generate_transfer_id(),
+            &src_file.to_string_lossy(),
+            false,
+            &pull_dst_dir,
+            None,
+            None,
+        )
+        .await
+        .expect("resumable pull succeeds");
+        let udp_rx_delta_pull = client
+            .quic_udp_rx_bytes()
+            .saturating_sub(udp_rx_before_pull);
+        assert_eq!(pulled.total_bytes, TOTAL_BYTES as u64);
+        assert!(
+            udp_rx_delta_pull >= (TOTAL_BYTES - HALF_BYTES) as u64
+                && udp_rx_delta_pull < 650 * 1024,
+            "QUIC UDP RX bytes on resumed pull must be ~512 KiB (got {udp_rx_delta_pull} bytes)"
+        );
+        let pulled_bytes = fs::read(pull_dst_dir.join("big_asset.bin")).expect("read pulled");
+        assert_eq!(Sha256::digest(&pulled_bytes).as_slice(), &modified_sha256);
+        assert!(!pull_part.exists(), "pull .part file cleaned up");
+
+        // --- Attempt 4b: Case-variant record path cleans up exact verified `info.part_path` ---
+        let mixed_payload: Vec<u8> = (0..TOTAL_BYTES)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let mixed_sha256: [u8; 32] = Sha256::digest(&mixed_payload).into();
+        let mixed_key = compute_resume_key("CaseMixed.BIN", TOTAL_BYTES as u64);
+        let mixed_part = dst_dir
+            .join(VELOX_RESUME_DIR)
+            .join(format!("{mixed_key}.part"));
+        fs::create_dir_all(dst_dir.join(VELOX_RESUME_DIR)).expect("create resume dir for case test");
+        fs::write(&mixed_part, &mixed_payload[..HALF_BYTES]).expect("seed CaseMixed.BIN part");
+
+        let (mut cs, mut cr) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open case-variant resume stream");
+        let tid_case = generate_transfer_id();
+        write_sync_msg(
+            &mut cs,
+            &FileStreamHeader::PushStartResumable {
+                transfer_id: tid_case,
+                root_name: "casemixed.bin".to_owned(),
+                is_project: false,
+                smart_exclude: false,
+                place_in_clipboard: false,
+                total_files: 1,
+                total_bytes: TOTAL_BYTES as u64,
+                excluded_dirs_count: 0,
+                resume_candidates: vec![FileResumeCandidate {
+                    rel_path: "CaseMixed.BIN".to_owned(),
+                    size: TOTAL_BYTES as u64,
+                }],
+            },
+        )
+        .await
+        .expect("write case PushStartResumable");
+        let case_resp: PushResumeResponse = read_sync_msg(&mut cr).await.expect("read case Ready");
+        let PushResumeResponse::Ready { hints: case_hints } = case_resp else {
+            panic!("expected PushResumeResponse::Ready, got {case_resp:?}");
+        };
+        assert_eq!(case_hints.len(), 1);
+        assert_eq!(case_hints[0].offset, HALF_BYTES as u64);
+
+        // Send record using lowercase `rel_path` (different case than candidate key!).
+        write_sync_msg(
+            &mut cs,
+            &ResumableFileRecordHeader {
+                rel_path: "casemixed.bin".to_owned(),
+                total_size: TOTAL_BYTES as u64,
+                resume_offset: HALF_BYTES as u64,
+            },
+        )
+        .await
+        .expect("write lowercase record header");
+        cs.write_all(&mixed_payload[HALF_BYTES..])
+            .await
+            .expect("write remaining half");
+        write_sync_msg(&mut cs, &FileRecordTrailer { sha256: mixed_sha256 })
+            .await
+            .expect("write trailer");
+        write_sync_msg(
+            &mut cs,
+            &PushComplete {
+                transfer_id: tid_case,
+            },
+        )
+        .await
+        .expect("write PushComplete");
+        cs.finish().expect("finish case stream");
+        let case_ack: PushAck = read_sync_msg(&mut cr).await.expect("read case PushAck");
+        assert!(case_ack.ok, "case-variant resume must succeed");
+        assert!(
+            !mixed_part.exists(),
+            "exact verified info.part_path must be deleted on Commit even when rec.rel_path casing differs"
+        );
+        let committed_mixed = fs::read(dst_dir.join("casemixed.bin")).expect("read committed file");
+        assert_eq!(Sha256::digest(&committed_mixed).as_slice(), &mixed_sha256);
+
+        // --- Attempt 5: Legacy v0.17 PushStart compatibility & v0.17 rejection detection ---
+        let (ls, lr) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open legacy push stream");
+        let legacy_ack = send_push_stream_legacy(
+            ls,
+            lr,
+            generate_transfer_id(),
+            &bundle_v2,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("legacy v0.17 PushStart succeeds against v0.18 receiver");
+        assert!(legacy_ack.ok);
+
+        // Simulate a v0.17 peer that rejects PushStartResumable (discriminant 3) by closing stream.
+        server.set_file_sync_handler(Some(Arc::new(|mut send, mut recv| {
+            Box::pin(async move {
+                let _: Result<FileStreamHeader, _> = read_sync_msg(&mut recv).await;
+                let _ = send.finish();
+            })
+        })));
+        let (vs, vr) = client
+            .open_file_transfer_stream()
+            .await
+            .expect("open v017 compat stream");
+        let compat_err = send_push_stream(
+            vs,
+            vr,
+            generate_transfer_id(),
+            &bundle_v2,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(compat_err, Err(FileSyncError::ResumeHandshakeUnsupported)),
+            "v0.17 peer closing stream on PushStartResumable must surface ResumeHandshakeUnsupported"
+        );
+
+        client.disconnect("done");
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        let _ = fs::remove_dir_all(&pull_dst_dir);
+    }
+
+    #[test]
+    fn resume_verified_handle_survives_concurrent_unlink_and_guards_cleanup_path() {
+        let dir = unique_temp_dir("resume_handle_toctou");
+        let total_size = 1024 * 1024u64;
+        let half = 512 * 1024usize;
+        let payload: Vec<u8> = (0..half).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let expected_prefix: [u8; 32] = Sha256::digest(&payload).into();
+
+        let resume_dir = dir.join(VELOX_RESUME_DIR);
+        fs::create_dir_all(&resume_dir).expect("create .velox-resume");
+        let key = compute_resume_key("Asset.BIN", total_size);
+        let part_path = resume_dir.join(format!("{key}.part"));
+        fs::write(&part_path, &payload).expect("write partial");
+
+        let (hints, mut verified) = collect_resume_hints(
+            &dir,
+            &[FileResumeCandidate {
+                rel_path: "Asset.BIN".to_owned(),
+                size: total_size,
+            }],
+        )
+        .expect("collect_resume_hints");
+        assert_eq!(hints.len(), 1);
+        let mut info = verified
+            .remove("asset.bin")
+            .expect("verified hint indexed lowercase");
+        assert_eq!(info.part_path, part_path);
+        assert_eq!(info.prefix_sha256, expected_prefix);
+
+        // Even if another stream concurrently deletes the `.part` entry on disk, the already-open
+        // verified handle in `VerifiedLocalResume` still reads the exact verified prefix bytes.
+        fs::remove_file(&part_path).expect("simulate concurrent stream unlink");
+        let mut read_back = Vec::with_capacity(half);
+        info.part_file
+            .seek(SeekFrom::Start(0))
+            .expect("seek open handle");
+        info.part_file
+            .read_to_end(&mut read_back)
+            .expect("read from open handle after unlink");
+        assert_eq!(read_back.len(), half);
+        assert_eq!(Sha256::digest(&read_back).as_slice(), &expected_prefix);
+        drop(info);
+
+        // `remove_verified_resume_part` must never delete unrelated files outside `.velox-resume`.
+        let innocent = dir.join("important.txt");
+        fs::write(&innocent, b"keep-me").expect("write innocent file");
+        remove_verified_resume_part(&dir, &innocent);
+        assert!(innocent.exists(), "must refuse deleting path outside .velox-resume");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

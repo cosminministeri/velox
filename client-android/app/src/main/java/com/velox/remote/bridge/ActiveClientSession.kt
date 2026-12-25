@@ -2,6 +2,9 @@ package com.velox.remote.bridge
 
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -24,6 +27,7 @@ import com.velox.remote.ffi.FfiFileTransferStatus
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteDirListing
+import com.velox.remote.ffi.FfiRemoteMediaAction
 import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.FfiUploadEntry
@@ -31,6 +35,8 @@ import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.isExcludedProjectDirFfi
+import com.velox.remote.ffi.validateHttpUrlFfi
+import com.velox.remote.tile.VeloxTileBridge
 import com.velox.remote.video.HardwareDecoder
 import java.io.File
 import java.io.IOException
@@ -410,6 +416,7 @@ class ActiveClientSession private constructor(
     val hostLabel: String,
     initialProfile: FfiQualityProfile,
 ) {
+    internal val sessionId: Long = nextSessionId.incrementAndGet()
     private val closed = AtomicBoolean(false)
     private val lastKeyframeRequestMs = AtomicLong(0L)
     private val lastDisplaySwitchMs = AtomicLong(0L)
@@ -593,6 +600,7 @@ class ActiveClientSession private constructor(
         override fun onDisconnected(reason: String) {
             val cleaned = reason.trim().ifEmpty { "Connection closed by host" }
             _disconnectReason.value = cleaned
+            clearSessionRuntimeState()
         }
     }
 
@@ -747,7 +755,9 @@ class ActiveClientSession private constructor(
     }
 
     fun sendClipboardSafe(text: String) {
-        if (closed.get() || !welcome.supportsClipboard) return
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
+            return
+        }
         try {
             handle.sendClipboard(text)
         } catch (_: IllegalStateException) {
@@ -755,8 +765,31 @@ class ActiveClientSession private constructor(
         }
     }
 
+    /**
+     * Sends an explicit clipboard text clip (e.g. tapped from [ClipboardHistoryStore]) to the
+     * remote peer and shows a brief confirmation notice.
+     */
+    fun sendClipboardTextWithNotice(
+        text: String,
+        notice: String = "Appunto inviato al PC",
+    ): Boolean {
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
+            postTransferNotice("Appunti non supportati dall'host")
+            return false
+        }
+        if (text.isEmpty() || text.indexOf('\u0000') >= 0) return false
+        return try {
+            handle.sendClipboard(text)
+            ClipboardHistoryStore.record(text, fromRemote = false)
+            postTransferNotice(notice)
+            true
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
     fun sendClipboardImageSafe(width: Int, height: Int, pngBytes: ByteArray) {
-        if (closed.get() || !welcome.supportsClipboard) return
+        if (closed.get() || !::welcome.isInitialized || !welcome.supportsClipboard) return
         if (width <= 0 || height <= 0 || pngBytes.isEmpty()) return
         sessionScope.launch {
             if (closed.get() || !::handle.isInitialized) return@launch
@@ -780,15 +813,73 @@ class ActiveClientSession private constructor(
 
     /**
      * Immediately pushes Android's current clipboard (text or image) to the remote PC.
+     *
+     * Falls back to a direct, sensitivity-aware [ClipboardManager] text read when called from a
+     * Quick Settings Tile launch while the streaming Activity's [ClipboardSync] is detached.
      */
-    fun sendClipboardNow(): Boolean {
-        if (closed.get() || !welcome.supportsClipboard) {
+    fun sendClipboardNow(context: Context? = null): Boolean {
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
             postTransferNotice("Appunti non supportati dall'host")
             return false
         }
-        val sent = clipboardSync?.forceSendLocalClipboard() == true
+        val activeSync = synchronized(sinkLock) { clipboardSync }
+        val sent = if (activeSync != null) {
+            activeSync.forceSendLocalClipboard()
+        } else {
+            sendClipboardDirectlyFromManager(context ?: appContext)
+        }
         postTransferNotice(if (sent) "Appunti inviati al PC" else "Appunti vuoti")
         return sent
+    }
+
+    private fun sendClipboardDirectlyFromManager(context: Context?): Boolean {
+        val appCtx = context?.applicationContext ?: context ?: return false
+        val manager = appCtx.getSystemService(ClipboardManager::class.java) ?: return false
+        val clip = try {
+            manager.primaryClip
+        } catch (_: SecurityException) {
+            return false
+        } catch (_: IllegalStateException) {
+            return false
+        } ?: return false
+        if (clip.itemCount <= 0 || isSensitiveClip(clip)) return false
+        val item = clip.getItemAt(0) ?: return false
+        val directText = item.text?.toString()
+        val rawText = when {
+            !directText.isNullOrEmpty() -> directText
+            item.uri != null -> return false
+            else -> try {
+                item.coerceToText(appCtx)?.toString()
+            } catch (_: RuntimeException) {
+                null
+            }
+        } ?: return false
+        if (rawText.isEmpty() ||
+            rawText.length > MAX_DIRECT_CLIPBOARD_CHARS ||
+            rawText.indexOf('\u0000') >= 0
+        ) {
+            return false
+        }
+        if (rawText.toByteArray(Charsets.UTF_8).size > MAX_DIRECT_CLIPBOARD_UTF8_BYTES) {
+            return false
+        }
+        return try {
+            handle.sendClipboard(rawText)
+            ClipboardHistoryStore.record(rawText, fromRemote = false)
+            true
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
+    private fun isSensitiveClip(clip: ClipData): Boolean {
+        val extras = clip.description?.extras ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
+        ) {
+            return true
+        }
+        return extras.getBoolean(LEGACY_EXTRA_IS_SENSITIVE, false)
     }
 
     fun showNotice(message: String) {
@@ -1393,6 +1484,77 @@ class ActiveClientSession private constructor(
         }
     }
 
+    /**
+     * Dispatches a remote PC media key action (Play/Pause, Next, Previous, Stop, Volume +/-)
+     * off the main thread (`Dispatchers.IO`).
+     */
+    fun sendMediaAction(action: FfiRemoteMediaAction) {
+        if (closed.get() || !::handle.isInitialized) return
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.sendMediaAction(action)
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        postTransferNotice("Impossibile inviare il comando multimediale")
+                    }
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates `rawUrl` via the core Rust HTTP/HTTPS validator (`validateHttpUrlFfi`) and opens
+     * it in the remote PC's default browser on `Dispatchers.IO`.
+     *
+     * Returns `true` when the URL is valid and queued for dispatch, `false` otherwise.
+     */
+    fun sendOpenUrl(rawUrl: String): Boolean {
+        if (closed.get() || !::handle.isInitialized) return false
+        val valid = validateHttpUrlSafe(rawUrl) ?: return false
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.sendOpenUrl(valid)
+                    if (!closed.get()) {
+                        postTransferNotice("Link aperto sul PC")
+                    }
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        postTransferNotice("Impossibile aprire il link sul PC")
+                    }
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Toggles KVM-only mode (pausing video capture/streaming while keeping input and clipboard
+     * active) off the main thread (`Dispatchers.IO`).
+     */
+    fun setKvmOnlyMode(enabled: Boolean) {
+        if (closed.get() || !::handle.isInitialized) return
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.setKvmOnlyMode(enabled)
+                } catch (_: FfiException) {
+                    // Best-effort: host may reject or session closing.
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+    }
+
     private fun startTelemetryPolling() {
         sessionScope.launch {
             // Quick initial fetch so multi-monitor list & telemetry appear promptly on join.
@@ -1755,6 +1917,7 @@ class ActiveClientSession private constructor(
         audioToRelease?.release()
         clipToStop?.stop()
         if (!firstClose) return
+        clearSessionRuntimeState()
         if (::handle.isInitialized) {
             try {
                 handle.cancelFileTransfer()
@@ -1771,6 +1934,18 @@ class ActiveClientSession private constructor(
             } catch (_: IllegalStateException) {
                 // Already destroyed.
             }
+        }
+    }
+
+    private fun clearSessionRuntimeState() {
+        val ctx = appContext ?: defaultAppContext
+        val clearedTile = VeloxTileBridge.clearActiveSessionIfOwner(
+            sessionId = sessionId,
+            hostLabel = hostLabel,
+            context = ctx,
+        )
+        if (clearedTile || !VeloxTileBridge.hasActiveSession()) {
+            ClipboardHistoryStore.clear()
         }
     }
 
@@ -1807,11 +1982,37 @@ class ActiveClientSession private constructor(
         private const val COPY_BUFFER_BYTES = 64 * 1024
         private const val MAX_STAGED_FILES = 100_000
         private const val MAX_STAGED_TOTAL_BYTES = 16L * 1024L * 1024L * 1024L
+        private const val MAX_DIRECT_CLIPBOARD_CHARS = 2_097_152
+        private const val MAX_DIRECT_CLIPBOARD_UTF8_BYTES = 2_097_152
+        private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31
 
+        private val nextSessionId = AtomicLong(0L)
+
         @Volatile
         private var defaultAppContext: Context? = null
+
+        /**
+         * Safely validates a candidate `http://` / `https://` URL using the core Rust validator.
+         * Returns the normalized URL string if valid, or `null` otherwise (never throws).
+         */
+        fun validateHttpUrlSafe(raw: String?): String? {
+            val trimmed = raw?.trim { it == ' ' }.orEmpty()
+            if (trimmed.length < 10) return null
+            if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            return try {
+                validateHttpUrlFfi(trimmed)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
 
         /**
          * Stores application context once on startup so `connect` / `connectViaSignaling` can

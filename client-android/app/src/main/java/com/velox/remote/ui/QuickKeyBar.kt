@@ -53,7 +53,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -72,10 +74,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.bridge.ClipboardHistoryStore
 import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
+import com.velox.remote.ffi.FfiRemoteMediaAction
 import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.VeloxClientHandleInterface
 import com.velox.remote.input.InputMode
@@ -94,6 +99,7 @@ private const val MAX_EDITTEXT_BUFFER_CHARS = 64
 private const val KEEP_EDITTEXT_BUFFER_CHARS = 32
 private const val IME_SHOW_FALLBACK_DELAY_MS = 120L
 private const val HOST_VOLUME_THROTTLE_MS = 80L
+private const val MAX_VISIBLE_CLIPBOARD_HISTORY = 10
 
 /**
  * Compact semi-transparent Quick Controls panel opened from the single floating Velox handle.
@@ -135,11 +141,16 @@ fun QuickControlsPanel(
     hostVolumeMuted: Boolean = false,
     onSetHostVolume: (Int, Boolean) -> Unit = { _, _ -> },
     onSendPowerAction: (FfiRemotePowerAction) -> Unit = {},
+    onSendMediaAction: (FfiRemoteMediaAction) -> Unit = {},
+    onSendHistoryClip: (String) -> Unit = {},
+    onOpenUrlOnPc: (String) -> Unit = {},
 ) {
     var keysExpanded by remember(hostPlatform) { mutableStateOf(ctrlSticky || altSticky) }
     var pcActionsExpanded by remember(hostPlatform) { mutableStateOf(false) }
+    var clipboardHistoryExpanded by remember { mutableStateOf(false) }
     var pendingPowerAction by remember(hostPlatform) { mutableStateOf<FfiRemotePowerAction?>(null) }
     var advancedExpanded by remember { mutableStateOf(false) }
+    val clipboardHistory by ClipboardHistoryStore.items.collectAsState()
 
     var sliderVolume by remember { mutableFloatStateOf(hostVolumePercent.coerceIn(0, 100).toFloat()) }
     var isDraggingVolume by remember { mutableStateOf(false) }
@@ -510,6 +521,92 @@ fun QuickControlsPanel(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        Text(
+                            text = "Media",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.TextSecondary,
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                onClick = { onSendMediaAction(FfiRemoteMediaAction.PREV_TRACK) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = "Traccia precedente" },
+                                shape = RoundedCornerShape(10.dp),
+                                color = VeloxColors.SlateContainer,
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⏮",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = { onSendMediaAction(FfiRemoteMediaAction.PLAY_PAUSE) },
+                                modifier = Modifier
+                                    .weight(2.2f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = "Riproduci o metti in pausa" },
+                                shape = RoundedCornerShape(10.dp),
+                                color = VeloxColors.CyanContainer,
+                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⏯ Play/Pausa",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = VeloxColors.CyanOnContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = { onSendMediaAction(FfiRemoteMediaAction.NEXT_TRACK) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = "Traccia successiva" },
+                                shape = RoundedCornerShape(10.dp),
+                                color = VeloxColors.SlateContainer,
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⏭",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -534,7 +631,7 @@ fun QuickControlsPanel(
                             Surface(
                                 onClick = {
                                     onSetHostVolume(
-                                        com.velox.remote.bridge.ActiveClientSession.HOST_VOLUME_KEEP_LEVEL,
+                                        ActiveClientSession.HOST_VOLUME_KEEP_LEVEL,
                                         !hostVolumeMuted,
                                     )
                                 },
@@ -785,6 +882,182 @@ fun QuickControlsPanel(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Clipboard History section (closed by default, ReZume 1-tap Open URL)
+            val visibleClipboardHistory = remember(clipboardHistory) {
+                clipboardHistory.take(MAX_VISIBLE_CLIPBOARD_HISTORY)
+            }
+            val historySummary = if (visibleClipboardHistory.isEmpty()) {
+                null
+            } else {
+                "${visibleClipboardHistory.size}"
+            }
+            PanelSectionToggleRow(
+                title = "Cronologia Appunti",
+                summary = historySummary,
+                expanded = clipboardHistoryExpanded,
+                onClick = { clipboardHistoryExpanded = !clipboardHistoryExpanded },
+            )
+
+            AnimatedVisibility(
+                visible = clipboardHistoryExpanded,
+                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (visibleClipboardHistory.isEmpty()) {
+                        Text(
+                            text = "Nessun appunto recente",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextMuted,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                        )
+                    } else {
+                        visibleClipboardHistory.forEach { item ->
+                            key(item.id) {
+                                val validUrl = remember(item.id, item.text, hostPlatform) {
+                                    if (hostPlatform != FfiPlatform.ANDROID) {
+                                        ActiveClientSession.validateHttpUrlSafe(item.text)
+                                    } else {
+                                        null
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Surface(
+                                        onClick = {
+                                            onSendHistoryClip(item.text)
+                                            onDismiss()
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = VeloxColors.SlateContainer,
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (item.fromRemote) {
+                                                    VeloxColors.IndigoContainer
+                                                } else {
+                                                    VeloxColors.SlateElevated
+                                                },
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (item.fromRemote) {
+                                                        VeloxColors.IndigoBorder
+                                                    } else {
+                                                        VeloxColors.SlateBorder
+                                                    },
+                                                ),
+                                            ) {
+                                                Text(
+                                                    text = if (item.fromRemote) "PC" else "Tu",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (item.fromRemote) {
+                                                        VeloxColors.Indigo
+                                                    } else {
+                                                        VeloxColors.TextSecondary
+                                                    },
+                                                    modifier = Modifier.padding(
+                                                        horizontal = 6.dp,
+                                                        vertical = 2.dp,
+                                                    ),
+                                                )
+                                            }
+                                            Text(
+                                                text = item.preview,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = VeloxColors.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+
+                                    if (validUrl != null) {
+                                        Surface(
+                                            onClick = {
+                                                onOpenUrlOnPc(validUrl)
+                                                onDismiss()
+                                            },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .widthIn(min = 48.dp)
+                                                .semantics { contentDescription = "Apri link sul PC" },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = VeloxColors.CyanContainer,
+                                            border = BorderStroke(1.dp, VeloxColors.Cyan),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(
+                                                    horizontal = 12.dp,
+                                                    vertical = 12.dp,
+                                                ),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = "Apri",
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    ),
+                                                    color = VeloxColors.CyanOnContainer,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            Surface(
+                                onClick = { ClipboardHistoryStore.clear() },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = "Svuota cronologia appunti" },
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.Transparent,
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Svuota",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = VeloxColors.TextMuted,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                         }

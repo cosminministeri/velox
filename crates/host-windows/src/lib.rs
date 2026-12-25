@@ -6,6 +6,7 @@ pub(crate) mod display_mgr;
 mod encode;
 pub mod file_sync_host;
 mod input;
+pub mod kvm;
 mod probe;
 pub mod service;
 mod session_badge;
@@ -35,8 +36,9 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload,
-    PlatformKind, RemotePowerAction, ResolutionRequestMode, MAX_DISPLAYS,
+    validate_safe_http_url, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo, MediaKind,
+    PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
+    MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -943,6 +945,7 @@ struct EncodedVideoOut {
 struct VideoPipelineState {
     shutdown: Arc<AtomicBool>,
     client_active: Arc<AtomicBool>,
+    kvm_only_mode: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     target_max_width: Arc<AtomicU32>,
@@ -1553,33 +1556,186 @@ fn append_power_action_audit_log(
     append_security_audit_line(id_dir, &line);
 }
 
-#[cfg(windows)]
-fn lock_workstation_for_active_console_user() -> Result<(), String> {
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityIdentification, TokenPrimary, TOKEN_ACCESS_MASK,
-    };
-    const TOKEN_MAXIMUM_ALLOWED: TOKEN_ACCESS_MASK = TOKEN_ACCESS_MASK(0x0200_0000);
-    use windows::Win32::System::RemoteDesktop::{
-        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
-    };
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-    use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
-    };
+fn append_open_url_audit_log(
+    id_dir: &Path,
+    remote_addr: Option<SocketAddr>,
+    client_name: &str,
+    url: &str,
+    outcome: &str,
+) {
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let remote = remote_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let client = sanitize_audit_field(client_name, 64);
+    let safe_url = sanitize_audit_field(url, 128);
+    let detail = sanitize_audit_field(outcome, 128);
+    let line = format!(
+        "[{ts}] OPEN_URL remote={remote} client=\"{client}\" url=\"{safe_url}\" detail=\"{detail}\"\n"
+    );
+    append_security_audit_line(id_dir, &line);
+}
 
-    struct WinHandleGuard(HANDLE);
-    impl Drop for WinHandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() && !self.0.0.is_null() {
-                // SAFETY: Closes a valid Win32 kernel handle owned by this guard.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
+const MEDIA_ACTION_MAX_PER_SEC: usize = 12;
+const MEDIA_ACTION_WINDOW: Duration = Duration::from_secs(1);
+const OPEN_URL_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Sliding-window rate limiter protecting `SendInput` against remote media-key floods.
+struct MediaActionRateLimiter {
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl MediaActionRateLimiter {
+    fn new() -> Self {
+        Self {
+            recent: std::collections::VecDeque::with_capacity(MEDIA_ACTION_MAX_PER_SEC),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|prev| now.saturating_duration_since(*prev) >= MEDIA_ACTION_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= MEDIA_ACTION_MAX_PER_SEC {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
+fn media_action_virtual_key(action: RemoteMediaAction) -> u16 {
+    match action {
+        RemoteMediaAction::PlayPause => 0xB3,  // VK_MEDIA_PLAY_PAUSE
+        RemoteMediaAction::NextTrack => 0xB0,  // VK_MEDIA_NEXT_TRACK
+        RemoteMediaAction::PrevTrack => 0xB1,  // VK_MEDIA_PREV_TRACK
+        RemoteMediaAction::Stop => 0xB2,       // VK_MEDIA_STOP
+        RemoteMediaAction::VolumeUp => 0xAF,   // VK_VOLUME_UP
+        RemoteMediaAction::VolumeDown => 0xAE, // VK_VOLUME_DOWN
+    }
+}
+
+fn inject_remote_media_action(action: RemoteMediaAction) -> bool {
+    let vk = media_action_virtual_key(action);
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+
+        if service::is_running_as_system() {
+            let _ = service::sync_thread_to_active_input_desktop();
+        }
+
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+
+        // SAFETY: `inputs` holds 2 initialized `INPUT` structs matching `size_of::<INPUT>()`.
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            tracing::debug!(?action, vk, "SendInput for remote media key returned 0");
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        false
+    }
+}
+
+#[cfg(windows)]
+struct WinKernelHandleGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WinKernelHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: Closes a valid Win32 kernel handle owned by this guard.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
             }
         }
     }
+}
+
+#[cfg(windows)]
+struct UserEnvBlockGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl UserEnvBlockGuard {
+    fn create(token: windows::Win32::Foundation::HANDLE) -> Option<Self> {
+        use windows::Win32::System::Environment::CreateEnvironmentBlock;
+        let mut env: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: Allocates the interactive user's environment block freed in `Drop`.
+        unsafe { CreateEnvironmentBlock(&mut env, token, false) }.ok()?;
+        if env.is_null() {
+            return None;
+        }
+        Some(Self(env))
+    }
+
+    fn as_ptr(&self) -> *const std::ffi::c_void {
+        self.0 as *const std::ffi::c_void
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UserEnvBlockGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `CreateEnvironmentBlock`.
+            unsafe {
+                let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_active_console_user_token() -> Result<WinKernelHandleGuard, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityIdentification, TokenPrimary, TOKEN_ACCESS_MASK,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    const TOKEN_MAXIMUM_ALLOWED: TOKEN_ACCESS_MASK = TOKEN_ACCESS_MASK(0x0200_0000);
 
     // SAFETY: Queries the active physical console session ID.
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };
@@ -1591,7 +1747,7 @@ fn lock_workstation_for_active_console_user() -> Result<(), String> {
     // SAFETY: Requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`).
     unsafe { WTSQueryUserToken(session_id, &mut user_token_raw) }
         .map_err(|e| format!("WTSQueryUserToken(session={session_id}) failed: {e}"))?;
-    let user_token = WinHandleGuard(user_token_raw);
+    let user_token = WinKernelHandleGuard(user_token_raw);
 
     let mut primary_raw = HANDLE::default();
     // SAFETY: Duplicates the interactive user token into a primary token for `CreateProcessAsUserW`.
@@ -1606,7 +1762,18 @@ fn lock_workstation_for_active_console_user() -> Result<(), String> {
         )
     }
     .map_err(|e| format!("DuplicateTokenEx(console user) failed: {e}"))?;
-    let primary_token = WinHandleGuard(primary_raw);
+    Ok(WinKernelHandleGuard(primary_raw))
+}
+
+#[cfg(windows)]
+fn lock_workstation_for_active_console_user() -> Result<(), String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let primary_token = open_active_console_user_token()?;
 
     let mut sys_dir_buf = [0u16; 260];
     // SAFETY: Resolves the real `%SystemRoot%\System32` directory (prevents PATH hijacking).
@@ -1649,9 +1816,257 @@ fn lock_workstation_for_active_console_user() -> Result<(), String> {
     }
     .map_err(|e| format!("CreateProcessAsUserW(LockWorkStation) failed: {e}"))?;
 
-    let _t = WinHandleGuard(proc_info.hThread);
-    let _p = WinHandleGuard(proc_info.hProcess);
+    let _t = WinKernelHandleGuard(proc_info.hThread);
+    let _p = WinKernelHandleGuard(proc_info.hProcess);
     Ok(())
+}
+
+/// Formats the absolute `%SystemRoot%\System32\rundll32.exe` executable path and command line
+/// invoking `%SystemRoot%\System32\url.dll,FileProtocolHandler <clean_url>` without relying on
+/// `PATH` or current-directory DLL search.
+fn format_rundll_open_url_cmdline(sys_dir: &str, clean_url: &str) -> (String, String) {
+    let trimmed_dir = sys_dir.trim_end_matches(['\\', '/']);
+    let exe_path = format!("{trimmed_dir}\\rundll32.exe");
+    let url_dll = format!("{trimmed_dir}\\url.dll");
+    let cmd_line = if url_dll.chars().any(char::is_whitespace) {
+        format!("\"{exe_path}\" \"{url_dll}\",FileProtocolHandler {clean_url}")
+    } else {
+        format!("\"{exe_path}\" {url_dll},FileProtocolHandler {clean_url}")
+    };
+    (exe_path, cmd_line)
+}
+
+#[cfg(windows)]
+struct ResolvedRundllOpenUrl {
+    exe_wide: Vec<u16>,
+    cmd_wide: Vec<u16>,
+    sys_dir_wide: Vec<u16>,
+}
+
+#[cfg(windows)]
+fn resolve_system32_rundll_open_url(clean_url: &str) -> Result<ResolvedRundllOpenUrl, String> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut sys_dir_buf = [0u16; 260];
+    // SAFETY: Resolves the real `%SystemRoot%\System32` directory (prevents PATH/DLL hijacking).
+    let sys_len = unsafe { GetSystemDirectoryW(Some(&mut sys_dir_buf)) } as usize;
+    if sys_len == 0 || sys_len >= sys_dir_buf.len() {
+        return Err("GetSystemDirectoryW failed".to_owned());
+    }
+    let sys_dir = String::from_utf16_lossy(&sys_dir_buf[..sys_len]);
+    let (exe_path, cmd_line) = format_rundll_open_url_cmdline(&sys_dir, clean_url);
+
+    let exe_wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+    let sys_dir_wide: Vec<u16> = sys_dir.encode_utf16().chain(std::iter::once(0)).collect();
+    Ok(ResolvedRundllOpenUrl {
+        exe_wide,
+        cmd_wide,
+        sys_dir_wide,
+    })
+}
+
+/// Opens a strictly validated HTTP/HTTPS URL in the active user's default browser.
+///
+/// **CRITICAL SECURITY GUARANTEES (Zero-SYSTEM & Zero-Elevated Browser):**
+/// - When Velox runs as `NT AUTHORITY\SYSTEM` (or SID membership is uncertain, fail-closed):
+///   NEVER invokes `ShellExecuteW` and NEVER inherits the `SYSTEM` environment block
+///   (`UserEnvBlockGuard::create` is mandatory/fail-closed). Spawns
+///   `%SystemRoot%\System32\rundll32.exe %SystemRoot%\System32\url.dll,FileProtocolHandler <url>`
+///   with `lpCurrentDirectory = %SystemRoot%\System32` strictly under the active console user's
+///   primary token via `CreateProcessAsUserW`.
+/// - When Velox runs in Companion Mode as an elevated Administrator process:
+///   NEVER calls `ShellExecuteW` (which would launch an Administrator browser). Instead
+///   de-elevates strictly to Explorer's Medium-integrity desktop token via
+///   `GetShellWindow` -> `DuplicateTokenEx` -> `CreateProcessWithTokenW` (fail-closed if
+///   de-elevation fails).
+/// - Calls `ShellExecuteW` ONLY when confirmed non-SYSTEM and non-elevated.
+fn execute_remote_open_url(raw_url: &str) -> Result<&'static str, String> {
+    let clean_url = validate_safe_http_url(raw_url)
+        .map_err(|e| format!("URL rifiutato dalla validazione di sicurezza: {e}"))?;
+    if clean_url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err("URL contiene caratteri vietati per la riga di comando".to_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{HANDLE, HWND};
+        use windows::Win32::Security::{
+            DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+            TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{
+            CreateProcessAsUserW, CreateProcessWithTokenW, OpenProcess, OpenProcessToken,
+            CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+        };
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+        };
+
+        if service::is_running_as_system_or_uncertain() {
+            let primary_token = open_active_console_user_token()?;
+            let env_block = UserEnvBlockGuard::create(primary_token.0).ok_or_else(|| {
+                "CreateEnvironmentBlock(console user) failed: refusing to launch browser with SYSTEM environment".to_owned()
+            })?;
+            let ResolvedRundllOpenUrl {
+                exe_wide,
+                mut cmd_wide,
+                sys_dir_wide,
+            } = resolve_system32_rundll_open_url(&clean_url)?;
+
+            let mut desktop_wide: Vec<u16> = "winsta0\\default"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR::from_raw(desktop_wide.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut proc_info = PROCESS_INFORMATION::default();
+
+            // SAFETY: Spawns `%SystemRoot%\System32\rundll32.exe` strictly under the interactive
+            // console user's primary token and user environment block (NEVER `NT AUTHORITY\SYSTEM`),
+            // with `lpCurrentDirectory = %SystemRoot%\System32` and valid NUL-terminated buffers.
+            unsafe {
+                CreateProcessAsUserW(
+                    primary_token.0,
+                    PCWSTR::from_raw(exe_wide.as_ptr()),
+                    PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+                    None,
+                    None,
+                    false,
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    Some(env_block.as_ptr()),
+                    PCWSTR::from_raw(sys_dir_wide.as_ptr()),
+                    &startup,
+                    &mut proc_info,
+                )
+            }
+            .map_err(|e| format!("CreateProcessAsUserW(OpenUrl) failed: {e}"))?;
+
+            let _t = WinKernelHandleGuard(proc_info.hThread);
+            let _p = WinKernelHandleGuard(proc_info.hProcess);
+            Ok("opened_via_console_user")
+        } else if service::is_process_elevated() {
+            // SAFETY: Queries the interactive shell window (`explorer.exe`, Medium integrity).
+            let shell_hwnd = unsafe { GetShellWindow() };
+            if shell_hwnd.0.is_null() {
+                return Err(
+                    "GetShellWindow returned null: refusing to open URL from elevated process"
+                        .to_owned(),
+                );
+            }
+            let mut shell_pid = 0u32;
+            // SAFETY: `shell_hwnd` is non-null; receives Explorer's process ID.
+            unsafe {
+                GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+            }
+            if shell_pid == 0 {
+                return Err(
+                    "GetWindowThreadProcessId(shell) returned PID 0: refusing elevated browser"
+                        .to_owned(),
+                );
+            }
+            // SAFETY: Minimal query-only handle to Explorer, closed automatically by `WinKernelHandleGuard`.
+            let shell_proc_raw =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+                    .map_err(|e| format!("OpenProcess(shell pid={shell_pid}) failed: {e}"))?;
+            let shell_proc = WinKernelHandleGuard(shell_proc_raw);
+
+            let mut shell_token_raw = HANDLE::default();
+            // SAFETY: Opens Explorer's access token solely for duplication into a primary token.
+            unsafe { OpenProcessToken(shell_proc.0, TOKEN_DUPLICATE, &mut shell_token_raw) }
+                .map_err(|e| format!("OpenProcessToken(shell) failed: {e}"))?;
+            let shell_token = WinKernelHandleGuard(shell_token_raw);
+
+            let mut medium_token_raw = HANDLE::default();
+            let desired_access = TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            // SAFETY: Duplicates Explorer's Medium-integrity token as a primary token.
+            unsafe {
+                DuplicateTokenEx(
+                    shell_token.0,
+                    desired_access,
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut medium_token_raw,
+                )
+            }
+            .map_err(|e| format!("DuplicateTokenEx(shell medium token) failed: {e}"))?;
+            let medium_token = WinKernelHandleGuard(medium_token_raw);
+
+            let ResolvedRundllOpenUrl {
+                exe_wide,
+                mut cmd_wide,
+                sys_dir_wide,
+            } = resolve_system32_rundll_open_url(&clean_url)?;
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut proc_info = PROCESS_INFORMATION::default();
+
+            // SAFETY: Spawns `%SystemRoot%\System32\rundll32.exe` strictly under Explorer's
+            // Medium-integrity token so the browser NEVER starts elevated as Administrator.
+            unsafe {
+                CreateProcessWithTokenW(
+                    medium_token.0,
+                    CREATE_PROCESS_LOGON_FLAGS(0),
+                    PCWSTR::from_raw(exe_wide.as_ptr()),
+                    PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+                    CREATE_NO_WINDOW,
+                    None,
+                    PCWSTR::from_raw(sys_dir_wide.as_ptr()),
+                    &startup,
+                    &mut proc_info,
+                )
+            }
+            .map_err(|e| format!("CreateProcessWithTokenW(OpenUrl de-elevated) failed: {e}"))?;
+
+            let _t = WinKernelHandleGuard(proc_info.hThread);
+            let _p = WinKernelHandleGuard(proc_info.hProcess);
+            Ok("opened_deelevated")
+        } else {
+            let url_wide: Vec<u16> = clean_url
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: Confirmed non-SYSTEM and non-elevated interactive user; `url_wide` is
+            // NUL-terminated and strictly validated as `http://` or `https://`.
+            let res = unsafe {
+                ShellExecuteW(
+                    HWND::default(),
+                    w!("open"),
+                    PCWSTR::from_raw(url_wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (res.0 as isize) > 32 {
+                Ok("opened_direct")
+            } else {
+                Err(format!("ShellExecuteW failed with code {}", res.0 as isize))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = clean_url;
+        Err("remote open_url is only supported on Windows hosts".to_owned())
+    }
 }
 
 #[cfg(windows)]
@@ -2544,8 +2959,11 @@ fn run_video_pipeline_thread(
     let mut high_res_timer: Option<HighResTimerGuard> = None;
 
     while !state.shutdown.load(Ordering::Relaxed) {
-        if !state.client_active.load(Ordering::Relaxed) {
-            // Release GPU capture, encoder, and 1ms timer while idle for ~0% GPU & power usage.
+        let client_idle = !state.client_active.load(Ordering::Relaxed);
+        let kvm_only = state.kvm_only_mode.load(Ordering::Acquire);
+        if client_idle || kvm_only {
+            // Release GPU capture, encoder, and 1ms timer while idle or in KVM-only mode
+            // for ~0% GPU & power usage (Input/Clipboard/Media/OpenUrl/Ag-Sync stay 100% live).
             high_res_timer = None;
             if keep_awake_active {
                 set_display_keep_awake(false);
@@ -2569,7 +2987,11 @@ fn run_video_pipeline_thread(
                 state.zero_copy_active.store(false, Ordering::Release);
                 state.last_capture_us.store(0, Ordering::Relaxed);
                 state.last_encode_us.store(0, Ordering::Relaxed);
-                tracing::info!("no active client; paused DXGI capture and hardware encoder");
+                if kvm_only && !client_idle {
+                    tracing::info!("KVM-only mode active; paused DXGI capture and hardware encoder (0% GPU)");
+                } else {
+                    tracing::info!("no active client; paused DXGI capture and hardware encoder");
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -3537,6 +3959,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_active = Arc::new(AtomicBool::new(false));
+        let kvm_only_mode = Arc::new(AtomicBool::new(false));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(host_max_bitrate_kbps));
         let target_max_width = Arc::new(AtomicU32::new(0));
@@ -4038,6 +4461,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let video_state = VideoPipelineState {
             shutdown: Arc::clone(&shutdown),
             client_active: Arc::clone(&client_active),
+            kvm_only_mode: Arc::clone(&kvm_only_mode),
             force_keyframe: Arc::clone(&force_keyframe),
             target_bitrate_kbps: Arc::clone(&target_bitrate_kbps),
             target_max_width: Arc::clone(&target_max_width),
@@ -4057,10 +4481,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let video_server = Arc::clone(&server);
         let video_force_kf = Arc::clone(&force_keyframe);
+        let video_kvm_only = Arc::clone(&kvm_only_mode);
         let video_task = tokio::spawn(async move {
             let mut video_frame_id = 1u32;
             while let Some(frame) = video_rx.recv().await {
-                if !video_server.has_client().await {
+                if !video_server.has_client().await || video_kvm_only.load(Ordering::Acquire) {
                     continue;
                 }
                 if let Err(err) = video_server
@@ -4160,6 +4585,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut active_client_remote: Option<(SocketAddr, String)> = None;
         let mut last_power_action: Option<Instant> = None;
         let power_action_in_flight = Arc::new(AtomicBool::new(false));
+        let mut media_action_limiter = MediaActionRateLimiter::new();
+        let mut last_open_url: Option<Instant> = None;
+        let open_url_in_flight = Arc::new(AtomicBool::new(false));
         let pending_host_volume: Arc<Mutex<Option<(u8, bool)>>> = Arc::new(Mutex::new(None));
         let host_volume_worker_running = Arc::new(AtomicBool::new(false));
         let ctrl_c = tokio::signal::ctrl_c();
@@ -4587,6 +5015,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             target_fps.store(negotiated_fps, Ordering::Release);
                             target_bitrate_kbps.store(initial_kbps, Ordering::Release);
                             active_codec.store(codec_to_u8(chosen), Ordering::Release);
+                            kvm_only_mode.store(false, Ordering::Release);
                             force_keyframe.store(true, Ordering::Release);
                             client_active.store(true, Ordering::SeqCst);
                             if let Some(ref clip) = clipboard_handle {
@@ -4705,6 +5134,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     !current_settings.host_audio_enabled,
                                     Ordering::Release,
                                 );
+                                kvm_only_mode.store(false, Ordering::Release);
                                 client_active.store(false, Ordering::SeqCst);
                                 target_max_width.store(0, Ordering::Release);
                                 target_max_height.store(0, Ordering::Release);
@@ -4989,6 +5419,120 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     }
                                 });
                             }
+                        }
+                        HostEvent::MediaAction(action) => {
+                            let now = Instant::now();
+                            if !media_action_limiter.allow(now) {
+                                tracing::debug!(
+                                    ?action,
+                                    "rate-limited rapid remote MediaAction (>12/sec)"
+                                );
+                                continue;
+                            }
+                            let _ = inject_remote_media_action(action);
+                        }
+                        HostEvent::OpenUrl(raw_url) => {
+                            let clean_url = match validate_safe_http_url(&raw_url) {
+                                Ok(u) => u,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "rejected unsafe remote OpenUrl on host"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let now = Instant::now();
+                            if last_open_url.is_some_and(|prev| {
+                                now.saturating_duration_since(prev) < OPEN_URL_COOLDOWN
+                            }) || open_url_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    "ignoring duplicate/rapid remote OpenUrl during 1.5s cooldown"
+                                );
+                                continue;
+                            }
+                            last_open_url = Some(now);
+                            let (remote_addr, client_name) = active_client_remote
+                                .as_ref()
+                                .map(|(addr, name)| (Some(*addr), name.clone()))
+                                .unwrap_or_else(|| (None, "unknown".to_owned()));
+                            tracing::info!(
+                                remote = ?remote_addr,
+                                client = %client_name,
+                                url = %clean_url,
+                                "received authorized remote OpenUrl"
+                            );
+                            let audit_dir = id_dir.clone();
+                            let audit_lock = Arc::clone(&audit_log_lock);
+                            {
+                                let _guard = audit_lock.lock().ok();
+                                append_open_url_audit_log(
+                                    &audit_dir,
+                                    remote_addr,
+                                    &client_name,
+                                    &clean_url,
+                                    "requested",
+                                );
+                            }
+                            let in_flight_flag = Arc::clone(&open_url_in_flight);
+                            let spawn_res = std::thread::Builder::new()
+                                .name("velox-open-url".to_owned())
+                                .spawn(move || {
+                                    struct ResetFlagGuard(Arc<AtomicBool>);
+                                    impl Drop for ResetFlagGuard {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = ResetFlagGuard(in_flight_flag);
+                                    match execute_remote_open_url(&clean_url) {
+                                        Ok(detail) => {
+                                            tracing::info!(
+                                                detail,
+                                                "remote OpenUrl executed safely"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_open_url_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                &client_name,
+                                                &clean_url,
+                                                detail,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "remote OpenUrl failed"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_open_url_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                &client_name,
+                                                &clean_url,
+                                                &format!("failed:{err}"),
+                                            );
+                                        }
+                                    }
+                                });
+                            if spawn_res.is_err() {
+                                open_url_in_flight.store(false, Ordering::Release);
+                            }
+                        }
+                        HostEvent::SessionModeChanged { kvm_only } => {
+                            let prev = kvm_only_mode.swap(kvm_only, Ordering::AcqRel);
+                            if prev && !kvm_only {
+                                force_keyframe.store(true, Ordering::Release);
+                            }
+                            tracing::info!(
+                                kvm_only,
+                                prev,
+                                "updated host session video mode (KVM-only toggle)"
+                            );
                         }
                     }
                 }
@@ -5869,6 +6413,82 @@ mod tests {
         assert!(lines[1].contains("POWER_ACTION remote=unknown"));
         assert!(lines[1].contains("method=sleep detail=\"suspended_sleep\""));
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn media_action_rate_limiter_vk_mapping_and_open_url_audit_guards_work() {
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::PlayPause), 0xB3);
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::NextTrack), 0xB0);
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::PrevTrack), 0xB1);
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::Stop), 0xB2);
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::VolumeUp), 0xAF);
+        assert_eq!(media_action_virtual_key(RemoteMediaAction::VolumeDown), 0xAE);
+
+        let mut limiter = MediaActionRateLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..MEDIA_ACTION_MAX_PER_SEC {
+            assert!(
+                limiter.allow(t0 + Duration::from_millis((i as u64) * 50)),
+                "action #{i} within 12/sec budget must be allowed"
+            );
+        }
+        assert!(
+            !limiter.allow(t0 + Duration::from_millis(700)),
+            "13th action within 1s must be rate-limited"
+        );
+        assert!(
+            limiter.allow(t0 + Duration::from_millis(1005)),
+            "action after 1s window slides must succeed"
+        );
+
+        // Dangerous schemes are always rejected before touching ShellExecuteW/CreateProcessAsUserW.
+        assert!(execute_remote_open_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(execute_remote_open_url("javascript:alert(1)").is_err());
+        assert!(execute_remote_open_url("https://example.com/\"&calc").is_err());
+
+        // Absolute rundll32 + url.dll command line formatting prevents CWD/PATH DLL hijacking.
+        let (exe, cmd) =
+            format_rundll_open_url_cmdline(r"C:\Windows\System32", "https://example.com/ok");
+        assert_eq!(exe, r"C:\Windows\System32\rundll32.exe");
+        assert_eq!(
+            cmd,
+            r#""C:\Windows\System32\rundll32.exe" C:\Windows\System32\url.dll,FileProtocolHandler https://example.com/ok"#
+        );
+        let (exe_sp, cmd_sp) =
+            format_rundll_open_url_cmdline(r"C:\Win Dir\System32\", "https://example.com/ok");
+        assert_eq!(exe_sp, r"C:\Win Dir\System32\rundll32.exe");
+        assert_eq!(
+            cmd_sp,
+            r#""C:\Win Dir\System32\rundll32.exe" "C:\Win Dir\System32\url.dll",FileProtocolHandler https://example.com/ok"#
+        );
+
+        // Audit log for OpenUrl sanitizes CRLF and quotes cleanly.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-openurl-audit-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let addr: SocketAddr = "100.70.1.2:41234".parse().expect("addr");
+        append_open_url_audit_log(
+            &tmp_dir,
+            Some(addr),
+            "Pixel\r\nBad",
+            "https://example.com/ok",
+            "opened_via_console_user",
+        );
+        let content = std::fs::read_to_string(tmp_dir.join(SECURITY_AUDIT_LOG_FILENAME))
+            .expect("read security_audit.log");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("OPEN_URL remote=100.70.1.2:41234"));
+        assert!(lines[0].contains("client=\"PixelBad\""));
+        assert!(lines[0].contains("url=\"https://example.com/ok\""));
+        assert!(lines[0].contains("detail=\"opened_via_console_user\""));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

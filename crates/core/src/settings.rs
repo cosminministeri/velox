@@ -15,6 +15,7 @@ pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
 pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
 pub const MAX_DEVICE_NAME_CHARS: usize = 32;
+pub const MAX_KVM_TARGET_ID_BYTES: usize = 32;
 pub const MAX_RETIRED_TAGS: usize = 32;
 
 fn default_true() -> bool {
@@ -84,6 +85,49 @@ impl GraphicsEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KvmEdge {
+    #[default]
+    Off,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl KvmEdge {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    pub fn label_it(&self) -> &'static str {
+        match self {
+            Self::Off => "Disattivo",
+            Self::Left => "Bordo Sinistro",
+            Self::Right => "Bordo Destro",
+            Self::Top => "Bordo Superiore",
+            Self::Bottom => "Bordo Inferiore",
+        }
+    }
+}
+
 /// Persistent shared Host + Client settings stored atomically as JSON (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeloxSettings {
@@ -123,6 +167,12 @@ pub struct VeloxSettings {
     pub device_name: String,
     #[serde(default = "default_true")]
     pub host_accepting_connections: bool,
+
+    // Software KVM edge-crossing configuration
+    #[serde(default)]
+    pub kvm_edge: KvmEdge,
+    #[serde(default)]
+    pub kvm_target_velox_id: Option<String>,
 }
 
 impl Default for VeloxSettings {
@@ -152,6 +202,8 @@ impl Default for VeloxSettings {
             retired_tags: Vec::new(),
             device_name: String::new(),
             host_accepting_connections: true,
+            kvm_edge: KvmEdge::Off,
+            kvm_target_velox_id: None,
         }
     }
 }
@@ -253,6 +305,26 @@ pub fn sanitize_audio_exclude_process(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Validates and sanitizes an optional target Velox ID for software KVM edge-crossing
+/// (ASCII `[A-Za-z0-9-]`, 1..=32 bytes; rejects any control characters even at edges).
+pub fn sanitize_kvm_target_velox_id(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_KVM_TARGET_ID_BYTES {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 impl VeloxSettings {
     /// Clamps numeric fields to safe bounds and sanitizes optional string fields in place.
     pub fn sanitize(&mut self) {
@@ -270,6 +342,8 @@ impl VeloxSettings {
         self.user_tag_code = sanitize_tag_code(self.user_tag_code.as_deref());
         self.retired_tags = sanitize_retired_tags(&self.retired_tags);
         self.device_name = sanitize_device_name(&self.device_name);
+        self.kvm_target_velox_id =
+            sanitize_kvm_target_velox_id(self.kvm_target_velox_id.as_deref());
     }
 
     /// Returns the effective sanitized device name, falling back to `os_fallback` when
@@ -513,6 +587,16 @@ impl VeloxSettings {
         }
     }
 
+    /// Serializes sanitized settings to a human-readable JSON string without external crates.
+    pub fn to_json_string(&self) -> String {
+        serialize_settings_json(&self.clone().sanitized())
+    }
+
+    /// Parses settings from JSON text, ignoring unknown fields and sanitizing all values.
+    pub fn from_json_str(input: &str) -> Result<Self, String> {
+        parse_settings_json(input)
+    }
+
     /// Atomically writes sanitized settings JSON using a temp file + `sync_all` + rename.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         let clean = self.clone().sanitized();
@@ -680,9 +764,18 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     out.push_str(",\n");
     let _ = writeln!(
         &mut out,
-        "  \"host_accepting_connections\": {}",
+        "  \"host_accepting_connections\": {},",
         s.host_accepting_connections
     );
+    out.push_str("  \"kvm_edge\": ");
+    push_json_escaped(&mut out, s.kvm_edge.as_str());
+    out.push_str(",\n");
+    out.push_str("  \"kvm_target_velox_id\": ");
+    match s.kvm_target_velox_id.as_deref() {
+        Some(target_id) => push_json_escaped(&mut out, target_id),
+        None => out.push_str("null"),
+    }
+    out.push('\n');
     out.push_str("}\n");
     out
 }
@@ -1015,6 +1108,17 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             ("host_accepting_connections", JsonValue::Bool(b)) => {
                 out.host_accepting_connections = b;
             }
+            ("kvm_edge", JsonValue::Str(s)) => {
+                if let Some(edge) = KvmEdge::parse_str(&s) {
+                    out.kvm_edge = edge;
+                }
+            }
+            ("kvm_target_velox_id", JsonValue::Str(s)) => {
+                out.kvm_target_velox_id = Some(s);
+            }
+            ("kvm_target_velox_id", JsonValue::Null) => {
+                out.kvm_target_velox_id = None;
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -1048,6 +1152,8 @@ mod tests {
         assert!(!def.client_fec_enabled);
         assert!(def.device_name.is_empty());
         assert!(def.host_accepting_connections);
+        assert_eq!(def.kvm_edge, KvmEdge::Off);
+        assert_eq!(def.kvm_target_velox_id, None);
         assert_eq!(def.host_fps, 60);
         assert_eq!(def.host_max_bitrate_kbps, 25_000);
         assert_eq!(def.host_resolution_mode, ResolutionMode::KeepHost);
@@ -1087,11 +1193,62 @@ mod tests {
             retired_tags: vec!["OldName#11111".to_owned(), "PrevUser#22222".to_owned()],
             device_name: "PC-Fisso-Casa".to_owned(),
             host_accepting_connections: false,
+            kvm_edge: KvmEdge::Right,
+            kvm_target_velox_id: Some("VLX-A1B2-C3D4".to_owned()),
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
         assert_eq!(loaded, custom);
+        let json_roundtrip = VeloxSettings::from_json_str(&custom.to_json_string())
+            .expect("from_json_str roundtrip");
+        assert_eq!(json_roundtrip, custom);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kvm_edge_labels_parsing_and_target_id_sanitization() {
+        let cases = [
+            (KvmEdge::Off, "off", "Disattivo"),
+            (KvmEdge::Left, "left", "Bordo Sinistro"),
+            (KvmEdge::Right, "right", "Bordo Destro"),
+            (KvmEdge::Top, "top", "Bordo Superiore"),
+            (KvmEdge::Bottom, "bottom", "Bordo Inferiore"),
+        ];
+        for (edge, wire, label) in cases {
+            assert_eq!(edge.as_str(), wire);
+            assert_eq!(KvmEdge::parse_str(wire), Some(edge));
+            assert_eq!(KvmEdge::parse_str(&wire.to_ascii_uppercase()), Some(edge));
+            assert_eq!(edge.label_it(), label);
+        }
+        assert_eq!(KvmEdge::parse_str("diagonal"), None);
+
+        assert_eq!(
+            sanitize_kvm_target_velox_id(Some("  VLX-1234-ABCD  ")).as_deref(),
+            Some("VLX-1234-ABCD")
+        );
+        for bad in [
+            "",
+            "   ",
+            "VLX_1234",
+            "VLX 1234",
+            "VLX/1234",
+            "VLX-1234\n",
+            "VLX-1234\0",
+            &"A".repeat(MAX_KVM_TARGET_ID_BYTES + 1),
+        ] {
+            assert_eq!(
+                sanitize_kvm_target_velox_id(Some(bad)),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let parsed = VeloxSettings::from_json_str(
+            r#"{"kvm_edge":"top","kvm_target_velox_id":"BAD ID!","host_fps":60}"#,
+        )
+        .expect("parse invalid kvm id gracefully");
+        assert_eq!(parsed.kvm_edge, KvmEdge::Top);
+        assert_eq!(parsed.kvm_target_velox_id, None);
     }
 
     #[test]

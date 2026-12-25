@@ -10,8 +10,9 @@
 //! - Midnight Obsidian + Electric Cyan visual identity matching `Velox.exe`.
 
 use velox_core::abr::QualityProfile;
+use velox_core::clipboard_history::ClipboardHistoryEntry;
 use velox_core::file_sync::{FileTransferDirection, FileTransferProgress, RemoteDirEntry};
-use velox_core::protocol::{DisplayInfo, PlatformKind};
+use velox_core::protocol::{validate_safe_http_url, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 
 use crate::input_map::{format_overlay_stats_line, HudTelemetry};
@@ -36,10 +37,14 @@ pub const BADGE_TOAST_TOTAL_WIDTH_DIP: f32 =
 pub const MENU_WIDTH_DIP: f32 = 304.0;
 /// Expanded `File & Progetti (Ag-Sync)` panel width in DIPs.
 pub const FILES_MENU_WIDTH_DIP: f32 = 360.0;
+/// Expanded `Cronologia Appunti` panel width in DIPs.
+pub const CLIPBOARD_MENU_WIDTH_DIP: f32 = 360.0;
 /// Anchor inset from viewer client-area top-left in DIPs.
 pub const OVERLAY_MARGIN_DIP: f32 = 12.0;
 /// Visible rows in the scrollable remote host file browser.
 pub const REMOTE_LIST_VISIBLE_ROWS: usize = 8;
+/// Visible rows in the scrollable clipboard history list.
+pub const CLIPBOARD_LIST_VISIBLE_ROWS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DipRect {
@@ -80,6 +85,48 @@ pub enum OverlayView {
     #[default]
     Main,
     Files,
+    Clipboard,
+}
+
+/// Lightweight view-model item for a single clipboard history entry rendered in
+/// [`OverlayView::Clipboard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayClipboardItem {
+    pub id: u64,
+    pub preview: String,
+    pub from_remote: bool,
+    pub is_safe_url: bool,
+}
+
+impl OverlayClipboardItem {
+    pub fn from_entry(entry: &ClipboardHistoryEntry) -> Self {
+        Self {
+            id: entry.id,
+            preview: entry.preview.clone(),
+            from_remote: entry.from_remote,
+            is_safe_url: validate_safe_http_url(&entry.text).is_ok(),
+        }
+    }
+}
+
+/// Scrollable clipboard history snapshot rendered in [`OverlayView::Clipboard`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverlayClipboardList {
+    pub entries: Vec<OverlayClipboardItem>,
+    pub scroll_offset: usize,
+}
+
+impl OverlayClipboardList {
+    pub fn clamped_scroll(&self) -> usize {
+        let max_scroll = self.entries.len().saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
+        self.scroll_offset.min(max_scroll)
+    }
+
+    pub fn visible_slice(&self) -> (usize, &[OverlayClipboardItem]) {
+        let start = self.clamped_scroll();
+        let end = (start + CLIPBOARD_LIST_VISIBLE_ROWS).min(self.entries.len());
+        (start, &self.entries[start..end])
+    }
 }
 
 /// Interactive resolution selection button inside the Overlay Menu.
@@ -253,6 +300,13 @@ pub enum OverlayAction {
     BrowseScrollDown,
     BrowseOpenEntry(u16),
     PullRemoteEntry(u16),
+    // Clipboard History + ReZume OpenUrl v0.18.0 actions
+    OpenClipboardView,
+    SendHistoryClip(u64),
+    OpenHistoryUrl(u64),
+    ClearClipboardHistory,
+    ClipboardScrollUp,
+    ClipboardScrollDown,
 }
 
 /// Encodes an [`OverlayAction`] into `(WPARAM, LPARAM)` for lock-free `PostMessageW` delivery.
@@ -288,6 +342,12 @@ pub const fn encode_overlay_action(action: OverlayAction) -> (usize, isize) {
         OverlayAction::BrowseScrollDown => (23, 0),
         OverlayAction::BrowseOpenEntry(idx) => (24, idx as isize),
         OverlayAction::PullRemoteEntry(idx) => (25, idx as isize),
+        OverlayAction::OpenClipboardView => (26, 0),
+        OverlayAction::SendHistoryClip(id) => (27, id as isize),
+        OverlayAction::OpenHistoryUrl(id) => (28, id as isize),
+        OverlayAction::ClearClipboardHistory => (29, 0),
+        OverlayAction::ClipboardScrollUp => (30, 0),
+        OverlayAction::ClipboardScrollDown => (31, 0),
     }
 }
 
@@ -354,6 +414,24 @@ pub const fn decode_overlay_action(wparam: usize, lparam: isize) -> Option<Overl
                 None
             }
         }
+        26 => Some(OverlayAction::OpenClipboardView),
+        27 => {
+            if lparam > 0 {
+                Some(OverlayAction::SendHistoryClip(lparam as u64))
+            } else {
+                None
+            }
+        }
+        28 => {
+            if lparam > 0 {
+                Some(OverlayAction::OpenHistoryUrl(lparam as u64))
+            } else {
+                None
+            }
+        }
+        29 => Some(OverlayAction::ClearClipboardHistory),
+        30 => Some(OverlayAction::ClipboardScrollUp),
+        31 => Some(OverlayAction::ClipboardScrollDown),
         _ => None,
     }
 }
@@ -377,6 +455,7 @@ pub struct OverlayRenderVm {
     pub smart_exclude: bool,
     pub transfer: OverlayTransferStatus,
     pub remote_dir: RemoteDirListing,
+    pub clipboard_history: OverlayClipboardList,
     pub stats: Option<SessionStats>,
     pub telemetry: HudTelemetry,
 }
@@ -416,6 +495,17 @@ pub struct FilesViewLayout {
     pub row_gap: f32,
 }
 
+/// Single-source-of-truth DIP layout for the `Cronologia Appunti` view.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClipboardViewLayout {
+    pub subtitle_rect: DipRect,
+    pub hint_rect: DipRect,
+    pub list_box_rect: DipRect,
+    pub list_start_y: f32,
+    pub row_height: f32,
+    pub row_gap: f32,
+}
+
 impl Default for DipRect {
     fn default() -> Self {
         Self::new(0.0, 0.0, 0.0, 0.0)
@@ -433,6 +523,7 @@ pub struct OverlayLayout {
     pub resolution_label_y: f32,
     pub toggles_label_y: f32,
     pub files_layout: FilesViewLayout,
+    pub clipboard_layout: ClipboardViewLayout,
     pub hits: Vec<HitRegion>,
 }
 
@@ -455,6 +546,7 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
                 resolution_label_y: 0.0,
                 toggles_label_y: 0.0,
                 files_layout: FilesViewLayout::default(),
+                clipboard_layout: ClipboardViewLayout::default(),
                 hits: vec![HitRegion {
                     rect: badge,
                     action: OverlayAction::OpenFilesView,
@@ -479,6 +571,7 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             resolution_label_y: 0.0,
             toggles_label_y: 0.0,
             files_layout: FilesViewLayout::default(),
+            clipboard_layout: ClipboardViewLayout::default(),
             hits: vec![
                 HitRegion {
                     rect: v_badge,
@@ -495,6 +588,7 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     match vm.view {
         OverlayView::Main => compute_main_menu_layout(vm),
         OverlayView::Files => compute_files_menu_layout(vm),
+        OverlayView::Clipboard => compute_clipboard_menu_layout(vm),
     }
 }
 
@@ -582,7 +676,7 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         OverlayAction::ToggleAudioMute,
         OverlayAction::ToggleFullscreen,
     ];
-    let row_h = 25.0f32;
+    let row_h = 24.0f32;
     let row_gap = 4.0f32;
     for action in toggle_actions {
         hits.push(HitRegion {
@@ -591,14 +685,21 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         });
         y += row_h + row_gap;
     }
-    y += 4.0;
+    y += 3.0;
 
     // 5. Highlighted Ag-Sync button: [File & Progetti (Ag-Sync) ->]
     hits.push(HitRegion {
-        rect: DipRect::new(pad, y, inner_w, 28.0),
+        rect: DipRect::new(pad, y, inner_w, 26.0),
         action: OverlayAction::OpenFilesView,
     });
-    y += 28.0 + 8.0;
+    y += 26.0 + 5.0;
+
+    // 5b. Clipboard History & ReZume OpenUrl button: [Cronologia Appunti ->]
+    hits.push(HitRegion {
+        rect: DipRect::new(pad, y, inner_w, 26.0),
+        action: OverlayAction::OpenClipboardView,
+    });
+    y += 26.0 + 8.0;
 
     // 6. Action bar: [Ctrl+Alt+Del] (Windows host only) + [Disconnetti]
     let action_h = 28.0f32;
@@ -629,6 +730,7 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         resolution_label_y,
         toggles_label_y,
         files_layout: FilesViewLayout::default(),
+        clipboard_layout: ClipboardViewLayout::default(),
         hits,
     }
 }
@@ -801,6 +903,115 @@ fn compute_files_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             row_height,
             row_gap,
         },
+        clipboard_layout: ClipboardViewLayout::default(),
+        hits,
+    }
+}
+
+fn compute_clipboard_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
+    let pad = 12.0f32;
+    let inner_w = CLIPBOARD_MENU_WIDTH_DIP - pad * 2.0; // 336 DIP
+    let mut hits = Vec::with_capacity(28);
+
+    // Header row (y = 10..34): [← Indietro]  Cronologia Appunti  [Svuota] [×]
+    hits.push(HitRegion {
+        rect: DipRect::new(pad, 10.0, 78.0, 24.0),
+        action: OverlayAction::BackToMainView,
+    });
+    hits.push(HitRegion {
+        rect: DipRect::new(
+            CLIPBOARD_MENU_WIDTH_DIP - pad - 24.0 - 4.0 - 54.0,
+            10.0,
+            54.0,
+            24.0,
+        ),
+        action: OverlayAction::ClearClipboardHistory,
+    });
+    hits.push(HitRegion {
+        rect: DipRect::new(CLIPBOARD_MENU_WIDTH_DIP - pad - 24.0, 10.0, 24.0, 24.0),
+        action: OverlayAction::CloseMenu,
+    });
+
+    // Subheader / toast + scroll controls row (y = 40..62)
+    let btn_scroll_w = 24.0f32;
+    let down_scroll_x = CLIPBOARD_MENU_WIDTH_DIP - pad - btn_scroll_w;
+    let up_scroll_x = down_scroll_x - 4.0 - btn_scroll_w;
+    let subtitle_w = (up_scroll_x - 6.0 - pad).max(80.0);
+    let subtitle_rect = DipRect::new(pad, 40.0, subtitle_w, 22.0);
+    hits.push(HitRegion {
+        rect: DipRect::new(up_scroll_x, 40.0, btn_scroll_w, 22.0),
+        action: OverlayAction::ClipboardScrollUp,
+    });
+    hits.push(HitRegion {
+        rect: DipRect::new(down_scroll_x, 40.0, btn_scroll_w, 22.0),
+        action: OverlayAction::ClipboardScrollDown,
+    });
+
+    // Usage hint row (y = 66..80)
+    let hint_rect = DipRect::new(pad, 66.0, inner_w, 14.0);
+    let y = hint_rect.y + hint_rect.h + 6.0; // 86.0
+
+    // Scrollable clipboard entries box (10 visible rows)
+    let row_height = 28.0f32;
+    let row_gap = 4.0f32;
+    let box_pad = 6.0f32;
+    let list_h = box_pad * 2.0
+        + (CLIPBOARD_LIST_VISIBLE_ROWS as f32) * row_height
+        + ((CLIPBOARD_LIST_VISIBLE_ROWS - 1) as f32) * row_gap;
+    let list_box_rect = DipRect::new(pad, y, inner_w, list_h);
+    let list_start_y = y + box_pad;
+
+    let (_, visible) = vm.clipboard_history.visible_slice();
+    let row_inner_x = list_box_rect.x + box_pad;
+    let row_inner_w = list_box_rect.w - box_pad * 2.0;
+    let open_btn_w = 48.0f32;
+    let main_url_w = row_inner_w - open_btn_w - 4.0;
+    let open_x = row_inner_x + main_url_w + 4.0;
+
+    let allow_open_url = vm.host_platform != PlatformKind::Android;
+
+    for (slot, item) in visible.iter().enumerate() {
+        if item.id == 0 || item.id > (isize::MAX as u64) {
+            continue;
+        }
+        let ry = list_start_y + (slot as f32) * (row_height + row_gap);
+        let can_open_url = allow_open_url && item.is_safe_url;
+        if can_open_url {
+            hits.push(HitRegion {
+                rect: DipRect::new(row_inner_x, ry, main_url_w, row_height),
+                action: OverlayAction::SendHistoryClip(item.id),
+            });
+            hits.push(HitRegion {
+                rect: DipRect::new(open_x, ry, open_btn_w, row_height),
+                action: OverlayAction::OpenHistoryUrl(item.id),
+            });
+        } else {
+            hits.push(HitRegion {
+                rect: DipRect::new(row_inner_x, ry, row_inner_w, row_height),
+                action: OverlayAction::SendHistoryClip(item.id),
+            });
+        }
+    }
+
+    let total_h = y + list_h + pad;
+
+    OverlayLayout {
+        width_dip: CLIPBOARD_MENU_WIDTH_DIP,
+        height_dip: total_h,
+        stats_rect: DipRect::default(),
+        quality_label_y: 0.0,
+        monitor_label_y: 0.0,
+        resolution_label_y: 0.0,
+        toggles_label_y: 0.0,
+        files_layout: FilesViewLayout::default(),
+        clipboard_layout: ClipboardViewLayout {
+            subtitle_rect,
+            hint_rect,
+            list_box_rect,
+            list_start_y,
+            row_height,
+            row_gap,
+        },
         hits,
     }
 }
@@ -821,6 +1032,7 @@ mod win_impl {
 
     use velox_core::abr::QualityProfile;
     use velox_core::file_sync::FileTransferDirection;
+    use velox_core::protocol::PlatformKind;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
@@ -866,7 +1078,8 @@ mod win_impl {
     use super::{
         compute_overlay_layout, encode_overlay_action, format_byte_size, format_transfer_speed,
         hit_test_overlay, DipRect, OverlayAction, OverlayLayout, OverlayRenderVm,
-        OverlayResolutionChoice, OverlayView, OVERLAY_MARGIN_DIP, REMOTE_LIST_VISIBLE_ROWS,
+        OverlayResolutionChoice, OverlayView, CLIPBOARD_LIST_VISIBLE_ROWS, OVERLAY_MARGIN_DIP,
+        REMOTE_LIST_VISIBLE_ROWS,
     };
 
     const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -1308,8 +1521,10 @@ mod win_impl {
                     }
                     OverlayAction::OpenFilesView => {
                         if let Some(toast) = vm.transfer.active_toast() {
-                            let is_ok =
-                                (vm.transfer.finished && vm.transfer.success) || toast.starts_with('✓');
+                            let is_ok = (vm.transfer.finished && vm.transfer.success)
+                                || toast.starts_with('✓')
+                                || toast == "Appunto inviato al PC"
+                                || toast == "Link aperto sul PC";
                             let (bg, border, fg) = if is_ok {
                                 (
                                     if hot { C_TOAST_OK_HOVER } else { C_TOAST_OK_BG },
@@ -1569,6 +1784,47 @@ mod win_impl {
                                 region.rect.h,
                             ),
                             C_CYAN,
+                        );
+                    }
+                    OverlayAction::OpenClipboardView => {
+                        let bg = if is_hover || is_press {
+                            C_PILL_HOVER
+                        } else {
+                            C_PILL_BG
+                        };
+                        let border = if is_hover || is_press {
+                            C_PILL_ACTIVE_BORDER
+                        } else {
+                            C_INSET_BORDER
+                        };
+                        self.fill_and_stroke_rounded(region.rect, 7.0, bg, border, 1.0);
+                        self.draw_text(
+                            "Cronologia Appunti →",
+                            &self.formats.row_label,
+                            DipRect::new(
+                                region.rect.x + 10.0,
+                                region.rect.y,
+                                region.rect.w - 72.0,
+                                region.rect.h,
+                            ),
+                            C_TEXT_PRIMARY,
+                        );
+                        let count_badge =
+                            format!("{}/20", vm.clipboard_history.entries.len());
+                        self.draw_text(
+                            &count_badge,
+                            &self.formats.small_right,
+                            DipRect::new(
+                                region.rect.x + region.rect.w - 64.0,
+                                region.rect.y,
+                                56.0,
+                                region.rect.h,
+                            ),
+                            if vm.clipboard_history.entries.is_empty() {
+                                C_TEXT_MUTED
+                            } else {
+                                C_CYAN
+                            },
                         );
                     }
                     OverlayAction::SendCtrlAltDel => {
@@ -2223,6 +2479,301 @@ mod win_impl {
             }
         }
 
+        unsafe fn paint_clipboard_view(
+            &self,
+            vm: &OverlayRenderVm,
+            layout: &OverlayLayout,
+            hovered: Option<OverlayAction>,
+            pressed: Option<OverlayAction>,
+        ) {
+            let cl = layout.clipboard_layout;
+            let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
+            self.fill_and_stroke_rounded(card, 12.0, C_PANEL_BG, C_PANEL_BORDER, 1.15);
+
+            // Title centered between Back and Svuota/Close buttons
+            self.draw_text(
+                "Cronologia Appunti",
+                &self.formats.title_center,
+                DipRect::new(94.0, 10.0, 168.0, 24.0),
+                C_TEXT_PRIMARY,
+            );
+
+            // Subtitle row: active toast (when triggered) or `Cronologia Appunti (ultimi 20)` + count/range
+            if let Some(toast) = vm.transfer.active_toast() {
+                let is_ok = toast.starts_with('✓')
+                    || toast == "Appunto inviato al PC"
+                    || toast == "Link aperto sul PC"
+                    || toast == "Cronologia appunti svuotata";
+                let (bg, border, fg) = if is_ok {
+                    (C_TOAST_OK_BG, C_TOAST_OK_BORDER, C_EMERALD)
+                } else {
+                    (C_INSET_BG, C_PANEL_BORDER, C_CYAN)
+                };
+                self.fill_and_stroke_rounded(cl.subtitle_rect, 6.0, bg, border, 1.0);
+                self.draw_text(
+                    toast,
+                    &self.formats.small_left,
+                    DipRect::new(
+                        cl.subtitle_rect.x + 8.0,
+                        cl.subtitle_rect.y,
+                        cl.subtitle_rect.w - 16.0,
+                        cl.subtitle_rect.h,
+                    ),
+                    fg,
+                );
+            } else {
+                let total = vm.clipboard_history.entries.len();
+                let count_txt = if total > CLIPBOARD_LIST_VISIBLE_ROWS {
+                    let start = vm.clipboard_history.clamped_scroll() + 1;
+                    let end = (start + CLIPBOARD_LIST_VISIBLE_ROWS - 1).min(total);
+                    format!("{start}–{end}/{total}")
+                } else {
+                    format!("{total}/20")
+                };
+                self.draw_text(
+                    "Cronologia Appunti (ultimi 20)",
+                    &self.formats.section,
+                    DipRect::new(
+                        cl.subtitle_rect.x,
+                        cl.subtitle_rect.y,
+                        cl.subtitle_rect.w - 58.0,
+                        cl.subtitle_rect.h,
+                    ),
+                    C_TEXT_SECONDARY,
+                );
+                self.draw_text(
+                    &count_txt,
+                    &self.formats.small_right,
+                    DipRect::new(
+                        cl.subtitle_rect.x + cl.subtitle_rect.w - 56.0,
+                        cl.subtitle_rect.y,
+                        56.0,
+                        cl.subtitle_rect.h,
+                    ),
+                    C_TEXT_MUTED,
+                );
+            }
+
+            // Hint bar
+            let allow_open_url = vm.host_platform != PlatformKind::Android;
+            let hint_txt = if allow_open_url {
+                "Clicca per inviare al PC · Apri apre i link sul PC remoto"
+            } else {
+                "Clicca un appunto per inviarlo al dispositivo remoto"
+            };
+            self.draw_text(hint_txt, &self.formats.small_left, cl.hint_rect, C_TEXT_MUTED);
+
+            // Scrollable entries list container
+            self.fill_and_stroke_rounded(cl.list_box_rect, 8.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+
+            if vm.clipboard_history.entries.is_empty() {
+                self.draw_text(
+                    "Nessun appunto in cronologia (copia testo su PC o Host)",
+                    &self.formats.stats,
+                    DipRect::new(
+                        cl.list_box_rect.x + 10.0,
+                        cl.list_box_rect.y,
+                        cl.list_box_rect.w - 20.0,
+                        cl.list_box_rect.h,
+                    ),
+                    C_TEXT_MUTED,
+                );
+            } else {
+                let (_, visible) = vm.clipboard_history.visible_slice();
+                let box_pad = 6.0f32;
+                let row_inner_x = cl.list_box_rect.x + box_pad;
+                let row_inner_w = cl.list_box_rect.w - box_pad * 2.0;
+                let open_btn_w = 48.0f32;
+                let main_url_w = row_inner_w - open_btn_w - 4.0;
+                let open_x = row_inner_x + main_url_w + 4.0;
+
+                for (slot, item) in visible.iter().enumerate() {
+                    let ry = cl.list_start_y + (slot as f32) * (cl.row_height + cl.row_gap);
+                    let can_open_url = allow_open_url && item.is_safe_url;
+                    let row_w = if can_open_url {
+                        main_url_w
+                    } else {
+                        row_inner_w
+                    };
+                    let row_rect = DipRect::new(row_inner_x, ry, row_w, cl.row_height);
+                    let is_clip_hot = hovered == Some(OverlayAction::SendHistoryClip(item.id))
+                        || pressed == Some(OverlayAction::SendHistoryClip(item.id));
+                    self.fill_and_stroke_rounded(
+                        row_rect,
+                        6.0,
+                        if is_clip_hot {
+                            C_PILL_ACTIVE_BG
+                        } else {
+                            C_PILL_BG
+                        },
+                        if is_clip_hot {
+                            C_PILL_ACTIVE_BORDER
+                        } else {
+                            C_INSET_BORDER
+                        },
+                        1.0,
+                    );
+
+                    // Origin badge (`← Host` / `→ Tu`)
+                    let (origin_txt, origin_color) = if item.from_remote {
+                        ("← Host", C_CYAN)
+                    } else {
+                        ("→ Tu", C_EMERALD)
+                    };
+                    self.draw_text(
+                        origin_txt,
+                        &self.formats.small_left,
+                        DipRect::new(row_rect.x + 7.0, row_rect.y, 44.0, row_rect.h),
+                        origin_color,
+                    );
+                    self.draw_text(
+                        &item.preview,
+                        &self.formats.row_label,
+                        DipRect::new(
+                            row_rect.x + 54.0,
+                            row_rect.y,
+                            (row_rect.w - 62.0).max(20.0),
+                            row_rect.h,
+                        ),
+                        C_TEXT_PRIMARY,
+                    );
+
+                    if can_open_url {
+                        let open_rect = DipRect::new(open_x, ry, open_btn_w, cl.row_height);
+                        let is_open_hot = hovered == Some(OverlayAction::OpenHistoryUrl(item.id))
+                            || pressed == Some(OverlayAction::OpenHistoryUrl(item.id));
+                        self.fill_and_stroke_rounded(
+                            open_rect,
+                            6.0,
+                            if is_open_hot {
+                                C_PILL_ACTIVE_HOVER
+                            } else {
+                                C_PILL_ACTIVE_BG
+                            },
+                            if is_open_hot {
+                                C_CYAN
+                            } else {
+                                C_PILL_ACTIVE_BORDER
+                            },
+                            1.0,
+                        );
+                        self.draw_text("Apri", &self.formats.pill, open_rect, C_CYAN);
+                    }
+                }
+            }
+
+            // Paint header & scroll buttons from `layout.hits`
+            for region in &layout.hits {
+                let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                match region.action {
+                    OverlayAction::BackToMainView => {
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            6.0,
+                            if hot { C_PILL_HOVER } else { C_PILL_BG },
+                            C_INSET_BORDER,
+                            1.0,
+                        );
+                        self.draw_text(
+                            "← Indietro",
+                            &self.formats.pill,
+                            region.rect,
+                            C_TEXT_PRIMARY,
+                        );
+                    }
+                    OverlayAction::ClearClipboardHistory => {
+                        let has_items = !vm.clipboard_history.entries.is_empty();
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            6.0,
+                            if hot && has_items {
+                                C_ROSE_BG
+                            } else {
+                                C_PILL_BG
+                            },
+                            if hot && has_items {
+                                C_ROSE_BORDER
+                            } else {
+                                C_INSET_BORDER
+                            },
+                            1.0,
+                        );
+                        self.draw_text(
+                            "Svuota",
+                            &self.formats.pill,
+                            region.rect,
+                            if has_items {
+                                if hot {
+                                    C_ROSE
+                                } else {
+                                    C_TEXT_SECONDARY
+                                }
+                            } else {
+                                C_TEXT_MUTED
+                            },
+                        );
+                    }
+                    OverlayAction::CloseMenu => {
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            6.0,
+                            if hot { C_PILL_HOVER } else { C_PILL_BG },
+                            C_INSET_BORDER,
+                            1.0,
+                        );
+                        self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
+                    }
+                    OverlayAction::ClipboardScrollUp => {
+                        let can_up = vm.clipboard_history.clamped_scroll() > 0;
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            5.0,
+                            if hot && can_up {
+                                C_PILL_HOVER
+                            } else {
+                                C_PILL_BG
+                            },
+                            C_INSET_BORDER,
+                            1.0,
+                        );
+                        self.draw_text(
+                            "▲",
+                            &self.formats.pill,
+                            region.rect,
+                            if can_up { C_TEXT_PRIMARY } else { C_TEXT_MUTED },
+                        );
+                    }
+                    OverlayAction::ClipboardScrollDown => {
+                        let can_down = vm.clipboard_history.clamped_scroll()
+                            + CLIPBOARD_LIST_VISIBLE_ROWS
+                            < vm.clipboard_history.entries.len();
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            5.0,
+                            if hot && can_down {
+                                C_PILL_HOVER
+                            } else {
+                                C_PILL_BG
+                            },
+                            C_INSET_BORDER,
+                            1.0,
+                        );
+                        self.draw_text(
+                            "▼",
+                            &self.formats.pill,
+                            region.rect,
+                            if can_down {
+                                C_TEXT_PRIMARY
+                            } else {
+                                C_TEXT_MUTED
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         unsafe fn paint_and_commit(
             &mut self,
             popup_hwnd: HWND,
@@ -2272,6 +2823,9 @@ mod win_impl {
                     match vm.view {
                         OverlayView::Main => self.paint_main_view(vm, layout, hovered, pressed),
                         OverlayView::Files => self.paint_files_view(vm, layout, hovered, pressed),
+                        OverlayView::Clipboard => {
+                            self.paint_clipboard_view(vm, layout, hovered, pressed)
+                        }
                     }
                 }
 
@@ -2418,13 +2972,21 @@ mod win_impl {
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                 let dispatch = with_overlay_mut(hwnd, |st| {
-                    if st.vm.menu_open && st.vm.view == OverlayView::Files && delta != 0 {
-                        let action = if delta > 0 {
-                            OverlayAction::BrowseScrollUp
-                        } else {
-                            OverlayAction::BrowseScrollDown
+                    if st.vm.menu_open && delta != 0 {
+                        let action = match st.vm.view {
+                            OverlayView::Files => Some(if delta > 0 {
+                                OverlayAction::BrowseScrollUp
+                            } else {
+                                OverlayAction::BrowseScrollDown
+                            }),
+                            OverlayView::Clipboard => Some(if delta > 0 {
+                                OverlayAction::ClipboardScrollUp
+                            } else {
+                                OverlayAction::ClipboardScrollDown
+                            }),
+                            OverlayView::Main => None,
                         };
-                        Some((st.owner_hwnd, st.action_msg, action))
+                        action.map(|a| (st.owner_hwnd, st.action_msg, a))
                     } else {
                         None
                     }
@@ -2881,6 +3443,7 @@ mod tests {
             smart_exclude: true,
             transfer: OverlayTransferStatus::default(),
             remote_dir: RemoteDirListing::default(),
+            clipboard_history: OverlayClipboardList::default(),
             stats: Some(SessionStats {
                 rtt_ms: 4.0,
                 fps: 60.0,
@@ -2966,6 +3529,15 @@ mod tests {
             OverlayAction::BrowseOpenEntry(42),
             OverlayAction::PullRemoteEntry(0),
             OverlayAction::PullRemoteEntry(1024),
+            OverlayAction::OpenClipboardView,
+            OverlayAction::SendHistoryClip(1),
+            OverlayAction::SendHistoryClip(42),
+            OverlayAction::SendHistoryClip(99_999),
+            OverlayAction::OpenHistoryUrl(1),
+            OverlayAction::OpenHistoryUrl(12_345),
+            OverlayAction::ClearClipboardHistory,
+            OverlayAction::ClipboardScrollUp,
+            OverlayAction::ClipboardScrollDown,
         ];
         for action in actions {
             let (wp, lp) = encode_overlay_action(action);
@@ -2976,6 +3548,10 @@ mod tests {
         assert_eq!(decode_overlay_action(4, 300), None);
         assert_eq!(decode_overlay_action(24, -1), None);
         assert_eq!(decode_overlay_action(25, 70_000), None);
+        assert_eq!(decode_overlay_action(27, 0), None);
+        assert_eq!(decode_overlay_action(27, -1), None);
+        assert_eq!(decode_overlay_action(28, 0), None);
+        assert_eq!(decode_overlay_action(28, -5), None);
         assert_eq!(decode_overlay_action(99, 0), None);
     }
 
@@ -3052,6 +3628,7 @@ mod tests {
             OverlayAction::ToggleAudioMute,
             OverlayAction::ToggleFullscreen,
             OverlayAction::OpenFilesView,
+            OverlayAction::OpenClipboardView,
             OverlayAction::SendCtrlAltDel,
             OverlayAction::Disconnect,
         ];
@@ -3179,5 +3756,138 @@ mod tests {
             .hits
             .iter()
             .any(|r| r.action == OverlayAction::OpenReceivedFolder));
+    }
+
+    #[test]
+    fn clipboard_overlay_view_layout_has_zero_overlap_and_url_open_chips() {
+        use velox_core::clipboard_history::ClipboardHistory;
+
+        // 1. Empty state has clean bounds and zero overlapping controls.
+        let mut vm = sample_vm(true, 1);
+        vm.view = OverlayView::Clipboard;
+        let empty_layout = compute_overlay_layout(&vm);
+        assert_eq!(empty_layout.width_dip, CLIPBOARD_MENU_WIDTH_DIP);
+        assert!(empty_layout.height_dip >= 390.0 && empty_layout.height_dip <= 460.0);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&empty_layout);
+        for req in [
+            OverlayAction::BackToMainView,
+            OverlayAction::ClearClipboardHistory,
+            OverlayAction::CloseMenu,
+            OverlayAction::ClipboardScrollUp,
+            OverlayAction::ClipboardScrollDown,
+        ] {
+            assert!(
+                empty_layout.hits.iter().any(|r| r.action == req),
+                "missing Clipboard empty view hit region for {req:?}"
+            );
+        }
+
+        // 2. Populated list with plain text, safe HTTP/HTTPS URLs, and blocked unsafe URLs.
+        let mut hist = ClipboardHistory::new();
+        let mut ids = Vec::new();
+        for i in 0..15u64 {
+            let text = match i % 4 {
+                0 => format!("https://velox.example.com/item/{i}"),
+                1 => format!("Nota di testo semplice #{i}"),
+                2 => format!("javascript:alert({i})"),
+                _ => format!("http://192.168.1.10:8080/doc/{i}"),
+            };
+            let id = hist
+                .push_text(&text, i % 2 == 0, 1_700_000_000 + i)
+                .expect("push history entry");
+            ids.push((id, text));
+        }
+
+        let items: Vec<OverlayClipboardItem> = hist
+            .entries()
+            .iter()
+            .map(OverlayClipboardItem::from_entry)
+            .collect();
+        vm.clipboard_history = OverlayClipboardList {
+            entries: items.clone(),
+            scroll_offset: 2,
+        };
+
+        let layout = compute_overlay_layout(&vm);
+        assert_eq!(layout.width_dip, CLIPBOARD_MENU_WIDTH_DIP);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&layout);
+
+        // Visible window is entries[2..12].
+        for item in &items[2..12] {
+            assert!(
+                layout
+                    .hits
+                    .iter()
+                    .any(|r| r.action == OverlayAction::SendHistoryClip(item.id)),
+                "missing SendHistoryClip({}) hit region",
+                item.id
+            );
+            let has_open = layout
+                .hits
+                .iter()
+                .any(|r| r.action == OverlayAction::OpenHistoryUrl(item.id));
+            assert_eq!(
+                has_open, item.is_safe_url,
+                "OpenHistoryUrl chip presence must match validate_safe_http_url for {:?}",
+                item.preview
+            );
+            if item.is_safe_url {
+                let clip_r = layout
+                    .hits
+                    .iter()
+                    .find(|r| r.action == OverlayAction::SendHistoryClip(item.id))
+                    .expect("clip rect");
+                let open_r = layout
+                    .hits
+                    .iter()
+                    .find(|r| r.action == OverlayAction::OpenHistoryUrl(item.id))
+                    .expect("open rect");
+                assert!(
+                    open_r.rect.x >= clip_r.rect.x + clip_r.rect.w,
+                    "Apri chip must sit cleanly to the right of the clip row"
+                );
+            }
+        }
+
+        // Unsafe `javascript:` entries must never get an `OpenHistoryUrl` chip.
+        assert!(items
+            .iter()
+            .filter(|it| it.preview.starts_with("javascript:"))
+            .all(|it| !it.is_safe_url));
+
+        // Scrolled-out entries must not appear in `hits`.
+        assert!(!layout
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::SendHistoryClip(items[0].id)));
+        assert!(!layout
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::SendHistoryClip(items[14].id)));
+
+        // When connected to an Android host, the cyan `Apri` chip must be hidden for every URL
+        // and clip rows must expand to full width.
+        vm.host_platform = PlatformKind::Android;
+        let android_layout = compute_overlay_layout(&vm);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&android_layout);
+        assert!(
+            !android_layout
+                .hits
+                .iter()
+                .any(|r| matches!(r.action, OverlayAction::OpenHistoryUrl(_))),
+            "Android host must never expose OpenHistoryUrl chips"
+        );
+        let expected_full_w = android_layout.clipboard_layout.list_box_rect.w - 12.0;
+        for item in &items[2..12] {
+            let clip_r = android_layout
+                .hits
+                .iter()
+                .find(|r| r.action == OverlayAction::SendHistoryClip(item.id))
+                .expect("android clip row hit region");
+            assert!(
+                (clip_r.rect.w - expected_full_w).abs() < 0.01,
+                "Android clip row must span full width without Apri chip"
+            );
+        }
     }
 }

@@ -13,7 +13,7 @@ mod window;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
@@ -27,8 +27,10 @@ use tracing_subscriber::EnvFilter;
 use velox_core::abr::QualityProfile;
 use velox_core::file_sync::{
     generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir, request_pull_stream,
-    scan_paths_for_transfer, send_push_stream, FileSyncError, FileTransferCancelToken,
-    FileTransferDirection, FileTransferProgress, IncomingFileSyncConfig, ReceivedPushResult,
+    request_pull_stream_legacy, scan_paths_for_transfer, send_push_stream, send_push_stream_legacy,
+    FileSyncError, FileTransferCancelToken, FileTransferDirection, FileTransferProgress,
+    IncomingFileSyncConfig, ProgressCallback, PushAck, ReceivedPullResult, ReceivedPushResult,
+    ScannedBundle,
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
@@ -790,6 +792,121 @@ async fn resolve_endpoint(endpoint: &TargetEndpoint) -> Result<SocketAddr, Clien
         target: endpoint.to_string(),
         detail: "no addresses returned by DNS resolver".to_owned(),
     })
+}
+
+/// Executes a resumable `v0.18` Ag-Sync push stream and transparently falls back to the `v0.17`
+/// legacy wire protocol on a fresh `0x05` stream if the remote host returns
+/// [`FileSyncError::ResumeHandshakeUnsupported`].
+async fn send_push_with_v017_fallback(
+    sess: &QuicClientSession,
+    transfer_id: u64,
+    bundle: &ScannedBundle,
+    smart_exclude: bool,
+    place_in_clipboard: bool,
+    cancel_token: FileTransferCancelToken,
+    on_progress: ProgressCallback,
+) -> Result<PushAck, FileSyncError> {
+    let (send, recv) = sess
+        .open_file_transfer_stream()
+        .await
+        .map_err(|err| FileSyncError::Protocol(format!("Connessione stream: {err}")))?;
+
+    match send_push_stream(
+        send,
+        recv,
+        transfer_id,
+        bundle,
+        smart_exclude,
+        place_in_clipboard,
+        Some(Arc::clone(&cancel_token)),
+        Some(Arc::clone(&on_progress)),
+    )
+    .await
+    {
+        Err(FileSyncError::ResumeHandshakeUnsupported) => {
+            if cancel_token.load(Ordering::Acquire) {
+                return Err(FileSyncError::Cancelled);
+            }
+            tracing::info!(
+                transfer_id,
+                "remote host rejected v0.18 resumable push handshake; falling back to v0.17 legacy stream"
+            );
+            let (legacy_send, legacy_recv) =
+                sess.open_file_transfer_stream().await.map_err(|err| {
+                    FileSyncError::Protocol(format!("Connessione stream fallback: {err}"))
+                })?;
+            send_push_stream_legacy(
+                legacy_send,
+                legacy_recv,
+                transfer_id,
+                bundle,
+                smart_exclude,
+                place_in_clipboard,
+                Some(cancel_token),
+                Some(on_progress),
+                None,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+/// Executes a resumable `v0.18` Ag-Sync pull stream and transparently falls back to the `v0.17`
+/// legacy wire protocol on a fresh `0x05` stream if the remote host returns
+/// [`FileSyncError::ResumeHandshakeUnsupported`].
+async fn request_pull_with_v017_fallback(
+    sess: &QuicClientSession,
+    transfer_id: u64,
+    remote_path: &str,
+    smart_exclude: bool,
+    dest_dir: &Path,
+    cancel_token: FileTransferCancelToken,
+    on_progress: ProgressCallback,
+) -> Result<ReceivedPullResult, FileSyncError> {
+    let (send, recv) = sess
+        .open_file_transfer_stream()
+        .await
+        .map_err(|err| FileSyncError::Protocol(format!("Connessione stream: {err}")))?;
+
+    match request_pull_stream(
+        send,
+        recv,
+        transfer_id,
+        remote_path,
+        smart_exclude,
+        dest_dir,
+        Some(Arc::clone(&cancel_token)),
+        Some(Arc::clone(&on_progress)),
+    )
+    .await
+    {
+        Err(FileSyncError::ResumeHandshakeUnsupported) => {
+            if cancel_token.load(Ordering::Acquire) {
+                return Err(FileSyncError::Cancelled);
+            }
+            tracing::info!(
+                transfer_id,
+                "remote host rejected v0.18 resumable pull handshake; falling back to v0.17 legacy stream"
+            );
+            let (legacy_send, legacy_recv) =
+                sess.open_file_transfer_stream().await.map_err(|err| {
+                    FileSyncError::Protocol(format!("Connessione stream fallback: {err}"))
+                })?;
+            request_pull_stream_legacy(
+                legacy_send,
+                legacy_recv,
+                transfer_id,
+                remote_path,
+                smart_exclude,
+                dest_dir,
+                Some(cancel_token),
+                Some(on_progress),
+            )
+            .await
+        }
+        other => other,
+    }
 }
 
 struct EncodedVideoPacket {
@@ -1825,28 +1942,18 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         error: None,
                                     });
 
-                                    let (send, recv) = match sess.open_file_transfer_stream().await {
-                                        Ok(pair) => pair,
-                                        Err(err) => {
-                                            wh.set_file_transfer_error(format!(
-                                                "Connessione stream: {err}"
-                                            ));
-                                            return;
-                                        }
-                                    };
-
                                     let wh_prog = wh.clone();
-                                    let res = send_push_stream(
-                                        send,
-                                        recv,
+                                    let on_progress: ProgressCallback = Arc::new(move |prog| {
+                                        wh_prog.update_file_transfer_progress(prog);
+                                    });
+                                    let res = send_push_with_v017_fallback(
+                                        &sess,
                                         transfer_id,
                                         &bundle,
                                         smart_exclude,
                                         place_in_clipboard,
-                                        Some(cancel_token),
-                                        Some(Arc::new(move |prog| {
-                                            wh_prog.update_file_transfer_progress(prog);
-                                        })),
+                                        cancel_token,
+                                        on_progress,
                                     )
                                     .await;
 
@@ -1950,28 +2057,18 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         error: None,
                                     });
 
-                                    let (send, recv) = match sess.open_file_transfer_stream().await {
-                                        Ok(pair) => pair,
-                                        Err(err) => {
-                                            wh.set_file_transfer_error(format!(
-                                                "Connessione stream: {err}"
-                                            ));
-                                            return;
-                                        }
-                                    };
-
                                     let wh_prog = wh.clone();
-                                    match request_pull_stream(
-                                        send,
-                                        recv,
+                                    let on_progress: ProgressCallback = Arc::new(move |prog| {
+                                        wh_prog.update_file_transfer_progress(prog);
+                                    });
+                                    match request_pull_with_v017_fallback(
+                                        &sess,
                                         transfer_id,
                                         &remote_path,
                                         smart_exclude,
                                         &dest_dir,
-                                        Some(cancel_token),
-                                        Some(Arc::new(move |prog| {
-                                            wh_prog.update_file_transfer_progress(prog);
-                                        })),
+                                        cancel_token,
+                                        on_progress,
                                     )
                                     .await
                                     {
@@ -2999,5 +3096,170 @@ mod tests {
             ]),
             Err(ClientError::MissingOptionValue("--renderer"))
         ));
+    }
+
+    #[test]
+    fn resumable_push_and_pull_fall_back_transparently_to_v017_legacy() {
+        use std::sync::atomic::AtomicUsize;
+        use velox_core::file_sync::{compute_resume_key, VELOX_RESUME_DIR};
+        use velox_core::protocol::DeviceCapabilities;
+        use velox_core::security::HostIdentity;
+        use velox_core::transport::{HostSessionConfig, QuicHostServer};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let unique = generate_transfer_id();
+            let base_dir = std::env::temp_dir().join(format!("velox-client-v017-fallback-{unique}"));
+            let src_dir = base_dir.join("src");
+            let host_recv_dir = base_dir.join("host_recv");
+            let pull_dst_dir = base_dir.join("pull_dst");
+            std::fs::create_dir_all(&src_dir).expect("create src_dir");
+            std::fs::create_dir_all(&host_recv_dir).expect("create host_recv_dir");
+            std::fs::create_dir_all(&pull_dst_dir).expect("create pull_dst_dir");
+
+            // 300 KiB payload (>= 256 KiB threshold so `send_push_stream` attempts PushStartResumable).
+            let payload: Vec<u8> = (0usize..(300 * 1024))
+                .map(|i| ((i.wrapping_mul(31) ^ 0xA5) & 0xFF) as u8)
+                .collect();
+            let src_file = src_dir.join("big_v017_fallback.bin");
+            std::fs::write(&src_file, &payload).expect("write src file");
+
+            let identity = HostIdentity::generate(&["localhost"]).expect("host identity");
+            let cert_fp = identity.cert_sha256.clone();
+            let (server, _host_events) = QuicHostServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: false,
+                },
+            )
+            .expect("bind loopback host");
+            let addr = server.local_addr();
+
+            // Simulate a v0.17 host: streams #1 (resumable push) and #3 (resumable pull) close
+            // immediately without replying (simulating unrecognized v0.18 message tag), while
+            // streams #2 and #4 run full legacy `handle_incoming_file_sync_stream`.
+            let stream_counter = Arc::new(AtomicUsize::new(0));
+            let counter_clone = Arc::clone(&stream_counter);
+            let recv_dir_clone = host_recv_dir.clone();
+            let browse_root = src_dir.clone();
+            server.set_file_sync_handler(Some(Arc::new(move |mut send, mut recv| {
+                let n = counter_clone.fetch_add(1, Ordering::AcqRel) + 1;
+                let recv_dir = recv_dir_clone.clone();
+                let root = browse_root.clone();
+                Box::pin(async move {
+                    if n == 1 || n == 3 {
+                        // Read the incoming v0.18 framed header just like a real v0.17 host does
+                        // before failing to deserialize the unknown discriminant and closing `send`.
+                        let mut len_buf = [0u8; 4];
+                        if recv.read_exact(&mut len_buf).await.is_ok() {
+                            let msg_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; msg_len.min(64 * 1024)];
+                            let _ = recv.read_exact(&mut body).await;
+                        }
+                        let _ = send.finish();
+                        return;
+                    }
+                    let cfg = IncomingFileSyncConfig {
+                        receive_dir: Some(recv_dir),
+                        allow_push: true,
+                        allow_browse_and_pull: true,
+                        allowed_browse_roots: Some(vec![root]),
+                        path_filter: None,
+                        cancel: None,
+                        on_progress: None,
+                        on_push_received: None,
+                        fs_scope: None,
+                    };
+                    let _ = handle_incoming_file_sync_stream(send, recv, cfg).await;
+                })
+            })));
+
+            let hello = ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "velox-client-test".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: None,
+            };
+            let (client, _client_events) =
+                QuicClientSession::connect(addr, Some(&cert_fp), hello, QualityProfile::Auto)
+                    .await
+                    .expect("connect loopback client");
+
+            let bundle = scan_paths_for_transfer(std::slice::from_ref(&src_file), false)
+                .expect("scan push bundle");
+            let noop_progress: ProgressCallback = Arc::new(|_| {});
+
+            // 1. Resumable push fails with ResumeHandshakeUnsupported on stream #1 and succeeds
+            // transparently via `send_push_stream_legacy` on stream #2.
+            let ack = send_push_with_v017_fallback(
+                &client,
+                generate_transfer_id(),
+                &bundle,
+                false,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&noop_progress),
+            )
+            .await
+            .expect("push fallback to v0.17 legacy must succeed");
+            assert!(ack.ok);
+            let pushed_bytes = std::fs::read(host_recv_dir.join("big_v017_fallback.bin"))
+                .expect("read pushed file");
+            assert_eq!(pushed_bytes, payload);
+
+            // 2. Seed a `.velox-resume/*.part` file in `pull_dst_dir` so `request_pull_stream`
+            // triggers `PullStartResumable` on stream #3, gets `ResumeHandshakeUnsupported`, and
+            // transparently falls back to `request_pull_stream_legacy` on stream #4.
+            let resume_dir = pull_dst_dir.join(VELOX_RESUME_DIR);
+            std::fs::create_dir_all(&resume_dir).expect("create resume dir");
+            let key = compute_resume_key("big_v017_fallback.bin", payload.len() as u64);
+            std::fs::write(resume_dir.join(format!("{key}.part")), &payload[..64 * 1024])
+                .expect("seed partial resume file");
+
+            let pulled = request_pull_with_v017_fallback(
+                &client,
+                generate_transfer_id(),
+                &src_file.to_string_lossy(),
+                false,
+                &pull_dst_dir,
+                Arc::new(AtomicBool::new(false)),
+                noop_progress,
+            )
+            .await
+            .expect("pull fallback to v0.17 legacy must succeed");
+            assert_eq!(pulled.files_count, 1);
+            let pulled_bytes = std::fs::read(pull_dst_dir.join("big_v017_fallback.bin"))
+                .expect("read pulled file");
+            assert_eq!(pulled_bytes, payload);
+
+            assert_eq!(
+                stream_counter.load(Ordering::Acquire),
+                4,
+                "expected 2 resumable probes + 2 legacy fallback streams"
+            );
+
+            client.disconnect("test-done");
+            server.shutdown().await;
+            let _ = std::fs::remove_dir_all(&base_dir);
+        });
     }
 }

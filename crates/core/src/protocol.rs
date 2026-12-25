@@ -20,6 +20,7 @@ pub const MAX_CLIPBOARD_MESSAGE_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES + 65_53
 pub const MAX_CLIPBOARD_IMAGE_DIMENSION: u32 = 16_384;
 pub const MAX_CLIPBOARD_FILE_NAME_BYTES: usize = 255;
 pub const MAX_PAIRING_FIELD_BYTES: usize = 256;
+pub const MAX_OPEN_URL_BYTES: usize = 2048;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const MAX_VIDEO_DIMENSION: u16 = 16_384;
@@ -278,6 +279,147 @@ pub enum RemotePowerAction {
     Sleep,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteMediaAction {
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+}
+
+/// Strictly validates an HTTP/HTTPS URL intended for remote browser handoff (`ShellExecuteW` /
+/// Android `ACTION_VIEW`), preventing RCE, protocol smuggling, Unicode best-fit spoofing,
+/// Windows env-var expansion (`%COMSPEC%`), and command injection:
+/// - allows only printable US-ASCII (`0x21..=0x7E`, with optional leading/trailing ASCII space `0x20` trimmed)
+/// - enforces `10..=MAX_OPEN_URL_BYTES` after trimming
+/// - requires `http://` or `https://` scheme (case-insensitive, normalized to lowercase)
+/// - requires a non-empty valid host (after `://`, before `/`/`?`/`#`; rejects userinfo `@`)
+/// - rejects quotes (`"`, `'`), backtick (`` ` ``), `$`, `|`, `<`, `>`, `\`, `^`, `{`, `}`
+/// - allows `[` / `]` ONLY as the IPv6 literal delimiters in the authority host
+/// - enforces strict RFC percent-encoding: every `%` MUST be followed by 2 ASCII hex digits.
+pub fn validate_safe_http_url(raw: &str) -> Result<String, ProtocolError> {
+    if !raw.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return Err(ProtocolError::InvalidField(
+            "open_url must be printable US-ASCII",
+        ));
+    }
+
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.len() < 10 || trimmed.len() > MAX_OPEN_URL_BYTES {
+        return Err(ProtocolError::InvalidField("open_url length"));
+    }
+
+    if !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(ProtocolError::InvalidField("open_url forbidden character"));
+    }
+
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'\'' | b'`' | b'$' | b'|' | b'<' | b'>' | b'\\' | b'^' | b'{' | b'}'
+        )
+    }) {
+        return Err(ProtocolError::InvalidField("open_url forbidden character"));
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(ProtocolError::InvalidField(
+                    "open_url invalid percent-encoding",
+                ));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+
+    let (scheme, rest) = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        ("https://", &trimmed[8..])
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        ("http://", &trimmed[7..])
+    } else {
+        return Err(ProtocolError::InvalidField("open_url scheme must be http or https"));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let after_authority = &rest[authority_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ProtocolError::InvalidField("open_url host"));
+    }
+
+    if after_authority.bytes().any(|b| matches!(b, b'[' | b']')) {
+        return Err(ProtocolError::InvalidField(
+            "open_url brackets only allowed for ipv6 host",
+        ));
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(ProtocolError::InvalidField("open_url ipv6 host"));
+        };
+        let ipv6_inner = &after_open[..close_idx];
+        if ipv6_inner.is_empty()
+            || ipv6_inner.len() > 45
+            || !ipv6_inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+            || !ipv6_inner.contains(':')
+            || ipv6_inner.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            return Err(ProtocolError::InvalidField("open_url ipv6 host"));
+        }
+        let trailing = &after_open[close_idx + 1..];
+        if !trailing.is_empty() {
+            let Some(port_str) = trailing.strip_prefix(':') else {
+                return Err(ProtocolError::InvalidField("open_url port"));
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
+                return Err(ProtocolError::InvalidField("open_url port"));
+            }
+        }
+    } else {
+        let host = match authority.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+                {
+                    return Err(ProtocolError::InvalidField("open_url port"));
+                }
+                h
+            }
+            None => authority,
+        };
+        if host.is_empty()
+            || host.len() > 253
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            || !host.bytes().any(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(ProtocolError::InvalidField("open_url host"));
+        }
+    }
+
+    Ok(format!("{scheme}{rest}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -367,6 +509,15 @@ pub enum ControlMessage {
     SetHostVolume {
         level_percent: u8,
         muted: bool,
+    },
+    MediaAction {
+        action: RemoteMediaAction,
+    },
+    OpenUrl {
+        url: String,
+    },
+    SetSessionMode {
+        kvm_only: bool,
     },
 }
 
@@ -808,12 +959,17 @@ impl ControlMessage {
                     ));
                 }
             }
+            Self::OpenUrl { url } => {
+                validate_safe_http_url(url)?;
+            }
             Self::RequestKeyframe
             | Self::Ping { .. }
             | Self::Pong { .. }
             | Self::ClientCapabilities { .. }
             | Self::SetAudioMute { .. }
-            | Self::PowerAction { .. } => {}
+            | Self::PowerAction { .. }
+            | Self::MediaAction { .. }
+            | Self::SetSessionMode { .. } => {}
         }
         Ok(())
     }
@@ -1882,5 +2038,150 @@ mod tests {
         let mut too_long = encoded.to_vec();
         too_long.push(0);
         assert_eq!(decode_mouse_move_datagram(&too_long), None);
+    }
+
+    #[test]
+    fn v018_media_action_open_url_and_session_mode_discriminants_and_security() {
+        // Verify existing SetHostVolume discriminant stays 16, and new variants are 17, 18, 19.
+        let vol_wire = encode_message(&ControlMessage::SetHostVolume {
+            level_percent: 50,
+            muted: false,
+        })
+        .expect("encode volume");
+        assert_eq!(vol_wire[0], 16);
+
+        for action in [
+            RemoteMediaAction::PlayPause,
+            RemoteMediaAction::NextTrack,
+            RemoteMediaAction::PrevTrack,
+            RemoteMediaAction::Stop,
+            RemoteMediaAction::VolumeUp,
+            RemoteMediaAction::VolumeDown,
+        ] {
+            let msg = ControlMessage::MediaAction { action };
+            msg.validate().expect("valid media action");
+            let wire = encode_message(&msg).expect("encode media");
+            assert_eq!(wire[0], 17);
+            assert_eq!(
+                decode_message::<ControlMessage>(&wire).expect("decode media"),
+                msg
+            );
+        }
+
+        let open_msg = ControlMessage::OpenUrl {
+            url: "https://example.com/watch?v=123&t=45#top".to_owned(),
+        };
+        open_msg.validate().expect("valid open url");
+        let open_wire = encode_message(&open_msg).expect("encode open url");
+        assert_eq!(open_wire[0], 18);
+        assert_eq!(
+            decode_message::<ControlMessage>(&open_wire).expect("decode open url"),
+            open_msg
+        );
+
+        let mode_msg = ControlMessage::SetSessionMode { kvm_only: true };
+        mode_msg.validate().expect("valid session mode");
+        let mode_wire = encode_message(&mode_msg).expect("encode mode");
+        assert_eq!(mode_wire[0], 19);
+        assert_eq!(
+            decode_message::<ControlMessage>(&mode_wire).expect("decode mode"),
+            mode_msg
+        );
+
+        // validate_safe_http_url: valid cases (trim + lowercase scheme normalization).
+        assert_eq!(
+            validate_safe_http_url("  HTTPS://Example.COM:8443/path?a=1&b=2#sec  ").expect("https"),
+            "https://Example.COM:8443/path?a=1&b=2#sec"
+        );
+        assert_eq!(
+            validate_safe_http_url("HTTP://a.b").expect("min len 10"),
+            "http://a.b"
+        );
+        assert_eq!(
+            validate_safe_http_url("http://[::1]:8080/health").expect("ipv6"),
+            "http://[::1]:8080/health"
+        );
+        assert_eq!(
+            validate_safe_http_url("https://example.com/watch?v=abc%20123&t=42#top")
+                .expect("percent-encoded query"),
+            "https://example.com/watch?v=abc%20123&t=42#top"
+        );
+        assert_eq!(
+            validate_safe_http_url("http://[fe80::1]:8080/test").expect("ipv6 fe80"),
+            "http://[fe80::1]:8080/test"
+        );
+        let max_len_url = format!("https://example.com/{}", "a".repeat(MAX_OPEN_URL_BYTES - 20));
+        assert_eq!(max_len_url.len(), MAX_OPEN_URL_BYTES);
+        assert!(validate_safe_http_url(&max_len_url).is_ok());
+
+        // validate_safe_http_url: strict rejections (anti-RCE, XSS, Unicode best-fit, env-var expansion, command injection, oversize).
+        let oversize = format!("https://example.com/{}", "a".repeat(MAX_OPEN_URL_BYTES));
+        for bad_url in [
+            "",
+            "http://a",
+            "https://a",
+            "https://",
+            "https:///path",
+            "https://:8080/path",
+            "https://example.com:0/path",
+            "https://example.com:99999/path",
+            "https://user@example.com/path",
+            "file:///C:/Windows/System32/cmd.exe",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "JavaScript:void(0)",
+            "cmd://calc.exe",
+            "ms-msdt:/id",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+            "https://example.com/has space",
+            "https://example.com/newline\n",
+            "https://example.com/cr\r\n",
+            "https://example.com/tab\t",
+            "https://example.com/nul\0",
+            "https://example.com/del\x7F",
+            "https://example.com/bidi\u{202E}",
+            "https://example.com/a\u{FF02}b",
+            "https://example.com/a\u{FF3C}b",
+            "https://example.com/a\u{FF07}b",
+            "https://example.com/a\u{FF1C}b",
+            "https://example.com/a\u{FF1E}b",
+            "https://example.com/a\u{FF5C}b",
+            "https://example.com/caf\u{00E9}",
+            "\u{00A0}https://example.com/nbsp",
+            "https://example.com/%COMSPEC%",
+            "https://example.com/%USERPROFILE%",
+            "https://example.com/%1",
+            "https://example.com/%2",
+            "https://example.com/%",
+            "https://example.com/a%20b%",
+            "https://example.com/%%20",
+            "https://example.com/a^b",
+            "https://example.com/{x}",
+            "https://example.com/[x]",
+            "http://[fe80::1]:8080/test?a=[1]",
+            "http://[:::]/bad-ipv6",
+            "https://example.com/\"&calc",
+            "https://example.com/'test",
+            "https://example.com/`whoami`",
+            "https://example.com/$ENV",
+            "https://example.com/|cmd",
+            "https://example.com/<tag>",
+            "https://example.com/\\share",
+            oversize.as_str(),
+        ] {
+            assert!(
+                validate_safe_http_url(bad_url).is_err(),
+                "expected URL {bad_url:?} to be rejected"
+            );
+            assert!(
+                ControlMessage::OpenUrl {
+                    url: bad_url.to_owned()
+                }
+                .validate()
+                .is_err(),
+                "expected ControlMessage::OpenUrl({bad_url:?}) to fail validate()"
+            );
+        }
     }
 }

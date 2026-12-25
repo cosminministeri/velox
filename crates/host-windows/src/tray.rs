@@ -371,7 +371,7 @@ mod platform {
     use velox_core::qr::{build_velox_qr_uri, QrCode, QrPairTarget};
     use velox_core::security::encode_pairing_uri;
     use velox_core::settings::{
-        sanitize_device_name, GraphicsEngine, VeloxSettings, SETTINGS_FILENAME,
+        sanitize_device_name, GraphicsEngine, KvmEdge, VeloxSettings, SETTINGS_FILENAME,
     };
     use velox_core::transport::{OutgoingFriendRequest, QuicClientSession};
     use velox_signaling::client::{
@@ -398,7 +398,7 @@ mod platform {
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-        VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_TAB,
+        VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -407,20 +407,21 @@ mod platform {
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
         FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
         TranslateMessage, UnregisterClassW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
         GWLP_USERDATA, HICON, HMENU, HTCLIENT, ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW,
-        IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-        WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SIZE_MAXIMIZED,
+        SIZE_RESTORED, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+        SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+        WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+        WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
     use super::{TailscalePeer, TrayConfig};
@@ -450,8 +451,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.17.0";
-    const WINDOW_TITLE: &str = "Velox v0.17.0";
+    const APP_VERSION_TAG: &str = "v0.18.0";
+    const WINDOW_TITLE: &str = "Velox v0.18.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -467,6 +468,8 @@ mod platform {
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
     const LIVE_STATUS_POLL_MS: u32 = 500;
+    const AUTO_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+    const HIDDEN_BADGE_SYNC_STRIDE: u32 = 4;
 
     // Tray context-menu command IDs
     const CMD_OPEN_DASHBOARD: usize = 1000;
@@ -1324,6 +1327,89 @@ mod platform {
             || lower.contains("accesso negato")
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QuickCommandAction {
+        OpenQr,
+        ToggleAccepting,
+        OpenSettings,
+        RenameThisPc,
+        CheckOrApplyUpdate,
+        ToggleKvm,
+        ConnectTopResult,
+    }
+
+    fn parse_quick_command(raw_query: &str) -> QuickCommandAction {
+        match raw_query.trim().to_ascii_lowercase().as_str() {
+            "/qr" | "qr" => QuickCommandAction::OpenQr,
+            "/pausa" | "pausa" => QuickCommandAction::ToggleAccepting,
+            "/impostazioni" | "impostazioni" => QuickCommandAction::OpenSettings,
+            "/rinomina" | "rinomina" => QuickCommandAction::RenameThisPc,
+            "/aggiorna" | "aggiorna" => QuickCommandAction::CheckOrApplyUpdate,
+            "/kvm" | "kvm" => QuickCommandAction::ToggleKvm,
+            _ => QuickCommandAction::ConnectTopResult,
+        }
+    }
+
+    fn select_top_search_card_index(cards: &[DeviceCardVm]) -> Option<usize> {
+        cards
+            .iter()
+            .find(|c| c.online)
+            .or_else(|| cards.first())
+            .map(|c| c.index)
+    }
+
+    fn next_kvm_edge(edge: KvmEdge) -> KvmEdge {
+        match edge {
+            KvmEdge::Off => KvmEdge::Right,
+            KvmEdge::Right => KvmEdge::Left,
+            KvmEdge::Left => KvmEdge::Top,
+            KvmEdge::Top => KvmEdge::Bottom,
+            KvmEdge::Bottom => KvmEdge::Off,
+        }
+    }
+
+    fn saved_remote_friends_sorted(store: &FriendsStore) -> Vec<FriendEntry> {
+        let mut friends: Vec<FriendEntry> = store
+            .entries
+            .iter()
+            .filter(|e| !is_local_invite_entry(e))
+            .cloned()
+            .collect();
+        friends.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.velox_id.cmp(&b.velox_id))
+        });
+        friends
+    }
+
+    fn next_kvm_target_id(current: Option<&str>, friends: &[FriendEntry]) -> Option<String> {
+        if friends.is_empty() {
+            return None;
+        }
+        let Some(cur) = current else {
+            return Some(friends[0].velox_id.clone());
+        };
+        let pos = friends
+            .iter()
+            .position(|f| f.velox_id.eq_ignore_ascii_case(cur));
+        let next_idx = pos.map_or(0, |i| (i + 1) % friends.len());
+        Some(friends[next_idx].velox_id.clone())
+    }
+
+    fn resolve_valid_kvm_target_id(
+        current: Option<&str>,
+        friends: &[FriendEntry],
+    ) -> Option<String> {
+        if let Some(cur) = current {
+            if friends.iter().any(|f| f.velox_id.eq_ignore_ascii_case(cur)) {
+                return Some(cur.to_owned());
+            }
+        }
+        friends.first().map(|f| f.velox_id.clone())
+    }
+
     fn overlay_client_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
         dst.client_graphics_engine = src.client_graphics_engine;
         dst.client_windowed_default = src.client_windowed_default;
@@ -1333,6 +1419,8 @@ mod platform {
         dst.client_show_stats_hud = src.client_show_stats_hud;
         dst.client_relative_mouse_default = src.client_relative_mouse_default;
         dst.client_fec_enabled = src.client_fec_enabled;
+        dst.kvm_edge = src.kvm_edge;
+        dst.kvm_target_velox_id = src.kvm_target_velox_id.clone();
     }
 
     fn overlay_user_local_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
@@ -2060,6 +2148,10 @@ mod platform {
         settings: VeloxSettings,
         settings_feedback: String,
         settings_feedback_is_err: bool,
+        window_was_visible_active: bool,
+        last_auto_peer_refresh: Instant,
+        hidden_timer_ticks: u32,
+        last_non_off_kvm_edge: KvmEdge,
     }
 
     struct DashboardContext {
@@ -2071,6 +2163,9 @@ mod platform {
         connected_client: Arc<Mutex<Option<String>>>,
         connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
         session_badge: RefCell<Option<crate::session_badge::HostSessionBadgeWindow>>,
+        kvm_controller: RefCell<Option<crate::kvm::EdgeKvmController>>,
+        kvm_active_key: RefCell<Option<(KvmEdge, String)>>,
+        kvm_status_text: Arc<Mutex<String>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
         update_ui: Arc<Mutex<UpdateUiState>>,
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
@@ -4493,6 +4588,13 @@ mod platform {
         let session_badge =
             crate::session_badge::HostSessionBadgeWindow::create(badge_disconnect_cb);
 
+        let kvm_status_text = Arc::new(Mutex::new(String::new()));
+        let initial_non_off_edge = if initial_settings.kvm_edge != KvmEdge::Off {
+            initial_settings.kvm_edge
+        } else {
+            KvmEdge::Right
+        };
+
         let ctx_box = Box::new(DashboardContext {
             config,
             dpi: Cell::new(dpi),
@@ -4502,6 +4604,9 @@ mod platform {
             connected_client,
             connected_session,
             session_badge: RefCell::new(session_badge),
+            kvm_controller: RefCell::new(None),
+            kvm_active_key: RefCell::new(None),
+            kvm_status_text,
             client_feedback,
             update_ui,
             peer_refresh_state,
@@ -4545,6 +4650,10 @@ mod platform {
                 settings: initial_settings,
                 settings_feedback: String::new(),
                 settings_feedback_is_err: false,
+                window_was_visible_active: show_on_start,
+                last_auto_peer_refresh: Instant::now(),
+                hidden_timer_ticks: 0,
+                last_non_off_kvm_edge: initial_non_off_edge,
             }),
         });
         let ctx_ptr = std::ptr::from_ref(ctx_box.as_ref()) as isize;
@@ -4599,9 +4708,9 @@ mod platform {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
             }
+            spawn_background_peer_refresh(hwnd, &ctx_box, false);
         }
-
-        spawn_background_peer_refresh(hwnd, &ctx_box, false);
+        sync_kvm_controller(hwnd, &ctx_box);
         spawn_background_update_check(hwnd, &ctx_box, false, Duration::from_secs(2));
 
         if !ctx_box.config.shutdown.load(Ordering::SeqCst) {
@@ -4609,6 +4718,10 @@ mod platform {
             while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
                 if msg.message == WM_KEYDOWN && !ctx_box.modal_open.get() {
                     let vk = msg.wParam.0 as u16;
+                    let ctrl_down =
+                        unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+                    let alt_down =
+                        unsafe { (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
                     let (active_view, show_qr, search_focused, has_query) = {
                         let st = ctx_box.state.borrow();
                         (
@@ -4618,15 +4731,47 @@ mod platform {
                             !st.search_query.is_empty(),
                         )
                     };
-                    if vk == VK_ESCAPE.0 {
+                    if vk == b'K' as u16 && ctrl_down && !alt_down {
+                        // `Ctrl+K` from ANY view (Home / Settings / QR): jump to Home and focus search!
+                        if active_view != NavView::Home {
+                            unsafe { set_active_view(hwnd, &ctx_box, NavView::Home) };
+                        } else if show_qr {
+                            unsafe {
+                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::CloseQrModal);
+                            }
+                        }
+                        unsafe {
+                            focus_search_edit(hwnd, &ctx_box);
+                            let _ = SendMessageW(
+                                ctx_box.edit_search,
+                                EM_SETSEL,
+                                WPARAM(0),
+                                LPARAM(-1isize),
+                            );
+                        }
+                        continue;
+                    } else if vk == VK_RETURN.0
+                        && msg.hwnd == ctx_box.edit_search
+                        && active_view == NavView::Home
+                        && !show_qr
+                        && !ctrl_down
+                        && !alt_down
+                    {
+                        unsafe { execute_search_enter_action(hwnd, &ctx_box) };
+                        continue;
+                    } else if vk == VK_ESCAPE.0 {
                         if show_qr {
-                            unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::CloseQrModal) };
+                            unsafe {
+                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::CloseQrModal);
+                            }
                             continue;
                         } else if active_view == NavView::Settings {
                             unsafe { set_active_view(hwnd, &ctx_box, NavView::Home) };
                             continue;
                         } else if has_query {
-                            unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::ClearSearch) };
+                            unsafe {
+                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::ClearSearch);
+                            }
                             continue;
                         } else if search_focused {
                             ctx_box.state.borrow_mut().search_focused = false;
@@ -4640,7 +4785,8 @@ mod platform {
                     } else if vk == b'F' as u16
                         && active_view == NavView::Home
                         && !show_qr
-                        && unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+                        && ctrl_down
+                        && !alt_down
                     {
                         unsafe { focus_search_edit(hwnd, &ctx_box) };
                         continue;
@@ -4652,6 +4798,10 @@ mod platform {
                 }
             }
         }
+
+        // Deterministic teardown of Software KVM hooks & QUIC session before exiting.
+        ctx_box.kvm_controller.borrow_mut().take();
+        ctx_box.kvm_active_key.borrow_mut().take();
 
         drop(_icon_guard);
         if hwnd_slot.swap(0, Ordering::SeqCst) != 0 {
@@ -4712,6 +4862,202 @@ mod platform {
         if !show_search && search_focused {
             ctx.state.borrow_mut().search_focused = false;
             let _ = SetFocus(hwnd);
+        }
+    }
+
+    unsafe fn is_window_visible_and_active(hwnd: HWND) -> bool {
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    }
+
+    unsafe fn trigger_refresh_if_window_restored(hwnd: HWND, ctx: &DashboardContext) {
+        if !is_window_visible_and_active(hwnd) {
+            return;
+        }
+        let should_refresh = {
+            let mut st = ctx.state.borrow_mut();
+            if !st.window_was_visible_active {
+                st.window_was_visible_active = true;
+                st.last_auto_peer_refresh = Instant::now();
+                st.hidden_timer_ticks = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_refresh {
+            sync_live_status_from_sources(ctx);
+            sync_dashboard_edit_visibility(hwnd, ctx);
+            spawn_background_peer_refresh(hwnd, ctx, false);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    fn sync_kvm_controller(hwnd: HWND, ctx: &DashboardContext) {
+        let (edge, target_id) = {
+            let st = ctx.state.borrow();
+            (st.settings.kvm_edge, st.settings.kvm_target_velox_id.clone())
+        };
+
+        if edge == KvmEdge::Off {
+            ctx.kvm_controller.borrow_mut().take();
+            ctx.kvm_active_key.borrow_mut().take();
+            if let Ok(mut slot) = ctx.kvm_status_text.lock() {
+                slot.clear();
+            }
+            return;
+        }
+
+        let target_friend = ctx.config.friends_store.read().ok().and_then(|store| {
+            let id = target_id.as_deref()?;
+            store
+                .entries
+                .iter()
+                .find(|e| !is_local_invite_entry(e) && e.velox_id.eq_ignore_ascii_case(id))
+                .cloned()
+        });
+
+        let Some(friend) = target_friend else {
+            ctx.kvm_controller.borrow_mut().take();
+            ctx.kvm_active_key.borrow_mut().take();
+            if let Ok(mut slot) = ctx.kvm_status_text.lock() {
+                *slot = "Seleziona un dispositivo salvato per attivare il KVM.".to_owned();
+            }
+            return;
+        };
+
+        let desired_key = (edge, friend.velox_id.clone());
+        if ctx.kvm_active_key.borrow().as_ref() == Some(&desired_key)
+            && ctx.kvm_controller.borrow().is_some()
+        {
+            return;
+        }
+
+        // Stop any previous controller cleanly before installing new edge hooks.
+        ctx.kvm_controller.borrow_mut().take();
+        ctx.kvm_active_key.borrow_mut().take();
+
+        let status_slot = Arc::clone(&ctx.kvm_status_text);
+        let fb_slot = Arc::clone(&ctx.client_feedback);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let cfg = crate::kvm::KvmEdgeConfig {
+            edge,
+            target_friend: friend,
+        };
+        match crate::kvm::EdgeKvmController::start(cfg, move |msg, is_err| {
+            if let Ok(mut s) = status_slot.lock() {
+                *s = msg.clone();
+            }
+            if is_err {
+                if let Ok(mut fb) = fb_slot.lock() {
+                    fb.message = msg;
+                    fb.is_err = true;
+                }
+            }
+            let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_REFRESH_STATUS);
+        }) {
+            Ok(ctrl) => {
+                *ctx.kvm_controller.borrow_mut() = Some(ctrl);
+                *ctx.kvm_active_key.borrow_mut() = Some(desired_key);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start EdgeKvmController");
+                if let Ok(mut s) = ctx.kvm_status_text.lock() {
+                    *s = err.clone();
+                }
+                set_active_view_feedback(ctx, err, true);
+            }
+        }
+    }
+
+    unsafe fn execute_search_enter_action(hwnd: HWND, ctx: &DashboardContext) {
+        let query = read_window_text(ctx.edit_search);
+        match parse_quick_command(&query) {
+            QuickCommandAction::OpenQr => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::OpenQrModal);
+            }
+            QuickCommandAction::ToggleAccepting => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ToggleAcceptingConnections);
+            }
+            QuickCommandAction::OpenSettings => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                set_active_view(hwnd, ctx, NavView::Settings);
+            }
+            QuickCommandAction::RenameThisPc => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::RenameThisPc);
+            }
+            QuickCommandAction::CheckOrApplyUpdate => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::CheckOrApplyUpdate);
+            }
+            QuickCommandAction::ToggleKvm => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                let (currently_on, preferred_edge, saved_friends) = {
+                    let st = ctx.state.borrow();
+                    let friends = ctx
+                        .config
+                        .friends_store
+                        .read()
+                        .ok()
+                        .map(|store| saved_remote_friends_sorted(&store));
+                    (
+                        st.settings.kvm_edge != KvmEdge::Off,
+                        st.last_non_off_kvm_edge,
+                        friends,
+                    )
+                };
+                let next_edge = if currently_on {
+                    KvmEdge::Off
+                } else if preferred_edge != KvmEdge::Off {
+                    preferred_edge
+                } else {
+                    KvmEdge::Right
+                };
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.kvm_edge = next_edge;
+                    if next_edge != KvmEdge::Off {
+                        if let Some(ref friends) = saved_friends {
+                            s.kvm_target_velox_id = resolve_valid_kvm_target_id(
+                                s.kvm_target_velox_id.as_deref(),
+                                friends,
+                            );
+                        }
+                    }
+                });
+                sync_kvm_controller(hwnd, ctx);
+                let msg = if next_edge == KvmEdge::Off {
+                    "Software KVM disattivato.".to_owned()
+                } else {
+                    ctx.kvm_status_text
+                        .lock()
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.clone())
+                        .unwrap_or_else(|| format!("Software KVM attivo: {}.", next_edge.label_it()))
+                };
+                set_home_feedback(ctx, msg, false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            QuickCommandAction::ConnectTopResult => {
+                let top_idx = {
+                    let st = ctx.state.borrow();
+                    let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &query);
+                    select_top_search_card_index(&cards)
+                };
+                if let Some(card_idx) = top_idx {
+                    handle_dashboard_hit(hwnd, ctx, DashboardHit::CardConnect(card_idx));
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        "Nessun dispositivo trovato per questa ricerca.".to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
         }
     }
 
@@ -4818,6 +5164,42 @@ mod platform {
                 .clone()
                 .unwrap_or_else(|| "Non configurato (opzionale)".to_owned());
 
+            let saved_remote = ctx
+                .config
+                .friends_store
+                .read()
+                .map(|s| saved_remote_friends_sorted(&s))
+                .unwrap_or_default();
+            let kvm_target_label = st
+                .settings
+                .kvm_target_velox_id
+                .as_deref()
+                .and_then(|id| {
+                    saved_remote
+                        .iter()
+                        .find(|f| f.velox_id.eq_ignore_ascii_case(id))
+                        .map(|f| f.name.clone())
+                })
+                .unwrap_or_else(|| {
+                    if saved_remote.is_empty() {
+                        "Nessun PC salvato".to_owned()
+                    } else {
+                        "Seleziona PC...".to_owned()
+                    }
+                });
+            let kvm_live_status = ctx
+                .kvm_status_text
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let kvm_status_subtitle = if !kvm_live_status.is_empty() {
+                kvm_live_status
+            } else if saved_remote.is_empty() {
+                "Salva prima un dispositivo per usare il mouse condiviso".to_owned()
+            } else {
+                "Clicca per ciclare tra i dispositivi salvati".to_owned()
+            };
+
             DashboardRenderVm {
                 active_view: st.active_view,
                 version_tag: APP_VERSION_TAG.to_owned(),
@@ -4853,6 +5235,8 @@ mod platform {
                 has_personal_key: st.saved_access_key.as_deref().is_some_and(|k| !k.is_empty()),
                 signaling_display,
                 has_github_token: has_gh_token,
+                kvm_target_label,
+                kvm_status_subtitle,
                 hovered: st.hovered,
                 pressed: st.pressed,
             }
@@ -5998,6 +6382,7 @@ mod platform {
                     match removed {
                         Ok(true) => {
                             rebuild_combo_from_store(ctx);
+                            sync_kvm_controller(hwnd, ctx);
                             let msg = if is_guest {
                                 format!("Invito '{}' revocato.", entry.name)
                             } else {
@@ -6608,6 +6993,57 @@ mod platform {
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            DashboardHit::CycleKvmEdge => {
+                let next_edge = next_kvm_edge(ctx.state.borrow().settings.kvm_edge);
+                let saved_friends = if next_edge != KvmEdge::Off {
+                    ctx.config
+                        .friends_store
+                        .read()
+                        .ok()
+                        .map(|store| saved_remote_friends_sorted(&store))
+                } else {
+                    None
+                };
+                if next_edge != KvmEdge::Off {
+                    ctx.state.borrow_mut().last_non_off_kvm_edge = next_edge;
+                }
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.kvm_edge = next_edge;
+                    if next_edge != KvmEdge::Off {
+                        if let Some(ref friends) = saved_friends {
+                            s.kvm_target_velox_id = resolve_valid_kvm_target_id(
+                                s.kvm_target_velox_id.as_deref(),
+                                friends,
+                            );
+                        }
+                    }
+                });
+                sync_kvm_controller(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CycleKvmTarget => {
+                let friends = ctx
+                    .config
+                    .friends_store
+                    .read()
+                    .map(|s| saved_remote_friends_sorted(&s))
+                    .unwrap_or_default();
+                let current_id = ctx.state.borrow().settings.kvm_target_velox_id.clone();
+                let next_id = next_kvm_target_id(current_id.as_deref(), &friends);
+                if next_id.is_none() {
+                    set_active_view_feedback(
+                        ctx,
+                        "Salva prima almeno un dispositivo per selezionarlo nel KVM.".to_owned(),
+                        true,
+                    );
+                } else {
+                    let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                        s.kvm_target_velox_id = next_id.clone();
+                    });
+                    sync_kvm_controller(hwnd, ctx);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::SettingsResetDefaults => {
                 let defaults = VeloxSettings::default();
                 let _ = crate::service::configure_windows_autostart(defaults.auto_start_windows);
@@ -6615,6 +7051,7 @@ mod platform {
                     overlay_host_settings(s, &defaults);
                     overlay_client_settings(s, &defaults);
                 });
+                sync_kvm_controller(hwnd, ctx);
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.selected_quality = 1;
@@ -6738,6 +7175,9 @@ mod platform {
                 let event = lparam.0 as u32;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     show_dashboard_window(hwnd);
+                    if !ptr.is_null() {
+                        trigger_refresh_if_window_restored(hwnd, &*ptr);
+                    }
                 } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) && !ptr.is_null() {
                     show_context_menu(hwnd, &*ptr);
                 }
@@ -6748,15 +7188,43 @@ mod platform {
                     return LRESULT(0);
                 }
                 show_dashboard_window(hwnd);
+                if !ptr.is_null() {
+                    trigger_refresh_if_window_restored(hwnd, &*ptr);
+                }
                 LRESULT(0)
+            }
+            WM_SHOWWINDOW => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if wparam.0 == 0 {
+                        ctx.state.borrow_mut().window_was_visible_active = false;
+                    } else {
+                        trigger_refresh_if_window_restored(hwnd, ctx);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SIZE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let kind = wparam.0 as u32;
+                    if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
+                        trigger_refresh_if_window_restored(hwnd, ctx);
+                    } else {
+                        ctx.state.borrow_mut().window_was_visible_active = false;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_VELOX_REFRESH_STATUS => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     sync_live_status_from_sources(ctx);
-                    sync_dashboard_edit_visibility(hwnd, ctx);
+                    if is_window_visible_and_active(hwnd) {
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -6765,9 +7233,45 @@ mod platform {
                     if crate::service::poll_show_existing_ui_event() && !ctx.modal_open.get() {
                         show_dashboard_window(hwnd);
                     }
-                    sync_live_status_from_sources(ctx);
-                    sync_dashboard_edit_visibility(hwnd, ctx);
-                    let _ = InvalidateRect(hwnd, None, false);
+                    let visible_now = is_window_visible_and_active(hwnd);
+                    if !visible_now {
+                        // Quiet-When-Idle battery optimization: 0 discovery refreshes and 0 GPU
+                        // repaints while minimized or hidden in Tray (lightweight badge sync only).
+                        let do_badge_sync = {
+                            let mut st = ctx.state.borrow_mut();
+                            st.window_was_visible_active = false;
+                            st.hidden_timer_ticks = st.hidden_timer_ticks.wrapping_add(1);
+                            st.hidden_timer_ticks.is_multiple_of(HIDDEN_BADGE_SYNC_STRIDE)
+                        };
+                        if do_badge_sync {
+                            sync_live_status_from_sources(ctx);
+                        }
+                    } else {
+                        let (just_restored, due_periodic) = {
+                            let mut st = ctx.state.borrow_mut();
+                            let restored = !st.window_was_visible_active;
+                            if restored {
+                                st.window_was_visible_active = true;
+                                st.hidden_timer_ticks = 0;
+                                st.last_auto_peer_refresh = Instant::now();
+                                (true, false)
+                            } else if !ctx.modal_open.get()
+                                && st.active_view == NavView::Home
+                                && st.last_auto_peer_refresh.elapsed() >= AUTO_PEER_REFRESH_INTERVAL
+                            {
+                                st.last_auto_peer_refresh = Instant::now();
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
+                        };
+                        sync_live_status_from_sources(ctx);
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        if just_restored || due_periodic {
+                            spawn_background_peer_refresh(hwnd, ctx, false);
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -7118,7 +7622,10 @@ mod platform {
                         }
                     }
                     match cmd {
-                        CMD_OPEN_DASHBOARD => show_dashboard_window(hwnd),
+                        CMD_OPEN_DASHBOARD => {
+                            show_dashboard_window(hwnd);
+                            trigger_refresh_if_window_restored(hwnd, ctx);
+                        }
                         CMD_INVITE_FRIEND => {
                             handle_dashboard_hit(hwnd, ctx, DashboardHit::InviteFriend)
                         }
@@ -7186,6 +7693,9 @@ mod platform {
                     false
                 };
                 if close_to_tray {
+                    if !ptr.is_null() {
+                        (&*ptr).state.borrow_mut().window_was_visible_active = false;
+                    }
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else if !ptr.is_null() {
                     handle_dashboard_hit(hwnd, &*ptr, DashboardHit::ExitApp);
@@ -7198,6 +7708,8 @@ mod platform {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    ctx.kvm_controller.borrow_mut().take();
+                    ctx.kvm_active_key.borrow_mut().take();
                     ctx.session_badge.borrow_mut().take();
                     ctx.hwnd_slot.store(0, Ordering::SeqCst);
                 }
@@ -7730,16 +8242,16 @@ mod platform {
         }
 
         #[test]
-        fn summarizes_failures_and_parses_v017_window_version() {
+        fn summarizes_failures_and_parses_v018_window_version() {
             assert!(summarize_client_failure("Host paused (not accepting connections)").contains("pausa"));
             assert!(summarize_client_failure("ERROR: invalid pairing code").contains("PIN"));
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 17, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.16.0")
+                    > parse_velox_window_version("Velox v0.17.0")
             );
         }
 
@@ -8046,6 +8558,123 @@ mod platform {
             assert!(gaming_offline.can_wake);
             assert!(!nomac_offline.online);
             assert!(!nomac_offline.can_wake);
+        }
+
+        #[test]
+        fn quick_commands_top_card_selection_and_kvm_cycling_behave_cleanly() {
+            use velox_core::settings::KvmEdge;
+
+            assert_eq!(super::parse_quick_command("/qr"), super::QuickCommandAction::OpenQr);
+            assert_eq!(super::parse_quick_command("  QR  "), super::QuickCommandAction::OpenQr);
+            assert_eq!(
+                super::parse_quick_command("/PAUSA"),
+                super::QuickCommandAction::ToggleAccepting
+            );
+            assert_eq!(
+                super::parse_quick_command("pausa"),
+                super::QuickCommandAction::ToggleAccepting
+            );
+            assert_eq!(
+                super::parse_quick_command("/impostazioni"),
+                super::QuickCommandAction::OpenSettings
+            );
+            assert_eq!(
+                super::parse_quick_command("/rinomina"),
+                super::QuickCommandAction::RenameThisPc
+            );
+            assert_eq!(
+                super::parse_quick_command("/aggiorna"),
+                super::QuickCommandAction::CheckOrApplyUpdate
+            );
+            assert_eq!(super::parse_quick_command("/kvm"), super::QuickCommandAction::ToggleKvm);
+            assert_eq!(
+                super::parse_quick_command("Gaming-PC"),
+                super::QuickCommandAction::ConnectTopResult
+            );
+
+            // Top search card selection prefers first Online card, falling back to first visible.
+            let cards = vec![
+                super::DeviceCardVm {
+                    index: 0,
+                    title: "Offline-PC".to_owned(),
+                    icon: super::DeviceIconKind::WindowsPc,
+                    online: false,
+                    saved: true,
+                    can_wake: false,
+                },
+                super::DeviceCardVm {
+                    index: 3,
+                    title: "Online-PC".to_owned(),
+                    icon: super::DeviceIconKind::WindowsPc,
+                    online: true,
+                    saved: true,
+                    can_wake: false,
+                },
+            ];
+            assert_eq!(super::select_top_search_card_index(&cards), Some(3));
+            assert_eq!(super::select_top_search_card_index(&cards[..1]), Some(0));
+            assert_eq!(super::select_top_search_card_index(&[]), None);
+
+            // KVM edge cycle follows: Off -> Right -> Left -> Top -> Bottom -> Off.
+            assert_eq!(super::next_kvm_edge(KvmEdge::Off), KvmEdge::Right);
+            assert_eq!(super::next_kvm_edge(KvmEdge::Right), KvmEdge::Left);
+            assert_eq!(super::next_kvm_edge(KvmEdge::Left), KvmEdge::Top);
+            assert_eq!(super::next_kvm_edge(KvmEdge::Top), KvmEdge::Bottom);
+            assert_eq!(super::next_kvm_edge(KvmEdge::Bottom), KvmEdge::Off);
+
+            // KVM target cycling iterates deterministically through saved remote friends.
+            let f1 = FriendEntry {
+                velox_id: "VLX-1111-1111".to_owned(),
+                user_tag: None,
+                name: "Alpha".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.10".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+            };
+            let f2 = FriendEntry {
+                velox_id: "VLX-2222-2222".to_owned(),
+                name: "Beta".to_owned(),
+                ..f1.clone()
+            };
+            let friends = vec![f1, f2];
+            assert_eq!(
+                super::next_kvm_target_id(None, &friends).as_deref(),
+                Some("VLX-1111-1111")
+            );
+            assert_eq!(
+                super::next_kvm_target_id(Some("VLX-1111-1111"), &friends).as_deref(),
+                Some("VLX-2222-2222")
+            );
+            assert_eq!(
+                super::next_kvm_target_id(Some("VLX-2222-2222"), &friends).as_deref(),
+                Some("VLX-1111-1111")
+            );
+            assert_eq!(super::next_kvm_target_id(None, &[]), None);
+
+            // Auto-selection repairs None OR deleted/stale KVM target IDs to the first valid friend.
+            assert_eq!(
+                super::resolve_valid_kvm_target_id(None, &friends).as_deref(),
+                Some("VLX-1111-1111")
+            );
+            assert_eq!(
+                super::resolve_valid_kvm_target_id(Some("VLX-2222-2222"), &friends).as_deref(),
+                Some("VLX-2222-2222")
+            );
+            assert_eq!(
+                super::resolve_valid_kvm_target_id(Some("VLX-9999-DELETED"), &friends).as_deref(),
+                Some("VLX-1111-1111")
+            );
+            assert_eq!(
+                super::resolve_valid_kvm_target_id(Some("VLX-9999-DELETED"), &[]),
+                None
+            );
         }
     }
 }

@@ -698,6 +698,15 @@ fun StreamScreen(
                             onSendPowerAction = { action ->
                                 session.sendPowerAction(action)
                             },
+                            onSendMediaAction = { action ->
+                                session.sendMediaAction(action)
+                            },
+                            onSendHistoryClip = { text ->
+                                session.sendClipboardTextWithNotice(text)
+                            },
+                            onOpenUrlOnPc = { url ->
+                                session.sendOpenUrl(url)
+                            },
                             onDisconnectClick = {
                                 showImeBar = false
                                 showFileTransferSheet = false

@@ -22,10 +22,11 @@ use crate::friends::{derive_security_check_code, derive_velox_id, FriendAccess};
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
     decode_message, decode_message_with_limit, decode_mouse_move_datagram, encode_message,
-    encode_message_with_limit, encode_mouse_move_datagram, ClipboardPayload, CodecId,
-    ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent, MediaKind, PairingPayload,
-    PlatformKind, ProtocolError, RemotePowerAction, ResolutionRequestMode, INPUT_DATAGRAM_LEN,
-    MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
+    encode_message_with_limit, encode_mouse_move_datagram, validate_safe_http_url,
+    ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent,
+    MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
+    ResolutionRequestMode, INPUT_DATAGRAM_LEN, MAX_CLIPBOARD_MESSAGE_BYTES,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -1278,6 +1279,9 @@ pub enum HostEvent {
     AudioMuteChanged(bool),
     PowerAction(RemotePowerAction),
     SetHostVolume { level_percent: u8, muted: bool },
+    MediaAction(RemoteMediaAction),
+    OpenUrl(String),
+    SessionModeChanged { kvm_only: bool },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -3028,6 +3032,23 @@ async fn handle_host_connection(
                             level_percent,
                             muted,
                         });
+                    }
+                }
+                ControlMessage::MediaAction { action } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::MediaAction(action));
+                    }
+                }
+                ControlMessage::OpenUrl { url } => {
+                    if allow_host_control {
+                        if let Ok(clean_url) = validate_safe_http_url(&url) {
+                            let _ = evt_ctrl.try_send(HostEvent::OpenUrl(clean_url));
+                        }
+                    }
+                }
+                ControlMessage::SetSessionMode { kvm_only } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::SessionModeChanged { kvm_only });
                     }
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -4843,6 +4864,50 @@ impl QuicClientSession {
         self.control_tx
             .try_send(msg)
             .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn send_media_action(&self, action: RemoteMediaAction) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::MediaAction { action };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn send_open_url(&self, url: String) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let clean_url = validate_safe_http_url(&url)?;
+        let msg = ControlMessage::OpenUrl { url: clean_url };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn set_kvm_only_mode(&self, kvm_only: bool) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::SetSessionMode { kvm_only };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quic_udp_tx_bytes(&self) -> u64 {
+        self.conn.stats().udp_tx.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quic_udp_rx_bytes(&self) -> u64 {
+        self.conn.stats().udp_rx.bytes
     }
 
     /// Registers an async handler for incoming host-initiated [`STREAM_TAG_FILE_TRANSFER`] (`0x05`)
@@ -7692,6 +7757,160 @@ mod tests {
                 }
                 Ok(Some(HostEvent::Input(_))) => {
                     panic!("view-only client must never inject HostEvent::Input via datagram");
+                }
+                Ok(Some(HostEvent::KeyframeRequested)) => saw_sentinel = true,
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_sentinel, "sentinel RequestKeyframe must arrive");
+
+        drop(view_client);
+        server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn v018_media_action_open_url_and_kvm_mode_roundtrip_and_view_only_blocked() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+        server.set_auth_hook(Some(Arc::new(|req| match req.provided_code.as_str() {
+            "FULL-V18" => HostAuthDecision::AllowFullControl,
+            "VIEW-V18" => HostAuthDecision::AllowViewOnly,
+            _ => HostAuthDecision::Deny("bad code".to_owned()),
+        })));
+        let addr = server.local_addr();
+
+        // 1. Full-control client: MediaAction, valid OpenUrl (rejected if file://), SetSessionMode.
+        let (client, _client_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "Owner-V18".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("FULL-V18".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect full client");
+
+        assert!(
+            client
+                .send_open_url("file:///C:/Windows/System32/cmd.exe".to_owned())
+                .is_err(),
+            "file:// URL must be rejected before send"
+        );
+        assert!(
+            client
+                .send_open_url("javascript:alert(1)".to_owned())
+                .is_err(),
+            "javascript: URL must be rejected before send"
+        );
+
+        client
+            .send_media_action(RemoteMediaAction::PlayPause)
+            .expect("send PlayPause");
+        client
+            .send_media_action(RemoteMediaAction::VolumeUp)
+            .expect("send VolumeUp");
+        client
+            .send_open_url("  HTTPS://Velox.Example/docs?tab=1#top  ".to_owned())
+            .expect("send safe https url");
+        client.set_kvm_only_mode(true).expect("enable kvm_only");
+
+        let mut got_play = false;
+        let mut got_vol_up = false;
+        let mut got_url = false;
+        let mut got_kvm_on = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(got_play && got_vol_up && got_url && got_kvm_on) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, host_events.recv()).await {
+                Ok(Some(HostEvent::MediaAction(RemoteMediaAction::PlayPause))) => got_play = true,
+                Ok(Some(HostEvent::MediaAction(RemoteMediaAction::VolumeUp))) => got_vol_up = true,
+                Ok(Some(HostEvent::OpenUrl(ref u)))
+                    if u == "https://Velox.Example/docs?tab=1#top" =>
+                {
+                    got_url = true;
+                }
+                Ok(Some(HostEvent::SessionModeChanged { kvm_only: true })) => got_kvm_on = true,
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got_play, "host must receive MediaAction(PlayPause)");
+        assert!(got_vol_up, "host must receive MediaAction(VolumeUp)");
+        assert!(got_url, "host must receive sanitized OpenUrl");
+        assert!(got_kvm_on, "host must receive SessionModeChanged(true)");
+
+        drop(client);
+
+        // 2. ViewOnly client MUST NOT trigger MediaAction, OpenUrl, or SessionModeChanged.
+        let (view_client, _view_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "Guest-V18".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("VIEW-V18".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect view-only client");
+
+        view_client
+            .send_media_action(RemoteMediaAction::NextTrack)
+            .expect("send view-only media");
+        view_client
+            .send_open_url("https://example.com/blocked".to_owned())
+            .expect("send view-only url");
+        view_client
+            .set_kvm_only_mode(true)
+            .expect("send view-only kvm");
+        view_client.request_keyframe().expect("send sentinel");
+
+        let mut saw_sentinel = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_sentinel {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, host_events.recv()).await {
+                Ok(Some(HostEvent::MediaAction(_))) => {
+                    panic!("view-only client must never trigger HostEvent::MediaAction");
+                }
+                Ok(Some(HostEvent::OpenUrl(_))) => {
+                    panic!("view-only client must never trigger HostEvent::OpenUrl");
+                }
+                Ok(Some(HostEvent::SessionModeChanged { .. })) => {
+                    panic!("view-only client must never trigger HostEvent::SessionModeChanged");
                 }
                 Ok(Some(HostEvent::KeyframeRequested)) => saw_sentinel = true,
                 Ok(Some(_)) => {}

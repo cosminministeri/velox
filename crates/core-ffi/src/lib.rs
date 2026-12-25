@@ -13,9 +13,10 @@ use velox_core::abr::QualityProfile;
 use velox_core::audio::{clipboard_hash, OpusAudioDecoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use velox_core::file_sync::{
     generate_transfer_id, handle_incoming_file_sync_stream, is_excluded_project_dir,
-    request_list_dir, request_pull_stream, sanitize_rel_path, scan_paths_for_transfer,
-    send_push_stream, validate_single_name, FileTransferCancelToken, FileTransferDirection,
-    FileTransferProgress, IncomingFileSyncConfig, ScannedBundle, ScannedFile, MAX_TRANSFER_FILES,
+    request_list_dir, request_pull_stream, request_pull_stream_legacy, sanitize_rel_path,
+    scan_paths_for_transfer, send_push_stream, send_push_stream_legacy, validate_single_name,
+    FileSyncError, FileTransferCancelToken, FileTransferDirection, FileTransferProgress,
+    IncomingFileSyncConfig, ScannedBundle, ScannedFile, MAX_TRANSFER_FILES,
     MAX_TRANSFER_TOTAL_BYTES,
 };
 use velox_core::friends::{
@@ -27,8 +28,9 @@ use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
 use velox_core::nat::discover_public_endpoint_stun;
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
-    AndroidAction, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, InputEvent,
-    MediaKind, MouseButton, PlatformKind, RemotePowerAction, SystemCommand, TouchPhase,
+    validate_safe_http_url, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
+    DeviceCapabilities, InputEvent, MediaKind, MouseButton, PlatformKind, RemoteMediaAction,
+    RemotePowerAction, SystemCommand, TouchPhase,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{constant_time_eq, decode_pairing_uri, HostIdentity};
@@ -438,6 +440,29 @@ impl From<FfiRemotePowerAction> for RemotePowerAction {
         match value {
             FfiRemotePowerAction::Lock => Self::Lock,
             FfiRemotePowerAction::Sleep => Self::Sleep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRemoteMediaAction {
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+}
+
+impl From<FfiRemoteMediaAction> for RemoteMediaAction {
+    fn from(value: FfiRemoteMediaAction) -> Self {
+        match value {
+            FfiRemoteMediaAction::PlayPause => Self::PlayPause,
+            FfiRemoteMediaAction::NextTrack => Self::NextTrack,
+            FfiRemoteMediaAction::PrevTrack => Self::PrevTrack,
+            FfiRemoteMediaAction::Stop => Self::Stop,
+            FfiRemoteMediaAction::VolumeUp => Self::VolumeUp,
+            FfiRemoteMediaAction::VolumeDown => Self::VolumeDown,
         }
     }
 }
@@ -1438,18 +1463,43 @@ impl VeloxClientHandle {
             };
 
             let state_cb = Arc::clone(&state);
-            match send_push_stream(
+            let push_res = match send_push_stream(
                 send,
                 recv,
                 transfer_id,
                 &bundle,
                 smart_exclude,
                 false,
-                Some(cancel),
+                Some(Arc::clone(&cancel)),
                 Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
             )
             .await
             {
+                Err(FileSyncError::ResumeHandshakeUnsupported)
+                    if !cancel.load(Ordering::Relaxed) =>
+                {
+                    match session.open_file_transfer_stream().await {
+                        Ok((s2, r2)) => {
+                            let state_cb2 = Arc::clone(&state);
+                            send_push_stream_legacy(
+                                s2,
+                                r2,
+                                transfer_id,
+                                &bundle,
+                                smart_exclude,
+                                false,
+                                Some(cancel),
+                                Some(Arc::new(move |p| update_tracked_progress(&state_cb2, p))),
+                                None,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(FileSyncError::Remote(e.to_string())),
+                    }
+                }
+                other => other,
+            };
+            match push_res {
                 Ok(ack) => {
                     finish_tracked_transfer_ok(&state, transfer_id, ack.saved_paths.first().cloned());
                 }
@@ -1579,18 +1629,43 @@ impl VeloxClientHandle {
             };
 
             let state_cb = Arc::clone(&state);
-            match send_push_stream(
+            let push_res = match send_push_stream(
                 send,
                 recv,
                 transfer_id,
                 &bundle,
                 smart_exclude,
                 false,
-                Some(cancel),
+                Some(Arc::clone(&cancel)),
                 Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
             )
             .await
             {
+                Err(FileSyncError::ResumeHandshakeUnsupported)
+                    if !cancel.load(Ordering::Relaxed) =>
+                {
+                    match session.open_file_transfer_stream().await {
+                        Ok((s2, r2)) => {
+                            let state_cb2 = Arc::clone(&state);
+                            send_push_stream_legacy(
+                                s2,
+                                r2,
+                                transfer_id,
+                                &bundle,
+                                smart_exclude,
+                                false,
+                                Some(cancel),
+                                Some(Arc::new(move |p| update_tracked_progress(&state_cb2, p))),
+                                None,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(FileSyncError::Remote(e.to_string())),
+                    }
+                }
+                other => other,
+            };
+            match push_res {
                 Ok(ack) => {
                     finish_tracked_transfer_ok(&state, transfer_id, ack.saved_paths.first().cloned());
                 }
@@ -1684,18 +1759,42 @@ impl VeloxClientHandle {
                 }
             };
             let state_cb = Arc::clone(&state);
-            match request_pull_stream(
+            let pull_res = match request_pull_stream(
                 send,
                 recv,
                 transfer_id,
                 &remote_clean,
                 smart_exclude,
                 &dest_path,
-                Some(cancel),
+                Some(Arc::clone(&cancel)),
                 Some(Arc::new(move |p| update_tracked_progress(&state_cb, p))),
             )
             .await
             {
+                Err(FileSyncError::ResumeHandshakeUnsupported)
+                    if !cancel.load(Ordering::Relaxed) =>
+                {
+                    match session.open_file_transfer_stream().await {
+                        Ok((s2, r2)) => {
+                            let state_cb2 = Arc::clone(&state);
+                            request_pull_stream_legacy(
+                                s2,
+                                r2,
+                                transfer_id,
+                                &remote_clean,
+                                smart_exclude,
+                                &dest_path,
+                                Some(cancel),
+                                Some(Arc::new(move |p| update_tracked_progress(&state_cb2, p))),
+                            )
+                            .await
+                        }
+                        Err(e) => Err(FileSyncError::Remote(e.to_string())),
+                    }
+                }
+                other => other,
+            };
+            match pull_res {
                 Ok(pulled) => {
                     let saved = pulled.saved_paths.first().cloned().unwrap_or_default();
                     finish_tracked_transfer_ok(&state, transfer_id, Some(saved.clone()));
@@ -1769,6 +1868,30 @@ impl VeloxClientHandle {
     pub fn set_host_volume(&self, level_percent: u8, muted: bool) -> Result<(), FfiError> {
         self.session
             .set_host_volume(level_percent, muted)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn send_media_action(&self, action: FfiRemoteMediaAction) -> Result<(), FfiError> {
+        self.session
+            .send_media_action(action.into())
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn send_open_url(&self, url: String) -> Result<(), FfiError> {
+        self.session
+            .send_open_url(url)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn set_kvm_only_mode(&self, kvm_only: bool) -> Result<(), FfiError> {
+        self.session
+            .set_kvm_only_mode(kvm_only)
             .map_err(|e| FfiError::ConnectionFailed {
                 detail: e.to_string(),
             })
@@ -2168,7 +2291,10 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::ResolutionModeRequested(_)
                     | HostEvent::AudioMuteChanged(_)
                     | HostEvent::PowerAction(_)
-                    | HostEvent::SetHostVolume { .. } => {}
+                    | HostEvent::SetHostVolume { .. }
+                    | HostEvent::MediaAction(_)
+                    | HostEvent::OpenUrl(_)
+                    | HostEvent::SessionModeChanged { .. } => {}
                 }
             }
         });
@@ -2620,6 +2746,11 @@ pub fn send_wake_on_lan_ffi(
     lan_ip_hint: Option<String>,
 ) -> Result<(), FfiError> {
     send_wake_on_lan(&mac, lan_ip_hint.as_deref()).map_err(|detail| FfiError::HostError { detail })
+}
+
+#[uniffi::export]
+pub fn validate_http_url_ffi(url: String) -> Option<String> {
+    validate_safe_http_url(&url).ok()
 }
 
 #[uniffi::export]
@@ -4230,6 +4361,57 @@ mod tests {
         });
         assert!(saw_lock, "expected HostEvent::PowerAction(Lock)");
         assert!(saw_vol, "expected HostEvent::SetHostVolume(42, true)");
+
+        // v0.18 FFI checks: validate_http_url_ffi, send_media_action, send_open_url, set_kvm_only_mode.
+        assert_eq!(
+            validate_http_url_ffi("  HTTPS://Velox.App/demo?x=1  ".to_owned()),
+            Some("https://Velox.App/demo?x=1".to_owned())
+        );
+        assert_eq!(
+            validate_http_url_ffi("file:///C:/Windows/cmd.exe".to_owned()),
+            None
+        );
+        assert_eq!(
+            validate_http_url_ffi("javascript:alert(1)".to_owned()),
+            None
+        );
+        assert!(client
+            .send_open_url("cmd://calc.exe".to_owned())
+            .is_err());
+
+        client
+            .send_media_action(FfiRemoteMediaAction::NextTrack)
+            .expect("send MediaAction via FFI");
+        client
+            .send_open_url("https://velox.app/open".to_owned())
+            .expect("send OpenUrl via FFI");
+        client
+            .set_kvm_only_mode(true)
+            .expect("send SetSessionMode via FFI");
+
+        let mut saw_media = false;
+        let mut saw_url = false;
+        let mut saw_kvm = false;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !(saw_media && saw_url && saw_kvm) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::MediaAction(RemoteMediaAction::NextTrack))) => {
+                        saw_media = true;
+                    }
+                    Ok(Some(HostEvent::OpenUrl(ref u))) if u == "https://velox.app/open" => {
+                        saw_url = true;
+                    }
+                    Ok(Some(HostEvent::SessionModeChanged { kvm_only: true })) => saw_kvm = true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+        assert!(saw_media, "expected HostEvent::MediaAction(NextTrack)");
+        assert!(saw_url, "expected HostEvent::OpenUrl(https://velox.app/open)");
+        assert!(saw_kvm, "expected HostEvent::SessionModeChanged(true)");
 
         client.disconnect();
         server.shutdown_nonblocking();

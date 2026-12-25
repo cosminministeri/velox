@@ -911,19 +911,57 @@ pub async fn push_clipboard_files_to_client(
         "auto-pushing Host Ctrl+C files to client via Ag-Sync"
     );
 
-    match send_push_stream_with_scope(
+    let push_res = match send_push_stream_with_scope(
         send,
         recv,
         transfer_id,
         &bundle,
         true,
         true,
-        Some(shutdown),
+        Some(Arc::clone(&shutdown)),
         None,
-        Some(fs_scope),
+        Some(Arc::clone(&fs_scope)),
     )
     .await
     {
+        Err(FileSyncError::ResumeHandshakeUnsupported)
+            if !shutdown.load(Ordering::Acquire) =>
+        {
+            tracing::info!(
+                transfer_id,
+                root = %bundle.root_name,
+                "peer rejected resumable fx2 push; retrying Host Ctrl+C auto-push via legacy v0.17 wire"
+            );
+            match server.open_file_transfer_stream().await {
+                Ok((legacy_send, legacy_recv)) => {
+                    velox_core::file_sync::send_push_stream_legacy(
+                        legacy_send,
+                        legacy_recv,
+                        transfer_id,
+                        &bundle,
+                        true,
+                        true,
+                        Some(Arc::clone(&shutdown)),
+                        None,
+                        Some(Arc::clone(&fs_scope)),
+                    )
+                    .await
+                }
+                Err(stream_err) => {
+                    tracing::warn!(
+                        transfer_id,
+                        root = %bundle.root_name,
+                        error = %stream_err,
+                        "Host Ctrl+C legacy v0.17 retry stream unavailable"
+                    );
+                    return;
+                }
+            }
+        }
+        other => other,
+    };
+
+    match push_res {
         Ok(_ack) => {
             guard.record_sent(files_hash);
             if let Some(files_payload) =

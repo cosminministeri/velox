@@ -831,14 +831,17 @@ mod platform {
         let can_include_history = if cf_can_include_history != 0
             && unsafe { IsClipboardFormatAvailable(cf_can_include_history) }.is_ok()
         {
-            read_dword_while_open(cf_can_include_history)
+            // Fail-closed: if the format is present on the clipboard but its DWORD cannot be
+            // read (e.g. delayed rendering failure or malformed handle), treat as 0 (sensitive).
+            Some(read_dword_while_open(cf_can_include_history).unwrap_or(0))
         } else {
             None
         };
         let can_upload_cloud = if cf_can_upload_cloud != 0
             && unsafe { IsClipboardFormatAvailable(cf_can_upload_cloud) }.is_ok()
         {
-            read_dword_while_open(cf_can_upload_cloud)
+            // Fail-closed: present-but-unreadable cloud privacy marker is treated as 0 (sensitive).
+            Some(read_dword_while_open(cf_can_upload_cloud).unwrap_or(0))
         } else {
             None
         };
@@ -1917,6 +1920,27 @@ mod platform {
         read_text_while_open()
     }
 
+    /// Atomically verifies password-manager privacy markers and reads UTF-16 text
+    /// (`CF_UNICODETEXT`) under a SINGLE `OpenClipboard` lock (zero TOCTOU window).
+    pub(crate) fn read_privacy_safe_clipboard_text() -> Option<String> {
+        let fmt = u32::from(CF_UNICODETEXT.0);
+        // SAFETY: Fast pre-check for clipboard text availability before creating temp window.
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        let temp_owner = TempMessageWindow::create()?;
+        let _clip = ClipboardGuard::open(temp_owner.hwnd())?;
+        if is_clipboard_sensitive_locked() {
+            tracing::debug!("skipping password-manager marked clipboard content (atomic read)");
+            return None;
+        }
+        // SAFETY: Re-verified under the active clipboard lock.
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        read_text_while_open()
+    }
+
     /// Writes UTF-16 text into the Windows clipboard (`CF_UNICODETEXT`) using a real message-only
     /// owner window (never `OpenClipboard(NULL)`). Preserved for direct UI/tray callers (`tray.rs`).
     pub fn write_clipboard_text(text: &str) -> bool {
@@ -1947,11 +1971,16 @@ mod platform {
         None
     }
 
+    pub(crate) fn read_privacy_safe_clipboard_text() -> Option<String> {
+        None
+    }
+
     pub fn write_clipboard_text(_text: &str) -> bool {
         false
     }
 }
 
+pub(crate) use platform::read_privacy_safe_clipboard_text;
 pub use platform::{read_clipboard_text, write_clipboard_text};
 
 #[cfg(test)]

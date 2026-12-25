@@ -300,13 +300,17 @@ fun ConnectScreen(
         }
     }
 
-    // Friends & discovered peers
+    // Friends & discovered peers (Quiet-When-Idle: only run scans while Lifecycle is RESUMED)
     var friends by remember(initialFriends) { mutableStateOf(initialFriends.orEmpty()) }
     var peers by remember(initialPeers) { mutableStateOf(initialPeers.orEmpty()) }
     var peersLoading by remember { mutableStateOf(false) }
     var peerScanJob by remember { mutableStateOf<Job?>(null) }
     var peerScanSeq by remember { mutableIntStateOf(0) }
     var lastSavedHostIp by rememberSaveable { mutableStateOf<String?>(null) }
+    var isLifecycleResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    var pendingPeerRefreshOnResume by remember { mutableStateOf(false) }
 
     // Advanced keys & signaling
     var personalKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
@@ -386,6 +390,10 @@ fun ConnectScreen(
 
     val pendingShareUris by PendingShareBridge.pendingUris.collectAsState()
     val pendingShareText by PendingShareBridge.pendingText.collectAsState()
+    val pendingShareIsUrl by PendingShareBridge.pendingIsUrl.collectAsState()
+    val pendingShareHasValidUrl = remember(pendingShareText, pendingShareIsUrl) {
+        pendingShareIsUrl || ActiveClientSession.validateHttpUrlSafe(pendingShareText) != null
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -426,6 +434,9 @@ fun ConnectScreen(
         tokenOverride: String? = githubTokenSaved,
     ) {
         if (initialPeers != null) return
+        if (!manual && !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            return
+        }
         updateCheckJob?.cancel()
         val checkToken = updateCheckSeq + 1
         updateCheckSeq = checkToken
@@ -595,6 +606,11 @@ fun ConnectScreen(
         githubTokenOverride: String? = githubTokenSaved,
     ) {
         if (initialPeers != null) return
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            pendingPeerRefreshOnResume = true
+            return
+        }
+        pendingPeerRefreshOnResume = false
         peerScanJob?.cancel()
         val scanToken = peerScanSeq + 1
         peerScanSeq = scanToken
@@ -1589,12 +1605,47 @@ fun ConnectScreen(
 
     DisposableEffect(lifecycleOwner, initialAccessibilityEnabled) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && initialAccessibilityEnabled == null) {
-                resumeTick += 1
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isLifecycleResumed = true
+                    if (initialAccessibilityEnabled == null) {
+                        resumeTick += 1
+                    }
+                }
+
+                Lifecycle.Event.ON_PAUSE -> {
+                    isLifecycleResumed = false
+                }
+
+                Lifecycle.Event.ON_STOP -> {
+                    isLifecycleResumed = false
+                    // Quiet-When-Idle: halt discovery/refresh background work when app leaves foreground.
+                    if (peerScanJob?.isActive == true) {
+                        pendingPeerRefreshOnResume = true
+                    }
+                    peerScanJob?.cancel()
+                    peerScanJob = null
+                    peersLoading = false
+                    wolRefreshJob?.cancel()
+                    wolRefreshJob = null
+                    if (!updateDownloading) {
+                        updateCheckJob?.cancel()
+                        updateCheckJob = null
+                        updateChecking = false
+                    }
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(isLifecycleResumed, pendingPeerRefreshOnResume, prefsLoaded) {
+        if (isLifecycleResumed && pendingPeerRefreshOnResume && prefsLoaded && initialPeers == null) {
+            refreshPeers()
+        }
     }
 
     LaunchedEffect(context, initialAccessibilityEnabled, isA11yConnected, resumeTick) {
@@ -2018,6 +2069,7 @@ fun ConnectScreen(
                     if (pendingShareUris.isNotEmpty() || !pendingShareText.isNullOrBlank()) {
                         PendingShareBanner(
                             pendingFileCount = pendingShareUris.size,
+                            isUrl = pendingShareUris.isEmpty() && pendingShareHasValidUrl,
                             onDismiss = { PendingShareBridge.clearAll() },
                         )
                     }
@@ -3086,12 +3138,14 @@ private fun EmptySearchState(
 @Composable
 private fun PendingShareBanner(
     pendingFileCount: Int,
+    isUrl: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val message = when {
         pendingFileCount == 1 -> "1 file pronto da inviare al PC — tocca Connetti su un dispositivo"
         pendingFileCount > 1 -> "$pendingFileCount file pronti da inviare al PC — tocca Connetti su un dispositivo"
-        else -> "Testo/link pronto da inviare al PC — tocca Connetti su un dispositivo"
+        isUrl -> "Link pronto da aprire sul PC — tocca Connetti"
+        else -> "Testo pronto da inviare al PC — tocca Connetti su un dispositivo"
     }
 
     Surface(
