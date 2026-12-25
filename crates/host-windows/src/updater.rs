@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.10.0";
+pub const APP_VERSION: &str = "0.11.0";
 
 /// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.10.0";
+const USER_AGENT: &str = "Velox-Updater/0.11.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -37,7 +37,7 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 13;
+const DEFAULT_ANDROID_VERSION_CODE: u32 = 14;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -2645,16 +2645,9 @@ pub fn run_apply_update_cli(args: &[OsString]) -> Option<ExitCode> {
         if let Err(err) = crate::service::start_velox_service(Duration::from_secs(10)) {
             tracing::error!(error = %err, "start_velox_service failed after --apply-update");
             service_restart_ok = false;
-        } else {
-            // Wait up to 10s for `--system-host` to bind UDP 47984 and signal `Global\VeloxSystemHostAlive`
-            // before relaunching the Companion Dashboard so it never steals port 47984.
-            for _ in 0..100 {
-                if crate::service::is_system_host_running() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
         }
+        // `VeloxService` now runs in on-demand standby until the relaunched `Velox.exe` UI opens
+        // and acquires `Global\VeloxUiActive`, so relaunch immediately without blocking 10s.
     }
 
     let cleanup_arg =
@@ -3203,12 +3196,12 @@ mod tests {
 
         // 5. Static manifest.json override advertises newer version cleanly to check_peer_addr_for_update.
         let override_manifest = format!(
-            r#"{{"version":"0.11.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            r#"{{"version":"0.12.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
             fake_exe_bytes.len()
         );
         fs::write(updates_dir.join("manifest.json"), override_manifest).expect("write override");
         let detected = check_peer_addr_for_update(addr).expect("check loopback peer");
-        assert_eq!(detected.version, "0.11.0");
+        assert_eq!(detected.version, "0.12.0");
         assert!(!detected.is_installer);
         assert!(is_newer_version(APP_VERSION, &detected.version));
 

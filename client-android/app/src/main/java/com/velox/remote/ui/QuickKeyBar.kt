@@ -176,35 +176,33 @@ fun QuickKeyBar(
                 }
             }
 
-            if (hostPlatform != FfiPlatform.ANDROID) {
-                Surface(
-                    onClick = { onToggleImeBar(!showImeBar) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .widthIn(min = 48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    color = if (showImeBar) {
-                        VeloxColors.CyanContainer.copy(alpha = 0.94f)
-                    } else {
-                        VeloxColors.Obsidian.copy(alpha = 0.88f)
-                    },
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (showImeBar) VeloxColors.Cyan else VeloxColors.SlateBorder,
-                    ),
+            Surface(
+                onClick = { onToggleImeBar(!showImeBar) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = if (showImeBar) {
+                    VeloxColors.CyanContainer.copy(alpha = 0.94f)
+                } else {
+                    VeloxColors.Obsidian.copy(alpha = 0.88f)
+                },
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (showImeBar) VeloxColors.Cyan else VeloxColors.SlateBorder,
+                ),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Tastiera",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (showImeBar) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = "Tastiera",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (showImeBar) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 

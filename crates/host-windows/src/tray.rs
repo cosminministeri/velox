@@ -411,8 +411,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.10.0";
-    const WINDOW_TITLE: &str = "Velox v0.10.0";
+    const APP_VERSION_TAG: &str = "v0.11.0";
+    const WINDOW_TITLE: &str = "Velox v0.11.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -529,6 +529,18 @@ mod platform {
         PeerEntry { label, ip: peer.ip }
     }
 
+    fn friend_access_rank(access: FriendAccess) -> u8 {
+        match access {
+            FriendAccess::Unattended => 3,
+            FriendAccess::AskApproval => 2,
+            FriendAccess::ViewOnly => 1,
+        }
+    }
+
+    fn normalize_device_key(raw: &str) -> String {
+        raw.trim().to_ascii_lowercase()
+    }
+
     fn build_unified_combo_entries(
         friends: &[FriendEntry],
         online_friend_ids: &HashSet<String>,
@@ -539,34 +551,156 @@ mod platform {
             .filter(|p| p.online)
             .map(|p| p.ip.as_str())
             .collect();
+        let online_ts_names: HashSet<String> = ts_peers
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| normalize_device_key(&p.name))
+            .filter(|n| !n.is_empty())
+            .collect();
 
-        let mut remote_friends: Vec<(bool, String, FriendEntry)> = Vec::new();
-        let mut local_invites: Vec<FriendEntry> = Vec::new();
+        // 1. Separate RemoteFriends vs LocalInvites, deduplicating RemoteFriends so each physical
+        //    device appears ONCE (highest privilege wins: Libero > Conferma > Solo vista).
+        let mut dedup_remote: Vec<(bool, FriendEntry)> = Vec::new();
+        let mut raw_local_invites: Vec<FriendEntry> = Vec::new();
 
         for entry in friends {
             if is_local_invite_entry(entry) {
-                local_invites.push(entry.clone());
-            } else {
-                let is_online = online_friend_ids.contains(&entry.velox_id)
-                    || entry
+                raw_local_invites.push(entry.clone());
+                continue;
+            }
+            let norm_name = normalize_device_key(&entry.name);
+            let is_online = online_friend_ids.contains(&entry.velox_id)
+                || entry
+                    .tailscale_ip
+                    .as_deref()
+                    .is_some_and(|ts| online_ts_ips.contains(ts))
+                || (!norm_name.is_empty() && online_ts_names.contains(&norm_name));
+
+            let existing_pos = dedup_remote.iter().position(|(_, existing)| {
+                existing.velox_id.eq_ignore_ascii_case(&entry.velox_id)
+                    || existing.cert_sha256.eq_ignore_ascii_case(&entry.cert_sha256)
+                    || existing
                         .tailscale_ip
                         .as_deref()
-                        .is_some_and(|ts| online_ts_ips.contains(ts));
-                remote_friends.push((
-                    is_online,
-                    entry.name.to_ascii_lowercase(),
-                    entry.clone(),
-                ));
+                        .zip(entry.tailscale_ip.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    || (!norm_name.is_empty()
+                        && normalize_device_key(&existing.name) == norm_name)
+            });
+
+            if let Some(pos) = existing_pos {
+                let (existing_online, existing_entry) = &mut dedup_remote[pos];
+                let merged_online = *existing_online || is_online;
+                let incoming_better =
+                    friend_access_rank(entry.access) > friend_access_rank(existing_entry.access);
+                if incoming_better {
+                    let mut promoted = entry.clone();
+                    if promoted.lan_ip.is_none() {
+                        promoted.lan_ip = existing_entry.lan_ip.clone();
+                    }
+                    if promoted.tailscale_ip.is_none() {
+                        promoted.tailscale_ip = existing_entry.tailscale_ip.clone();
+                    }
+                    if promoted.public_endpoint.is_none() {
+                        promoted.public_endpoint = existing_entry.public_endpoint.clone();
+                    }
+                    if promoted.signaling_server.is_none() {
+                        promoted.signaling_server = existing_entry.signaling_server.clone();
+                    }
+                    *existing_entry = promoted;
+                } else {
+                    if existing_entry.lan_ip.is_none() {
+                        existing_entry.lan_ip = entry.lan_ip.clone();
+                    }
+                    if existing_entry.tailscale_ip.is_none() {
+                        existing_entry.tailscale_ip = entry.tailscale_ip.clone();
+                    }
+                    if existing_entry.public_endpoint.is_none() {
+                        existing_entry.public_endpoint = entry.public_endpoint.clone();
+                    }
+                    if existing_entry.signaling_server.is_none() {
+                        existing_entry.signaling_server = entry.signaling_server.clone();
+                    }
+                }
+                *existing_online = merged_online;
+            } else {
+                dedup_remote.push((is_online, entry.clone()));
             }
         }
 
-        remote_friends.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        local_invites.sort_by_key(|a| a.name.to_ascii_lowercase());
+        // Collect all identities covered by deduplicated RemoteFriends so we suppress redundant
+        // "Ospite" (LocalInvite) cards when Libero access exists AND redundant Tailscale cards.
+        let mut unattended_names: HashSet<String> = HashSet::new();
+        let mut known_friend_ips: HashSet<String> = HashSet::new();
+        let mut known_friend_names: HashSet<String> = HashSet::new();
+        for (_, entry) in &dedup_remote {
+            let norm_name = normalize_device_key(&entry.name);
+            if !norm_name.is_empty() {
+                known_friend_names.insert(norm_name.clone());
+                if entry.access == FriendAccess::Unattended {
+                    unattended_names.insert(norm_name);
+                }
+            }
+            if let Some(ip) = entry.tailscale_ip.as_deref() {
+                known_friend_ips.insert(normalize_device_key(ip));
+            }
+            if let Some(ip) = entry.lan_ip.as_deref() {
+                known_friend_ips.insert(normalize_device_key(ip));
+            }
+        }
+
+        // 2. Keep only LocalInvites that are NOT superseded by an Unattended ("Libero") RemoteFriend,
+        //    and deduplicate multiple LocalInvites with the same name (highest privilege wins).
+        let mut local_invites: Vec<FriendEntry> = Vec::new();
+        for invite in raw_local_invites {
+            let norm_name = normalize_device_key(&invite.name);
+            if !norm_name.is_empty() && unattended_names.contains(&norm_name) {
+                continue;
+            }
+            if let Some(existing) = local_invites
+                .iter_mut()
+                .find(|e| normalize_device_key(&e.name) == norm_name)
+            {
+                if friend_access_rank(invite.access) > friend_access_rank(existing.access) {
+                    *existing = invite;
+                }
+            } else {
+                local_invites.push(invite);
+            }
+        }
+
+        // 3. Sort RemoteFriends (online first, then highest access, then alphabetical) & LocalInvites.
+        let mut remote_friends: Vec<(bool, u8, String, FriendEntry)> = dedup_remote
+            .into_iter()
+            .map(|(online, entry)| {
+                let rank = friend_access_rank(entry.access);
+                let sort_name = normalize_device_key(&entry.name);
+                (online, rank, sort_name, entry)
+            })
+            .collect();
+        remote_friends.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        local_invites.sort_by_key(|a| normalize_device_key(&a.name));
+
+        // 4. Suppress raw Tailscale peers that already have a RemoteFriend card (by IP or hostname).
+        let filtered_ts_peers: Vec<TailscalePeer> = ts_peers
+            .iter()
+            .filter(|peer| {
+                let ip_key = normalize_device_key(&peer.ip);
+                let name_key = normalize_device_key(&peer.name);
+                !known_friend_ips.contains(&ip_key)
+                    && (name_key.is_empty() || !known_friend_names.contains(&name_key))
+            })
+            .cloned()
+            .collect();
 
         let mut items = Vec::with_capacity(
-            remote_friends.len() + local_invites.len() + ts_peers.len(),
+            remote_friends.len() + local_invites.len() + filtered_ts_peers.len(),
         );
-        for (online, _, entry) in remote_friends {
+        for (online, _, _, entry) in remote_friends {
             #[cfg(test)]
             let label = format_friend_combo_label(&entry, online);
             items.push(ComboEntry::RemoteFriend {
@@ -585,7 +719,7 @@ mod platform {
                 label,
             });
         }
-        for peer in ts_peers.iter().cloned() {
+        for peer in filtered_ts_peers {
             items.push(ComboEntry::TailscalePeer(format_tailscale_peer_entry(peer)));
         }
         items
@@ -734,6 +868,7 @@ mod platform {
     fn overlay_user_local_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
         overlay_client_settings(dst, src);
         dst.start_minimized = src.start_minimized;
+        dst.close_to_tray = src.close_to_tray;
     }
 
     fn overlay_host_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
@@ -745,6 +880,7 @@ mod platform {
         dst.host_audio_exclude_process = src.host_audio_exclude_process.clone();
         dst.host_fec_enabled = src.host_fec_enabled;
         dst.start_minimized = src.start_minimized;
+        dst.close_to_tray = src.close_to_tray;
     }
 
     pub(super) fn load_effective_settings_for_startup(config_dir: &Path) -> VeloxSettings {
@@ -4325,6 +4461,10 @@ mod platform {
                 // saving it via the per-user fallback even in non-elevated Companion Mode.
                 apply_and_save_setting(hwnd, ctx, false, |s| s.start_minimized = minimized);
             }
+            DashboardHit::SettingCloseToTray(close_to_tray) => {
+                // `close_to_tray` controls whether clicking `X` exits completely or hides to tray.
+                apply_and_save_setting(hwnd, ctx, false, |s| s.close_to_tray = close_to_tray);
+            }
             DashboardHit::SettingClientWindowed(windowed) => {
                 apply_and_save_setting(hwnd, ctx, false, |s| s.client_windowed_default = windowed);
             }
@@ -4851,7 +4991,18 @@ mod platform {
                 LRESULT(0)
             }
             WM_CLOSE => {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let close_to_tray = if !ptr.is_null() {
+                    (&*ptr).state.borrow().settings.close_to_tray
+                } else {
+                    false
+                };
+                if close_to_tray {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else if !ptr.is_null() {
+                    handle_dashboard_hit(hwnd, &*ptr, DashboardHit::ExitApp);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -5346,7 +5497,8 @@ mod platform {
                 FriendEntry {
                     velox_id: "VLX-BBBB-2222".to_owned(),
                     name: "Alfa".to_owned(),
-                    cert_sha256: TEST_SHA.to_owned(),
+                    cert_sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                        .to_owned(),
                     friend_secret: "5555-6666-7777-8888".to_owned(),
                     access: FriendAccess::ViewOnly,
                     os: "windows".to_owned(),
@@ -5403,6 +5555,103 @@ mod platform {
         }
 
         #[test]
+        fn deduplicates_devices_suppressing_guest_and_tailscale_when_libero_exists() {
+            let friends = vec![
+                // Lower-privilege duplicate for PC Fisso (should be merged into Libero)
+                FriendEntry {
+                    velox_id: "VLX-OLD1-0001".to_owned(),
+                    name: "cosmin-fisso".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "OLD1-2222-3333-4444".to_owned(),
+                    access: FriendAccess::AskApproval,
+                    os: "windows".to_owned(),
+                    port: 47984,
+                    lan_ip: Some("192.168.1.50".to_owned()),
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+                // Full Unattended ("Libero") entry for the same PC Fisso
+                FriendEntry {
+                    velox_id: "VLX-MAIN-1111".to_owned(),
+                    name: "cosmin-fisso".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                    access: FriendAccess::Unattended,
+                    os: "windows".to_owned(),
+                    port: 47984,
+                    lan_ip: None,
+                    public_endpoint: None,
+                    tailscale_ip: Some("100.70.188.79".to_owned()),
+                    signaling_server: None,
+                },
+                // Local guest invite ("Ospite") with same name -> MUST be hidden once Libero exists
+                FriendEntry {
+                    velox_id: "INV-9999-8888".to_owned(),
+                    name: "cosmin-fisso".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "GUST-1111-2222-3333".to_owned(),
+                    access: FriendAccess::AskApproval,
+                    os: "invite".to_owned(),
+                    port: 47984,
+                    lan_ip: None,
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+                // Unrelated genuine guest invite -> MUST remain visible so it can be revoked
+                FriendEntry {
+                    velox_id: "INV-7777-6666".to_owned(),
+                    name: "Amico-Esterno".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "EXT1-1111-2222-3333".to_owned(),
+                    access: FriendAccess::AskApproval,
+                    os: "invite".to_owned(),
+                    port: 47984,
+                    lan_ip: None,
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                },
+            ];
+            let ts_peers = vec![
+                // Duplicate Tailscale peer for cosmin-fisso -> MUST be suppressed while lighting up Online
+                TailscalePeer {
+                    name: "cosmin-fisso".to_owned(),
+                    ip: "100.70.188.79".to_owned(),
+                    os: "windows".to_owned(),
+                    online: true,
+                },
+                // Distinct Tailscale peer -> MUST remain visible
+                TailscalePeer {
+                    name: "cosmin-pixel".to_owned(),
+                    ip: "100.123.217.67".to_owned(),
+                    os: "android".to_owned(),
+                    online: true,
+                },
+            ];
+
+            let combo = build_unified_combo_entries(&friends, &HashSet::new(), &ts_peers);
+            assert_eq!(combo.len(), 3, "expected 1 Libero PC Fisso + 1 unrelated guest + 1 distinct TS peer");
+            assert!(matches!(
+                &combo[0],
+                ComboEntry::RemoteFriend { entry, online: true, .. }
+                    if entry.name == "cosmin-fisso"
+                        && entry.access == FriendAccess::Unattended
+                        && entry.lan_ip.as_deref() == Some("192.168.1.50")
+                        && entry.tailscale_ip.as_deref() == Some("100.70.188.79")
+            ));
+            assert!(matches!(
+                &combo[1],
+                ComboEntry::LocalInvite { entry, .. } if entry.name == "Amico-Esterno"
+            ));
+            assert!(matches!(
+                &combo[2],
+                ComboEntry::TailscalePeer(p) if p.ip == "100.123.217.67"
+            ));
+        }
+
+        #[test]
         fn parses_tailscale_status_peers_excluding_self_and_sorting_online_first() {
             let sample = "\
 100.70.188.79   cosmin-fisso   user@  windows  -
@@ -5439,18 +5688,19 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.7.2"), (0, 7, 2));
             assert_eq!(parse_velox_window_version("Velox v0.9.0"), (0, 9, 0));
             assert_eq!(parse_velox_window_version("Velox v0.9.1"), (0, 9, 1));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 10, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.10.0"), (0, 10, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 11, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.10.0")
-                    > parse_velox_window_version("Velox v0.9.1")
+                parse_velox_window_version("Velox v0.11.0")
+                    > parse_velox_window_version("Velox v0.10.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.10.1")
+                parse_velox_window_version("Velox v0.11.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
-                parse_velox_window_version("Velox v0.11")
+                parse_velox_window_version("Velox v0.12")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
 

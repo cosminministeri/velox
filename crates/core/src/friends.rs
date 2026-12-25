@@ -178,6 +178,18 @@ pub struct FriendsStore {
     pub entries: Vec<FriendEntry>,
 }
 
+fn is_local_guest_invite(entry: &FriendEntry) -> bool {
+    entry.velox_id.starts_with("INV-") || entry.os.eq_ignore_ascii_case("invite")
+}
+
+fn access_rank(access: FriendAccess) -> u8 {
+    match access {
+        FriendAccess::Unattended => 3,
+        FriendAccess::AskApproval => 2,
+        FriendAccess::ViewOnly => 1,
+    }
+}
+
 impl FriendsStore {
     /// Loads a friends store from JSON. Returns an empty store if the file is absent,
     /// exceeds 256 KiB, or is corrupt.
@@ -223,9 +235,30 @@ impl FriendsStore {
         write_secret_file_atomic(path, json.as_bytes())
     }
 
-    /// Inserts or updates a friend entry deduplicated by `velox_id`, respecting [`MAX_FRIENDS`].
+    /// Inserts or updates a friend entry deduplicated by `velox_id` (and automatically cleaning
+    /// superseded duplicate/guest entries for the same device when granting `Unattended` access),
+    /// respecting [`MAX_FRIENDS`].
     pub fn upsert(&mut self, entry: FriendEntry) -> Result<(), String> {
         let clean = entry.normalized()?;
+        let incoming_is_invite = is_local_guest_invite(&clean);
+
+        if !incoming_is_invite && clean.access == FriendAccess::Unattended {
+            // Deduplicate lower-privilege RemoteFriend duplicates for the exact same remote device
+            // (preserving `INV-*` LocalInvite auth secrets so incoming peers are never broken).
+            self.entries.retain(|existing| {
+                if existing.velox_id.eq_ignore_ascii_case(&clean.velox_id)
+                    || is_local_guest_invite(existing)
+                {
+                    return true;
+                }
+                let same_device = existing
+                    .cert_sha256
+                    .eq_ignore_ascii_case(&clean.cert_sha256)
+                    || existing.name.eq_ignore_ascii_case(&clean.name);
+                !(same_device && access_rank(existing.access) <= access_rank(clean.access))
+            });
+        }
+
         if let Some(existing) = self
             .entries
             .iter_mut()

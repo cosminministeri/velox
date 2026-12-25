@@ -27,9 +27,9 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.10.0** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.11.0** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **Installazione & Runtime** | **1 solo Wizard Windows (`Velox-Setup.exe`, ~4.9 MB)** che fa tutto (zero `.zip`, zero `.bat`, zero PowerShell) + **1 APK Android (`Velox-Android.apk`)** · App 100% nativa GPU Direct2D+DirectWrite che **si apre sempre in finestra di default** | Installer pesanti / Electron 150–400 MB RAM |
+| **Installazione & Privacy Opt-In** | **1 solo Wizard Windows (`Velox-Setup.exe`, ~4.9 MB)** + **1 APK Android (`Velox-Android.apk`)** · **Hosting attivo SOLO quando Velox è aperto** (a programma chiuso 0 porte aperte e 0 connessioni accettate) · scelta in `⚙ Impostazioni` tra **Chiudi del tutto** (default) o **Rimani nel Tray** · lista dispositivi pulita (1 sola card per PC/telefono) | Servizi sempre esposti in background o Electron 150–400 MB RAM |
 | **Ag-Sync Integrato Bidirezionale (PC ↔ PC · Android ↔ PC)** | **Sposta file & interi progetti in ENTRAMBE le direzioni** sul tunnel QUIC `0x05`: **Controllore → Controllato** (Drag & Drop, `Ctrl+C`/`Ctrl+V`, `Invia File/Progetto`) e **Controllato → Controllore** (`Ctrl+C` sul PC controllato → `Ctrl+V` sul PC controllore con toast live, oppure click 1-tap su pillola **`⇄ File` → `SCARICA ← PC CONTROLLATO`** su `Desktop`, **`OneDrive / Desktop`**, `Documenti`, `Download`, **dischi `D:\`..`Z:\`** con auto-copia `CF_HDROP`!) · **Smart Exclude**, **SHA-256** + **backup `.velox-backups/`** | Limiti dimensione, monodirezionali o upload su cloud terzi |
 | **Appunti Istantanei (`Ctrl+C` ↔ `Ctrl+V`)** | **Bidirezionali PC ↔ PC e Android ↔ PC** via `WM_CLIPBOARDUPDATE` + flush pre-`Ctrl+V` + `apply_remote_sync`: **Testo (2 MiB)**, **Immagini/Screenshot PNG & DIB (8 MiB, WIC nativo)** e **File `CF_HDROP`** (copi file in Esplora File su PC A e li incolli realmente su PC B!) | Spesso solo testo con ritardi o rotto con servizio Admin |
 | **Account / Cloud** | **Zero account**, **Lista Amici stile Parsec** (`Velox ID`) su **LAN / STUN+UPnP / Signaling P2P** (+ Tailscale opzionale) | Account obbligatorio e relay proprietari |
@@ -38,7 +38,7 @@ Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un 
 | **Pipeline Client PC** | **Zero-Copy VRAM D3D11 MF Decoder → `ID3D11VideoProcessor` → `IDXGISwapChain1`** (`< 1 ms`, VSync ON/OFF, **Ultra `2560×1440`** nativo, guardia TDR) + HUD `Enc · Dec · Net ms · ZC · FEC` | GDI / WebGL / compositing browser |
 | **Trasporto Video & Audio** | **Hybrid MoQ Per-GOP Uni-Streams + Reed-Solomon GF(256) FEC Datagrams (0-RTT recovery)** + BBR + ABR Queuing-Delay + **WASAPI Echo Cancellation** (esclude Discord/Teams) | TCP HoL-blocking o UDP raw senza FEC |
 | **Aggiornamenti** | **Auto-Updater In-App 1-Tap (Windows + Android)**: pulsante **`↻ Aggiorna`** sempre visibile in cima su entrambi i sistemi, pull P2P Tailscale/LAN (`:47987`) + GitHub Releases, preserva sempre `SYSTEM+UAC` | Download manuali o updater Electron pesanti |
-| **Bidirezionalità** | **PC → PC**, **Android → PC** e **PC → Android** (rootless `MediaProjection` + `Accessibility`) | Spesso solo monodirezionale |
+| **Bidirezionalità** | **PC ↔ PC**, **Android ↔ PC** e **Android ↔ Android** (rootless `MediaProjection` + `Accessibility`, Direct Touch, Tastiera IME + `Back`/`Home`/`Recents`) | Spesso solo monodirezionale |
 | **UX Smartphone** | Design Midnight Obsidian + Aurora, card dispositivi 1-tap `▶`, **Stats HUD stile Parsec** (`Enc/Dec/Net/ZC/FEC`), **Multi-Monitor `M1/2`** & **Audio Mute** in `QuickKeyBar`, **Qualità 1440p + H.264/HEVC**, Trackpad 1/2/3 dita, Touch diretto, **Pinch-to-Zoom 1x–5x**, `Tastiera` Gboard + `Win+X` & `Ctrl+Alt+Del` | Cursore scomodo su schermi piccoli |
 | **Accesso Unattended** | **Chiave Personale fissa** + Inviti Amico (`Libero` / `Chiedi conferma` / `Solo vista`) + PIN monouso + TLS 1.3 SHA-256 Pinning | Richiede login/approvazione continua |
 
@@ -105,7 +105,10 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.10.0 — Ag-Sync Bidirezionale Completo & Wizard Unico `Velox-Setup.exe`)
+### Scelte tecniche chiave (Velox v0.11.0 — Hosting Opt-In, Chiusura/Tray, Lista Pulita & Android ↔ Android)
+- **Hosting Rigorosamente Opt-In ("Solo a Velox aperto") + Scelta `Chiusura (X)`:** `VeloxService` (`SYSTEM`, necessario per UAC/Admin/Lock Screen/`Ctrl+Alt+Del`) resta **dormiente a 0 porte aperte** finché non apri `Velox.exe` (`Global\VeloxUiActive`). Da **`⚙ Impostazioni → Host → Chiusura finestra (X)`** puoi scegliere **`Chiudi del tutto`** (default: chiudendo la finestra si spegne subito anche l'hosting remoto) oppure **`Rimani nel Tray`**.
+- **Lista Dispositivi Pulita & Deduplicata (Windows + Android):** ogni dispositivo fisico compare **una sola volta** (se hai accesso **`Libero`**, eventuali vecchie voci **`Ospite`**, duplicati a privilegio inferiore o duplicati Tailscale/LAN vengono nascosti automaticamente mantenendo lo stato `Online` unificato).
+- **Android ↔ Android Completo:** oltre a PC ↔ PC e Android ↔ PC, puoi controllare uno smartphone Android da un altro smartphone Android con Direct Touch, **Tastiera IME (`TextInput`)**, barra navigazione nativa (`Back`/`Home`/`Recents`/`Notifications`/`Lock Screen`), File Ag-Sync e Clipboard.
 - **Installer Wizard Unico (`Velox-Setup.exe`):** un solo eseguibile grafico guidato Inno Setup 6 (`~4.9 MB`) senza `.zip`, `.bat` o `.ps1`: arresta pulitamente eventuali versioni precedenti, installa `Velox.exe` in `C:\Program Files\Velox\Velox.exe`, configura automaticamente il servizio `VeloxService` (`LocalSystem`, Admin + UAC + Lock Screen + `Ctrl+Alt+Del`), apre il Windows Firewall, crea il collegamento sul Desktop + voce di disinstallazione pulita in *Impostazioni Windows → App* (`Velox.exe --uninstall-service`) e apre subito Velox.
 - **Ag-Sync Bidirezionale Completo (Controllore ↔ Controllato & Android ↔ PC):** sullo stream QUIC `0x05` (`Semaphore(4)`) sposti file e interi progetti in **entrambe le direzioni**:
   - **Controllore → Controllato:** trascina file/cartelle sulla finestra Viewer (`WM_DROPFILES`), premi `Ctrl+C` → `Ctrl+V`, oppure clicca la pillola sempre visibile **`⇄ File`** (`Ctrl+Shift+F`) → `Invia File →` / `Invia Progetto →`.
@@ -132,9 +135,9 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Encoding Hardware NVENC H.264 High Zero-Copy (1080p60 CBR)** | **`3.23 ms`** *(3.10–3.49 ms steady)* | Media Foundation Async MFT via `IMFDXGIDeviceManager`, High Profile, `QvS=50`, 0 B-frames |
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (D3D11 Zero-Copy → SwapChain)** | **`< 1 ms`** | `IDXGISwapChain1` (`FLIP_DISCARD`), VSync configurabile ON/OFF |
-| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~4.86 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `11.58 MB` compresso LZMA2 + Servizio + Firewall + Disinstallazione) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~20.36 MB` (`v0.10.0` / `versionCode 13`) |
-| **Qualità & Verifica automatica** | **`231/231` test OK** | `0` warning `clippy -D warnings` · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~4.88 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `11.60 MB` compresso LZMA2 + Servizio opt-in + Firewall + Disinstallazione) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.45 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI), Debug firmato `~15.5 MB` (`v0.11.0` / `versionCode 14`) |
+| **Qualità & Verifica automatica** | **`232/232` test OK** | `0` warning `clippy -D warnings` · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -169,7 +172,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**). Dal secondo PC clicca **`Avvia ▶`** sulla card del tuo PC!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.10.0`, `versionCode 13`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.11.0`, `versionCode 14`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -254,12 +257,12 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (231 test)
+# 1. Lint rigoroso & suite completa test Rust (232 test)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.10.0
+.\scripts\build-installer.ps1 -Version 0.11.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service

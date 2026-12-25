@@ -411,8 +411,7 @@ fun StreamScreen(
 
         val fittedWidthDp = with(density) { geometry.fittedWidth.toDp() }
         val fittedHeightDp = with(density) { geometry.fittedHeight.toDp() }
-        val isAndroidHost = welcome.hostPlatform == FfiPlatform.ANDROID
-        val effectiveShowImeBar = showImeBar && !isAndroidHost && disconnectReason == null
+        val effectiveShowImeBar = showImeBar && disconnectReason == null
 
         // Hardware-decoded TextureView centered with exact aspect ratio and frame-locked zoom/pan transform
         Box(
@@ -535,7 +534,7 @@ fun StreamScreen(
                 },
                 onClearCtrlSticky = { ctrlSticky = false },
                 onClearAltSticky = { altSticky = false },
-                onToggleImeBar = { if (!isAndroidHost) showImeBar = it },
+                onToggleImeBar = { showImeBar = it },
                 onToggleStatsHud = {
                     val next = !showStatsHud
                     showStatsHud = next

@@ -2225,25 +2225,105 @@ private fun ConnectCard(
 ) {
     var showAllFriends by remember { mutableStateOf(false) }
     var showAllPeers by remember { mutableStateOf(false) }
-    val onlineFriendIds = remember(friends, peers) {
-        if (friends.isEmpty() || peers.isEmpty()) {
+
+    // Deduplicate saved friends (1 card per physical device; Libero supersedes Conferma/Vista/Ospite)
+    // and suppress redundant Tailscale/LAN peers that already appear as a saved Friend card.
+    val dedupedFriends = remember(friends) {
+        fun rank(access: String): Int = when (access.trim().lowercase(Locale.US)) {
+            "unattended" -> 3
+            "ask_approval", "ask" -> 2
+            else -> 1
+        }
+        fun isGuest(f: SavedFriend): Boolean =
+            f.veloxId.startsWith("INV-", ignoreCase = true) || f.os.equals("invite", ignoreCase = true)
+
+        val remote = ArrayList<SavedFriend>(friends.size)
+        val guests = ArrayList<SavedFriend>()
+        for (f in friends) {
+            if (isGuest(f)) {
+                guests.add(f)
+                continue
+            }
+            val normName = f.name.trim().lowercase(Locale.US)
+            val idx = remote.indexOfFirst { ex ->
+                ex.veloxId.equals(f.veloxId, ignoreCase = true) ||
+                    ex.certSha256.equals(f.certSha256, ignoreCase = true) ||
+                    (!ex.tailscaleIp.isNullOrBlank() && ex.tailscaleIp.equals(f.tailscaleIp, ignoreCase = true)) ||
+                    (normName.isNotEmpty() && ex.name.trim().lowercase(Locale.US) == normName)
+            }
+            if (idx >= 0) {
+                val ex = remote[idx]
+                if (rank(f.access) > rank(ex.access)) {
+                    remote[idx] = f.copy(
+                        lanIp = f.lanIp ?: ex.lanIp,
+                        tailscaleIp = f.tailscaleIp ?: ex.tailscaleIp,
+                        publicEndpoint = f.publicEndpoint ?: ex.publicEndpoint,
+                        signalingServer = f.signalingServer ?: ex.signalingServer,
+                    )
+                } else {
+                    remote[idx] = ex.copy(
+                        lanIp = ex.lanIp ?: f.lanIp,
+                        tailscaleIp = ex.tailscaleIp ?: f.tailscaleIp,
+                        publicEndpoint = ex.publicEndpoint ?: f.publicEndpoint,
+                        signalingServer = ex.signalingServer ?: f.signalingServer,
+                    )
+                }
+            } else {
+                remote.add(f)
+            }
+        }
+        val unattendedNames = remote
+            .filter { it.access.equals("unattended", ignoreCase = true) }
+            .mapTo(HashSet()) { it.name.trim().lowercase(Locale.US) }
+        val keptGuests = guests.filterNot { g ->
+            val n = g.name.trim().lowercase(Locale.US)
+            n.isNotEmpty() && n in unattendedNames
+        }
+        remote + keptGuests
+    }
+
+    val onlineFriendIds = remember(dedupedFriends, peers) {
+        if (dedupedFriends.isEmpty() || peers.isEmpty()) {
             emptySet()
         } else {
             val activeIps = HashSet<String>(peers.size * 2)
+            val activeNames = HashSet<String>(peers.size)
             for (peer in peers) {
                 if (peer.veloxActive || peer.online) {
                     activeIps.add(peer.ip.lowercase(Locale.US))
                     peer.lanIp?.let { activeIps.add(it.lowercase(Locale.US)) }
+                    peer.name.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { activeNames.add(it) }
                 }
             }
-            if (activeIps.isEmpty()) {
+            if (activeIps.isEmpty() && activeNames.isEmpty()) {
                 emptySet()
             } else {
-                friends.mapNotNullTo(HashSet()) { friend ->
+                dedupedFriends.mapNotNullTo(HashSet()) { friend ->
                     val lanMatch = friend.lanIp?.lowercase(Locale.US)?.let { it in activeIps } == true
                     val tsMatch = friend.tailscaleIp?.lowercase(Locale.US)?.let { it in activeIps } == true
-                    if (lanMatch || tsMatch) friend.veloxId.lowercase(Locale.US) else null
+                    val nameMatch = friend.name.trim().lowercase(Locale.US).let { it.isNotEmpty() && it in activeNames }
+                    if (lanMatch || tsMatch || nameMatch) friend.veloxId.lowercase(Locale.US) else null
                 }
+            }
+        }
+    }
+
+    val dedupedPeers = remember(dedupedFriends, peers) {
+        if (dedupedFriends.isEmpty()) {
+            peers
+        } else {
+            val friendIps = HashSet<String>(dedupedFriends.size * 2)
+            val friendNames = HashSet<String>(dedupedFriends.size)
+            for (f in dedupedFriends) {
+                f.lanIp?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { friendIps.add(it) }
+                f.tailscaleIp?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { friendIps.add(it) }
+                f.name.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { friendNames.add(it) }
+            }
+            peers.filterNot { peer ->
+                val ipMatch = peer.ip.trim().lowercase(Locale.US) in friendIps ||
+                    peer.lanIp?.trim()?.lowercase(Locale.US)?.let { it in friendIps } == true
+                val nameMatch = peer.name.trim().lowercase(Locale.US).let { it.isNotEmpty() && it in friendNames }
+                ipMatch || nameMatch
             }
         }
     }
@@ -2282,14 +2362,14 @@ private fun ConnectCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (friends.isNotEmpty()) {
+                        if (dedupedFriends.isNotEmpty()) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = VeloxColors.SlateElevated,
                                 border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                             ) {
                                 Text(
-                                    text = friends.size.toString(),
+                                    text = dedupedFriends.size.toString(),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VeloxColors.TextSecondary,
                                     maxLines = 1,
@@ -2317,11 +2397,11 @@ private fun ConnectCard(
                     }
                 }
 
-                if (friends.isNotEmpty()) {
-                    val visibleFriends = if (showAllFriends || friends.size <= 4) {
-                        friends
+                if (dedupedFriends.isNotEmpty()) {
+                    val visibleFriends = if (showAllFriends || dedupedFriends.size <= 4) {
+                        dedupedFriends
                     } else {
-                        friends.take(4)
+                        dedupedFriends.take(4)
                     }
                     visibleFriends.forEach { friend ->
                         key(friend.veloxId.lowercase(Locale.US)) {
@@ -2341,7 +2421,7 @@ private fun ConnectCard(
                             )
                         }
                     }
-                    if (friends.size > 4) {
+                    if (dedupedFriends.size > 4) {
                         TextButton(
                             onClick = { showAllFriends = !showAllFriends },
                             modifier = Modifier
@@ -2353,7 +2433,7 @@ private fun ConnectCard(
                                 text = if (showAllFriends) {
                                     "Mostra meno"
                                 } else {
-                                    "Mostra tutti (${friends.size})"
+                                    "Mostra tutti (${dedupedFriends.size})"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = VeloxColors.TextSecondary,
@@ -2409,8 +2489,8 @@ private fun ConnectCard(
                     }
                 }
 
-                if (peers.isNotEmpty()) {
-                    val visiblePeers = if (showAllPeers || peers.size <= 4) peers else peers.take(4)
+                if (dedupedPeers.isNotEmpty()) {
+                    val visiblePeers = if (showAllPeers || dedupedPeers.size <= 4) dedupedPeers else dedupedPeers.take(4)
                     visiblePeers.forEach { peer ->
                         key("${peer.ip.lowercase(Locale.US)}:${peer.port}") {
                             val isSelected = selectedPeerIp != null &&
@@ -2425,7 +2505,7 @@ private fun ConnectCard(
                             )
                         }
                     }
-                    if (peers.size > 4) {
+                    if (dedupedPeers.size > 4) {
                         TextButton(
                             onClick = { showAllPeers = !showAllPeers },
                             modifier = Modifier
@@ -2437,7 +2517,7 @@ private fun ConnectCard(
                                 text = if (showAllPeers) {
                                     "Mostra meno"
                                 } else {
-                                    "Mostra tutti (${peers.size})"
+                                    "Mostra tutti (${dedupedPeers.size})"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = VeloxColors.TextSecondary,
@@ -2448,6 +2528,8 @@ private fun ConnectCard(
                     Text(
                         text = if (peersLoading) {
                             "Ricerca dispositivi su Tailscale e LAN..."
+                        } else if (dedupedFriends.isNotEmpty() && peers.isNotEmpty()) {
+                            "Tutti i dispositivi rilevati sono già in Amici e Miei PC."
                         } else {
                             "Nessun dispositivo trovato · tocca Aggiorna o inserisci l'IP"
                         },

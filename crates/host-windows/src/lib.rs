@@ -4057,8 +4057,12 @@ pub fn run_gui_app() -> ExitCode {
         || (service::shared_service_config_dir().is_some()
             && service::is_velox_service_installed());
     if in_service_mode {
+        // Acquire `Global\VeloxUiActive` BEFORE waiting for `--system-host` so `VeloxService`
+        // wakes from dormant standby and starts hosting strictly while this app is open.
+        // Dropping `_ui_presence_guard` when Velox closes immediately shuts down `--system-host`.
+        let _ui_presence_guard = service::acquire_ui_presence_guard();
         if !service::is_system_host_running() {
-            for _ in 0..25 {
+            for _ in 0..35 {
                 std::thread::sleep(Duration::from_millis(100));
                 if service::is_system_host_running() {
                     break;

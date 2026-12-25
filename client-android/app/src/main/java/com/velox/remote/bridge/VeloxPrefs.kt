@@ -253,19 +253,43 @@ object VeloxPrefs {
         out
     }
 
+    private fun accessRank(access: String): Int = when (access.trim().lowercase(Locale.US)) {
+        "unattended" -> 3
+        "ask_approval", "ask" -> 2
+        else -> 1
+    }
+
+    private fun isLocalGuestInvite(friend: SavedFriend): Boolean =
+        friend.veloxId.startsWith("INV-", ignoreCase = true) ||
+            friend.os.equals("invite", ignoreCase = true)
+
     fun upsertSavedFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
         synchronized(friendsLock) {
             val existing = getSavedFriends(context)
             val sanitized = sanitizeFriend(friend) ?: return existing
+            val incomingIsInvite = isLocalGuestInvite(sanitized)
+            val incomingRank = accessRank(sanitized.access)
             val updated = ArrayList<SavedFriend>(minOf(existing.size + 1, MAX_SAVED_FRIENDS))
             var replaced = false
             for (item in existing) {
                 if (item.veloxId.equals(sanitized.veloxId, ignoreCase = true)) {
                     updated.add(sanitized)
                     replaced = true
-                } else {
-                    updated.add(item)
+                    continue
                 }
+                // If saving a full "Libero" (unattended) remote device, drop superseded duplicate
+                // remote entries for the exact same physical device (by cert, unique Tailscale IP, or name;
+                // never solely by private RFC1918 LAN IP which can collide across separate home networks).
+                if (!incomingIsInvite && sanitized.access.equals("unattended", ignoreCase = true) && !isLocalGuestInvite(item)) {
+                    val sameCert = item.certSha256.equals(sanitized.certSha256, ignoreCase = true)
+                    val sameTs = !item.tailscaleIp.isNullOrBlank() &&
+                        item.tailscaleIp.equals(sanitized.tailscaleIp, ignoreCase = true)
+                    val sameName = item.name.trim().equals(sanitized.name.trim(), ignoreCase = true)
+                    if ((sameCert || sameTs || sameName) && accessRank(item.access) <= incomingRank) {
+                        continue
+                    }
+                }
+                updated.add(item)
             }
             if (!replaced) {
                 updated.add(0, sanitized)

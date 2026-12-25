@@ -15,6 +15,13 @@ pub const SERVICE_NAME: &str = "VeloxService";
 pub const SYSTEM_HOST_ALIVE_EVENT: &str = "Global\\VeloxSystemHostAlive";
 /// Named kernel event signaled by `VeloxService` to request graceful shutdown of `--system-host`.
 pub const SYSTEM_HOST_STOP_EVENT: &str = "Global\\VeloxSystemHostStop";
+/// Named kernel mutex created by `VeloxService` and held by the active `Velox.exe` UI/Tray process.
+/// When nobody holds this mutex (Velox closed or not opened), `VeloxService` stays dormant with
+/// zero listening sockets and refuses all incoming connections.
+pub const UI_ACTIVE_MUTEX: &str = "Global\\VeloxUiActive";
+/// Auto-reset wake event signaled when `Velox.exe` opens or closes so `VeloxService` starts/stops
+/// `--system-host` within milliseconds.
+pub const UI_WAKE_EVENT: &str = "Global\\VeloxUiWake";
 /// Marker file placed in `%PROGRAMDATA%\Velox` when installed in Windows Service mode.
 pub const SERVICE_MODE_MARKER: &str = "service.mode";
 
@@ -175,6 +182,33 @@ pub fn is_system_host_running() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// RAII guard holding `Global\VeloxUiActive` for the lifetime of the open `Velox.exe` UI/Tray.
+///
+/// Must stay on the thread that acquired it (`!Send`, `!Sync`) because Win32 mutexes are
+/// thread-affine. Dropping it releases the mutex and signals `Global\VeloxUiWake` so
+/// `VeloxService` immediately stops `--system-host` (zero background hosting when closed).
+pub struct UiPresenceGuard {
+    #[cfg(windows)]
+    _guard: win::UiPresenceGuardInner,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// Acquires `Global\VeloxUiActive` (if `VeloxService` is running) and wakes `VeloxService`
+/// so `--system-host` starts while Velox is open.
+pub fn acquire_ui_presence_guard() -> Option<UiPresenceGuard> {
+    #[cfg(windows)]
+    {
+        win::acquire_ui_presence_guard().map(|guard| UiPresenceGuard {
+            _guard: guard,
+            _not_send_sync: PhantomData,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -1183,7 +1217,7 @@ mod win {
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
         UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
+        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -1205,7 +1239,8 @@ mod win {
         ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER,
         ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
         ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ, HANDLE,
-        HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_OBJECT_0, WIN32_ERROR,
+        HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
@@ -1269,11 +1304,12 @@ mod win {
     };
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId,
-        GetExitCodeProcess, OpenEventW, OpenProcess, OpenProcessToken,
-        QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject,
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
-        PROCESS_SYNCHRONIZE, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
+        CreateEventW, CreateMutexW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId,
+        GetExitCodeProcess, OpenEventW, OpenMutexW, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent, TerminateProcess,
+        WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+        EVENT_MODIFY_STATE, PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_SYNCHRONIZE,
+        STARTUPINFOW, SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
         FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, GetUserProfileDirectoryW,
@@ -1288,6 +1324,13 @@ mod win {
     const SYSTEM_HOST_ALIVE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)";
     /// Full Control exclusively for SYSTEM (`SY`) and Built-in Administrators (`BA`).
     const SYSTEM_HOST_STOP_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+    /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `SYNCHRONIZE | MUTEX_MODIFY_STATE`
+    /// (`0x00100001`) exclusively for Interactive Console Users (`IU`).
+    const UI_ACTIVE_MUTEX_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)";
+    /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `EVENT_MODIFY_STATE`
+    /// (`0x00000002`) exclusively for Interactive Console Users (`IU`).
+    const UI_WAKE_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000002;;;IU)";
+    const MUTEX_MODIFY_STATE_MASK: u32 = 0x0000_0001;
     /// Protected DACL (`D:P`) granting Full Control ONLY to SYSTEM and Administrators (for secrets).
     const FILE_SYSTEM_AND_ADMINS_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
     /// Protected DACL (`D:P`) granting Full Control to SYSTEM and Administrators, and Read-Only (`GR`)
@@ -1326,7 +1369,7 @@ mod win {
     );
 
     const NO_ACTIVE_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
-    const SUPERVISOR_POLL_MS: u32 = 500;
+    const SUPERVISOR_POLL_MS: u32 = 350;
     const CHILD_GRACEFUL_STOP_TIMEOUT_MS: u32 = 3_000;
     const CHILD_RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
     const CHILD_HEALTHY_UPTIME_THRESHOLD: Duration = Duration::from_secs(5);
@@ -1711,6 +1754,60 @@ mod win {
         let dir = program_data_velox_dir();
         if is_running_as_system() || dir.join(SERVICE_MODE_MARKER).is_file() {
             Some(dir)
+        } else {
+            None
+        }
+    }
+
+    pub(super) struct UiPresenceGuardInner {
+        handle: HandleGuard,
+    }
+
+    impl Drop for UiPresenceGuardInner {
+        fn drop(&mut self) {
+            // SAFETY: This guard is `!Send`/`!Sync` and owns the mutex acquired on this thread.
+            let _ = unsafe { ReleaseMutex(self.handle.raw()) };
+            signal_ui_wake_event();
+        }
+    }
+
+    fn signal_ui_wake_event() {
+        let name = to_wide_null(UI_WAKE_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        if let Ok(handle) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name.as_ptr())) } {
+            if let Some(guard) = HandleGuard::new(handle) {
+                let _ = unsafe { SetEvent(guard.raw()) };
+            }
+        }
+    }
+
+    pub(super) fn acquire_ui_presence_guard() -> Option<UiPresenceGuardInner> {
+        let name = to_wide_null(UI_ACTIVE_MUTEX);
+        let access = SYNCHRONIZATION_ACCESS_RIGHTS(
+            SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE_MASK,
+        );
+        // Retry briefly in case VeloxService is still creating the kernel object right after boot/install.
+        let mut handle_opt = None;
+        for attempt in 0..15 {
+            // SAFETY: `name` is null-terminated UTF-16.
+            match unsafe { OpenMutexW(access, false, PCWSTR::from_raw(name.as_ptr())) } {
+                Ok(h) => {
+                    handle_opt = HandleGuard::new(h);
+                    break;
+                }
+                Err(_) if attempt + 1 < 15 => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+        let handle = handle_opt?;
+        // Wait up to 1.5s to acquire ownership cleanly (handles transient probes by VeloxService).
+        // SAFETY: `handle.raw()` is a valid mutex handle.
+        let wait = unsafe { WaitForSingleObject(handle.raw(), 1_500) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            signal_ui_wake_event();
+            Some(UiPresenceGuardInner { handle })
         } else {
             None
         }
@@ -3735,19 +3832,28 @@ mod win {
             register_or_update_velox_service(&dest_exe, &effective_args)?;
             start_velox_service(Duration::from_secs(10))?;
 
-            // Verify `--system-host` actually comes online and publishes `Global\VeloxSystemHostAlive`.
-            let mut host_online = false;
-            for _ in 0..100 {
-                if is_system_host_running() {
-                    host_online = true;
+            // VeloxService now runs in on-demand standby (zero listening ports until Velox.exe opens).
+            // Verify the service actually initialized its `Global\VeloxUiActive` presence mutex cleanly.
+            let ui_mutex_name = to_wide_null(UI_ACTIVE_MUTEX);
+            let probe_access = SYNCHRONIZATION_ACCESS_RIGHTS(
+                SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE_MASK,
+            );
+            let mut service_ready = false;
+            for _ in 0..30 {
+                if let Ok(h) = unsafe {
+                    OpenMutexW(probe_access, false, PCWSTR::from_raw(ui_mutex_name.as_ptr()))
+                } {
+                    let _g = HandleGuard::new(h);
+                    service_ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if !host_online {
-                return Err(format!(
-                    "VeloxService è avviato ma --system-host non ha risposto entro 10s (verifica se un'altra app occupa UDP {effective_port})."
-                ));
+            if !service_ready {
+                return Err(
+                    "VeloxService è avviato ma non ha inizializzato il canale di presenza UI entro 3s."
+                        .to_owned(),
+                );
             }
 
             if opts.no_desktop_shortcut {
@@ -4095,6 +4201,24 @@ mod win {
             }
         };
 
+        let ui_mutex = match create_ui_active_mutex() {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxUiActive");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
+        let ui_wake_event = match create_ui_wake_event() {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxUiWake");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
             rt.status_handle = Some(SendServiceStatusHandle(status_handle));
@@ -4151,15 +4275,23 @@ mod win {
             let _ = SESSION_CHANGED_FLAG.swap(false, Ordering::SeqCst);
             // SAFETY: Returns the active physical console session ID or `0xFFFFFFFF`.
             let console_session = unsafe { WTSGetActiveConsoleSessionId() };
+            // Enforce strict opt-in hosting: `--system-host` runs ONLY while the user's Velox app
+            // (window or System Tray) is open and holding `Global\VeloxUiActive`.
+            let ui_active = is_velox_ui_active(&ui_mutex);
 
-            if console_session == NO_ACTIVE_CONSOLE_SESSION {
+            if console_session == NO_ACTIVE_CONSOLE_SESSION || !ui_active {
                 if let Some(old_child) = child.take() {
                     tracing::info!(
                         pid = old_child.pid,
                         session_id = old_child.session_id,
-                        "no active console session; stopping --system-host"
+                        ui_active,
+                        "Velox UI closed or no active console session; stopping --system-host"
                     );
                     stop_child_gracefully(old_child, &stop_event);
+                }
+                if !ui_active {
+                    // Reset crash backoff once Velox UI is closed so reopening starts immediately.
+                    last_spawn_attempt = None;
                 }
             } else {
                 match child.take() {
@@ -4213,8 +4345,9 @@ mod win {
                 break;
             }
 
-            // SAFETY: `wake_event` is valid for the entire supervisor loop.
-            let _ = unsafe { WaitForSingleObject(wake_event.raw(), SUPERVISOR_POLL_MS) };
+            // SAFETY: Both handles remain valid for the entire supervisor loop.
+            let wait_handles = [wake_event.raw(), ui_wake_event.raw()];
+            let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, SUPERVISOR_POLL_MS) };
         }
 
         if let Some(active_child) = child.take() {
@@ -4322,6 +4455,52 @@ mod win {
         // Ensure clean unsignaled state even if a handle already existed.
         let _ = unsafe { ResetEvent(guard.raw()) };
         Ok(guard)
+    }
+
+    fn create_ui_active_mutex() -> Result<HandleGuard, String> {
+        let sd = SecurityDescriptorGuard::from_sddl(UI_ACTIVE_MUTEX_SDDL)?;
+        let sa = sd.as_security_attributes();
+        let name = to_wide_null(UI_ACTIVE_MUTEX);
+
+        // SAFETY: `sa` points to `sd` which outlives `CreateMutexW`; `initial_owner = false`
+        // so `VeloxService` starts dormant until `Velox.exe` opens and acquires the mutex.
+        let handle = unsafe {
+            CreateMutexW(Some(&sa), false, PCWSTR::from_raw(name.as_ptr()))
+        }
+        .map_err(|e| format!("CreateMutexW(VeloxUiActive) failed: {e}"))?;
+        HandleGuard::new(handle)
+            .ok_or_else(|| "CreateMutexW(VeloxUiActive) returned invalid handle".to_owned())
+    }
+
+    fn create_ui_wake_event() -> Result<HandleGuard, String> {
+        let sd = SecurityDescriptorGuard::from_sddl(UI_WAKE_EVENT_SDDL)?;
+        let sa = sd.as_security_attributes();
+        let name = to_wide_null(UI_WAKE_EVENT);
+
+        // SAFETY: Auto-reset event (`bManualReset = false`) so `WaitForMultipleObjects` clears it cleanly.
+        let handle = unsafe {
+            CreateEventW(Some(&sa), false, false, PCWSTR::from_raw(name.as_ptr()))
+        }
+        .map_err(|e| format!("CreateEventW(VeloxUiWake) failed: {e}"))?;
+        HandleGuard::new(handle)
+            .ok_or_else(|| "CreateEventW(VeloxUiWake) returned invalid handle".to_owned())
+    }
+
+    /// Probes whether the interactive `Velox.exe` UI/Tray currently holds `Global\VeloxUiActive`.
+    /// Returns `true` ONLY when another process holds the mutex (`WAIT_TIMEOUT`). If the mutex is
+    /// free (`WAIT_OBJECT_0`) or abandoned after a crash (`WAIT_ABANDONED`), releases it immediately
+    /// and returns `false`.
+    fn is_velox_ui_active(ui_mutex: &HandleGuard) -> bool {
+        // SAFETY: `ui_mutex.raw()` is a valid mutex handle owned by the service supervisor.
+        let wait = unsafe { WaitForSingleObject(ui_mutex.raw(), 0) };
+        if wait == WAIT_TIMEOUT {
+            true
+        } else {
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                let _ = unsafe { ReleaseMutex(ui_mutex.raw()) };
+            }
+            false
+        }
     }
 
     fn stop_child_gracefully(child: ChildHostProcess, stop_event: &HandleGuard) {

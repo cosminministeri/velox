@@ -187,6 +187,7 @@ pub enum DashboardHit {
     SettingHostAudioExclude(u8), // 0 = None, 1 = discord.exe, 2 = ms-teams.exe
     SettingHostFec(bool),
     SettingStartMinimized(bool),
+    SettingCloseToTray(bool),
     SettingClientWindowed(bool),
     SettingClientVsync(bool),
     SettingClientImmersive(bool),
@@ -632,6 +633,24 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
                     },
                 ],
             },
+            SettingRowSpec {
+                title: "Chiusura finestra (X)",
+                subtitle: "Scegli se chiudere o restare nel Tray".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "Chiudi del tutto",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingCloseToTray(false),
+                        active: !settings.close_to_tray,
+                    },
+                    SettingOptionSpec {
+                        label: "Rimani nel Tray",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingCloseToTray(true),
+                        active: settings.close_to_tray,
+                    },
+                ],
+            },
         ]
     } else {
         vec![
@@ -765,13 +784,21 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
     }
 }
 
+fn settings_row_metrics(row_count: usize) -> (f32, f32, f32) {
+    if row_count <= 7 {
+        (SETTINGS_ROW_START_Y, SETTINGS_ROW_H, 32.0)
+    } else {
+        (117.0, 45.0, 30.0)
+    }
+}
+
 /// Pure single-source-of-truth hit regions for the right-side Settings view (`tab = 0` Host, `1` Client).
 #[cfg(test)]
 pub fn compute_settings_hit_regions(
     tab: usize,
     settings: &VeloxSettings,
 ) -> Vec<HitRegion<DashboardHit>> {
-    let mut hits = Vec::with_capacity(28);
+    let mut hits = Vec::with_capacity(30);
     hits.push(HitRegion {
         rect: RECT_BTN_SETTINGS_BACK,
         hit: DashboardHit::ToggleSettingsView,
@@ -785,9 +812,11 @@ pub fn compute_settings_hit_regions(
         hit: DashboardHit::SettingsTab(1),
     });
     let rows = settings_rows_spec(tab, settings);
+    let (start_y, row_h, track_h) = settings_row_metrics(rows.len());
+    let track_offset = (row_h - track_h) * 0.5;
     for (row_idx, row) in rows.iter().enumerate() {
-        let ry = SETTINGS_ROW_START_Y + (row_idx as f32) * SETTINGS_ROW_H;
-        let track = DipRect::new(SETTINGS_TRACK_X, ry + 9.0, SETTINGS_TRACK_W, 32.0);
+        let ry = start_y + (row_idx as f32) * row_h;
+        let track = DipRect::new(SETTINGS_TRACK_X, ry + track_offset, SETTINGS_TRACK_W, track_h);
         let weights: Vec<f32> = row.options.iter().map(|o| o.weight).collect();
         let rects = split_pill_rects(track, &weights);
         for (opt, rect) in row.options.iter().zip(rects) {
@@ -1710,12 +1739,16 @@ impl D2dUiRenderer {
             hit: DashboardHit::SettingsTab(1),
         });
 
-        // Settings Glass Card with 7 cleanly aligned rows
+        // Settings Glass Card with cleanly aligned rows (7 on Client, 8 on Host)
         self.draw_glass_card(SETTINGS_CARD_RECT, 14.0, false, false);
         let rows = settings_rows_spec(vm.settings_tab, &vm.settings);
+        let (start_y, row_h, track_h) = settings_row_metrics(rows.len());
+        let track_offset = (row_h - track_h) * 0.5;
+        let title_offset = if row_h >= 49.0 { 7.0 } else { 5.0 };
+        let sub_offset = if row_h >= 49.0 { 26.0 } else { 23.0 };
         let div_brush = solid(&self.rt, rgba(0x1E, 0x2D, 0x47, 0.55)).ok();
         for (row_idx, row) in rows.iter().enumerate() {
-            let ry = SETTINGS_ROW_START_Y + (row_idx as f32) * SETTINGS_ROW_H;
+            let ry = start_y + (row_idx as f32) * row_h;
             if row_idx > 0 {
                 if let Some(ref db) = div_brush {
                     self.rt.DrawLine(
@@ -1730,17 +1763,17 @@ impl D2dUiRenderer {
             self.draw_text(
                 row.title,
                 &self.formats.setting_label,
-                DipRect::new(310.0, ry + 7.0, 188.0, 18.0),
+                DipRect::new(310.0, ry + title_offset, 188.0, 18.0),
                 C_TEXT_PRIMARY,
             );
             self.draw_text(
                 &row.subtitle,
                 &self.formats.small,
-                DipRect::new(310.0, ry + 26.0, 188.0, 16.0),
+                DipRect::new(310.0, ry + sub_offset, 188.0, 16.0),
                 C_TEXT_MUTED,
             );
 
-            let track = DipRect::new(SETTINGS_TRACK_X, ry + 9.0, SETTINGS_TRACK_W, 32.0);
+            let track = DipRect::new(SETTINGS_TRACK_X, ry + track_offset, SETTINGS_TRACK_W, track_h);
             self.fill_and_stroke_rrect(track, 9.0, C_TRACK_BG, C_CARD_BORDER, 1.0);
             let weights: Vec<f32> = row.options.iter().map(|o| o.weight).collect();
             let rects = split_pill_rects(track, &weights);
@@ -3247,6 +3280,12 @@ mod tests {
         assert!(host_regions
             .iter()
             .any(|r| r.hit == DashboardHit::SettingStartMinimized(true)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingCloseToTray(false)));
+        assert!(host_regions
+            .iter()
+            .any(|r| r.hit == DashboardHit::SettingCloseToTray(true)));
         assert!(host_regions
             .iter()
             .any(|r| r.hit == DashboardHit::SettingsResetDefaults));

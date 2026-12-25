@@ -60,6 +60,7 @@ pub struct VeloxSettings {
     pub host_audio_exclude_process: Option<String>,
     pub host_fec_enabled: bool,
     pub start_minimized: bool,
+    pub close_to_tray: bool,
 
     // Client settings
     pub client_windowed_default: bool,
@@ -82,6 +83,7 @@ impl Default for VeloxSettings {
             host_audio_exclude_process: None,
             host_fec_enabled: false,
             start_minimized: false,
+            close_to_tray: false,
             client_windowed_default: true,
             client_vsync: false,
             client_immersive_default: true,
@@ -262,6 +264,7 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     out.push_str(",\n");
     let _ = writeln!(&mut out, "  \"host_fec_enabled\": {},", s.host_fec_enabled);
     let _ = writeln!(&mut out, "  \"start_minimized\": {},", s.start_minimized);
+    let _ = writeln!(&mut out, "  \"close_to_tray\": {},", s.close_to_tray);
     let _ = writeln!(
         &mut out,
         "  \"client_windowed_default\": {},",
@@ -586,6 +589,7 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             }
             ("host_fec_enabled", JsonValue::Bool(b)) => out.host_fec_enabled = b,
             ("start_minimized", JsonValue::Bool(b)) => out.start_minimized = b,
+            ("close_to_tray", JsonValue::Bool(b)) => out.close_to_tray = b,
             ("client_windowed_default", JsonValue::Bool(b)) => out.client_windowed_default = b,
             ("client_vsync", JsonValue::Bool(b)) => out.client_vsync = b,
             ("client_immersive_default", JsonValue::Bool(b)) => out.client_immersive_default = b,
@@ -619,6 +623,7 @@ mod tests {
     fn defaults_enforce_windowed_client_and_expected_values() {
         let def = VeloxSettings::default();
         assert!(def.client_windowed_default);
+        assert!(!def.close_to_tray);
         assert!(!def.client_vsync);
         assert!(def.client_immersive_default);
         assert!(def.client_show_overlay_button);
@@ -647,6 +652,7 @@ mod tests {
             host_audio_exclude_process: Some("discord.exe".to_owned()),
             host_fec_enabled: true,
             start_minimized: true,
+            close_to_tray: true,
             client_windowed_default: false,
             client_vsync: true,
             client_immersive_default: false,
