@@ -1,5 +1,6 @@
 package com.velox.remote.host
 
+import android.content.Context
 import android.util.Base64
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.VeloxPrefs
@@ -72,8 +73,63 @@ object TailscalePeerDiscovery {
         var port: Int,
         var online: Boolean,
         var veloxActive: Boolean,
+        var userTag: String?,
         var authority: Int, // 3 = confirmed Velox UDP host, 2 = API / UDP peer list, 1 = cached
     )
+
+    suspend fun findPeerByUserTag(
+        context: Context,
+        targetTag: String,
+        cachedPeers: List<DiscoveredPeer>,
+    ): DiscoveredPeer? {
+        val cleanTarget = VeloxPrefs.sanitizeUserTag(targetTag)
+            ?: targetTag.trim().takeIf { it.isNotEmpty() }
+            ?: return null
+
+        fun pickBestMatch(pool: List<DiscoveredPeer>): DiscoveredPeer? =
+            pool.asSequence()
+                .filter { it.userTag?.equals(cleanTarget, ignoreCase = true) == true && it.ip.isNotBlank() }
+                .sortedWith(
+                    compareByDescending<DiscoveredPeer> { it.veloxActive }
+                        .thenByDescending { it.online },
+                )
+                .firstOrNull()
+
+        pickBestMatch(cachedPeers)?.let { return it }
+
+        val appCtx = context.applicationContext ?: context
+        val discovered = withContext(Dispatchers.IO) {
+            val selfIps = NetworkAddressProbe.discoverLocalIpv4Addresses().toSet()
+            val savedPeers = VeloxPrefs.getSavedPeers(appCtx)
+            val savedFriends = VeloxPrefs.getSavedFriends(appCtx)
+            val lastHost = VeloxPrefs.getLastHost(appCtx)?.host
+            val tsKey = VeloxPrefs.getTailscaleApiKey(appCtx)
+
+            val seeds = buildSet {
+                lastHost?.let { add(it) }
+                savedFriends.forEach { friend ->
+                    friend.tailscaleIp?.let { add(it) }
+                    friend.lanIp?.let { add(it) }
+                }
+                savedPeers.forEach { peer ->
+                    add(peer.ip)
+                    peer.lanIp?.let { add(it) }
+                }
+            }
+            discoverPeers(
+                selfIps = selfIps,
+                seedIps = seeds,
+                cachedPeers = (cachedPeers + savedPeers).distinctBy { it.ip.lowercase(Locale.US) },
+                tailscaleApiKey = tsKey,
+            )
+        }
+        if (discovered.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                VeloxPrefs.savePeers(appCtx, discovered)
+            }
+        }
+        return pickBestMatch(discovered)
+    }
 
     suspend fun discoverPeers(
         selfIps: Set<String>,
@@ -324,6 +380,7 @@ object TailscalePeerDiscovery {
                 val hostOs = sanitizeLabel(hostObj.optNonNullString("os"), 24)?.lowercase(Locale.US) ?: "windows"
                 val hostPort = hostObj.optInt("port", DEFAULT_VELOX_PORT)
                     .takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
+                val hostUserTag = VeloxPrefs.sanitizeUserTag(hostObj.optNonNullString("user_tag"))
 
                 confirmedHostsOut.add(
                     DiscoveredPeer(
@@ -334,6 +391,7 @@ object TailscalePeerDiscovery {
                         port = hostPort,
                         online = reportedOnline || reportedVelox,
                         veloxActive = reportedVelox,
+                        userTag = hostUserTag,
                     ),
                 )
             }
@@ -355,6 +413,7 @@ object TailscalePeerDiscovery {
                 .takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
             // Never trust third-party "velox":true assertions in peers[]; Round 2 probes verify it.
             val peerOnline = obj.optBoolean("online", false)
+            val peerUserTag = VeloxPrefs.sanitizeUserTag(obj.optNonNullString("user_tag"))
 
             announcedPeersOut.add(
                 DiscoveredPeer(
@@ -365,6 +424,7 @@ object TailscalePeerDiscovery {
                     port = peerPort,
                     online = peerOnline,
                     veloxActive = false,
+                    userTag = peerUserTag,
                 ),
             )
         }
@@ -545,6 +605,7 @@ object TailscalePeerDiscovery {
             val cleanName = sanitizeLabel(peer.name, 64) ?: cleanIp
             val cleanOs = sanitizeLabel(peer.os, 24)?.lowercase(Locale.US) ?: "windows"
             val cleanPort = peer.port.takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
+            val cleanUserTag = VeloxPrefs.sanitizeUserTag(peer.userTag)
             // Only direct host UDP replies (authority >= 3) can assert live Velox availability.
             val liveVelox = authority >= 3 && peer.veloxActive
             val liveOnline = authority >= 2 && (peer.online || liveVelox)
@@ -560,6 +621,7 @@ object TailscalePeerDiscovery {
                         port = cleanPort,
                         online = liveOnline,
                         veloxActive = liveVelox,
+                        userTag = cleanUserTag,
                         authority = authority,
                     ),
                 )
@@ -580,6 +642,7 @@ object TailscalePeerDiscovery {
                 }
                 if (cleanOs.isNotEmpty()) existing.os = cleanOs
                 existing.port = cleanPort
+                if (cleanUserTag != null) existing.userTag = cleanUserTag
                 existing.authority = authority
             } else {
                 if (existing.lanIp == null) {
@@ -594,6 +657,9 @@ object TailscalePeerDiscovery {
                 }
                 if (existing.authority < 3 && cleanPort != DEFAULT_VELOX_PORT) {
                     existing.port = cleanPort
+                }
+                if (existing.userTag == null && cleanUserTag != null) {
+                    existing.userTag = cleanUserTag
                 }
             }
         }
@@ -617,6 +683,7 @@ object TailscalePeerDiscovery {
                     port = slot.port,
                     online = slot.online || slot.veloxActive,
                     veloxActive = slot.veloxActive,
+                    userTag = slot.userTag,
                 )
             }
             .sortedWith(
@@ -785,14 +852,8 @@ object TailscalePeerDiscovery {
 
     private fun isRawIpLabel(label: String): Boolean = parseIpv4Bytes(label) != null
 
-    private fun sanitizeLabel(raw: String?, maxLen: Int): String? {
-        val cleaned = raw?.trim()
-            ?.filterNot { it.isISOControl() }
-            ?.take(maxLen)
-            ?.trim()
-            .orEmpty()
-        return cleaned.takeIf { it.isNotEmpty() }
-    }
+    private fun sanitizeLabel(raw: String?, maxLen: Int): String? =
+        VeloxPrefs.sanitizeDisplayText(raw, maxLen)
 
     private fun JSONObject.optNonNullString(key: String): String? {
         if (!has(key) || isNull(key)) return null

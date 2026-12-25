@@ -1,4 +1,4 @@
-; Velox 0.10.0 — Single-File Windows Wizard Installer (Inno Setup 6)
+; Velox 0.15.0 — Single-File Windows Wizard Installer (Inno Setup 6)
 ; Installa e configura tutto in un unico wizard pulito (zero .zip, zero .bat, zero .ps1):
 ;   1. Arresta in modo pulito VeloxService (senza ritardi su PC nuovi e senza innescare SC_ACTION_RESTART)
 ;   2. Installa Velox.exe in C:\Program Files\Velox\Velox.exe
@@ -8,7 +8,7 @@
 ;   5. Avvia Velox automaticamente al termine (sia in modalità wizard sia in aggiornamento silenzioso)
 
 #ifndef VeloxVersion
-  #define VeloxVersion "0.14.1"
+  #define VeloxVersion "0.15.0"
 #endif
 
 [Setup]
@@ -70,7 +70,7 @@ Name: "{group}\Disinstalla Velox"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Velox"; Filename: "{app}\Velox.exe"; WorkingDir: "{app}"; Comment: "Velox - Remote Desktop Nativo Ultra-Low Latency"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Velox.exe"; Parameters: "--install-service --silent --no-relaunch --no-desktop-shortcut"; StatusMsg: "Configurazione servizio Velox (Admin, UAC, Firewall)..."; Flags: runhidden waituntilterminated
+Filename: "{app}\Velox.exe"; Parameters: "--install-service --silent --no-relaunch --no-desktop-shortcut {code:GetVeloxUsernameArg}"; StatusMsg: "Configurazione servizio Velox (Admin, UAC, Firewall)..."; Flags: runhidden waituntilterminated
 Filename: "{app}\Velox.exe"; Description: "Avvia Velox adesso"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\Velox.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
@@ -78,6 +78,163 @@ Filename: "{app}\Velox.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 Filename: "{app}\Velox.exe"; Parameters: "--uninstall-service --silent"; RunOnceId: "UninstallVeloxService"; Flags: runhidden waituntilterminated
 
 [Code]
+var
+  UsernamePage: TInputQueryWizardPage;
+
+function IsAsciiAlnum(Ch: Char): Boolean;
+begin
+  Result := ((Ch >= 'A') and (Ch <= 'Z')) or
+            ((Ch >= 'a') and (Ch <= 'z')) or
+            ((Ch >= '0') and (Ch <= '9'));
+end;
+
+function IsAllowedUsernameChar(Ch: Char): Boolean;
+begin
+  Result := IsAsciiAlnum(Ch) or (Ch = '_') or (Ch = '-');
+end;
+
+function SanitizeVeloxUsername(const Raw: String): String;
+var
+  Trimmed: String;
+  Cleaned: String;
+  I: Integer;
+  Ch: Char;
+begin
+  Trimmed := Trim(Raw);
+  Cleaned := '';
+  for I := 1 to Length(Trimmed) do
+  begin
+    Ch := Trimmed[I];
+    if IsAllowedUsernameChar(Ch) then
+      Cleaned := Cleaned + Ch;
+  end;
+  while (Length(Cleaned) > 0) and (not IsAsciiAlnum(Cleaned[1])) do
+    Delete(Cleaned, 1, 1);
+  if Length(Cleaned) > 24 then
+    Cleaned := Copy(Cleaned, 1, 24);
+  if Length(Cleaned) < 3 then
+    Result := 'VeloxUser'
+  else
+    Result := Cleaned;
+end;
+
+function ValidateVeloxUsername(const Raw: String): Boolean;
+var
+  S: String;
+  I: Integer;
+begin
+  S := Trim(Raw);
+  if (Length(S) < 3) or (Length(S) > 24) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if not IsAsciiAlnum(S[1]) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  for I := 1 to Length(S) do
+  begin
+    if not IsAllowedUsernameChar(S[I]) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function ReadExistingVeloxUsername(): String;
+var
+  SettingsPath: String;
+  Content: AnsiString;
+  TextContent: String;
+  KeyPos: Integer;
+  StartQuote: Integer;
+  EndQuote: Integer;
+  Candidate: String;
+begin
+  Result := '';
+  SettingsPath := ExpandConstant('{commonappdata}\Velox\settings.json');
+  if not FileExists(SettingsPath) then
+    Exit;
+  if not LoadStringFromFile(SettingsPath, Content) then
+    Exit;
+  TextContent := String(Content);
+  KeyPos := Pos('"user_name"', TextContent);
+  if KeyPos = 0 then
+    Exit;
+  Delete(TextContent, 1, KeyPos + Length('"user_name"') - 1);
+  KeyPos := Pos(':', TextContent);
+  if KeyPos = 0 then
+    Exit;
+  Delete(TextContent, 1, KeyPos);
+  TextContent := Trim(TextContent);
+  if (Length(TextContent) = 0) or (TextContent[1] <> '"') then
+    Exit;
+  StartQuote := 1;
+  Delete(TextContent, 1, StartQuote);
+  EndQuote := Pos('"', TextContent);
+  if EndQuote <= 1 then
+    Exit;
+  Candidate := Copy(TextContent, 1, EndQuote - 1);
+  if ValidateVeloxUsername(Candidate) then
+    Result := Candidate;
+end;
+
+procedure InitializeWizard();
+var
+  DefaultUser: String;
+begin
+  UsernamePage := CreateInputQueryPage(
+    wpWelcome,
+    'Scegli il tuo Username Velox',
+    'I tuoi amici ti aggiungeranno semplicemente con Username#12345 (come su Parsec).',
+    'Scegli il nome visibile ai tuoi amici (3–24 caratteri: lettere, numeri, _ o -). Il codice univoco a 5 cifre (#XXXXX) verrà generato automaticamente e non si ripeterà mai.'
+  );
+  UsernamePage.Add('Il tuo Username:', False);
+  DefaultUser := ReadExistingVeloxUsername();
+  if DefaultUser = '' then
+    DefaultUser := SanitizeVeloxUsername(GetUserNameString());
+  UsernamePage.Values[0] := DefaultUser;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (UsernamePage <> nil) and (CurPageID = UsernamePage.ID) then
+  begin
+    if not ValidateVeloxUsername(UsernamePage.Values[0]) then
+    begin
+      MsgBox(
+        'Username non valido.' + #13#10 + #13#10 +
+        'Inserisci da 3 a 24 caratteri: deve iniziare con una lettera o un numero e può contenere solo lettere (A-Z, a-z), numeri (0-9), _ o -.',
+        mbError,
+        MB_OK
+      );
+      Result := False;
+    end;
+  end;
+end;
+
+function GetVeloxUsernameArg(Param: String): String;
+var
+  CleanName: String;
+begin
+  // Su aggiornamenti silenziosi (/VERYSILENT o /SILENT) preserviamo al 100% username e #XXXXX esistenti.
+  if WizardSilent() or (UsernamePage = nil) then
+  begin
+    Result := '';
+    Exit;
+  end;
+  CleanName := Trim(UsernamePage.Values[0]);
+  if ValidateVeloxUsername(CleanName) then
+    Result := '--username "' + CleanName + '"'
+  else
+    Result := '';
+end;
+
 procedure StopRunningVeloxBeforeInstall();
 var
   ResultCode: Integer;

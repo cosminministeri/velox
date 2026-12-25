@@ -35,6 +35,9 @@ pub const KICK_ACTIVE_CLIENT_EVENT: &str = "Global\\VeloxKickClient";
 /// Auto-reset event signaled by the floating session badge `Kick & Blocca (5m)` button so
 /// `--system-host` kicks the active guest and blocks reconnects from their IP for 5 minutes.
 pub const KICK_AND_BLOCK_CLIENT_EVENT: &str = "Global\\VeloxKickBlockClient";
+/// Named kernel mutex serializing cross-process read-modify-write access to `friends.json`
+/// between `--system-host` (`NT AUTHORITY\SYSTEM`) and the elevated Companion Dashboard.
+pub const FRIENDS_LOCK_MUTEX: &str = "Global\\VeloxFriendsLock";
 /// Windows Task Scheduler name for automatic elevated login startup (`RunLevel=HighestAvailable`).
 pub const AUTOSTART_TASK_NAME: &str = "VeloxAutostart";
 /// Marker file placed in `%PROGRAMDATA%\Velox` when installed in Windows Service mode.
@@ -65,6 +68,7 @@ pub struct ServiceLiveStatus {
     pub pairing_code: String,
     pub cert_sha256: String,
     pub velox_id: String,
+    pub user_tag: Option<String>,
     pub lan_ip: String,
     pub tailscale_ip: Option<String>,
     pub public_endpoint: Option<String>,
@@ -430,6 +434,22 @@ pub fn allow_authenticated_users_read(path: &Path) {
     }
 }
 
+/// Serializes cross-process read-modify-write mutations of `friends.json` using the named
+/// Windows mutex `Global\VeloxFriendsLock` (`SYSTEM + Administrators`, 3s timeout, handles
+/// `WAIT_ABANDONED` safely). Falls back to running `f()` directly if the OS mutex cannot be
+/// opened in unprivileged standalone/test environments.
+pub fn with_friends_store_lock<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    {
+        let _guard = win::acquire_friends_store_lock();
+        f()
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}
+
 /// Returns `true` if `VeloxService` is registered with the local Windows Service Control Manager.
 pub fn is_velox_service_installed() -> bool {
     #[cfg(windows)]
@@ -534,6 +554,7 @@ struct InstallServiceOptions {
     no_relaunch: bool,
     silent: bool,
     no_desktop_shortcut: bool,
+    username: Option<String>,
     has_explicit_service_args: bool,
     service_args: Vec<OsString>,
     port: u16,
@@ -562,6 +583,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
     let mut no_relaunch = false;
     let mut silent = false;
     let mut no_desktop_shortcut = false;
+    let mut username = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -569,6 +591,13 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
             idx += 1;
             continue;
         };
+        if let Some(inline_val) = token.strip_prefix("--username=") {
+            if let Ok(valid) = velox_core::friends::validate_username(inline_val) {
+                username = Some(valid);
+            }
+            idx += 1;
+            continue;
+        }
         match token {
             "--caller-pid" => {
                 if let Some(pid) = args
@@ -579,6 +608,20 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
                 {
                     caller_pid = Some(pid);
                     idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            "--username" => {
+                if let Some(raw_user) = args.get(idx + 1).and_then(|v| v.to_str()) {
+                    if let Ok(valid) = velox_core::friends::validate_username(raw_user) {
+                        username = Some(valid);
+                        idx += 2;
+                    } else if raw_user.starts_with("--") {
+                        idx += 1;
+                    } else {
+                        idx += 2;
+                    }
                 } else {
                     idx += 1;
                 }
@@ -615,6 +658,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
         no_relaunch,
         silent,
         no_desktop_shortcut,
+        username,
         has_explicit_service_args,
         service_args: safe_args,
         port,
@@ -978,6 +1022,9 @@ fn serialize_live_status_json(status: &ServiceLiveStatus) -> String {
     push_json_key(&mut out, "velox_id", false);
     push_json_str(&mut out, &status.velox_id);
 
+    push_json_key(&mut out, "user_tag", false);
+    push_json_opt_str(&mut out, status.user_tag.as_deref());
+
     push_json_key(&mut out, "lan_ip", false);
     push_json_str(&mut out, &status.lan_ip);
 
@@ -1100,6 +1147,7 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
             "pairing_code" => status.pairing_code = parser.parse_string()?,
             "cert_sha256" => status.cert_sha256 = parser.parse_string()?,
             "velox_id" => status.velox_id = parser.parse_string()?,
+            "user_tag" => status.user_tag = parser.parse_opt_string()?,
             "lan_ip" => status.lan_ip = parser.parse_string()?,
             "tailscale_ip" => status.tailscale_ip = parser.parse_opt_string()?,
             "public_endpoint" => status.public_endpoint = parser.parse_opt_string()?,
@@ -1393,9 +1441,9 @@ mod win {
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
         UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        AUTOSTART_TASK_NAME, KICK_ACTIVE_CLIENT_EVENT, KICK_AND_BLOCK_CLIENT_EVENT,
-        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX,
-        UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
+        AUTOSTART_TASK_NAME, FRIENDS_LOCK_MUTEX, KICK_ACTIVE_CLIENT_EVENT,
+        KICK_AND_BLOCK_CLIENT_EVENT, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
+        UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -3825,6 +3873,30 @@ mod win {
             params_vec.push(OsString::from("--silent"));
         }
         params_vec.extend(filter_safe_service_args(extra_service_args));
+        let mut idx = 0usize;
+        while idx < extra_service_args.len() {
+            if let Some(tok) = extra_service_args[idx].to_str() {
+                if let Some(val) = tok.strip_prefix("--username=") {
+                    if let Ok(valid) = velox_core::friends::validate_username(val) {
+                        params_vec.push(OsString::from("--username"));
+                        params_vec.push(OsString::from(valid));
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if tok == "--username" {
+                    if let Some(val) = extra_service_args.get(idx + 1).and_then(|v| v.to_str()) {
+                        if let Ok(valid) = velox_core::friends::validate_username(val) {
+                            params_vec.push(OsString::from("--username"));
+                            params_vec.push(OsString::from(valid));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                }
+            }
+            idx += 1;
+        }
 
         let verb_w = to_wide_null("runas");
         let file_w = to_wide_null_os(current_exe.as_os_str());
@@ -4306,6 +4378,66 @@ mod win {
             migrate_user_config_to_program_data(&program_data_dir);
             write_service_mode_marker_atomically(&program_data_dir)?;
 
+            // Ensure TLS identity exists right during installation so we can initialize the
+            // Parsec-style `Username#12345` tag atomically into `ProgramData\Velox\settings.json`.
+            let cert_sha256 = match velox_core::security::HostIdentity::load_or_generate(
+                &program_data_dir,
+            ) {
+                Ok(id) => {
+                    let _ = restrict_file_to_system_and_admins(&program_data_dir.join("host_key.der"));
+                    allow_authenticated_users_read(&program_data_dir.join("host_cert.der"));
+                    id.cert_sha256
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "HostIdentity non generabile durante installazione; uso seed fallback per tag"
+                    );
+                    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Velox-PC".to_owned());
+                    velox_core::security::sha256_hex(host.as_bytes())
+                }
+            };
+
+            let settings_path = program_data_dir.join(velox_core::settings::SETTINGS_FILENAME);
+            let mut settings = velox_core::settings::VeloxSettings::load(&settings_path);
+            let avoid_tags: Vec<String> = velox_core::friends::FriendsStore::load(
+                &program_data_dir.join(crate::FRIENDS_FILENAME),
+            )
+            .entries
+            .into_iter()
+            .filter_map(|e| e.user_tag)
+            .collect();
+
+            let mut settings_changed = false;
+            if let Some(ref requested_user) = opts.username {
+                match settings.set_username(requested_user, &cert_sha256, &avoid_tags) {
+                    Ok(tag) => {
+                        tracing::info!(user_tag = %tag, "username Velox configurato durante installazione");
+                        settings_changed = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            username = %requested_user,
+                            error = %err,
+                            "username passato a --install-service ignorato"
+                        );
+                    }
+                }
+            }
+            if settings.current_user_tag().is_none() {
+                let fallback = crate::default_windows_username();
+                if settings.ensure_user_tag(&cert_sha256, &fallback, &avoid_tags) {
+                    settings_changed = true;
+                }
+            }
+            if settings_changed {
+                if let Err(err) = settings.save_atomic(&settings_path) {
+                    tracing::warn!(error = %err, "salvataggio settings.json durante installazione fallito");
+                } else {
+                    allow_authenticated_users_read(&settings_path);
+                }
+            }
+
             enable_software_sas_policy()?;
             configure_firewall_rules_native(&dest_exe, effective_port);
             register_or_update_velox_service(&dest_exe, &effective_args)?;
@@ -4313,10 +4445,7 @@ mod win {
 
             // Synchronize elevated Windows logon autostart (`VeloxAutostart`) with `settings.json`
             // (enabled by default on fresh installs, preserved if the user toggled it off).
-            let autostart_desired = velox_core::settings::VeloxSettings::load(
-                &program_data_dir.join(velox_core::settings::SETTINGS_FILENAME),
-            )
-            .auto_start_windows;
+            let autostart_desired = settings.auto_start_windows;
             if let Err(err) = configure_windows_autostart_native(autostart_desired) {
                 tracing::warn!(
                     enabled = autostart_desired,
@@ -4377,15 +4506,19 @@ mod win {
     pub(super) fn run_install_service_cli(rest_args: &[OsString]) -> ExitCode {
         let opts = parse_install_service_options(rest_args);
         if !(is_running_as_admin() || is_running_as_system()) {
-            let forward_args: &[OsString] = if opts.has_explicit_service_args {
-                &opts.service_args
+            let mut forward_args: Vec<OsString> = if opts.has_explicit_service_args {
+                opts.service_args.clone()
             } else {
-                &[]
+                Vec::new()
             };
+            if let Some(ref u) = opts.username {
+                forward_args.push(OsString::from("--username"));
+                forward_args.push(OsString::from(u));
+            }
             if !opts.elevated_attempt
                 && launch_install_service_elevated(
                     0,
-                    forward_args,
+                    &forward_args,
                     true,
                     opts.no_relaunch,
                     opts.silent,
@@ -5028,6 +5161,72 @@ mod win {
             .ok_or_else(|| "CreateMutexW(VeloxUiActive) returned invalid handle".to_owned())
     }
 
+    pub(super) struct FriendsLockGuard {
+        handle: HandleGuard,
+        held: bool,
+    }
+
+    impl Drop for FriendsLockGuard {
+        fn drop(&mut self) {
+            if self.held {
+                // SAFETY: `self.handle` is a valid mutex handle owned by this thread via
+                // `WaitForSingleObject` returning `WAIT_OBJECT_0` or `WAIT_ABANDONED`.
+                unsafe {
+                    let _ = ReleaseMutex(self.handle.raw());
+                }
+            }
+        }
+    }
+
+    pub(super) fn acquire_friends_store_lock() -> Option<FriendsLockGuard> {
+        const FRIENDS_LOCK_TIMEOUT_MS: u32 = 3_000;
+        let name_global = to_wide_null(FRIENDS_LOCK_MUTEX);
+
+        let handle_guard = SecurityDescriptorGuard::from_sddl(SYSTEM_HOST_STOP_SDDL)
+            .ok()
+            .and_then(|sd| {
+                let sa = sd.as_security_attributes();
+                // SAFETY: `sa` points to `sd` which outlives `CreateMutexW`; `name_global` is NUL-terminated.
+                unsafe { CreateMutexW(Some(&sa), false, PCWSTR::from_raw(name_global.as_ptr())) }
+                    .ok()
+                    .and_then(HandleGuard::new)
+            })
+            .or_else(|| {
+                let access = SYNCHRONIZATION_ACCESS_RIGHTS(
+                    SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE_MASK,
+                );
+                // SAFETY: `name_global` is NUL-terminated UTF-16.
+                unsafe { OpenMutexW(access, false, PCWSTR::from_raw(name_global.as_ptr())) }
+                    .ok()
+                    .and_then(HandleGuard::new)
+            })
+            .or_else(|| {
+                let name_local = to_wide_null("Local\\VeloxFriendsLock");
+                // SAFETY: `name_local` is NUL-terminated UTF-16; default DACL for standalone non-admin runs.
+                unsafe { CreateMutexW(None, false, PCWSTR::from_raw(name_local.as_ptr())) }
+                    .ok()
+                    .and_then(HandleGuard::new)
+            })?;
+
+        // SAFETY: `handle_guard` owns a valid mutex HANDLE; bounded 3s wait avoids deadlocks.
+        let wait_res = unsafe { WaitForSingleObject(handle_guard.raw(), FRIENDS_LOCK_TIMEOUT_MS) };
+        if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+            if wait_res == WAIT_ABANDONED {
+                tracing::warn!("acquired abandoned Global\\VeloxFriendsLock mutex; continuing safely");
+            }
+            Some(FriendsLockGuard {
+                handle: handle_guard,
+                held: true,
+            })
+        } else {
+            tracing::warn!(
+                wait_code = wait_res.0,
+                "timed out waiting for Global\\VeloxFriendsLock; proceeding without lock"
+            );
+            None
+        }
+    }
+
     fn create_ui_wake_event() -> Result<HandleGuard, String> {
         create_named_auto_event(UI_WAKE_EVENT, UI_WAKE_EVENT_SDDL)
     }
@@ -5408,6 +5607,7 @@ mod tests {
             cert_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_owned(),
             velox_id: "VELOX-ABCD-1234".to_owned(),
+            user_tag: Some("Cosmin#48291".to_owned()),
             lan_ip: "192.168.1.50".to_owned(),
             tailscale_ip: Some("100.64.12.34".to_owned()),
             public_endpoint: Some("203.0.113.10:47984".to_owned()),
@@ -5447,6 +5647,7 @@ mod tests {
         let parsed = parse_live_status_json(raw).expect("valid JSON with extra fields must parse");
         assert_eq!(parsed.pid, 100);
         assert_eq!(parsed.port, 47984);
+        assert_eq!(parsed.user_tag, None);
         assert_eq!(parsed.tailscale_ip, None);
         assert_eq!(parsed.public_endpoint, None);
         assert!(!parsed.upnp_active);
@@ -5467,6 +5668,7 @@ mod tests {
             pairing_code: "5599".to_owned(),
             cert_sha256: "abcd".to_owned(),
             velox_id: "VLX-1".to_owned(),
+            user_tag: Some("VeloxUser#12345".to_owned()),
             lan_ip: "192.168.1.2".to_owned(),
             tailscale_ip: None,
             public_endpoint: Some("198.51.100.7:47984".to_owned()),
@@ -5587,6 +5789,8 @@ mod tests {
         let _stop = poll_system_host_stop_event();
         let _shared = shared_service_config_dir();
         let _installed = is_velox_service_installed();
+        let locked_val = with_friends_store_lock(|| 42u32);
+        assert_eq!(locked_val, 42);
     }
 
     #[cfg(windows)]
@@ -5654,10 +5858,32 @@ mod tests {
 
         let defaults = parse_install_service_options(&[]);
         assert_eq!(defaults.caller_pid, None);
+        assert_eq!(defaults.username, None);
         assert_eq!(defaults.port, velox_core::DEFAULT_PORT);
         assert!(!defaults.has_explicit_service_args);
         assert!(!defaults.no_relaunch);
         assert!(!defaults.silent);
+
+        let with_user = parse_install_service_options(&[
+            OsString::from("--silent"),
+            OsString::from("--username"),
+            OsString::from("Cosmin_99"),
+        ]);
+        assert_eq!(with_user.username.as_deref(), Some("Cosmin_99"));
+        assert!(with_user.silent);
+
+        let with_inline_user = parse_install_service_options(&[
+            OsString::from("--username=Alex-PC"),
+        ]);
+        assert_eq!(with_inline_user.username.as_deref(), Some("Alex-PC"));
+
+        let with_invalid_user = parse_install_service_options(&[
+            OsString::from("--username"),
+            OsString::from("bad user!"),
+            OsString::from("--silent"),
+        ]);
+        assert_eq!(with_invalid_user.username, None);
+        assert!(with_invalid_user.silent);
 
         let split = split_windows_command_line(
             r#""C:\Program Files\Velox\Velox.exe" --service --port 50000 --codec hevc --no-audio"#,

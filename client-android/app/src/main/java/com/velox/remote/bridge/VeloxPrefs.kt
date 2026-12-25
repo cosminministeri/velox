@@ -1,9 +1,16 @@
 package com.velox.remote.bridge
 
 import android.content.Context
+import androidx.core.content.edit
+import com.velox.remote.ffi.ensureHostIdentityCertSha256Ffi
+import com.velox.remote.ffi.generateUniqueUserTagFfi
+import com.velox.remote.ffi.parseUserTagFfi
+import com.velox.remote.ffi.sanitizeUsernameFfi
+import com.velox.remote.ffi.validateUsernameFfi
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -19,9 +26,21 @@ data class SavedFriend(
     val publicEndpoint: String? = null,
     val tailscaleIp: String? = null,
     val signalingServer: String? = null,
+    val userTag: String? = null,
 ) {
     override fun toString(): String =
-        "SavedFriend(veloxId=$veloxId, name=$name, access=$access, os=$os, port=$port)"
+        "SavedFriend(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access, os=$os, port=$port)"
+}
+
+data class InboundFriendSecret(
+    val veloxId: String,
+    val userTag: String? = null,
+    val name: String,
+    val secret: String,
+    val access: String = "ask_approval",
+) {
+    override fun toString(): String =
+        "InboundFriendSecret(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access)"
 }
 
 data class SavedHostEndpoint(
@@ -40,6 +59,7 @@ data class DiscoveredPeer(
     val port: Int = 47984,
     val online: Boolean = false,
     val veloxActive: Boolean = false,
+    val userTag: String? = null,
 )
 
 /**
@@ -50,6 +70,8 @@ object VeloxPrefs {
     private val peersLock = Any()
     private val friendsLock = Any()
     private val peerIdLock = Any()
+    private val userTagLock = Any()
+    private val inboundSecretsLock = Any()
     private const val PREFS_NAME = "velox_device_prefs"
     private const val KEY_PERSONAL_ACCESS_KEY = "personal_access_key"
     private const val KEY_LAST_HOST = "last_host"
@@ -60,15 +82,23 @@ object VeloxPrefs {
     private const val KEY_LAST_PROFILE = "last_profile"
     private const val KEY_SAVED_PEERS = "saved_discovered_peers"
     private const val KEY_SAVED_FRIENDS = "saved_friends"
+    private const val KEY_INBOUND_FRIEND_SECRETS = "inbound_friend_secrets"
     private const val KEY_SIGNALING_SERVER = "signaling_server"
     private const val KEY_PHONE_HOST_CERT_SHA256 = "phone_host_cert_sha256"
     private const val KEY_CLIENT_PEER_ID = "client_peer_id"
+    private const val KEY_USER_NAME = "user_name"
+    private const val KEY_USER_TAG_CODE = "user_tag_code"
+    private const val KEY_RETIRED_TAGS = "retired_user_tags"
+    private const val KEY_USERNAME_SETUP_DONE = "username_setup_done"
     private const val KEY_TAILSCALE_API_KEY = "tailscale_api_key"
     private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_STATS_HUD_ENABLED = "stats_hud_enabled"
     private const val MAX_SAVED_PEERS = 32
     private const val MAX_SAVED_FRIENDS = 64
+    private const val MAX_INBOUND_SECRETS = 64
+    private const val MAX_RETIRED_TAGS = 32
     private const val DEFAULT_PORT = 47984
+    const val PHONE_HOST_IDENTITY_DIR_NAME = "velox_phone_host"
     const val DEFAULT_SIGNALING_PORT = 47985
     const val CODEC_H264 = "h264"
     const val CODEC_HEVC = "hevc"
@@ -202,6 +232,211 @@ object VeloxPrefs {
         return normalized
     }
 
+    /**
+     * Ensures the persistent ECDSA P-256 Phone Host TLS identity exists in `filesDir/velox_phone_host`
+     * and returns its real SHA-256 fingerprint (cached in [KEY_PHONE_HOST_CERT_SHA256]).
+     * Returns `null` if the native core is not loaded yet; never fabricates a random dummy cert.
+     */
+    fun getOrCreateDeviceIdentitySha256(context: Context): String? {
+        val appCtx = context.applicationContext ?: context
+        getPhoneHostCertSha256(appCtx)?.let { return it }
+        return synchronized(peerIdLock) {
+            getPhoneHostCertSha256(appCtx)?.let { return@synchronized it }
+            val identityDir = File(appCtx.filesDir, PHONE_HOST_IDENTITY_DIR_NAME)
+                .apply { mkdirs() }
+                .absolutePath
+            val ensured = try {
+                ensureHostIdentityCertSha256Ffi(identityDir)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+            val normalized = sanitizeFingerprint(ensured) ?: return@synchronized null
+            savePhoneHostCertSha256(appCtx, normalized)
+            normalized
+        }
+    }
+
+    fun getSavedUserTag(context: Context): String? = synchronized(userTagLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val storedName = sanitizeStoredUsername(prefs.getString(KEY_USER_NAME, null))
+        val storedCode = sanitizeCode5(prefs.getString(KEY_USER_TAG_CODE, null))
+        if (storedName != null && storedCode != null) "$storedName#$storedCode" else null
+    }
+
+    fun getRetiredTags(context: Context): List<String> = synchronized(userTagLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        readRetiredTagsLocked(prefs)
+    }
+
+    fun hasCompletedUsernameSetup(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USERNAME_SETUP_DONE, false)
+    }
+
+    fun markUsernameSetupDone(context: Context) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_USERNAME_SETUP_DONE, true) }
+    }
+
+    fun getOrCreateUserTag(
+        context: Context,
+        certSha256: String,
+        fallbackName: String,
+    ): String {
+        val appCtx = context.applicationContext ?: context
+        val friendTagsSnapshot = getSavedFriends(appCtx).mapNotNull { it.userTag }
+        return synchronized(userTagLock) {
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val storedName = sanitizeStoredUsername(prefs.getString(KEY_USER_NAME, null))
+            val storedCode = sanitizeCode5(prefs.getString(KEY_USER_TAG_CODE, null))
+            if (storedName != null && storedCode != null) {
+                return@synchronized "$storedName#$storedCode"
+            }
+
+            val effectiveCert = sanitizeFingerprint(certSha256)
+                ?: getOrCreateDeviceIdentitySha256(appCtx)
+                ?: ""
+            val retiredTags = readRetiredTagsLocked(prefs)
+            val avoidTags = (friendTagsSnapshot + retiredTags).distinct()
+            val avoidCodes = retiredTags.mapNotNull { extractCode5(it) }.distinct()
+
+            val cleanBase = try {
+                sanitizeUsernameFfi(fallbackName)
+            } catch (_: LinkageError) {
+                fallbackSanitizeUsername(fallbackName)
+            } catch (_: RuntimeException) {
+                fallbackSanitizeUsername(fallbackName)
+            }
+
+            val generatedTag = try {
+                generateUniqueUserTagFfi(cleanBase, effectiveCert, avoidTags, avoidCodes)
+            } catch (_: LinkageError) {
+                return@synchronized "$cleanBase#00000"
+            } catch (_: RuntimeException) {
+                return@synchronized "$cleanBase#00000"
+            }
+
+            val sanitized = sanitizeUserTag(generatedTag)
+            val splitIdx = sanitized?.lastIndexOf('#') ?: -1
+            if (sanitized != null && splitIdx > 0) {
+                val finalName = sanitized.substring(0, splitIdx)
+                val finalCode = sanitized.substring(splitIdx + 1)
+                prefs.edit {
+                    putString(KEY_USER_NAME, finalName)
+                    putString(KEY_USER_TAG_CODE, finalCode)
+                }
+                sanitized
+            } else {
+                generatedTag
+            }
+        }
+    }
+
+    fun updateUsername(
+        context: Context,
+        newUsername: String,
+        certSha256: String,
+    ): Result<String> {
+        val appCtx = context.applicationContext ?: context
+        val validation = try {
+            validateUsernameFfi(newUsername)
+        } catch (e: LinkageError) {
+            return Result.failure(IllegalStateException("Core nativo non pronto: ${e.message ?: "LinkageError"}"))
+        } catch (e: RuntimeException) {
+            return Result.failure(IllegalStateException(e.message ?: "Errore validazione username"))
+        }
+
+        if (!validation.ok) {
+            return Result.failure(IllegalArgumentException(friendlyUsernameError(validation.error)))
+        }
+        val validName = validation.value
+        val friendTagsSnapshot = getSavedFriends(appCtx).mapNotNull { it.userTag }
+
+        return synchronized(userTagLock) {
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val oldName = sanitizeStoredUsername(prefs.getString(KEY_USER_NAME, null))
+            val oldCode = sanitizeCode5(prefs.getString(KEY_USER_TAG_CODE, null))
+            val existingRetired = readRetiredTagsLocked(prefs)
+
+            if (oldName == validName && oldCode != null) {
+                prefs.edit { putBoolean(KEY_USERNAME_SETUP_DONE, true) }
+                return@synchronized Result.success("$oldName#$oldCode")
+            }
+
+            val oldTag = if (oldName != null && oldCode != null) "$oldName#$oldCode" else null
+            val updatedRetired = ArrayList<String>(existingRetired.size + 1)
+            updatedRetired.addAll(existingRetired)
+            if (oldTag != null && !oldName.equals(validName, ignoreCase = true)) {
+                if (updatedRetired.none { it.equals(oldTag, ignoreCase = true) }) {
+                    updatedRetired.add(oldTag)
+                }
+            }
+            val cappedRetired = if (updatedRetired.size > MAX_RETIRED_TAGS) {
+                updatedRetired.takeLast(MAX_RETIRED_TAGS)
+            } else {
+                updatedRetired
+            }
+
+            val candidateTag = oldCode?.let { "$validName#$it" }
+            val collidesWithFriend = candidateTag != null &&
+                friendTagsSnapshot.any { it.equals(candidateTag, ignoreCase = true) }
+            val collidesWithRetired = candidateTag != null &&
+                cappedRetired.any { it.equals(candidateTag, ignoreCase = true) }
+
+            val finalCode = if (oldCode != null && !collidesWithFriend && !collidesWithRetired) {
+                oldCode
+            } else {
+                val effectiveCert = sanitizeFingerprint(certSha256)
+                    ?: getOrCreateDeviceIdentitySha256(appCtx)
+                    ?: ""
+                val avoidTags = (friendTagsSnapshot + cappedRetired + listOfNotNull(oldTag)).distinct()
+                val avoidCodes = (cappedRetired.mapNotNull { extractCode5(it) } + listOfNotNull(oldCode)).distinct()
+                val generated = try {
+                    generateUniqueUserTagFfi(validName, effectiveCert, avoidTags, avoidCodes)
+                } catch (e: LinkageError) {
+                    return@synchronized Result.failure(
+                        IllegalStateException("Core nativo non pronto: ${e.message ?: "LinkageError"}"),
+                    )
+                } catch (e: RuntimeException) {
+                    return@synchronized Result.failure(
+                        IllegalStateException(e.message ?: "Impossibile generare un nuovo tag"),
+                    )
+                }
+                val parsedCode = try {
+                    parseUserTagFfi(generated)?.code5
+                } catch (_: RuntimeException) {
+                    null
+                } ?: extractCode5(generated)
+                sanitizeCode5(parsedCode) ?: return@synchronized Result.failure(
+                    IllegalStateException("Formato tag generato non valido."),
+                )
+            }
+
+            val retiredJson = JSONArray()
+            for (tag in cappedRetired) {
+                retiredJson.put(tag)
+            }
+            prefs.edit {
+                putString(KEY_USER_NAME, validName)
+                putString(KEY_USER_TAG_CODE, finalCode)
+                putBoolean(KEY_USERNAME_SETUP_DONE, true)
+                if (retiredJson.length() > 0) {
+                    putString(KEY_RETIRED_TAGS, retiredJson.toString())
+                } else {
+                    remove(KEY_RETIRED_TAGS)
+                }
+            }
+
+            Result.success("$validName#$finalCode")
+        }
+    }
+
     fun getOrCreateClientPeerId(context: Context): String = synchronized(peerIdLock) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = sanitizeVeloxId(prefs.getString(KEY_CLIENT_PEER_ID, null))
@@ -244,6 +479,7 @@ object VeloxPrefs {
                 publicEndpoint = obj.optNonNullString("publicEndpoint"),
                 tailscaleIp = obj.optNonNullString("tailscaleIp"),
                 signalingServer = obj.optNonNullString("signalingServer"),
+                userTag = obj.optNonNullString("userTag"),
             )
             val sanitized = sanitizeFriend(candidate) ?: continue
             if (seenIds.add(sanitized.veloxId.lowercase(Locale.US))) {
@@ -270,10 +506,18 @@ object VeloxPrefs {
             val incomingIsInvite = isLocalGuestInvite(sanitized)
             val incomingRank = accessRank(sanitized.access)
             val updated = ArrayList<SavedFriend>(minOf(existing.size + 1, MAX_SAVED_FRIENDS))
+            var mergedSanitized = sanitized
             var replaced = false
             for (item in existing) {
                 if (item.veloxId.equals(sanitized.veloxId, ignoreCase = true)) {
-                    updated.add(sanitized)
+                    mergedSanitized = sanitized.copy(
+                        userTag = sanitized.userTag ?: item.userTag,
+                        lanIp = sanitized.lanIp ?: item.lanIp,
+                        tailscaleIp = sanitized.tailscaleIp ?: item.tailscaleIp,
+                        publicEndpoint = sanitized.publicEndpoint ?: item.publicEndpoint,
+                        signalingServer = sanitized.signalingServer ?: item.signalingServer,
+                    )
+                    updated.add(mergedSanitized)
                     replaced = true
                     continue
                 }
@@ -286,13 +530,16 @@ object VeloxPrefs {
                         item.tailscaleIp.equals(sanitized.tailscaleIp, ignoreCase = true)
                     val sameName = item.name.trim().equals(sanitized.name.trim(), ignoreCase = true)
                     if ((sameCert || sameTs || sameName) && accessRank(item.access) <= incomingRank) {
+                        if (mergedSanitized.userTag == null && item.userTag != null) {
+                            mergedSanitized = mergedSanitized.copy(userTag = item.userTag)
+                        }
                         continue
                     }
                 }
                 updated.add(item)
             }
             if (!replaced) {
-                updated.add(0, sanitized)
+                updated.add(0, mergedSanitized)
             }
             val capped = if (updated.size > MAX_SAVED_FRIENDS) {
                 updated.subList(0, MAX_SAVED_FRIENDS).toList()
@@ -312,7 +559,86 @@ object VeloxPrefs {
             if (remaining.size != existing.size) {
                 persistFriendsLocked(context, remaining)
             }
+            removeInboundFriendSecret(context, cleanId)
             remaining
+        }
+
+    fun getInboundFriendSecrets(context: Context): List<InboundFriendSecret> =
+        synchronized(inboundSecretsLock) {
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_INBOUND_FRIEND_SECRETS, null)?.trim().orEmpty()
+            if (raw.isEmpty()) return emptyList()
+            val array = try {
+                JSONArray(raw)
+            } catch (_: JSONException) {
+                return emptyList()
+            }
+            val out = ArrayList<InboundFriendSecret>(minOf(array.length(), MAX_INBOUND_SECRETS))
+            val seenIds = HashSet<String>()
+            val limit = minOf(array.length(), MAX_INBOUND_SECRETS)
+            for (i in 0 until limit) {
+                val obj = array.optJSONObject(i) ?: continue
+                val cleanId = sanitizeVeloxId(obj.optNonNullString("veloxId")) ?: continue
+                val cleanSecret = sanitizeFriendSecret(obj.optNonNullString("secret")) ?: continue
+                val cleanName = sanitizeLabel(obj.optNonNullString("name"), 128) ?: cleanId
+                val cleanTag = sanitizeUserTag(obj.optNonNullString("userTag"))
+                val cleanAccess = normalizeFriendAccess(obj.optNonNullString("access"))
+                if (seenIds.add(cleanId.lowercase(Locale.US))) {
+                    out.add(
+                        InboundFriendSecret(
+                            veloxId = cleanId,
+                            userTag = cleanTag,
+                            name = cleanName,
+                            secret = cleanSecret,
+                            access = cleanAccess,
+                        ),
+                    )
+                }
+            }
+            out
+        }
+
+    fun saveInboundFriendSecret(context: Context, grant: InboundFriendSecret) =
+        synchronized(inboundSecretsLock) {
+            val cleanId = sanitizeVeloxId(grant.veloxId) ?: return
+            val cleanSecret = sanitizeFriendSecret(grant.secret) ?: return
+            val cleanName = sanitizeLabel(grant.name, 128) ?: cleanId
+            val cleanTag = sanitizeUserTag(grant.userTag)
+            val cleanAccess = normalizeFriendAccess(grant.access)
+            val sanitized = InboundFriendSecret(
+                veloxId = cleanId,
+                userTag = cleanTag,
+                name = cleanName,
+                secret = cleanSecret,
+                access = cleanAccess,
+            )
+            val existing = getInboundFriendSecrets(context)
+            val updated = ArrayList<InboundFriendSecret>(minOf(existing.size + 1, MAX_INBOUND_SECRETS))
+            var replaced = false
+            for (item in existing) {
+                if (item.veloxId.equals(cleanId, ignoreCase = true)) {
+                    updated.add(sanitized.copy(userTag = sanitized.userTag ?: item.userTag))
+                    replaced = true
+                } else {
+                    updated.add(item)
+                }
+            }
+            if (!replaced) {
+                updated.add(0, sanitized)
+            }
+            persistInboundSecretsLocked(context, updated.take(MAX_INBOUND_SECRETS))
+        }
+
+    fun removeInboundFriendSecret(context: Context, veloxId: String) =
+        synchronized(inboundSecretsLock) {
+            val cleanId = veloxId.trim()
+            if (cleanId.isEmpty()) return
+            val existing = getInboundFriendSecrets(context)
+            val remaining = existing.filterNot { it.veloxId.equals(cleanId, ignoreCase = true) }
+            if (remaining.size != existing.size) {
+                persistInboundSecretsLocked(context, remaining)
+            }
         }
 
     fun getPersonalAccessKey(context: Context): String? {
@@ -393,6 +719,7 @@ object VeloxPrefs {
                     port = obj.optInt("port", DEFAULT_PORT),
                     online = false,
                     veloxActive = false,
+                    userTag = obj.optNonNullString("userTag"),
                 ),
             ) ?: continue
             if (seenIps.add(sanitized.ip.lowercase(Locale.US))) {
@@ -417,6 +744,9 @@ object VeloxPrefs {
                 .put("port", sanitized.port)
             if (sanitized.lanIp != null) {
                 obj.put("lanIp", sanitized.lanIp)
+            }
+            if (sanitized.userTag != null) {
+                obj.put("userTag", sanitized.userTag)
             }
             array.put(obj)
         }
@@ -509,6 +839,7 @@ object VeloxPrefs {
             friend.publicEndpoint?.let { obj.put("publicEndpoint", it) }
             friend.tailscaleIp?.let { obj.put("tailscaleIp", it) }
             friend.signalingServer?.let { obj.put("signalingServer", it) }
+            friend.userTag?.let { obj.put("userTag", it) }
             array.put(obj)
         }
         prefs.edit().apply {
@@ -518,6 +849,128 @@ object VeloxPrefs {
                 remove(KEY_SAVED_FRIENDS)
             }
         }.apply()
+    }
+
+    private fun persistInboundSecretsLocked(context: Context, grants: List<InboundFriendSecret>) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val array = JSONArray()
+        for (grant in grants.take(MAX_INBOUND_SECRETS)) {
+            val obj = JSONObject()
+                .put("veloxId", grant.veloxId)
+                .put("name", grant.name)
+                .put("secret", grant.secret)
+                .put("access", grant.access)
+            grant.userTag?.let { obj.put("userTag", it) }
+            array.put(obj)
+        }
+        prefs.edit {
+            if (array.length() > 0) {
+                putString(KEY_INBOUND_FRIEND_SECRETS, array.toString())
+            } else {
+                remove(KEY_INBOUND_FRIEND_SECRETS)
+            }
+        }
+    }
+
+    private fun readRetiredTagsLocked(prefs: android.content.SharedPreferences): List<String> {
+        val raw = prefs.getString(KEY_RETIRED_TAGS, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        val array = try {
+            JSONArray(raw)
+        } catch (_: JSONException) {
+            return emptyList()
+        }
+        val out = ArrayList<String>(minOf(array.length(), MAX_RETIRED_TAGS))
+        val seen = HashSet<String>()
+        val limit = minOf(array.length(), MAX_RETIRED_TAGS)
+        for (i in 0 until limit) {
+            if (array.isNull(i)) continue
+            val tag = sanitizeUserTag(array.optString(i, "")) ?: continue
+            if (seen.add(tag.lowercase(Locale.US))) {
+                out.add(tag)
+            }
+        }
+        return out
+    }
+
+    fun sanitizeUserTag(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 32) return null
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+        val hashIdx = trimmed.lastIndexOf('#')
+        if (hashIdx <= 0 || hashIdx != trimmed.indexOf('#')) return null
+        val name = sanitizeStoredUsername(trimmed.substring(0, hashIdx)) ?: return null
+        val code = sanitizeCode5(trimmed.substring(hashIdx + 1)) ?: return null
+        return "$name#$code"
+    }
+
+    private fun sanitizeStoredUsername(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length < 3 || trimmed.length > 24) return null
+        val first = trimmed[0]
+        if (first !in 'a'..'z' && first !in 'A'..'Z' && first !in '0'..'9') return null
+        if (!trimmed.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' }) {
+            return null
+        }
+        return trimmed
+    }
+
+    private fun sanitizeCode5(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length != 5 || !trimmed.all { it in '0'..'9' }) return null
+        return trimmed
+    }
+
+    private fun extractCode5(tag: String): String? {
+        val idx = tag.lastIndexOf('#')
+        if (idx < 0 || idx + 1 >= tag.length) return null
+        return sanitizeCode5(tag.substring(idx + 1))
+    }
+
+    private fun fallbackSanitizeUsername(raw: String): String {
+        val filtered = buildString(24) {
+            for (ch in raw.trim()) {
+                if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-') {
+                    append(ch)
+                    if (length >= 24) break
+                }
+            }
+        }.trimStart('_', '-')
+        return if (filtered.length >= 3) filtered else "VeloxUser"
+    }
+
+    private fun friendlyUsernameError(raw: String?): String {
+        val lower = raw?.lowercase(Locale.US).orEmpty()
+        return when {
+            "3..=24" in lower || "2..=24" in lower || "characters" in lower || "empty" in lower ->
+                "Lo username deve avere tra 3 e 24 caratteri."
+            "start with" in lower ->
+                "Lo username deve iniziare con una lettera o un numero."
+            "control" in lower ->
+                "Lo username contiene caratteri non consentiti."
+            else ->
+                "Usa solo lettere, numeri, '_' o '-' (3–24 caratteri)."
+        }
+    }
+
+    private fun isUnsafeDisplayChar(ch: Char): Boolean =
+        ch.isISOControl() ||
+            ch == '\u2028' ||
+            ch == '\u2029' ||
+            ch == '\u061C' ||
+            ch == '\u200E' ||
+            ch == '\u200F' ||
+            ch in '\u202A'..'\u202E' ||
+            ch in '\u2066'..'\u2069'
+
+    fun sanitizeDisplayText(raw: String?, maxLen: Int = 128): String? {
+        val cleaned = raw?.trim()
+            ?.filterNot(::isUnsafeDisplayChar)
+            ?.take(maxLen)
+            ?.trim()
+            .orEmpty()
+        return cleaned.takeIf { it.isNotEmpty() }
     }
 
     private fun sanitizeVeloxId(raw: String?): String? {
@@ -583,6 +1036,7 @@ object VeloxPrefs {
             signalingServer = friend.signalingServer?.let {
                 normalizeSignalingServer(it) ?: sanitizeEndpointToken(it)
             },
+            userTag = sanitizeUserTag(friend.userTag),
         )
     }
 
@@ -593,14 +1047,8 @@ object VeloxPrefs {
         return trimmed
     }
 
-    private fun sanitizeLabel(raw: String?, maxLen: Int): String? {
-        val cleaned = raw?.trim()
-            ?.filterNot { it.isISOControl() }
-            ?.take(maxLen)
-            ?.trim()
-            .orEmpty()
-        return cleaned.takeIf { it.isNotEmpty() }
-    }
+    private fun sanitizeLabel(raw: String?, maxLen: Int): String? =
+        sanitizeDisplayText(raw, maxLen)
 
     private fun sanitizePeer(peer: DiscoveredPeer): DiscoveredPeer? {
         val cleanIp = sanitizeHostToken(peer.ip) ?: return null
@@ -617,6 +1065,7 @@ object VeloxPrefs {
             port = cleanPort,
             online = peer.online,
             veloxActive = peer.veloxActive,
+            userTag = sanitizeUserTag(peer.userTag),
         )
     }
 

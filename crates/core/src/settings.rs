@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::Path;
@@ -5,9 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::friends::{
+    format_user_tag, generate_unique_discriminator, parse_user_tag, sanitize_username,
+    validate_username, USER_TAG_DIGITS,
+};
+
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
 pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
+pub const MAX_RETIRED_TAGS: usize = 32;
 
 const MAX_JSON_DEPTH: usize = 16;
 const MIN_HOST_FPS: u8 = 15;
@@ -97,6 +104,14 @@ pub struct VeloxSettings {
     pub client_show_stats_hud: bool,
     pub client_relative_mouse_default: bool,
     pub client_fec_enabled: bool,
+
+    // Parsec-style globally-unique user tag (`Username#12345`)
+    #[serde(default)]
+    pub user_name: Option<String>,
+    #[serde(default)]
+    pub user_tag_code: Option<String>,
+    #[serde(default)]
+    pub retired_tags: Vec<String>,
 }
 
 impl Default for VeloxSettings {
@@ -121,8 +136,39 @@ impl Default for VeloxSettings {
             client_show_stats_hud: true,
             client_relative_mouse_default: false,
             client_fec_enabled: false,
+            user_name: None,
+            user_tag_code: None,
+            retired_tags: Vec::new(),
         }
     }
+}
+
+fn sanitize_tag_code(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() == USER_TAG_DIGITS && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_retired_tags(raw: &[String]) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw.len().min(MAX_RETIRED_TAGS));
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in raw.iter().rev() {
+        if let Some((user, code)) = parse_user_tag(entry) {
+            let canonical = format_user_tag(&user, &code);
+            let lower = canonical.to_ascii_lowercase();
+            if seen.insert(lower) {
+                cleaned.push(canonical);
+                if cleaned.len() >= MAX_RETIRED_TAGS {
+                    break;
+                }
+            }
+        }
+    }
+    cleaned.reverse();
+    cleaned
 }
 
 /// Validates and sanitizes an optional process name excluded from host loopback audio
@@ -154,11 +200,203 @@ impl VeloxSettings {
         self.host_display_index = self.host_display_index.min(MAX_DISPLAY_INDEX);
         self.host_audio_exclude_process =
             sanitize_audio_exclude_process(self.host_audio_exclude_process.as_deref());
+        self.user_name = self
+            .user_name
+            .as_deref()
+            .and_then(|u| validate_username(u).ok());
+        self.user_tag_code = sanitize_tag_code(self.user_tag_code.as_deref());
+        self.retired_tags = sanitize_retired_tags(&self.retired_tags);
     }
 
     pub fn sanitized(mut self) -> Self {
         self.sanitize();
         self
+    }
+
+    /// Returns the active Parsec-style user tag (`"Username#12345"`) when both
+    /// `user_name` and `user_tag_code` are present and valid.
+    pub fn current_user_tag(&self) -> Option<String> {
+        let name = self
+            .user_name
+            .as_deref()
+            .and_then(|u| validate_username(u).ok())?;
+        let code = sanitize_tag_code(self.user_tag_code.as_deref())?;
+        Some(format_user_tag(&name, &code))
+    }
+
+    fn push_retired_tag(&mut self, tag: String) {
+        let Some((u, c)) = parse_user_tag(&tag) else {
+            return;
+        };
+        let canonical = format_user_tag(&u, &c);
+        self.retired_tags
+            .retain(|existing| !existing.eq_ignore_ascii_case(&canonical));
+        self.retired_tags.push(canonical);
+        if self.retired_tags.len() > MAX_RETIRED_TAGS {
+            let excess = self.retired_tags.len() - MAX_RETIRED_TAGS;
+            self.retired_tags.drain(..excess);
+        }
+    }
+
+    fn retired_codes(&self) -> Vec<String> {
+        self.retired_tags
+            .iter()
+            .filter_map(|t| parse_user_tag(t).map(|(_, c)| c))
+            .collect()
+    }
+
+    /// Initializes `user_name` and/or `user_tag_code` if missing or invalid, avoiding
+    /// collisions with `avoid_tags` and `retired_tags`. Returns `true` if modified.
+    pub fn ensure_user_tag(
+        &mut self,
+        cert_sha256: &str,
+        fallback_username: &str,
+        avoid_tags: &[String],
+    ) -> bool {
+        let mut modified = false;
+        let valid_name = match self
+            .user_name
+            .as_deref()
+            .and_then(|u| validate_username(u).ok())
+        {
+            Some(valid) => {
+                if self.user_name.as_deref() != Some(valid.as_str()) {
+                    self.user_name = Some(valid.clone());
+                    modified = true;
+                }
+                valid
+            }
+            None => {
+                let fresh = sanitize_username(fallback_username);
+                self.user_name = Some(fresh.clone());
+                modified = true;
+                fresh
+            }
+        };
+
+        let valid_code = sanitize_tag_code(self.user_tag_code.as_deref());
+        match valid_code {
+            Some(code) => {
+                if self.user_tag_code.as_deref() != Some(code.as_str()) {
+                    self.user_tag_code = Some(code);
+                    modified = true;
+                }
+            }
+            None => {
+                let mut combined_avoid_tags: Vec<String> =
+                    Vec::with_capacity(avoid_tags.len() + self.retired_tags.len());
+                combined_avoid_tags.extend(avoid_tags.iter().cloned());
+                combined_avoid_tags.extend(self.retired_tags.iter().cloned());
+                let avoid_codes = self.retired_codes();
+                let code = generate_unique_discriminator(
+                    cert_sha256,
+                    &valid_name,
+                    &combined_avoid_tags,
+                    &avoid_codes,
+                );
+                self.user_tag_code = Some(code);
+                modified = true;
+            }
+        }
+        modified
+    }
+
+    /// Validates and updates the username. Retires the previous `old_name#old_code` into
+    /// `retired_tags` (capped at 32) when the username changes, keeping `old_code` ONLY if
+    /// `new_username#old_code` does not collide with `avoid_tags`/`retired_tags`; otherwise
+    /// generates a brand-new non-repeating 5-digit discriminator.
+    pub fn set_username(
+        &mut self,
+        new_username: &str,
+        cert_sha256: &str,
+        avoid_tags: &[String],
+    ) -> Result<String, String> {
+        let validated = validate_username(new_username)?;
+        let prev_name = self
+            .user_name
+            .as_deref()
+            .and_then(|u| validate_username(u).ok());
+        let prev_code = sanitize_tag_code(self.user_tag_code.as_deref());
+
+        let final_code = match (prev_name, prev_code) {
+            (Some(old_name), Some(old_code)) if old_name == validated => old_code,
+            (Some(old_name), Some(old_code)) if old_name.eq_ignore_ascii_case(&validated) => {
+                let candidate = format_user_tag(&validated, &old_code);
+                let collides = avoid_tags
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(&candidate));
+                if collides {
+                    self.push_retired_tag(format_user_tag(&old_name, &old_code));
+                    let mut combined_avoid_tags = avoid_tags.to_vec();
+                    combined_avoid_tags.extend(self.retired_tags.iter().cloned());
+                    let avoid_codes = self.retired_codes();
+                    generate_unique_discriminator(
+                        cert_sha256,
+                        &validated,
+                        &combined_avoid_tags,
+                        &avoid_codes,
+                    )
+                } else {
+                    old_code
+                }
+            }
+            (Some(old_name), Some(old_code)) => {
+                self.push_retired_tag(format_user_tag(&old_name, &old_code));
+                let candidate = format_user_tag(&validated, &old_code);
+                let collides = avoid_tags
+                    .iter()
+                    .chain(self.retired_tags.iter())
+                    .any(|t| t.trim().eq_ignore_ascii_case(&candidate));
+                if collides {
+                    let mut combined_avoid_tags = avoid_tags.to_vec();
+                    combined_avoid_tags.extend(self.retired_tags.iter().cloned());
+                    let avoid_codes = self.retired_codes();
+                    generate_unique_discriminator(
+                        cert_sha256,
+                        &validated,
+                        &combined_avoid_tags,
+                        &avoid_codes,
+                    )
+                } else {
+                    old_code
+                }
+            }
+            _ => {
+                let mut combined_avoid_tags = avoid_tags.to_vec();
+                combined_avoid_tags.extend(self.retired_tags.iter().cloned());
+                let avoid_codes = self.retired_codes();
+                generate_unique_discriminator(
+                    cert_sha256,
+                    &validated,
+                    &combined_avoid_tags,
+                    &avoid_codes,
+                )
+            }
+        };
+
+        self.user_name = Some(validated.clone());
+        self.user_tag_code = Some(final_code.clone());
+        Ok(format_user_tag(&validated, &final_code))
+    }
+
+    /// Adopts a globally-unique tag assigned by `velox-signaling` after resolving a collision,
+    /// retiring the previous local tag into `retired_tags`. Returns `true` if modified.
+    pub fn adopt_server_assigned_tag(&mut self, assigned_tag: &str) -> bool {
+        let Some((new_name, new_code)) = parse_user_tag(assigned_tag) else {
+            return false;
+        };
+        let new_full = format_user_tag(&new_name, &new_code);
+        if let Some(prev_full) = self.current_user_tag() {
+            if prev_full == new_full {
+                return false;
+            }
+            if !prev_full.eq_ignore_ascii_case(&new_full) {
+                self.push_retired_tag(prev_full);
+            }
+        }
+        self.user_name = Some(new_name);
+        self.user_tag_code = Some(new_code);
+        true
     }
 
     /// Loads settings from JSON, falling back to `VeloxSettings::default()` if the file is
@@ -336,9 +574,29 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     );
     let _ = writeln!(
         &mut out,
-        "  \"client_fec_enabled\": {}",
+        "  \"client_fec_enabled\": {},",
         s.client_fec_enabled
     );
+    out.push_str("  \"user_name\": ");
+    match s.user_name.as_deref() {
+        Some(name) => push_json_escaped(&mut out, name),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n");
+    out.push_str("  \"user_tag_code\": ");
+    match s.user_tag_code.as_deref() {
+        Some(code) => push_json_escaped(&mut out, code),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n");
+    out.push_str("  \"retired_tags\": [");
+    for (idx, tag) in s.retired_tags.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_escaped(&mut out, tag);
+    }
+    out.push_str("]\n");
     out.push_str("}\n");
     out
 }
@@ -348,7 +606,7 @@ enum JsonValue {
     Bool(bool),
     Int(i64),
     Str(String),
-    Array,
+    Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
 }
 
@@ -443,19 +701,21 @@ impl<'a> JsonParser<'a> {
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1; // '['
+        let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonValue::Array);
+            return Ok(JsonValue::Array(items));
         }
         loop {
-            let _ = self.parse_value(depth)?;
+            let val = self.parse_value(depth)?;
+            items.push(val);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Array);
+                    return Ok(JsonValue::Array(items));
                 }
                 _ => return Err("expected ',' or ']' in JSON array".to_owned()),
             }
@@ -651,6 +911,19 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
                 out.client_relative_mouse_default = b;
             }
             ("client_fec_enabled", JsonValue::Bool(b)) => out.client_fec_enabled = b,
+            ("user_name", JsonValue::Str(s)) => out.user_name = Some(s),
+            ("user_name", JsonValue::Null) => out.user_name = None,
+            ("user_tag_code", JsonValue::Str(s)) => out.user_tag_code = Some(s),
+            ("user_tag_code", JsonValue::Null) => out.user_tag_code = None,
+            ("retired_tags", JsonValue::Array(items)) => {
+                out.retired_tags = items
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        JsonValue::Str(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -716,6 +989,9 @@ mod tests {
             client_show_stats_hud: false,
             client_relative_mouse_default: true,
             client_fec_enabled: true,
+            user_name: Some("Cosmin_PC".to_owned()),
+            user_tag_code: Some("48291".to_owned()),
+            retired_tags: vec!["OldName#11111".to_owned(), "PrevUser#22222".to_owned()],
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
@@ -798,5 +1074,57 @@ mod tests {
         std::fs::write(&oversized, huge).expect("write oversized");
         assert_eq!(VeloxSettings::load(&oversized), VeloxSettings::default());
         let _ = std::fs::remove_file(&oversized);
+    }
+
+    #[test]
+    fn user_tag_lifecycle_ensure_rename_collision_retire_and_server_adopt() {
+        let fp = "a1b2c3d4".to_owned() + &"9".repeat(56);
+        let mut s = VeloxSettings::default();
+        assert_eq!(s.current_user_tag(), None);
+
+        // Initial ensure creates valid username + 5-digit code.
+        assert!(s.ensure_user_tag(&fp, "  __My PC!  ", &[]));
+        assert_eq!(s.user_name.as_deref(), Some("MyPC"));
+        let initial_code = s.user_tag_code.clone().expect("code");
+        assert_eq!(initial_code.len(), USER_TAG_DIGITS);
+        assert_eq!(
+            s.current_user_tag(),
+            Some(format!("MyPC#{initial_code}"))
+        );
+
+        // Second ensure is idempotent (no modification).
+        assert!(!s.ensure_user_tag(&fp, "Ignored", &[]));
+
+        // Rename to non-colliding username retires old tag and keeps existing 5-digit code.
+        let renamed = s
+            .set_username("Cosmin", &fp, &[])
+            .expect("rename succeeds");
+        assert_eq!(renamed, format!("Cosmin#{initial_code}"));
+        assert_eq!(s.retired_tags, vec![format!("MyPC#{initial_code}")]);
+
+        // Rename when new_username#old_code collides in avoid_tags MUST pick a brand-new code.
+        let colliding = format!("Alpha#{initial_code}");
+        let rerolled = s
+            .set_username("Alpha", &fp, &[colliding])
+            .expect("rename with collision succeeds");
+        let (_, new_code) = parse_user_tag(&rerolled).expect("valid tag");
+        assert_ne!(new_code, initial_code);
+        assert!(s
+            .retired_tags
+            .iter()
+            .any(|t| t == &format!("Cosmin#{initial_code}")));
+
+        // Adopting server-assigned tag retires previous tag and switches to server tag.
+        assert!(s.adopt_server_assigned_tag("Alpha#99887"));
+        assert_eq!(s.current_user_tag().as_deref(), Some("Alpha#99887"));
+        assert!(s.retired_tags.contains(&rerolled));
+        assert!(!s.adopt_server_assigned_tag("Alpha#99887"));
+        assert!(!s.adopt_server_assigned_tag("invalid"));
+
+        // Retired tags cap at MAX_RETIRED_TAGS (32).
+        for idx in 0..40u32 {
+            assert!(s.adopt_server_assigned_tag(&format!("UserA#{idx:05}")));
+        }
+        assert_eq!(s.retired_tags.len(), MAX_RETIRED_TAGS);
     }
 }

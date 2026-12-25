@@ -18,6 +18,7 @@ use crate::fec::{
     encode_fec_video_frame_with_mtu, FecError, FecVideoDecoder, FEC_DATAGRAM_MAGIC,
     FEC_HEADER_LEN, FEC_MAX_FRAME_BYTES,
 };
+use crate::friends::{derive_security_check_code, derive_velox_id, FriendAccess};
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
     decode_message, decode_message_with_limit, encode_message, encode_message_with_limit,
@@ -27,7 +28,7 @@ use crate::protocol::{
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
-    generate_pairing_code, HostIdentity, ObservedFingerprint, SecurityError,
+    generate_pairing_code, normalize_fingerprint, HostIdentity, ObservedFingerprint, SecurityError,
 };
 use crate::stats::SessionStats;
 use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAME_BYTES, PROTOCOL_VERSION, VIDEO_HEADER_LEN};
@@ -65,6 +66,12 @@ const VIDEO_REORDER_STREAM_POLL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
+const FRIEND_REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(50);
+const FRIEND_REQUEST_CLIENT_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+const FRIEND_REQUEST_CLIENT_WAIT_TIMEOUT: Duration = Duration::from_secs(55);
+const FRIEND_REQUEST_LIMIT_MAX_PER_WINDOW: usize = 3;
+const FRIEND_REQUEST_LIMIT_WINDOW: Duration = Duration::from_secs(600);
+const MAX_FRIEND_REQUEST_LIMITER_IPS: usize = 256;
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(750);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
@@ -873,6 +880,113 @@ pub struct IncomingAuthRequest {
 
 pub type HostAuthHook = Arc<dyn Fn(IncomingAuthRequest) -> HostAuthDecision + Send + Sync>;
 
+#[derive(Debug, Default)]
+struct FriendRequestLimiter {
+    entries: HashMap<IpAddr, Vec<Instant>>,
+}
+
+impl FriendRequestLimiter {
+    fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, timestamps| {
+            timestamps.retain(|&ts| now.saturating_duration_since(ts) < FRIEND_REQUEST_LIMIT_WINDOW);
+            !timestamps.is_empty()
+        });
+    }
+
+    fn check_and_record(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = canonical_ip(ip);
+        if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_FRIEND_REQUEST_LIMITER_IPS {
+            self.prune(now);
+            if self.entries.len() >= MAX_FRIEND_REQUEST_LIMITER_IPS {
+                return false;
+            }
+        }
+        let timestamps = self.entries.entry(ip).or_default();
+        timestamps.retain(|&ts| now.saturating_duration_since(ts) < FRIEND_REQUEST_LIMIT_WINDOW);
+        if timestamps.len() >= FRIEND_REQUEST_LIMIT_MAX_PER_WINDOW {
+            return false;
+        }
+        timestamps.push(now);
+        true
+    }
+}
+
+struct FriendRequestBusyGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl FriendRequestBusyGuard {
+    fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for FriendRequestBusyGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingFriendRequest {
+    pub remote_addr: SocketAddr,
+    pub from_tag: String,
+    pub from_velox_id: String,
+    pub from_name: String,
+    pub from_os: String,
+    pub from_port: u16,
+    pub from_lan_ip: Option<String>,
+    pub from_tailscale_ip: Option<String>,
+    pub from_cert_sha256: String,
+    pub proposed_secret: String,
+    pub security_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FriendRequestDecision {
+    Accept {
+        access: FriendAccess,
+        host_tag: String,
+        host_velox_id: String,
+        host_name: String,
+        host_os: String,
+        granted_secret: String,
+    },
+    Reject(String),
+}
+
+pub type HostFriendRequestHook =
+    Arc<dyn Fn(IncomingFriendRequest) -> FriendRequestDecision + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct OutgoingFriendRequest {
+    pub from_tag: String,
+    pub from_velox_id: String,
+    pub from_name: String,
+    pub from_os: String,
+    pub from_port: u16,
+    pub from_lan_ip: Option<String>,
+    pub from_tailscale_ip: Option<String>,
+    pub from_cert_sha256: String,
+    pub proposed_secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendRequestReply {
+    pub accepted: bool,
+    pub access: Option<FriendAccess>,
+    pub host_tag: String,
+    pub host_velox_id: String,
+    pub host_name: String,
+    pub host_os: String,
+    pub host_cert_sha256: String,
+    pub host_security_code: String,
+    pub granted_secret: Option<String>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityAuditKind {
     AuthAllowed,
@@ -880,6 +994,7 @@ pub enum SecurityAuditKind {
     RateLimited,
     LoopbackRejected,
     ClientKicked,
+    FriendRequest,
 }
 
 #[derive(Debug, Clone)]
@@ -934,9 +1049,11 @@ fn sanitize_disconnect_reason(raw: &str) -> String {
 #[derive(Clone)]
 struct HostSharedState {
     host_cfg: HostSessionConfig,
+    host_cert_sha256: String,
     expected_pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    friend_request_hook: Arc<Mutex<Option<HostFriendRequestHook>>>,
     security_audit: Arc<Mutex<Option<SecurityAuditCallback>>>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     file_transfer_sem: Arc<Semaphore>,
@@ -945,6 +1062,8 @@ struct HostSharedState {
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
+    friend_request_limiter: Arc<Mutex<FriendRequestLimiter>>,
+    friend_request_prompt_busy: Arc<AtomicBool>,
     event_tx: mpsc::Sender<HostEvent>,
 }
 
@@ -999,6 +1118,7 @@ pub struct QuicHostServer {
     pairing_code: String,
     persistent_access_key: Arc<Mutex<Option<String>>>,
     auth_hook: Arc<Mutex<Option<HostAuthHook>>>,
+    friend_request_hook: Arc<Mutex<Option<HostFriendRequestHook>>>,
     security_audit: Arc<Mutex<Option<SecurityAuditCallback>>>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     reject_loopback_clients: Arc<AtomicBool>,
@@ -1101,6 +1221,8 @@ impl QuicHostServer {
         let active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
+        let friend_request_hook: Arc<Mutex<Option<HostFriendRequestHook>>> =
+            Arc::new(Mutex::new(None));
         let security_audit: Arc<Mutex<Option<SecurityAuditCallback>>> = Arc::new(Mutex::new(None));
         let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
             Arc::new(Mutex::new(None));
@@ -1108,6 +1230,8 @@ impl QuicHostServer {
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
         let fec_enabled = Arc::new(AtomicBool::new(false));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
+        let friend_request_limiter = Arc::new(Mutex::new(FriendRequestLimiter::default()));
+        let friend_request_prompt_busy = Arc::new(AtomicBool::new(false));
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1117,9 +1241,11 @@ impl QuicHostServer {
         let ep_clone = endpoint.clone();
         let shared = HostSharedState {
             host_cfg,
+            host_cert_sha256: cert_sha256.clone(),
             expected_pairing_code: pairing_code.clone(),
             persistent_access_key: Arc::clone(&persistent_access_key),
             auth_hook: Arc::clone(&auth_hook),
+            friend_request_hook: Arc::clone(&friend_request_hook),
             security_audit: Arc::clone(&security_audit),
             file_sync_handler: Arc::clone(&file_sync_handler),
             file_transfer_sem,
@@ -1128,6 +1254,8 @@ impl QuicHostServer {
             active_client_fec: Arc::clone(&active_client_fec),
             authenticated_wan_ip: Arc::clone(&mux_socket.authenticated_wan_ip),
             pairing_limiter,
+            friend_request_limiter,
+            friend_request_prompt_busy,
             event_tx,
         };
 
@@ -1222,6 +1350,7 @@ impl QuicHostServer {
                 pairing_code,
                 persistent_access_key,
                 auth_hook,
+                friend_request_hook,
                 security_audit,
                 file_sync_handler,
                 reject_loopback_clients,
@@ -1298,6 +1427,15 @@ impl QuicHostServer {
     /// or persistent access key.
     pub fn set_auth_hook(&self, hook: Option<HostAuthHook>) {
         if let Ok(mut guard) = self.auth_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Sets or clears the handler invoked for incoming encrypted TLS 1.3 `FriendRequest`
+    /// handshakes (Parsec-style `Username#12345` friend requests). Handled independently of
+    /// any active streaming session.
+    pub fn set_friend_request_hook(&self, hook: Option<HostFriendRequestHook>) {
+        if let Ok(mut guard) = self.friend_request_hook.lock() {
             *guard = hook;
         }
     }
@@ -1863,6 +2001,267 @@ impl Drop for QuicHostServer {
     }
 }
 
+enum FirstControlMessage {
+    Hello(ConnectedPeerInfo, Option<String>),
+    FriendRequest(IncomingFriendRequest),
+}
+
+async fn write_friend_request_response_and_close(
+    conn: &quinn::Connection,
+    ctrl_send: &mut quinn::SendStream,
+    response: &ControlMessage,
+    close_code: u32,
+    close_reason: &[u8],
+) -> Result<(), TransportError> {
+    response.validate()?;
+    let wire = encode_message(response)?;
+    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, write_framed(ctrl_send, &wire)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.flush()).await;
+    let _ = ctrl_send.finish();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    conn.close(close_code.into(), close_reason);
+    Ok(())
+}
+
+async fn handle_incoming_friend_request(
+    conn: quinn::Connection,
+    mut ctrl_send: quinn::SendStream,
+    handshake_permit: OwnedSemaphorePermit,
+    req: IncomingFriendRequest,
+    shared: HostSharedState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), TransportError> {
+    let remote_addr = req.remote_addr;
+    let remote_ip = remote_addr.ip();
+    let fallback_host_os = match shared.host_cfg.host_platform {
+        PlatformKind::Windows => "windows",
+        PlatformKind::Android => "android",
+    };
+    let fallback_velox_id = derive_velox_id(&shared.host_cert_sha256);
+    let make_reject = |reason: String| ControlMessage::FriendRequestResponse {
+        accepted: false,
+        access: None,
+        host_tag: "VeloxHost#00000".to_owned(),
+        host_velox_id: fallback_velox_id.clone(),
+        host_name: "Velox Host".to_owned(),
+        host_os: fallback_host_os.to_owned(),
+        host_cert_sha256: shared.host_cert_sha256.clone(),
+        granted_secret: None,
+        reason: Some(sanitize_disconnect_reason(&reason)),
+    };
+
+    let now = Instant::now();
+    if let Some(reason_msg) = shared
+        .pairing_limiter
+        .lock()
+        .ok()
+        .and_then(|mut lim| lim.lockout_reason(remote_ip, now))
+    {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "rate_limit",
+            format!("from={} blocked: {reason_msg}", req.from_tag),
+        );
+        let resp = make_reject(reason_msg.to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            3,
+            b"friend request locked out",
+        )
+        .await;
+    }
+
+    let allowed_by_limiter = shared
+        .friend_request_limiter
+        .lock()
+        .ok()
+        .is_some_and(|mut lim| lim.check_and_record(remote_ip, now));
+    if !allowed_by_limiter {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "rate_limit",
+            format!("from={} exceeded 3 requests / 10m", req.from_tag),
+        );
+        let resp = make_reject("Troppe richieste di amicizia, riprova tra 10 minuti".to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            3,
+            b"friend request rate limited",
+        )
+        .await;
+    }
+
+    let maybe_hook = shared
+        .friend_request_hook
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(hook) = maybe_hook else {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "disabled",
+            format!("from={} rejected: no host hook", req.from_tag),
+        );
+        let resp = make_reject("L'host non accetta richieste di amicizia".to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            5,
+            b"friend requests disabled",
+        )
+        .await;
+    };
+
+    let Some(busy_guard) =
+        FriendRequestBusyGuard::try_acquire(Arc::clone(&shared.friend_request_prompt_busy))
+    else {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "busy",
+            format!("from={} rejected: concurrent prompt active", req.from_tag),
+        );
+        let resp = make_reject("Altra richiesta già in corso, riprova tra poco".to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            5,
+            b"friend request busy",
+        )
+        .await;
+    };
+
+    // `busy_guard` caps concurrent interactive prompts to 1; release handshake slot so
+    // normal streaming handshakes are never starved during the 50s approval prompt.
+    drop(handshake_permit);
+
+    let from_tag_log = req.from_tag.clone();
+    let from_name_log = req.from_name.clone();
+    // Move `busy_guard` INTO the blocking closure so it stays held if the 50s timeout fires
+    // while the host prompt is still open, yet releases immediately once `hook(req)` returns
+    // (before the 60ms QUIC drain sleep).
+    let hook_res = tokio::select! {
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
+            conn.close(0u32.into(), b"host shutdown");
+            return Ok(());
+        }
+        res = tokio::time::timeout(
+            FRIEND_REQUEST_HOOK_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let _guard = busy_guard;
+                hook(req)
+            }),
+        ) => res,
+    };
+
+    let decision = match hook_res {
+        Ok(Ok(dec)) => dec,
+        Ok(Err(_)) => FriendRequestDecision::Reject("Errore interno dell'host".to_owned()),
+        Err(_) => FriendRequestDecision::Reject("Richiesta scaduta (timeout 50s)".to_owned()),
+    };
+
+    match decision {
+        FriendRequestDecision::Accept {
+            access,
+            host_tag,
+            host_velox_id,
+            host_name,
+            host_os,
+            granted_secret,
+        } => {
+            let enforced_velox_id = if host_velox_id.eq_ignore_ascii_case(&fallback_velox_id) {
+                host_velox_id
+            } else {
+                fallback_velox_id.clone()
+            };
+            let resp = ControlMessage::FriendRequestResponse {
+                accepted: true,
+                access: Some(access.as_str().to_owned()),
+                host_tag,
+                host_velox_id: enforced_velox_id,
+                host_name,
+                host_os,
+                host_cert_sha256: shared.host_cert_sha256.clone(),
+                granted_secret: Some(granted_secret),
+                reason: None,
+            };
+            if resp.validate().is_ok() {
+                emit_security_audit(
+                    &shared,
+                    SecurityAuditKind::FriendRequest,
+                    remote_addr,
+                    from_name_log,
+                    "accepted",
+                    format!("from={from_tag_log} access={}", access.as_str()),
+                );
+                write_friend_request_response_and_close(
+                    &conn,
+                    &mut ctrl_send,
+                    &resp,
+                    0,
+                    b"friend request accepted",
+                )
+                .await
+            } else {
+                emit_security_audit(
+                    &shared,
+                    SecurityAuditKind::FriendRequest,
+                    remote_addr,
+                    from_name_log,
+                    "rejected",
+                    format!("from={from_tag_log} invalid host accept payload"),
+                );
+                let fallback = make_reject("Configurazione host non valida".to_owned());
+                write_friend_request_response_and_close(
+                    &conn,
+                    &mut ctrl_send,
+                    &fallback,
+                    5,
+                    b"invalid host response",
+                )
+                .await
+            }
+        }
+        FriendRequestDecision::Reject(raw_reason) => {
+            let clean = sanitize_disconnect_reason(&raw_reason);
+            emit_security_audit(
+                &shared,
+                SecurityAuditKind::FriendRequest,
+                remote_addr,
+                from_name_log,
+                "rejected",
+                format!("from={from_tag_log} reason={clean}"),
+            );
+            let resp = make_reject(clean);
+            write_friend_request_response_and_close(
+                &conn,
+                &mut ctrl_send,
+                &resp,
+                0,
+                b"friend request rejected",
+            )
+            .await
+        }
+    }
+}
+
 async fn handle_host_connection(
     connecting: quinn::Incoming,
     handshake_permit: OwnedSemaphorePermit,
@@ -1890,11 +2289,11 @@ async fn handle_host_connection(
             ));
         }
 
-        let hello_bytes = read_framed(&mut ctrl_recv).await?;
-        let hello: ControlMessage = decode_message(&hello_bytes)?;
-        hello.validate()?;
+        let first_bytes = read_framed(&mut ctrl_recv).await?;
+        let first_msg: ControlMessage = decode_message(&first_bytes)?;
+        first_msg.validate()?;
 
-        let (peer_info, pairing_code) = match hello {
+        let parsed = match first_msg {
             ControlMessage::Hello {
                 protocol_version,
                 client_platform,
@@ -1911,7 +2310,7 @@ async fn handle_host_connection(
                         "unsupported protocol version {protocol_version}"
                     )));
                 }
-                (
+                FirstControlMessage::Hello(
                     ConnectedPeerInfo {
                         remote_addr,
                         client_name,
@@ -1925,20 +2324,69 @@ async fn handle_host_connection(
                     pairing_code,
                 )
             }
+            ControlMessage::FriendRequest {
+                from_tag,
+                from_velox_id,
+                from_name,
+                from_os,
+                from_port,
+                from_lan_ip,
+                from_tailscale_ip,
+                from_cert_sha256,
+                proposed_secret,
+            } => {
+                let normalized_cert = normalize_fingerprint(&from_cert_sha256)?;
+                let derived_vid = derive_velox_id(&normalized_cert);
+                if !from_velox_id.eq_ignore_ascii_case(&derived_vid) {
+                    conn.close(4u32.into(), b"mismatched velox_id");
+                    return Err(TransportError::Handshake(
+                        "friend request velox_id does not match certificate".to_owned(),
+                    ));
+                }
+                let security_code = derive_security_check_code(&normalized_cert);
+                FirstControlMessage::FriendRequest(IncomingFriendRequest {
+                    remote_addr,
+                    from_tag,
+                    from_velox_id: derived_vid,
+                    from_name,
+                    from_os,
+                    from_port,
+                    from_lan_ip,
+                    from_tailscale_ip,
+                    from_cert_sha256: normalized_cert,
+                    proposed_secret,
+                    security_code,
+                })
+            }
             _ => {
-                conn.close(4u32.into(), b"expected Hello");
+                conn.close(4u32.into(), b"expected Hello or FriendRequest");
                 return Err(TransportError::Handshake(
-                    "first message was not Hello".to_owned(),
+                    "first message was not Hello or FriendRequest".to_owned(),
                 ));
             }
         };
 
-        Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv, peer_info, pairing_code))
+        Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv, parsed))
     })
     .await;
 
-    let (conn, mut ctrl_send, mut ctrl_recv, mut peer_info, pairing_code) = hello_result
+    let (conn, mut ctrl_send, mut ctrl_recv, parsed_first) = hello_result
         .map_err(|_| TransportError::Handshake("host handshake timed out".to_owned()))??;
+
+    let (mut peer_info, pairing_code) = match parsed_first {
+        FirstControlMessage::Hello(info, code) => (info, code),
+        FirstControlMessage::FriendRequest(req) => {
+            return handle_incoming_friend_request(
+                conn,
+                ctrl_send,
+                handshake_permit,
+                req,
+                shared,
+                shutdown_rx,
+            )
+            .await;
+        }
+    };
 
     // Enforce pairing / host-kick IP bans unconditionally (even when `require_pairing_code == false`).
     let remote_ip = peer_info.remote_addr.ip();
@@ -2495,6 +2943,206 @@ pub struct QuicClientSession {
 }
 
 impl QuicClientSession {
+    /// Sends an encrypted TLS 1.3 Parsec-style friend request directly to `addr`, verifying
+    /// the host's real TLS leaf certificate fingerprint (and `expected_cert_sha256` if provided)
+    /// plus `derive_velox_id(real_cert) == host_velox_id`.
+    pub async fn send_friend_request(
+        addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        req: OutgoingFriendRequest,
+    ) -> Result<FriendRequestReply, TransportError> {
+        Self::send_friend_request_inner(None, addr, expected_cert_sha256, req).await
+    }
+
+    /// Sends an encrypted TLS 1.3 friend request over a pre-bound `std::net::UdpSocket`
+    /// (e.g. after signaling UDP hole-punching on the same local NAT port).
+    pub async fn send_friend_request_with_socket(
+        socket: std::net::UdpSocket,
+        addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        req: OutgoingFriendRequest,
+    ) -> Result<FriendRequestReply, TransportError> {
+        Self::send_friend_request_inner(Some(socket), addr, expected_cert_sha256, req).await
+    }
+
+    async fn send_friend_request_inner(
+        socket: Option<std::net::UdpSocket>,
+        addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        req: OutgoingFriendRequest,
+    ) -> Result<FriendRequestReply, TransportError> {
+        let normalized_from_cert = normalize_fingerprint(&req.from_cert_sha256)?;
+        let msg = ControlMessage::FriendRequest {
+            from_tag: req.from_tag.trim().to_owned(),
+            from_velox_id: req.from_velox_id.trim().to_owned(),
+            from_name: req.from_name.trim().to_owned(),
+            from_os: req.from_os.trim().to_owned(),
+            from_port: req.from_port,
+            from_lan_ip: req
+                .from_lan_ip
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            from_tailscale_ip: req
+                .from_tailscale_ip
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            from_cert_sha256: normalized_from_cert,
+            proposed_secret: req.proposed_secret.trim().to_owned(),
+        };
+        msg.validate()?;
+
+        let (client_cfg, observed_fp) = build_client_config(expected_cert_sha256)?;
+        let mut endpoint = match socket {
+            Some(std_sock) => {
+                let _ = std_sock.set_read_timeout(None);
+                std_sock.set_nonblocking(true)?;
+                quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    std_sock,
+                    Arc::new(quinn::TokioRuntime),
+                )?
+            }
+            None => {
+                let bind_addr: SocketAddr = if addr.is_ipv6() {
+                    "[::]:0".parse().map_err(|e: std::net::AddrParseError| {
+                        TransportError::Connection(e.to_string())
+                    })?
+                } else {
+                    "0.0.0.0:0".parse().map_err(|e: std::net::AddrParseError| {
+                        TransportError::Connection(e.to_string())
+                    })?
+                };
+                quinn::Endpoint::client(bind_addr)?
+            }
+        };
+        endpoint.set_default_client_config(client_cfg);
+
+        let open_res = tokio::time::timeout(FRIEND_REQUEST_CLIENT_OPEN_TIMEOUT, async {
+            let connecting = endpoint
+                .connect(addr, "velox.local")
+                .map_err(|e| TransportError::Connection(e.to_string()))?;
+            let conn = connecting
+                .await
+                .map_err(|e| TransportError::Connection(e.to_string()))?;
+
+            let (mut ctrl_send, ctrl_recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| TransportError::Stream(e.to_string()))?;
+            ctrl_send.write_all(&[STREAM_TAG_CONTROL]).await?;
+            let wire = encode_message(&msg)?;
+            write_framed(&mut ctrl_send, &wire).await?;
+            let _ = ctrl_send.flush().await;
+            Ok::<_, TransportError>((conn, ctrl_send, ctrl_recv))
+        })
+        .await;
+
+        let (conn, _ctrl_send, mut ctrl_recv) = match open_res {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(err)) => {
+                endpoint.close(0u32.into(), b"friend request connect failed");
+                return Err(err);
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"friend request connect timeout");
+                return Err(TransportError::Handshake(
+                    "friend request QUIC handshake timed out".to_owned(),
+                ));
+            }
+        };
+
+        let real_sha256 = match observed_fp.lock().ok().and_then(|g| g.clone()) {
+            Some(fp) => fp,
+            None => {
+                conn.close(1u32.into(), b"missing tls cert");
+                endpoint.close(1u32.into(), b"missing tls cert");
+                return Err(TransportError::Handshake(
+                    "peer TLS certificate fingerprint was not captured".to_owned(),
+                ));
+            }
+        };
+
+        let reply_res = tokio::time::timeout(FRIEND_REQUEST_CLIENT_WAIT_TIMEOUT, async {
+            let reply_wire = read_framed(&mut ctrl_recv).await?;
+            let reply_msg: ControlMessage = decode_message(&reply_wire)?;
+            reply_msg.validate()?;
+            Ok::<_, TransportError>(reply_msg)
+        })
+        .await;
+
+        let reply_msg = match reply_res {
+            Ok(Ok(m)) => m,
+            Ok(Err(err)) => {
+                conn.close(0u32.into(), b"friend request read error");
+                endpoint.close(0u32.into(), b"friend request read error");
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"friend request reply timeout");
+                endpoint.close(0u32.into(), b"friend request reply timeout");
+                return Err(TransportError::Handshake(
+                    "friend request timed out waiting for host response".to_owned(),
+                ));
+            }
+        };
+
+        conn.close(0u32.into(), b"friend request done");
+        endpoint.close(0u32.into(), b"friend request done");
+
+        match reply_msg {
+            ControlMessage::FriendRequestResponse {
+                accepted,
+                access,
+                host_tag,
+                host_velox_id,
+                host_name,
+                host_os,
+                host_cert_sha256,
+                granted_secret,
+                reason,
+            } => {
+                let claimed_sha256 = normalize_fingerprint(&host_cert_sha256)?;
+                if !constant_time_eq(claimed_sha256.as_bytes(), real_sha256.as_bytes()) {
+                    return Err(TransportError::Handshake(
+                        "host_cert_sha256 does not match real TLS 1.3 leaf certificate".to_owned(),
+                    ));
+                }
+                let expected_velox_id = derive_velox_id(&real_sha256);
+                if !host_velox_id.eq_ignore_ascii_case(&expected_velox_id) {
+                    return Err(TransportError::Handshake(
+                        "host_velox_id does not match real TLS 1.3 leaf certificate".to_owned(),
+                    ));
+                }
+                let parsed_access = match access {
+                    Some(ref raw) => Some(FriendAccess::parse_str(raw).ok_or(
+                        TransportError::Protocol(ProtocolError::InvalidField(
+                            "friend_request_response access",
+                        )),
+                    )?),
+                    None => None,
+                };
+                let host_security_code = derive_security_check_code(&real_sha256);
+                Ok(FriendRequestReply {
+                    accepted,
+                    access: parsed_access,
+                    host_tag,
+                    host_velox_id: expected_velox_id,
+                    host_name,
+                    host_os,
+                    host_cert_sha256: real_sha256,
+                    host_security_code,
+                    granted_secret,
+                    reason,
+                })
+            }
+            ControlMessage::Disconnect { reason } => Err(TransportError::Handshake(reason)),
+            _ => Err(TransportError::Handshake(
+                "unexpected response to FriendRequest".to_owned(),
+            )),
+        }
+    }
+
     pub async fn connect(
         server_addr: SocketAddr,
         expected_cert_sha256: Option<&str>,
@@ -5690,6 +6338,184 @@ mod tests {
             "kicked & blocked guest must NOT be allowed to reconnect immediately"
         );
 
+        server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn encrypted_friend_request_accept_reject_busy_rate_limit_and_no_stream_disruption() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let host_fp = identity.cert_sha256.clone();
+        let host_vid = derive_velox_id(&host_fp);
+        let (server, mut host_events) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        let addr = server.local_addr();
+        let pin = server.pairing_code().to_owned();
+        let audit_events = Arc::new(Mutex::new(Vec::<SecurityAuditKind>::new()));
+        let audit_clone = Arc::clone(&audit_events);
+        server.set_security_audit_callback(Some(Arc::new(move |ev| {
+            if let Ok(mut g) = audit_clone.lock() {
+                g.push(ev.kind);
+            }
+        })));
+
+        // Start an active streaming session first to verify FriendRequest NEVER disrupts it!
+        let (stream_client, _client_events) = QuicClientSession::connect(
+            addr,
+            Some(&host_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "ActiveViewer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some(pin),
+            },
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("active streaming client connects");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connect event");
+        assert!(server.has_client().await);
+
+        let sender_fp = "a3f98b2c".to_owned() + &"1".repeat(56);
+        let base_req = OutgoingFriendRequest {
+            from_tag: "Cosmin#48291".to_owned(),
+            from_velox_id: derive_velox_id(&sender_fp),
+            from_name: "Laptop-Cosmin".to_owned(),
+            from_os: "windows".to_owned(),
+            from_port: 47984,
+            from_lan_ip: Some("192.168.1.90".to_owned()),
+            from_tailscale_ip: None,
+            from_cert_sha256: sender_fp.clone(),
+            proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+        };
+
+        // 1. Accepted friend request verifies TLS cert SHA-256 + security code + leaves stream intact.
+        let host_vid_hook = host_vid.clone();
+        server.set_friend_request_hook(Some(Arc::new(move |incoming| {
+            assert_eq!(incoming.from_tag, "Cosmin#48291");
+            assert_eq!(incoming.security_code, "A3F9-8B2C");
+            FriendRequestDecision::Accept {
+                access: FriendAccess::Unattended,
+                host_tag: "StudioPC#90123".to_owned(),
+                host_velox_id: host_vid_hook.clone(),
+                host_name: "Studio RTX".to_owned(),
+                host_os: "windows".to_owned(),
+                granted_secret: "EEEE-FFFF-2222-3333".to_owned(),
+            }
+        })));
+
+        let reply = QuicClientSession::send_friend_request(addr, None, base_req.clone())
+            .await
+            .expect("accepted friend request succeeds");
+        assert!(reply.accepted);
+        assert_eq!(reply.access, Some(FriendAccess::Unattended));
+        assert_eq!(reply.host_tag, "StudioPC#90123");
+        assert_eq!(reply.host_velox_id, host_vid);
+        assert_eq!(reply.host_cert_sha256, host_fp);
+        assert_eq!(reply.host_security_code, derive_security_check_code(&host_fp));
+        assert_eq!(
+            reply.granted_secret.as_deref(),
+            Some("EEEE-FFFF-2222-3333")
+        );
+        assert!(
+            server.has_client().await,
+            "active streaming client must stay undisturbed during friend requests"
+        );
+
+        // 2. Concurrent request while a prompt is active is rejected with busy message (uses 2nd & 3rd slots).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        server.set_friend_request_hook(Some(Arc::new(move |_| {
+            if let Ok(mut tx) = entered_tx.lock() {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+            }
+            if let Ok(rx) = release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            }
+            FriendRequestDecision::Reject("Rifiutato dall'utente".to_owned())
+        })));
+
+        let host_fp_slow = host_fp.clone();
+        let req_slow = base_req.clone();
+        let slow_task = tokio::spawn(async move {
+            QuicClientSession::send_friend_request(addr, Some(&host_fp_slow), req_slow).await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .expect("join")
+            .expect("slow prompt entered");
+
+        let busy_reply =
+            QuicClientSession::send_friend_request(addr, Some(&host_fp), base_req.clone())
+                .await
+                .expect("concurrent request returns clean rejection");
+        assert!(!busy_reply.accepted);
+        assert!(
+            busy_reply
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Altra richiesta")),
+            "expected busy message, got {:?}",
+            busy_reply.reason
+        );
+
+        let _ = release_tx.send(());
+        let slow_reply = slow_task
+            .await
+            .expect("slow task join")
+            .expect("slow request returns rejection");
+        assert!(!slow_reply.accepted);
+        assert_eq!(slow_reply.reason.as_deref(), Some("Rifiutato dall'utente"));
+
+        // 3. 4th request from same IP within 10 minutes MUST be rate-limited!
+        let limited_reply =
+            QuicClientSession::send_friend_request(addr, Some(&host_fp), base_req)
+                .await
+                .expect("4th request gets clean rate-limit rejection");
+        assert!(!limited_reply.accepted);
+        assert!(
+            limited_reply
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Troppe richieste")),
+            "expected rate limit message, got {:?}",
+            limited_reply.reason
+        );
+
+        // Verify SecurityAuditKind::FriendRequest was emitted and active viewer is still connected.
+        assert!(audit_events
+            .lock()
+            .expect("audit lock")
+            .contains(&SecurityAuditKind::FriendRequest));
+        assert!(server.has_client().await);
+
+        drop(stream_client);
         server.shutdown_nonblocking();
     }
 }

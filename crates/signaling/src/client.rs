@@ -19,6 +19,22 @@ pub struct PunchNotification {
     pub from_local_addr: SocketAddr,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRegistrationResult {
+    pub peer_id: String,
+    pub user_tag: String,
+    pub observed_addr: SocketAddr,
+    pub ttl_secs: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagLookupResult {
+    pub peer_id: String,
+    pub user_tag: String,
+    pub public_addr: SocketAddr,
+    pub local_addr: SocketAddr,
+}
+
 fn matches_server(src: SocketAddr, server_addr: SocketAddr) -> bool {
     if server_addr.ip().is_unspecified() {
         src.port() == server_addr.port()
@@ -364,4 +380,324 @@ pub async fn punch_and_lookup_on_socket(
     }
 
     Ok(candidates)
+}
+
+/// Registers a peer alongside a globally-unique Parsec-style `Username#12345` tag.
+/// If another peer already owns `user_tag`, the server assigns a guaranteed-unused 5-digit
+/// code for the same username and returns it in `TagRegistrationResult::user_tag`.
+pub async fn register_peer_with_tag(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    peer_id: &str,
+    user_tag: &str,
+    local_addr: SocketAddr,
+    auth_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    timeout: Duration,
+) -> Result<TagRegistrationResult, SignalingError> {
+    validate_nonzero_port(server_addr, "server_addr port must be non-zero")?;
+    let deadline = compute_deadline(timeout)?;
+
+    let request = SignalMessage::RegisterTag {
+        peer_id: peer_id.to_owned(),
+        user_tag: user_tag.to_owned(),
+        local_addr,
+        auth_token,
+    };
+    let payload = request.encode()?;
+    socket.send_to(&payload, server_addr).await?;
+
+    let mut buf = [0u8; MAX_SIGNAL_PACKET_BYTES + 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SignalingError::Timeout(timeout));
+        }
+
+        let recv_res = match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(res) => res,
+            Err(_) => return Err(SignalingError::Timeout(timeout)),
+        };
+
+        let (len, src) = match recv_res {
+            Ok(pair) => pair,
+            Err(err) if is_transient_udp_recv_error(&err) => continue,
+            Err(err) => return Err(SignalingError::Io(err)),
+        };
+
+        if !matches_server(src, server_addr) || len > MAX_SIGNAL_PACKET_BYTES {
+            continue;
+        }
+
+        let Ok(msg) = SignalMessage::decode(&buf[..len]) else {
+            continue;
+        };
+
+        match msg {
+            SignalMessage::TagRegistered {
+                peer_id: resp_peer_id,
+                user_tag: assigned_tag,
+                observed_addr,
+                ttl_secs,
+            } if resp_peer_id == peer_id => {
+                return Ok(TagRegistrationResult {
+                    peer_id: resp_peer_id,
+                    user_tag: assigned_tag,
+                    observed_addr,
+                    ttl_secs,
+                });
+            }
+            SignalMessage::Error { message } => return Err(SignalingError::ServerError(message)),
+            SignalMessage::PunchNotify { .. } => continue,
+            _ => {
+                return Err(SignalingError::UnexpectedResponse(
+                    "expected TagRegistered response from signaling server",
+                ));
+            }
+        }
+    }
+}
+
+/// Resolves an online peer by its Parsec-style `Username#12345` tag (case-insensitive) and
+/// triggers a `PunchNotify` to the target peer for NAT hole-punching.
+pub async fn lookup_peer_by_tag(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    requester_id: &str,
+    requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    target_tag: &str,
+    timeout: Duration,
+) -> Result<TagLookupResult, SignalingError> {
+    validate_nonzero_port(server_addr, "server_addr port must be non-zero")?;
+    let deadline = compute_deadline(timeout)?;
+
+    let request = SignalMessage::LookupByTag {
+        requester_peer_id: requester_id.to_owned(),
+        requester_token,
+        target_tag: target_tag.to_owned(),
+    };
+    let payload = request.encode()?;
+    socket.send_to(&payload, server_addr).await?;
+
+    let mut buf = [0u8; MAX_SIGNAL_PACKET_BYTES + 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SignalingError::Timeout(timeout));
+        }
+
+        let recv_res = match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(res) => res,
+            Err(_) => return Err(SignalingError::Timeout(timeout)),
+        };
+
+        let (len, src) = match recv_res {
+            Ok(pair) => pair,
+            Err(err) if is_transient_udp_recv_error(&err) => continue,
+            Err(err) => return Err(SignalingError::Io(err)),
+        };
+
+        if !matches_server(src, server_addr) || len > MAX_SIGNAL_PACKET_BYTES {
+            continue;
+        }
+
+        let Ok(msg) = SignalMessage::decode(&buf[..len]) else {
+            continue;
+        };
+
+        match msg {
+            SignalMessage::PeerFoundByTag {
+                peer_id,
+                user_tag,
+                public_addr,
+                local_addr,
+            } if user_tag.eq_ignore_ascii_case(target_tag) => {
+                return Ok(TagLookupResult {
+                    peer_id,
+                    user_tag,
+                    public_addr,
+                    local_addr,
+                });
+            }
+            SignalMessage::PeerNotFound { peer_id } if peer_id.eq_ignore_ascii_case(target_tag) => {
+                return Err(SignalingError::PeerNotFound(peer_id));
+            }
+            SignalMessage::Error { message } => return Err(SignalingError::ServerError(message)),
+            SignalMessage::PunchNotify { .. } => continue,
+            _ => {
+                return Err(SignalingError::UnexpectedResponse(
+                    "expected PeerFoundByTag or PeerNotFound response from signaling server",
+                ));
+            }
+        }
+    }
+}
+
+/// Performs authenticated `LookupByTag` and sends UDP hole-punch burst packets from the SAME
+/// `socket` so the NAT port mapping can be reused directly by QUIC (`send_friend_request_with_socket`).
+pub async fn punch_and_lookup_by_tag_on_socket(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    requester_id: &str,
+    requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    target_tag: &str,
+    timeout: Duration,
+) -> Result<(TagLookupResult, Vec<SocketAddr>), SignalingError> {
+    let found = lookup_peer_by_tag(
+        socket,
+        server_addr,
+        requester_id,
+        requester_token,
+        target_tag,
+        timeout,
+    )
+    .await?;
+
+    let socket_is_v6 = socket.local_addr()?.is_ipv6();
+    let mut candidates = Vec::with_capacity(2);
+    if found.public_addr.is_ipv6() == socket_is_v6 {
+        send_udp_punch_burst(socket, found.public_addr, 4).await?;
+    }
+    candidates.push(found.public_addr);
+
+    if found.local_addr != found.public_addr {
+        if found.local_addr.is_ipv6() == socket_is_v6 {
+            let _ = send_udp_punch_burst(socket, found.local_addr, 2).await;
+        }
+        candidates.push(found.local_addr);
+    }
+
+    Ok((found, candidates))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::protocol::generate_auth_token;
+    use crate::server::{SignalingServer, SignalingServerConfig};
+
+    #[tokio::test]
+    async fn register_tag_collision_resolution_lookup_and_never_reissue() {
+        let server = SignalingServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SignalingServerConfig::default(),
+        )
+        .await
+        .expect("bind signaling");
+        let server_addr = server.local_addr();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(server.run(sd_rx));
+
+        let sock_a = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("sock A");
+        let sock_b = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("sock B");
+        let sock_c = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("sock C");
+
+        let lan_a = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 47984));
+        let lan_b = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 47984));
+        let lan_c = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 30), 47984));
+        let tok_a = generate_auth_token().expect("tok A");
+        let tok_b = generate_auth_token().expect("tok B");
+        let tok_c = generate_auth_token().expect("tok C");
+        let timeout = Duration::from_secs(2);
+
+        // 1. Peer A claims Cosmin#48291 cleanly.
+        let reg_a = register_peer_with_tag(
+            &sock_a,
+            server_addr,
+            "VLX-AAAA-1111",
+            "Cosmin#48291",
+            lan_a,
+            tok_a,
+            timeout,
+        )
+        .await
+        .expect("peer A registers tag");
+        assert_eq!(reg_a.user_tag, "Cosmin#48291");
+
+        // 2. Peer B tries to claim the SAME tag (different casing) -> collision resolved with fresh code!
+        let reg_b = register_peer_with_tag(
+            &sock_b,
+            server_addr,
+            "VLX-BBBB-2222",
+            "cosmin#48291",
+            lan_b,
+            tok_b,
+            timeout,
+        )
+        .await
+        .expect("peer B gets non-colliding tag");
+        assert!(reg_b.user_tag.starts_with("cosmin#"));
+        assert!(!reg_b.user_tag.eq_ignore_ascii_case("Cosmin#48291"));
+
+        // 3. Peer B looks up Peer A by tag (case-insensitive) -> receives PeerFoundByTag + Peer A gets PunchNotify!
+        let found = lookup_peer_by_tag(
+            &sock_b,
+            server_addr,
+            "VLX-BBBB-2222",
+            tok_b,
+            "COSMIN#48291",
+            timeout,
+        )
+        .await
+        .expect("lookup by tag succeeds");
+        assert_eq!(found.peer_id, "VLX-AAAA-1111");
+        assert_eq!(found.user_tag, "Cosmin#48291");
+        assert_eq!(found.public_addr, sock_a.local_addr().expect("addr A"));
+        assert_eq!(found.local_addr, lan_a);
+
+        let notify = recv_punch_notify(&sock_a, server_addr, timeout)
+            .await
+            .expect("peer A receives PunchNotify from LookupByTag");
+        assert_eq!(notify.from_peer_id, "VLX-BBBB-2222");
+
+        // 4. Peer A renames its tag to CosminPro#48291 -> old Cosmin#48291 is retired and NEVER re-issued to Peer C!
+        let reg_a2 = register_peer_with_tag(
+            &sock_a,
+            server_addr,
+            "VLX-AAAA-1111",
+            "CosminPro#48291",
+            lan_a,
+            tok_a,
+            timeout,
+        )
+        .await
+        .expect("peer A updates tag");
+        assert_eq!(reg_a2.user_tag, "CosminPro#48291");
+
+        let reg_c = register_peer_with_tag(
+            &sock_c,
+            server_addr,
+            "VLX-CCCC-3333",
+            "Cosmin#48291",
+            lan_c,
+            tok_c,
+            timeout,
+        )
+        .await
+        .expect("peer C gets fresh code instead of retired tag");
+        assert!(!reg_c.user_tag.eq_ignore_ascii_case("Cosmin#48291"));
+
+        // 5. Lookup of unknown tag returns PeerNotFound cleanly.
+        let not_found = lookup_peer_by_tag(
+            &sock_b,
+            server_addr,
+            "VLX-BBBB-2222",
+            tok_b,
+            "GhostUser#00001",
+            timeout,
+        )
+        .await
+        .expect_err("unknown tag must return PeerNotFound");
+        assert!(matches!(not_found, SignalingError::PeerNotFound(t) if t == "GhostUser#00001"));
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
+    }
 }

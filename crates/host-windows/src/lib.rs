@@ -22,10 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
-use velox_core::friends::{derive_velox_id, FriendAccess, FriendsStore};
+use velox_core::friends::{
+    derive_velox_id, format_user_tag, generate_friend_secret, generate_unique_discriminator,
+    sanitize_username, FriendAccess, FriendEntry, FriendsStore,
+};
 use velox_core::nat::{
     discover_public_endpoint_stun, try_upnp_map_udp_port, try_upnp_unmap_udp_port, UpnpMapping,
 };
@@ -37,13 +41,14 @@ use velox_core::protocol::{
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 use velox_core::transport::{
-    normalize_persistent_access_key, HostAuthDecision, HostAuthHook, HostEvent, HostSessionConfig,
-    IncomingAuthRequest, QuicHostServer, SecurityAuditEvent, SecurityAuditKind,
+    normalize_persistent_access_key, FriendRequestDecision, HostAuthDecision, HostAuthHook,
+    HostEvent, HostFriendRequestHook, HostSessionConfig, IncomingAuthRequest,
+    IncomingFriendRequest, QuicHostServer, SecurityAuditEvent, SecurityAuditKind,
 };
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::protocol::{
     decode_signal, encode_signal, generate_auth_token, SignalMessage, DEFAULT_SIGNALING_PORT,
-    PUNCH_DATAGRAM_MAGIC,
+    PUNCH_DATAGRAM_MAGIC, SIGNAL_AUTH_TOKEN_LEN,
 };
 
 use crate::audio::wasapi::{start_wasapi_loopback_with_options, AudioPacket, WasapiHandle};
@@ -90,6 +95,40 @@ const SETTINGS_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const APPROVAL_TIMEOUT_SECS: u32 = 25;
+#[cfg(windows)]
+const FRIEND_REQUEST_PROMPT_TIMEOUT_SECS: u32 = 45;
+
+/// Resolves a sensible sanitized Windows username for the default Parsec-style `Username#12345`
+/// tag. When running under `NT AUTHORITY\SYSTEM`, inspects the active interactive user profile
+/// folder name first (avoiding machine-account `$` names or `SYSTEM`).
+pub(crate) fn default_windows_username() -> String {
+    if service::is_running_as_system() {
+        if let Some(profile_name) = service::resolve_active_user_profile_dir()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        {
+            let trimmed = profile_name.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("systemprofile") {
+                return sanitize_username(trimmed);
+            }
+        }
+    }
+    if let Ok(user) = std::env::var("USERNAME") {
+        let trimmed = user.trim();
+        if !trimmed.is_empty()
+            && !trimmed.ends_with('$')
+            && !trimmed.eq_ignore_ascii_case("SYSTEM")
+        {
+            return sanitize_username(trimmed);
+        }
+    }
+    if let Ok(comp) = std::env::var("COMPUTERNAME") {
+        let trimmed = comp.trim();
+        if !trimmed.is_empty() {
+            return sanitize_username(trimmed);
+        }
+    }
+    sanitize_username("")
+}
 
 /// Shared live network & NAT traversal state exposed to the Dashboard UI and `live_status.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1110,11 +1149,26 @@ fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
 }
 
 #[cfg(any(windows, test))]
+fn is_unsafe_prompt_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+#[cfg(any(windows, test))]
 fn sanitize_prompt_label(raw: &str, fallback: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !is_unsafe_prompt_char(c))
         .take(max_chars)
         .collect();
     if cleaned.is_empty() {
@@ -1136,12 +1190,49 @@ fn build_approval_prompt_body(friend_name: &str, client_name: &str) -> String {
     )
 }
 
+#[cfg(any(windows, test))]
+fn build_friend_request_prompt_body(
+    req: &IncomingFriendRequest,
+    location: &str,
+    already_known: bool,
+) -> String {
+    let clean_tag = sanitize_prompt_label(&req.from_tag, "Utente", 40);
+    let clean_os = sanitize_prompt_label(&req.from_os, "dispositivo", 32);
+    let clean_code = sanitize_prompt_label(&req.security_code, "----", 16);
+    let clean_loc = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
+    let ip = req.remote_addr.ip();
+    let known_note = if already_known {
+        "\n(Dispositivo già noto — aggiornerà l'accesso)"
+    } else {
+        ""
+    };
+    format!(
+        "{clean_tag} ({clean_os}) vuole aggiungerti agli amici!\n\
+         IP: {ip} · {clean_loc}\n\
+         Codice sicurezza: {clean_code}{known_note}\n\n\
+         • SÌ = Accetta con Accesso Libero\n\
+         • NO = Accetta con Conferma ogni volta\n\
+         • ANNULLA = Rifiuta richiesta"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(windows)]
-fn prompt_friend_approval(
-    friend_name: &str,
-    client_name: &str,
+enum YesNoCancelChoice {
+    Yes,
+    No,
+    Cancel,
+    Busy,
+    NoSession,
+}
+
+#[cfg(windows)]
+fn show_yes_no_cancel_prompt(
+    title: &str,
+    body: &str,
     use_wts: bool,
-) -> HostAuthDecision {
+    timeout_secs: u32,
+) -> YesNoCancelChoice {
     use std::sync::OnceLock;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, HWND};
@@ -1171,11 +1262,9 @@ fn prompt_friend_approval(
     static APPROVAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let lock = APPROVAL_LOCK.get_or_init(|| Mutex::new(()));
     let Ok(_guard) = lock.try_lock() else {
-        return HostAuthDecision::Deny("another approval prompt is already active".to_owned());
+        return YesNoCancelChoice::Busy;
     };
 
-    let title = "Richiesta di connessione Velox";
-    let body = build_approval_prompt_body(friend_name, client_name);
     let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
     let style = MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND;
@@ -1184,8 +1273,8 @@ fn prompt_friend_approval(
         // SAFETY: Side-effect-free query of the active interactive Windows console session ID.
         let session_id = unsafe { WTSGetActiveConsoleSessionId() };
         if session_id == 0xFFFF_FFFF {
-            tracing::warn!("no active console user session for friend approval prompt");
-            return HostAuthDecision::Deny("no active user session on host".to_owned());
+            tracing::warn!("no active console user session for host approval prompt");
+            return YesNoCancelChoice::NoSession;
         }
         let title_bytes = ((title_wide.len().saturating_sub(1)) * 2) as u32;
         let body_bytes = ((body_wide.len().saturating_sub(1)) * 2) as u32;
@@ -1200,18 +1289,18 @@ fn prompt_friend_approval(
                 PCWSTR::from_raw(body_wide.as_ptr()),
                 body_bytes,
                 style,
-                APPROVAL_TIMEOUT_SECS,
+                timeout_secs,
                 &mut response,
                 true,
             )
         };
         return match res {
-            Ok(()) if response == IDYES => HostAuthDecision::AllowFullControl,
-            Ok(()) if response == IDNO => HostAuthDecision::AllowViewOnly,
-            Ok(()) => HostAuthDecision::Deny("connection rejected by host".to_owned()),
+            Ok(()) if response == IDYES => YesNoCancelChoice::Yes,
+            Ok(()) if response == IDNO => YesNoCancelChoice::No,
+            Ok(()) => YesNoCancelChoice::Cancel,
             Err(err) => {
-                tracing::warn!(error = %err, session_id, "WTSSendMessageW approval prompt failed");
-                HostAuthDecision::Deny("connection rejected by host".to_owned())
+                tracing::warn!(error = %err, session_id, "WTSSendMessageW prompt failed");
+                YesNoCancelChoice::Cancel
             }
         };
     }
@@ -1228,15 +1317,15 @@ fn prompt_friend_approval(
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }) else {
-        return HostAuthDecision::Deny("connection rejected by host".to_owned());
+        return YesNoCancelChoice::Cancel;
     };
     let lib_guard = LibraryGuard(module);
     // SAFETY: `lib_guard.0` is a valid `HMODULE`; `c"MessageBoxTimeoutW"` is NUL-terminated ASCII.
     let Some(proc_addr) =
         (unsafe { GetProcAddress(lib_guard.0, PCSTR::from_raw(c"MessageBoxTimeoutW".as_ptr().cast())) })
     else {
-        tracing::warn!("user32.dll!MessageBoxTimeoutW not found; denying approval request");
-        return HostAuthDecision::Deny("connection rejected by host".to_owned());
+        tracing::warn!("user32.dll!MessageBoxTimeoutW not found; denying request");
+        return YesNoCancelChoice::Cancel;
     };
 
     type MessageBoxTimeoutWFn =
@@ -1245,7 +1334,7 @@ fn prompt_friend_approval(
     let msg_box_timeout: MessageBoxTimeoutWFn = unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, MessageBoxTimeoutWFn>(proc_addr)
     };
-    // SAFETY: Valid null-terminated UTF-16 strings and 25-second timeout in milliseconds.
+    // SAFETY: Valid null-terminated UTF-16 strings and bounded timeout in milliseconds.
     let result = unsafe {
         msg_box_timeout(
             HWND::default(),
@@ -1253,15 +1342,38 @@ fn prompt_friend_approval(
             PCWSTR::from_raw(title_wide.as_ptr()),
             style.0,
             0,
-            APPROVAL_TIMEOUT_SECS * 1_000,
+            timeout_secs.saturating_mul(1_000),
         )
     };
     if result == IDYES.0 {
-        HostAuthDecision::AllowFullControl
+        YesNoCancelChoice::Yes
     } else if result == IDNO.0 {
-        HostAuthDecision::AllowViewOnly
+        YesNoCancelChoice::No
     } else {
-        HostAuthDecision::Deny("connection rejected by host".to_owned())
+        YesNoCancelChoice::Cancel
+    }
+}
+
+#[cfg(windows)]
+fn prompt_friend_approval(
+    friend_name: &str,
+    client_name: &str,
+    use_wts: bool,
+) -> HostAuthDecision {
+    let title = "Richiesta di connessione Velox";
+    let body = build_approval_prompt_body(friend_name, client_name);
+    match show_yes_no_cancel_prompt(title, &body, use_wts, APPROVAL_TIMEOUT_SECS) {
+        YesNoCancelChoice::Yes => HostAuthDecision::AllowFullControl,
+        YesNoCancelChoice::No => HostAuthDecision::AllowViewOnly,
+        YesNoCancelChoice::Busy => {
+            HostAuthDecision::Deny("another approval prompt is already active".to_owned())
+        }
+        YesNoCancelChoice::NoSession => {
+            HostAuthDecision::Deny("no active user session on host".to_owned())
+        }
+        YesNoCancelChoice::Cancel => {
+            HostAuthDecision::Deny("connection rejected by host".to_owned())
+        }
     }
 }
 
@@ -1272,6 +1384,34 @@ fn prompt_friend_approval(
     _use_wts: bool,
 ) -> HostAuthDecision {
     HostAuthDecision::Deny("connection rejected by host".to_owned())
+}
+
+#[cfg(windows)]
+fn prompt_incoming_friend_request(
+    req: &IncomingFriendRequest,
+    location: &str,
+    already_known: bool,
+    use_wts: bool,
+) -> Result<FriendAccess, String> {
+    let title = "Velox — Richiesta di amicizia";
+    let body = build_friend_request_prompt_body(req, location, already_known);
+    match show_yes_no_cancel_prompt(title, &body, use_wts, FRIEND_REQUEST_PROMPT_TIMEOUT_SECS) {
+        YesNoCancelChoice::Yes => Ok(FriendAccess::Unattended),
+        YesNoCancelChoice::No => Ok(FriendAccess::AskApproval),
+        YesNoCancelChoice::Busy => Err("Altra richiesta già attiva sull'host".to_owned()),
+        YesNoCancelChoice::NoSession => Err("Nessuna sessione utente attiva sull'host".to_owned()),
+        YesNoCancelChoice::Cancel => Err("Richiesta rifiutata dall'utente".to_owned()),
+    }
+}
+
+#[cfg(not(windows))]
+fn prompt_incoming_friend_request(
+    _req: &IncomingFriendRequest,
+    _location: &str,
+    _already_known: bool,
+    _use_wts: bool,
+) -> Result<FriendAccess, String> {
+    Err("Richiesta rifiutata dall'utente".to_owned())
 }
 
 struct NatUpnpTaskConfig {
@@ -1360,6 +1500,7 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
         SecurityAuditKind::RateLimited => "RATE_LIMIT",
         SecurityAuditKind::LoopbackRejected => "LOOPBACK_REJECT",
         SecurityAuditKind::ClientKicked => "CLIENT_KICKED",
+        SecurityAuditKind::FriendRequest => "FRIEND_REQ",
     };
     let ts = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1537,10 +1678,36 @@ fn update_signaling_status_state(
     }
 }
 
+/// Derives a deterministic, secret-backed 16-byte signaling auth token from `host_key.der`
+/// (`SHA-256(host_key_der || b":velox-sig-auth-v1")[..16]`) so this host can seamlessly reclaim
+/// its `Username#12345` tag across restarts while preventing hijacking by third parties.
+/// Falls back to a random token only if `host_key.der` cannot be read or hashes to all zeros.
+fn derive_persistent_signaling_auth_token(
+    id_dir: &Path,
+) -> Result<[u8; SIGNAL_AUTH_TOKEN_LEN], velox_signaling::protocol::SignalingError> {
+    if let Ok(key_der) = std::fs::read(id_dir.join("host_key.der")) {
+        if !key_der.is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(&key_der);
+            hasher.update(b":velox-sig-auth-v1");
+            let digest = hasher.finalize();
+            let mut token = [0u8; SIGNAL_AUTH_TOKEN_LEN];
+            token.copy_from_slice(&digest[..SIGNAL_AUTH_TOKEN_LEN]);
+            if token.iter().any(|&b| b != 0) {
+                return Ok(token);
+            }
+        }
+    }
+    generate_auth_token()
+}
+
 struct SignalingTaskConfig {
     server: Arc<QuicHostServer>,
     signaling_rx: Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     velox_id: String,
+    auth_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    user_tag: Arc<RwLock<Option<String>>>,
+    settings_path: PathBuf,
     host_port: u16,
     signaling_server_cfg: Arc<Mutex<Option<String>>>,
     network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
@@ -1555,6 +1722,9 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
             server,
             signaling_rx,
             velox_id,
+            auth_token,
+            user_tag,
+            settings_path,
             host_port,
             signaling_server_cfg,
             network_snapshot,
@@ -1564,10 +1734,6 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
         } = cfg;
         let Some(mut signaling_rx) = signaling_rx else {
             tracing::warn!("QuicHostServer signaling mux channel unavailable");
-            return;
-        };
-        let Ok(auth_token) = generate_auth_token() else {
-            tracing::warn!("failed to generate random auth token for velox-signaling");
             return;
         };
 
@@ -1661,10 +1827,20 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                     .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
                 let local_quic_addr = SocketAddr::new(local_ip, host_port);
 
-                let register_msg = SignalMessage::Register {
-                    peer_id: velox_id.clone(),
-                    local_addr: local_quic_addr,
-                    auth_token,
+                let current_tag_snapshot = user_tag.read().ok().and_then(|g| g.clone());
+                let sent_register_tag = current_tag_snapshot.is_some();
+                let register_msg = match current_tag_snapshot.as_ref() {
+                    Some(tag) => SignalMessage::RegisterTag {
+                        peer_id: velox_id.clone(),
+                        user_tag: tag.clone(),
+                        local_addr: local_quic_addr,
+                        auth_token,
+                    },
+                    None => SignalMessage::Register {
+                        peer_id: velox_id.clone(),
+                        local_addr: local_quic_addr,
+                        auth_token,
+                    },
                 };
                 let Ok(reg_bytes) = encode_signal(&register_msg) else {
                     tracing::warn!("failed to encode velox-signaling Register message");
@@ -1703,6 +1879,9 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                 }
 
                 let mut registered_ok = false;
+                let mut fallback_legacy_sent = false;
+                let mut active_registered_tag = current_tag_snapshot;
+                let fallback_deadline = Instant::now() + Duration::from_millis(1500);
                 let reg_deadline = Instant::now() + Duration::from_secs(4);
                 let next_reg = Instant::now() + SIGNALING_REGISTER_INTERVAL;
 
@@ -1714,6 +1893,10 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                         .as_deref()
                         != Some(sig_addr_str.as_str())
                     {
+                        break;
+                    }
+                    // Immediately re-register if the user renamed their `Username#12345` tag.
+                    if user_tag.read().ok().and_then(|g| g.clone()) != active_registered_tag {
                         break;
                     }
 
@@ -1734,6 +1917,45 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                 continue;
                             }
                             match decode_signal(&data) {
+                                Ok(SignalMessage::TagRegistered {
+                                    peer_id,
+                                    user_tag: assigned_tag,
+                                    observed_addr,
+                                    ..
+                                }) if peer_id == velox_id => {
+                                    registered_ok = true;
+                                    if active_registered_tag.as_deref() != Some(assigned_tag.as_str()) {
+                                        tracing::info!(
+                                            previous = %active_registered_tag.as_deref().unwrap_or("none"),
+                                            assigned = %assigned_tag,
+                                            "velox-signaling resolved global user_tag collision; adopting assigned tag"
+                                        );
+                                        let mut updated_settings = VeloxSettings::load(&settings_path);
+                                        if updated_settings.adopt_server_assigned_tag(&assigned_tag) {
+                                            if let Err(err) = updated_settings.save_atomic(&settings_path) {
+                                                tracing::warn!(error = %err, "failed to persist server-assigned user_tag");
+                                            } else {
+                                                apply_shared_read_acl_if_needed(&settings_path);
+                                            }
+                                        }
+                                        if let Ok(mut slot) = user_tag.write() {
+                                            *slot = Some(assigned_tag.clone());
+                                        }
+                                        active_registered_tag = Some(assigned_tag);
+                                        live_status_dirty.store(true, Ordering::Release);
+                                        notify_ui();
+                                    }
+                                    let fallback_pub = (!observed_addr.ip().is_unspecified()
+                                        && !observed_addr.ip().is_loopback())
+                                    .then(|| observed_addr.to_string());
+                                    update_signaling_status_state(
+                                        &network_snapshot,
+                                        &live_status_dirty,
+                                        &notify_ui,
+                                        "Online P2P",
+                                        fallback_pub,
+                                    );
+                                }
                                 Ok(SignalMessage::Registered { peer_id, observed_addr, .. })
                                     if peer_id == velox_id =>
                                 {
@@ -1784,24 +2006,59 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                     }
                                 }
                                 Ok(SignalMessage::Error { message }) => {
-                                    tracing::debug!(
-                                        server = %sig_addr_str,
-                                        error = %message,
-                                        "velox-signaling server error"
-                                    );
-                                    update_signaling_status_state(
-                                        &network_snapshot,
-                                        &live_status_dirty,
-                                        &notify_ui,
-                                        "Offline",
-                                        None,
-                                    );
+                                    if sent_register_tag && !registered_ok && !fallback_legacy_sent {
+                                        tracing::debug!(
+                                            server = %sig_addr_str,
+                                            error = %message,
+                                            "RegisterTag rejected by signaling server; falling back to legacy Register"
+                                        );
+                                        let legacy_msg = SignalMessage::Register {
+                                            peer_id: velox_id.clone(),
+                                            local_addr: local_quic_addr,
+                                            auth_token,
+                                        };
+                                        if let Ok(bytes) = encode_signal(&legacy_msg) {
+                                            let _ = server.send_raw_udp(server_addr, &bytes);
+                                        }
+                                        fallback_legacy_sent = true;
+                                    } else {
+                                        tracing::debug!(
+                                            server = %sig_addr_str,
+                                            error = %message,
+                                            "velox-signaling server error"
+                                        );
+                                        update_signaling_status_state(
+                                            &network_snapshot,
+                                            &live_status_dirty,
+                                            &notify_ui,
+                                            "Offline",
+                                            None,
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                         _ = tokio::time::sleep(tick_wait) => {
-                            if !registered_ok && Instant::now() >= reg_deadline {
+                            if sent_register_tag
+                                && !registered_ok
+                                && !fallback_legacy_sent
+                                && Instant::now() >= fallback_deadline
+                            {
+                                tracing::debug!(
+                                    server = %sig_addr_str,
+                                    "no TagRegistered reply within 1.5s; falling back to legacy Register"
+                                );
+                                let legacy_msg = SignalMessage::Register {
+                                    peer_id: velox_id.clone(),
+                                    local_addr: local_quic_addr,
+                                    auth_token,
+                                };
+                                if let Ok(bytes) = encode_signal(&legacy_msg) {
+                                    let _ = server.send_raw_udp(server_addr, &bytes);
+                                }
+                                fallback_legacy_sent = true;
+                            } else if !registered_ok && Instant::now() >= reg_deadline {
                                 update_signaling_status_state(
                                     &network_snapshot,
                                     &live_status_dirty,
@@ -2767,6 +3024,25 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let friends_path = id_dir.join(FRIENDS_FILENAME);
         let friends_store = Arc::new(RwLock::new(FriendsStore::load(&friends_path)));
+        let startup_avoid_tags: Vec<String> = friends_store
+            .read()
+            .ok()
+            .map(|s| s.entries.iter().filter_map(|e| e.user_tag.clone()).collect())
+            .unwrap_or_default();
+        if current_settings.ensure_user_tag(
+            server.cert_sha256(),
+            &default_windows_username(),
+            &startup_avoid_tags,
+        ) {
+            if let Err(err) = current_settings.save_atomic(&settings_path) {
+                tracing::warn!(error = %err, "failed to persist initial user_tag to settings.json");
+            } else {
+                apply_shared_read_acl_if_needed(&settings_path);
+                last_settings_stamp = file_stamp(&settings_path);
+            }
+        }
+        let active_user_tag: Arc<RwLock<Option<String>>> =
+            Arc::new(RwLock::new(current_settings.current_user_tag()));
         let friends_for_auth = Arc::clone(&friends_store);
         let use_wts_for_auth = opts.system_host_mode || running_as_system;
         let auth_hook: HostAuthHook = Arc::new(move |req: IncomingAuthRequest| {
@@ -2928,9 +3204,176 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Velox-PC".to_owned());
 
+        let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
+            Arc::new(Mutex::new(None));
+        let tray_notifier_slot_for_cb = Arc::clone(&tray_notifier_slot);
+        let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Ok(guard) = tray_notifier_slot_for_cb.lock() {
+                if let Some(ref notifier) = *guard {
+                    notifier.notify_status_changed();
+                }
+            }
+        });
+
+        let friends_for_req = Arc::clone(&friends_store);
+        let friends_path_for_req = friends_path.clone();
+        let active_tag_for_req = Arc::clone(&active_user_tag);
+        let sig_cfg_for_req = Arc::clone(&signaling_server_cfg);
+        let velox_id_for_req = velox_id.clone();
+        let host_name_for_req = host_name.clone();
+        let cert_for_req = server.cert_sha256().to_owned();
+        let notify_ui_for_req = Arc::clone(&notify_ui);
+        let friend_request_hook: HostFriendRequestHook = Arc::new(move |req: IncomingFriendRequest| {
+            let location = updater::resolve_client_location_local(req.remote_addr.ip())
+                .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
+            let already_known = service::with_friends_store_lock(|| {
+                FriendsStore::load(&friends_path_for_req)
+                    .entries
+                    .iter()
+                    .any(|e| {
+                        !e.velox_id.starts_with("INV-")
+                            && !e.os.eq_ignore_ascii_case("invite")
+                            && e.cert_sha256.eq_ignore_ascii_case(&req.from_cert_sha256)
+                    })
+            });
+            tracing::info!(
+                from_tag = %req.from_tag,
+                from_velox_id = %req.from_velox_id,
+                remote = %req.remote_addr,
+                location = %location,
+                already_known,
+                "incoming encrypted friend request; prompting host user"
+            );
+            let chosen_access = match prompt_incoming_friend_request(
+                &req,
+                &location,
+                already_known,
+                use_wts_for_auth,
+            ) {
+                Ok(access) => access,
+                Err(reason) => return FriendRequestDecision::Reject(reason),
+            };
+            let granted_secret = match generate_friend_secret() {
+                Ok(secret) => secret,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to generate CSPRNG friend secret");
+                    return FriendRequestDecision::Reject(
+                        "Errore interno generazione credenziali".to_owned(),
+                    );
+                }
+            };
+            let host_tag = active_tag_for_req
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| {
+                    let fallback_u = default_windows_username();
+                    let code = generate_unique_discriminator(&cert_for_req, &fallback_u, &[], &[]);
+                    format_user_tag(&fallback_u, &code)
+                });
+            let effective_port = if req.from_port == 0 {
+                DEFAULT_PORT
+            } else {
+                req.from_port
+            };
+            let mut effective_lan_ip = req.from_lan_ip.clone();
+            let mut effective_ts_ip = req.from_tailscale_ip.clone();
+            if let IpAddr::V4(v4) = req.remote_addr.ip() {
+                let o = v4.octets();
+                let is_ts = o[0] == 100 && (o[1] & 0xC0) == 0x40;
+                if is_ts && effective_ts_ip.is_none() {
+                    effective_ts_ip = Some(v4.to_string());
+                } else if v4.is_private() && effective_lan_ip.is_none() {
+                    effective_lan_ip = Some(v4.to_string());
+                }
+            }
+            let current_sig = sig_cfg_for_req.lock().ok().and_then(|g| g.clone());
+            let clean_from_vid = req.from_velox_id.trim();
+            let inv_suffix: String = clean_from_vid
+                .strip_prefix("VLX-")
+                .unwrap_or(clean_from_vid)
+                .chars()
+                .take(60)
+                .collect();
+            let invite_velox_id = format!("INV-{inv_suffix}");
+
+            let local_invite = FriendEntry {
+                velox_id: invite_velox_id,
+                user_tag: Some(req.from_tag.clone()),
+                name: req.from_name.clone(),
+                cert_sha256: req.from_cert_sha256.clone(),
+                friend_secret: granted_secret.clone(),
+                access: chosen_access,
+                os: "invite".to_owned(),
+                port: effective_port,
+                lan_ip: effective_lan_ip.clone(),
+                public_endpoint: None,
+                tailscale_ip: effective_ts_ip.clone(),
+                signaling_server: None,
+            };
+            let remote_friend = FriendEntry {
+                velox_id: req.from_velox_id.clone(),
+                user_tag: Some(req.from_tag.clone()),
+                name: req.from_name.clone(),
+                cert_sha256: req.from_cert_sha256.clone(),
+                friend_secret: req.proposed_secret.clone(),
+                access: chosen_access,
+                os: req.from_os.clone(),
+                port: effective_port,
+                lan_ip: effective_lan_ip,
+                public_endpoint: None,
+                tailscale_ip: effective_ts_ip,
+                signaling_server: current_sig,
+            };
+
+            let save_res = service::with_friends_store_lock(|| {
+                let mut staged = if friends_path_for_req.is_file() {
+                    FriendsStore::load(&friends_path_for_req)
+                } else {
+                    friends_for_req
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default()
+                };
+                staged.upsert(local_invite)?;
+                staged.upsert(remote_friend)?;
+                staged
+                    .save(&friends_path_for_req)
+                    .map_err(|e| format_config_write_error(&e))?;
+                apply_shared_secret_acl_if_needed(&friends_path_for_req);
+                if let Ok(mut guard) = friends_for_req.write() {
+                    *guard = staged;
+                }
+                Ok::<(), String>(())
+            });
+            if let Err(err) = save_res {
+                tracing::error!(error = %err, "failed to persist accepted friend request");
+                return FriendRequestDecision::Reject(
+                    "Errore salvataggio amico sull'host".to_owned(),
+                );
+            }
+
+            notify_ui_for_req();
+            tracing::info!(
+                from_tag = %req.from_tag,
+                access = ?chosen_access,
+                "accepted mutual friend request and persisted credentials"
+            );
+            FriendRequestDecision::Accept {
+                access: chosen_access,
+                host_tag,
+                host_velox_id: velox_id_for_req.clone(),
+                host_name: host_name_for_req.clone(),
+                host_os: "windows".to_owned(),
+                granted_secret,
+            }
+        });
+        server.set_friend_request_hook(Some(friend_request_hook));
+
         let discovery_handle = start_discovery_responder(DiscoveryConfig {
             host_name: host_name.clone(),
             velox_id: Some(velox_id.clone()),
+            user_tag: Arc::clone(&active_user_tag),
             lan_ip: primary_lan_ip.clone(),
             tailscale_ip: tailscale_ip.clone(),
             port: server.local_addr().port(),
@@ -2971,6 +3414,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             start_tray(TrayConfig {
                 host_name: host_name.clone(),
                 velox_id: velox_id.clone(),
+                initial_user_tag: active_user_tag.read().ok().and_then(|g| g.clone()),
+                active_user_tag: Arc::clone(&active_user_tag),
                 cert_sha256: server.cert_sha256().to_owned(),
                 pairing_uri: pairing_uri.clone(),
                 tailscale_uri,
@@ -2999,15 +3444,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             None
         };
 
-        let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
-            Arc::new(Mutex::new(tray_handle.as_ref().map(|t| t.status_notifier())));
-        let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Ok(guard) = tray_notifier_slot.lock() {
-                if let Some(ref notifier) = *guard {
-                    notifier.notify_status_changed();
-                }
-            }
-        });
+        if let Ok(mut guard) = tray_notifier_slot.lock() {
+            *guard = tray_handle.as_ref().map(|t| t.status_notifier());
+        }
 
         // Fortress Stealth Policy: NEVER ask the home router via UPnP to open a public WAN port
         // automatically unless `host_allow_public_wan` is explicitly enabled in settings.json.
@@ -3029,10 +3468,15 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         };
 
         let signaling_rx = server.take_signaling_rx();
+        let signaling_auth_token = derive_persistent_signaling_auth_token(&id_dir)
+            .unwrap_or([0xA5u8; SIGNAL_AUTH_TOKEN_LEN]);
         let signaling_task = spawn_signaling_task(SignalingTaskConfig {
             server: Arc::clone(&server),
             signaling_rx,
             velox_id: velox_id.clone(),
+            auth_token: signaling_auth_token,
+            user_tag: Arc::clone(&active_user_tag),
+            settings_path: settings_path.clone(),
             host_port: server.local_addr().port(),
             signaling_server_cfg: Arc::clone(&signaling_server_cfg),
             network_snapshot: Arc::clone(&network_snapshot),
@@ -3074,6 +3518,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 pairing_code: server.pairing_code().to_owned(),
                 cert_sha256: server.cert_sha256().to_owned(),
                 velox_id: velox_id.clone(),
+                user_tag: active_user_tag.read().ok().and_then(|g| g.clone()),
                 lan_ip: snap.lan_ip,
                 tailscale_ip: snap.tailscale_ip,
                 public_endpoint: snap.public_endpoint,
@@ -3365,8 +3810,18 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 != current_settings.host_display_index;
                             let res_mode_changed = new_settings.host_resolution_mode
                                 != current_settings.host_resolution_mode;
+                            let new_user_tag = new_settings.current_user_tag();
+                            let prev_user_tag = current_settings.current_user_tag();
 
                             current_settings = new_settings;
+
+                            if new_user_tag != prev_user_tag {
+                                if let Ok(mut slot) = active_user_tag.write() {
+                                    *slot = new_user_tag.clone();
+                                }
+                                live_status_dirty.store(true, Ordering::Release);
+                                notify_ui();
+                            }
 
                             if display_changed || res_mode_changed {
                                 displays_cache = enumerate_displays();
@@ -4153,10 +4608,17 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
 
     let effective_settings = crate::tray::load_effective_settings_for_startup(&config_dir);
     let show_on_start = !starts_minimized && (explicit_gui || !effective_settings.start_minimized);
+    let initial_user_tag = live
+        .as_ref()
+        .and_then(|s| s.user_tag.clone())
+        .or_else(|| effective_settings.current_user_tag());
+    let active_user_tag = Arc::new(RwLock::new(initial_user_tag.clone()));
 
     let Some(tray_handle) = start_tray(TrayConfig {
         host_name,
         velox_id,
+        initial_user_tag,
+        active_user_tag,
         cert_sha256,
         pairing_uri,
         tailscale_uri,
@@ -4690,5 +5152,58 @@ mod tests {
         assert!(body.contains("Sì = Accetta (Controllo completo)"));
         assert!(body.contains("No = Accetta (Solo vista)"));
         assert!(body.contains("Annulla = Rifiuta"));
+
+        let req = IncomingFriendRequest {
+            remote_addr: SocketAddr::from((Ipv4Addr::new(100, 70, 188, 79), 51234)),
+            from_tag: "CosminLaptop#73910\r\n\u{202E}EVIL\u{2066}\u{2028}".to_owned(),
+            from_velox_id: "VLX-7391-ABCD".to_owned(),
+            from_name: "COSMIN-LAPTOP".to_owned(),
+            from_os: "windows\x07\u{200F}\u{061C}".to_owned(),
+            from_port: 47984,
+            from_lan_ip: Some("192.168.1.40".to_owned()),
+            from_tailscale_ip: Some("100.70.188.79".to_owned()),
+            from_cert_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+            security_code: "A3F9-8B2C".to_owned(),
+        };
+        let req_body = build_friend_request_prompt_body(&req, "Rete privata Tailscale", false);
+        assert!(req_body.contains("CosminLaptop#73910EVIL (windows) vuole aggiungerti agli amici!"));
+        assert!(!req_body.contains('\u{202E}'));
+        assert!(!req_body.contains('\u{2066}'));
+        assert!(!req_body.contains('\u{2028}'));
+        assert!(!req_body.contains('\u{200F}'));
+        assert!(!req_body.contains('\u{061C}'));
+        assert!(!req_body.contains("Dispositivo già noto"));
+        assert!(req_body.contains("IP: 100.70.188.79 · Rete privata Tailscale"));
+        assert!(req_body.contains("Codice sicurezza: A3F9-8B2C"));
+        assert!(req_body.contains("• SÌ = Accetta con Accesso Libero"));
+        assert!(req_body.contains("• NO = Accetta con Conferma ogni volta"));
+        assert!(req_body.contains("• ANNULLA = Rifiuta richiesta"));
+
+        let known_body = build_friend_request_prompt_body(&req, "Rete locale (LAN)", true);
+        assert!(known_body.contains("(Dispositivo già noto — aggiornerà l'accesso)"));
+
+        // Verify deterministic signaling auth token stability across restarts & sensitivity to key.
+        let tmp_tok_dir = std::env::temp_dir().join(format!(
+            "velox-sig-tok-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_tok_dir);
+        std::fs::create_dir_all(&tmp_tok_dir).expect("mkdir");
+        std::fs::write(tmp_tok_dir.join("host_key.der"), b"dummy-private-key-der-v1")
+            .expect("write key");
+        let t1 = derive_persistent_signaling_auth_token(&tmp_tok_dir).expect("token 1");
+        let t2 = derive_persistent_signaling_auth_token(&tmp_tok_dir).expect("token 2");
+        assert_eq!(t1, t2);
+        assert!(t1.iter().any(|&b| b != 0));
+        std::fs::write(tmp_tok_dir.join("host_key.der"), b"different-private-key-der-v2")
+            .expect("write key 2");
+        let t3 = derive_persistent_signaling_auth_token(&tmp_tok_dir).expect("token 3");
+        assert_ne!(t1, t3);
+        let _ = std::fs::remove_dir_all(&tmp_tok_dir);
+
+        let def_user = default_windows_username();
+        assert!(velox_core::friends::validate_username(&def_user).is_ok());
     }
 }

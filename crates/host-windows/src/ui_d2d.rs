@@ -70,9 +70,17 @@ pub const MODAL_INVITE_H: i32 = 262;
 pub const RECT_MODAL_INVITE_NAME: (i32, i32, i32, i32) = (24, 64, 382, 34);
 
 pub const MODAL_ADD_W: i32 = 480;
-pub const MODAL_ADD_H: i32 = 324;
-pub const RECT_MODAL_ADD_CODE: (i32, i32, i32, i32) = (24, 62, 432, 34);
-pub const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (24, 188, 308, 34);
+pub const MODAL_ADD_H: i32 = 340;
+pub const RECT_MODAL_ADD_CODE: (i32, i32, i32, i32) = (24, 84, 432, 34);
+pub const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (24, 206, 308, 34);
+
+pub const MODAL_USERNAME_W: i32 = 430;
+pub const MODAL_USERNAME_H: i32 = 228;
+pub const RECT_MODAL_USERNAME_INPUT: (i32, i32, i32, i32) = (24, 84, 382, 34);
+
+/// Sidebar `QUESTO PC` hero tag copy + edit controls (single source of truth in DIPs).
+pub const RECT_HERO_COPY_TAG: DipRect = DipRect::new(28.0, 134.0, 160.0, 28.0);
+pub const RECT_HERO_EDIT_USERNAME: DipRect = DipRect::new(192.0, 136.0, 52.0, 24.0);
 
 /// Top-right action buttons and Settings panel geometry (single source of truth in DIPs).
 pub const RECT_BTN_ADD_FRIEND: DipRect = DipRect::new(550.0, 14.0, 126.0, 32.0);
@@ -165,6 +173,7 @@ pub enum DashboardHit {
     InstallOrElevateService,
     KickActiveClient,
     CopyVeloxId,
+    EditUsername,
     CopyPin,
     InviteFriend,
     CopyPrimaryLink,
@@ -352,6 +361,7 @@ pub struct DashboardRenderVm {
 pub enum ModalVmKind {
     InviteFriend,
     AddFriend,
+    EditUsername,
 }
 
 #[derive(Debug, Clone)]
@@ -1271,19 +1281,19 @@ impl D2dUiRenderer {
             );
         }
 
-        // Hero Velox ID (click to copy)
-        let velox_id_rc = DipRect::new(28.0, 134.0, 216.0, 28.0);
+        // Hero Parsec-style User Tag (`Username#12345`, click to copy) + compact `Modifica` pill
+        let velox_id_rc = RECT_HERO_COPY_TAG;
         if vm.hovered == Some(DashboardHit::CopyVeloxId) {
             self.fill_rrect(velox_id_rc, 7.0, rgba(0x22, 0xD3, 0xEE, 0.10));
         }
         self.draw_text(
             &vm.velox_id,
             &self.formats.velox_id,
-            DipRect::new(32.0, 134.0, 188.0, 28.0),
+            DipRect::new(32.0, 134.0, 132.0, 28.0),
             C_CYAN,
         );
         self.draw_icon_copy(
-            224.0,
+            170.0,
             142.0,
             if vm.hovered == Some(DashboardHit::CopyVeloxId) {
                 C_CYAN
@@ -1294,6 +1304,23 @@ impl D2dUiRenderer {
         hits.push(HitRegion {
             rect: velox_id_rc,
             hit: DashboardHit::CopyVeloxId,
+        });
+
+        let edit_user_rc = RECT_HERO_EDIT_USERNAME;
+        let edit_hov = vm.hovered == Some(DashboardHit::EditUsername);
+        let edit_press = vm.pressed == Some(DashboardHit::EditUsername);
+        let (edit_bg, edit_border, edit_fg) = if edit_press {
+            (C_BTN_SEC_PRESS, C_CYAN, C_CYAN_BRIGHT)
+        } else if edit_hov {
+            (C_CYAN_BG, C_CYAN_BORDER, C_CYAN_BRIGHT)
+        } else {
+            (C_BTN_SEC, C_CARD_BORDER, C_TEXT_SECONDARY)
+        };
+        self.fill_and_stroke_rrect(edit_user_rc, 7.0, edit_bg, edit_border, 1.0);
+        self.draw_text("Modifica", &self.formats.chip_bold, edit_user_rc, edit_fg);
+        hits.push(HitRegion {
+            rect: edit_user_rc,
+            hit: DashboardHit::EditUsername,
         });
 
         // Network route pill + primary IP
@@ -2167,6 +2194,7 @@ impl D2dUiRenderer {
         let (w, h) = match vm.kind {
             ModalVmKind::InviteFriend => (MODAL_INVITE_W as f32, MODAL_INVITE_H as f32),
             ModalVmKind::AddFriend => (MODAL_ADD_W as f32, MODAL_ADD_H as f32),
+            ModalVmKind::EditUsername => (MODAL_USERNAME_W as f32, MODAL_USERNAME_H as f32),
         };
         self.fill_radial_glow(
             80.0,
@@ -2272,6 +2300,12 @@ impl D2dUiRenderer {
                 });
             }
             ModalVmKind::AddFriend => {
+                self.draw_text(
+                    "TAG AMICO (ES. COSMIN#48291) O CODICE INVITO",
+                    &self.formats.section,
+                    DipRect::new(24.0, 64.0, 432.0, 16.0),
+                    C_CYAN,
+                );
                 self.draw_input_box(
                     DipRect::new(
                         RECT_MODAL_ADD_CODE.0 as f32,
@@ -2282,10 +2316,10 @@ impl D2dUiRenderer {
                     vm.focused_edit == 1,
                 );
 
-                let add_btn = DipRect::new(24.0, 108.0, 432.0, 36.0);
+                let add_btn = DipRect::new(24.0, 128.0, 432.0, 36.0);
                 self.draw_primary_gradient_button(
                     add_btn,
-                    "Aggiungi Amico",
+                    "Invia Richiesta",
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -2298,10 +2332,10 @@ impl D2dUiRenderer {
                 // Divider
                 if let Ok(div_b) = solid(&self.rt, C_DIVIDER) {
                     self.rt.DrawLine(
-                        D2D_POINT_2F { x: 24.0, y: 158.0 },
+                        D2D_POINT_2F { x: 24.0, y: 176.0 },
                         D2D_POINT_2F {
                             x: w - 24.0,
-                            y: 158.0,
+                            y: 176.0,
                         },
                         &div_b,
                         1.0,
@@ -2312,7 +2346,7 @@ impl D2dUiRenderer {
                 self.draw_text(
                     "SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)",
                     &self.formats.section,
-                    DipRect::new(24.0, 168.0, 432.0, 16.0),
+                    DipRect::new(24.0, 186.0, 432.0, 16.0),
                     C_TEXT_SECONDARY,
                 );
                 self.draw_input_box(
@@ -2325,7 +2359,7 @@ impl D2dUiRenderer {
                     vm.focused_edit == 2,
                 );
 
-                let sig_btn = DipRect::new(342.0, 188.0, 114.0, 34.0);
+                let sig_btn = DipRect::new(342.0, 206.0, 114.0, 34.0);
                 self.draw_secondary_button(
                     sig_btn,
                     "Salva Server",
@@ -2342,7 +2376,7 @@ impl D2dUiRenderer {
                     self.draw_text(
                         &vm.feedback,
                         &self.formats.small_wrap,
-                        DipRect::new(24.0, 232.0, 432.0, 40.0),
+                        DipRect::new(24.0, 248.0, 432.0, 40.0),
                         if vm.feedback_is_err {
                             C_ROSE
                         } else {
@@ -2361,6 +2395,69 @@ impl D2dUiRenderer {
                 );
                 hits.push(HitRegion {
                     rect: close_btn,
+                    hit: ModalHit::Cancel,
+                });
+            }
+            ModalVmKind::EditUsername => {
+                self.draw_text(
+                    "NUOVO USERNAME (3–24 CARATTERI: A-Z, 0-9, _, -)",
+                    &self.formats.section,
+                    DipRect::new(24.0, 64.0, 382.0, 16.0),
+                    C_CYAN,
+                );
+                self.draw_input_box(
+                    DipRect::new(
+                        RECT_MODAL_USERNAME_INPUT.0 as f32,
+                        RECT_MODAL_USERNAME_INPUT.1 as f32,
+                        RECT_MODAL_USERNAME_INPUT.2 as f32,
+                        RECT_MODAL_USERNAME_INPUT.3 as f32,
+                    ),
+                    vm.focused_edit == 1,
+                );
+
+                if !vm.feedback.is_empty() {
+                    self.draw_text(
+                        &vm.feedback,
+                        &self.formats.small_wrap,
+                        DipRect::new(24.0, 126.0, 382.0, 42.0),
+                        if vm.feedback_is_err {
+                            C_ROSE
+                        } else {
+                            C_EMERALD
+                        },
+                    );
+                } else {
+                    self.draw_text(
+                        "Il codice a 5 cifre (#XXXXX) resta univoco e i vecchi codici non si ripetono mai.",
+                        &self.formats.small_wrap,
+                        DipRect::new(24.0, 126.0, 382.0, 42.0),
+                        C_TEXT_MUTED,
+                    );
+                }
+
+                let submit_rc = DipRect::new(24.0, h - 50.0, 250.0, 34.0);
+                self.draw_primary_gradient_button(
+                    submit_rc,
+                    "Salva Username",
+                    vm.hovered == Some(ModalHit::Submit),
+                    vm.pressed == Some(ModalHit::Submit),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect: submit_rc,
+                    hit: ModalHit::Submit,
+                });
+
+                let cancel_rc = DipRect::new(284.0, h - 50.0, 122.0, 34.0);
+                self.draw_secondary_button(
+                    cancel_rc,
+                    "Annulla",
+                    vm.hovered == Some(ModalHit::Cancel),
+                    vm.pressed == Some(ModalHit::Cancel),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect: cancel_rc,
                     hit: ModalHit::Cancel,
                 });
             }
@@ -3221,7 +3318,7 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
         velox_id: make_text_format(
             dw,
             mono,
-            17.5,
+            15.5,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -3533,6 +3630,67 @@ mod tests {
             assert!(items[i].x >= 32.0 && items[i].x + items[i].w <= 240.5);
             for j in (i + 1)..items.len() {
                 assert!(intersect_rects(items[i], items[j]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hero_tag_copy_and_edit_buttons_do_not_overlap() {
+        let host_card = DipRect::new(18.0, 102.0, 236.0, 240.0);
+        let items = [RECT_HERO_COPY_TAG, RECT_HERO_EDIT_USERNAME];
+        for item in items {
+            assert!(item.x >= host_card.x && item.x + item.w <= host_card.x + host_card.w);
+            assert!(item.y >= host_card.y && item.y + item.h <= host_card.y + host_card.h);
+        }
+        assert!(intersect_rects(RECT_HERO_COPY_TAG, RECT_HERO_EDIT_USERNAME).is_none());
+    }
+
+    #[test]
+    fn add_friend_and_edit_username_modals_have_non_overlapping_controls() {
+        let add_code = DipRect::new(
+            RECT_MODAL_ADD_CODE.0 as f32,
+            RECT_MODAL_ADD_CODE.1 as f32,
+            RECT_MODAL_ADD_CODE.2 as f32,
+            RECT_MODAL_ADD_CODE.3 as f32,
+        );
+        let add_submit = DipRect::new(24.0, 128.0, 432.0, 36.0);
+        let add_sig = DipRect::new(
+            RECT_MODAL_ADD_SIG.0 as f32,
+            RECT_MODAL_ADD_SIG.1 as f32,
+            RECT_MODAL_ADD_SIG.2 as f32,
+            RECT_MODAL_ADD_SIG.3 as f32,
+        );
+        let add_sig_btn = DipRect::new(342.0, 206.0, 114.0, 34.0);
+        let add_close = DipRect::new(342.0, (MODAL_ADD_H as f32) - 46.0, 114.0, 32.0);
+        let add_items = [add_code, add_submit, add_sig, add_sig_btn, add_close];
+        for i in 0..add_items.len() {
+            assert!(add_items[i].x >= 0.0 && add_items[i].x + add_items[i].w <= MODAL_ADD_W as f32);
+            assert!(add_items[i].y >= 0.0 && add_items[i].y + add_items[i].h <= MODAL_ADD_H as f32);
+            for j in (i + 1)..add_items.len() {
+                assert!(intersect_rects(add_items[i], add_items[j]).is_none());
+            }
+        }
+
+        let user_input = DipRect::new(
+            RECT_MODAL_USERNAME_INPUT.0 as f32,
+            RECT_MODAL_USERNAME_INPUT.1 as f32,
+            RECT_MODAL_USERNAME_INPUT.2 as f32,
+            RECT_MODAL_USERNAME_INPUT.3 as f32,
+        );
+        let user_submit = DipRect::new(24.0, (MODAL_USERNAME_H as f32) - 50.0, 250.0, 34.0);
+        let user_cancel = DipRect::new(284.0, (MODAL_USERNAME_H as f32) - 50.0, 122.0, 34.0);
+        let user_items = [user_input, user_submit, user_cancel];
+        for i in 0..user_items.len() {
+            assert!(
+                user_items[i].x >= 0.0
+                    && user_items[i].x + user_items[i].w <= MODAL_USERNAME_W as f32
+            );
+            assert!(
+                user_items[i].y >= 0.0
+                    && user_items[i].y + user_items[i].h <= MODAL_USERNAME_H as f32
+            );
+            for j in (i + 1)..user_items.len() {
+                assert!(intersect_rects(user_items[i], user_items[j]).is_none());
             }
         }
     }

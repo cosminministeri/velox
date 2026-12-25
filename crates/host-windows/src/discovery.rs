@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use velox_core::friends::{format_user_tag, parse_user_tag};
 
 use crate::tray::{discover_tailscale_status_peers, TailscalePeer};
 use crate::{discover_local_lan_ips, discover_tailscale_ipv4};
@@ -38,10 +40,23 @@ type NetworkProvider = Box<dyn Fn() -> (String, Option<String>) + Send + 'static
 pub struct DiscoveryConfig {
     pub host_name: String,
     pub velox_id: Option<String>,
+    pub user_tag: Arc<RwLock<Option<String>>>,
     pub lan_ip: String,
     pub tailscale_ip: Option<String>,
     pub port: u16,
     pub shutdown: Arc<AtomicBool>,
+}
+
+/// Peer discovered on LAN / Tailscale matching a Parsec-style `Username#12345` tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredTagPeer {
+    pub user_tag: String,
+    pub host_name: String,
+    pub velox_id: Option<String>,
+    pub os: String,
+    pub ip: String,
+    pub lan_ip: Option<String>,
+    pub port: u16,
 }
 
 /// Handle for the background UDP discovery responder thread.
@@ -160,13 +175,23 @@ pub fn build_discovery_response_json(
     port: u16,
     peers: &[TailscalePeer],
 ) -> Vec<u8> {
-    build_discovery_response_json_with_velox_id(host_name, None, lan_ip, tailscale_ip, port, peers)
+    build_discovery_response_json_with_velox_id(
+        host_name,
+        None,
+        None,
+        lan_ip,
+        tailscale_ip,
+        port,
+        peers,
+    )
 }
 
-/// Builds a compact discovery JSON response optionally advertising this host's `velox_id`.
+/// Builds a compact discovery JSON response optionally advertising this host's `velox_id`
+/// and Parsec-style `user_tag` (`Username#12345`).
 pub fn build_discovery_response_json_with_velox_id(
     host_name: &str,
     velox_id: Option<&str>,
+    user_tag: Option<&str>,
     lan_ip: &str,
     tailscale_ip: Option<&str>,
     port: u16,
@@ -188,6 +213,10 @@ pub fn build_discovery_response_json_with_velox_id(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_utf8(s, 64));
+    let clean_user_tag = user_tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_user_tag(s).map(|(u, c)| format_user_tag(&u, &c)));
 
     let mut json = String::with_capacity(MAX_RESPONSE_BYTES);
     let _ = write!(
@@ -202,6 +231,9 @@ pub fn build_discovery_response_json_with_velox_id(
     );
     if let Some(vid) = clean_velox_id {
         let _ = write!(json, ",\"velox_id\":\"{}\"", escape_json_str(vid));
+    }
+    if let Some(ref tag) = clean_user_tag {
+        let _ = write!(json, ",\"user_tag\":\"{}\"", escape_json_str(tag));
     }
     json.push_str("},\"peers\":[");
 
@@ -231,8 +263,406 @@ pub fn build_discovery_response_json_with_velox_id(
 
 struct CachedPayloads {
     refreshed_at: Instant,
+    user_tag: Option<String>,
     tailscale_payload: Vec<u8>,
     lan_payload: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Minimal zero-dependency RFC 8259 discovery response parser & tag resolver
+// ---------------------------------------------------------------------------
+
+const MAX_DISCOVERY_JSON_DEPTH: usize = 8;
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn json_unescape(inner: &str) -> Option<String> {
+    if !inner.contains('\\') {
+        return Some(inner.to_owned());
+    }
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let ch = inner[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        let esc = *bytes.get(i)?;
+        i += 1;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let code = parse_hex4(bytes.get(i..)?)?;
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if bytes.get(i..i + 2) != Some(b"\\u") {
+                        return None;
+                    }
+                    i += 2;
+                    let low = parse_hex4(bytes.get(i..)?)?;
+                    i += 4;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    let combined =
+                        0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                    out.push(char::from_u32(combined)?);
+                } else {
+                    out.push(char::from_u32(u32::from(code))?);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn scan_json_str(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'"' => {
+                let end = *pos;
+                *pos += 1;
+                return Some((start, end));
+            }
+            b'\\' => {
+                *pos += 2;
+                if *pos > bytes.len() {
+                    return None;
+                }
+            }
+            b if b < 0x20 => return None,
+            _ => *pos += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_val(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<(usize, usize)> {
+    if depth > MAX_DISCOVERY_JSON_DEPTH {
+        return None;
+    }
+    skip_json_ws(bytes, pos);
+    let start = *pos;
+    match *bytes.get(*pos)? {
+        b'"' => {
+            let _ = scan_json_str(bytes, pos)?;
+            Some((start, *pos))
+        }
+        b'{' => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some((start, *pos));
+            }
+            loop {
+                skip_json_ws(bytes, pos);
+                let _ = scan_json_str(bytes, pos)?;
+                skip_json_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                let _ = skip_json_val(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(&b',') => *pos += 1,
+                    Some(&b'}') => {
+                        *pos += 1;
+                        return Some((start, *pos));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some((start, *pos));
+            }
+            loop {
+                let _ = skip_json_val(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(&b',') => *pos += 1,
+                    Some(&b']') => {
+                        *pos += 1;
+                        return Some((start, *pos));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' if bytes.get(*pos..*pos + 4) == Some(b"true") => {
+            *pos += 4;
+            Some((start, *pos))
+        }
+        b'f' if bytes.get(*pos..*pos + 5) == Some(b"false") => {
+            *pos += 5;
+            Some((start, *pos))
+        }
+        b'n' if bytes.get(*pos..*pos + 4) == Some(b"null") => {
+            *pos += 4;
+            Some((start, *pos))
+        }
+        b'-' | b'0'..=b'9' => {
+            *pos += 1;
+            while *pos < bytes.len()
+                && matches!(bytes[*pos], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                *pos += 1;
+            }
+            Some((start, *pos))
+        }
+        _ => None,
+    }
+}
+
+fn find_json_obj_field<'a>(obj: &'a str, target_key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let mut pos = 0;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        skip_json_ws(bytes, &mut pos);
+        let (ks, ke) = scan_json_str(bytes, &mut pos)?;
+        let key = json_unescape(&obj[ks..ke])?;
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        let (vs, ve) = skip_json_val(bytes, &mut pos, 0)?;
+        if key == target_key {
+            return Some(&obj[vs..ve]);
+        }
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn extract_json_string(obj: &str, key: &str) -> Option<String> {
+    let raw = find_json_obj_field(obj, key)?;
+    let mut pos = 0;
+    let (s, e) = scan_json_str(raw.as_bytes(), &mut pos)?;
+    json_unescape(&raw[s..e])
+}
+
+fn extract_json_u16(obj: &str, key: &str) -> Option<u16> {
+    let raw = find_json_obj_field(obj, key)?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Parses a `VLXDISC1` JSON discovery reply and extracts the `host` descriptor if it carries
+/// a valid Parsec-style `user_tag` (`Username#12345`).
+pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<DiscoveredTagPeer> {
+    let host_obj = find_json_obj_field(json, "host")?;
+    let raw_tag = extract_json_string(host_obj, "user_tag")?;
+    let (u, c) = parse_user_tag(&raw_tag)?;
+    let user_tag = format_user_tag(&u, &c);
+
+    let host_name = extract_json_string(host_obj, "name")
+        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| u.clone());
+    let velox_id = extract_json_string(host_obj, "velox_id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let os = extract_json_string(host_obj, "os")
+        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(32).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "windows".to_owned());
+    let ip = extract_json_string(host_obj, "ip")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+        .unwrap_or_else(|| fallback_ip.trim().to_owned());
+    let lan_ip = extract_json_string(host_obj, "lan_ip")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+        .or_else(|| {
+            fallback_ip
+                .trim()
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|v4| v4.is_private())
+                .map(|v4| v4.to_string())
+        });
+    let port = extract_json_u16(host_obj, "port").unwrap_or(velox_core::DEFAULT_PORT);
+
+    if ip.is_empty() {
+        return None;
+    }
+
+    Some(DiscoveredTagPeer {
+        user_tag,
+        host_name,
+        velox_id,
+        os,
+        ip,
+        lan_ip,
+        port,
+    })
+}
+
+/// Probes LAN broadcasts (`255.255.255.255:47986` + local `/24` subnet broadcasts) and all
+/// provided Tailscale / known peer IPs (`:47986`) for up to ~1.2s to resolve a live peer by its
+/// Parsec-style `Username#12345` tag (case-insensitive).
+pub fn resolve_peer_by_user_tag_lan_ts(
+    target_tag: &str,
+    known_ips: &[String],
+) -> Option<DiscoveredTagPeer> {
+    let (u, c) = parse_user_tag(target_tag)?;
+    let canonical_target = format_user_tag(&u, &c);
+
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(known_ips.len() + 4);
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+
+    let global_bcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    if seen.insert(global_bcast) {
+        targets.push(global_bcast);
+    }
+
+    for lan_str in discover_local_lan_ips() {
+        if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+            let [a, b, c, _] = v4.octets();
+            let subnet_bcast = SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
+            if seen.insert(subnet_bcast) {
+                targets.push(subnet_bcast);
+            }
+        }
+    }
+
+    for raw_ip in known_ips {
+        if let Ok(v4) = raw_ip.trim().parse::<Ipv4Addr>() {
+            if !v4.is_unspecified() {
+                let addr = SocketAddr::from((v4, DISCOVERY_PORT));
+                if seen.insert(addr) {
+                    targets.push(addr);
+                }
+            }
+        }
+    }
+
+    resolve_peer_by_user_tag_on_targets(
+        &canonical_target,
+        &targets,
+        Duration::from_millis(1200),
+    )
+}
+
+fn resolve_peer_by_user_tag_on_targets(
+    target_tag: &str,
+    targets: &[SocketAddr],
+    timeout: Duration,
+) -> Option<DiscoveredTagPeer> {
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(80)));
+
+    for &target in targets {
+        let _ = socket.send_to(DISCOVERY_MAGIC, target);
+    }
+
+    let start = Instant::now();
+    let mut resent = false;
+    let mut buf = [0u8; 2048];
+
+    while start.elapsed() < timeout {
+        if !resent && start.elapsed() >= Duration::from_millis(260) {
+            resent = true;
+            for &target in targets {
+                let _ = socket.send_to(DISCOVERY_MAGIC, target);
+            }
+        }
+        match socket.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                if !is_allowed_discovery_source(src.ip()) {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&buf[..len]) else {
+                    continue;
+                };
+                if let Some(mut peer) =
+                    parse_discovered_tag_peer_json(text, &src.ip().to_string())
+                {
+                    if peer.user_tag.eq_ignore_ascii_case(target_tag) {
+                        if peer.ip.is_empty() {
+                            peer.ip = src.ip().to_string();
+                        }
+                        return Some(peer);
+                    }
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+
+    None
 }
 
 /// Starts the background UDP discovery responder on `0.0.0.0:47986`.
@@ -336,8 +766,10 @@ fn start_discovery_responder_inner(
                     continue;
                 }
 
+                let live_user_tag = config.user_tag.read().ok().and_then(|g| g.clone());
                 let refresh = cached.as_ref().is_none_or(|c| {
-                    now.saturating_duration_since(c.refreshed_at) >= PEER_CACHE_TTL
+                    c.user_tag != live_user_tag
+                        || now.saturating_duration_since(c.refreshed_at) >= PEER_CACHE_TTL
                 });
                 if refresh {
                     let (live_lan_ip, live_ts_ip) = network_provider();
@@ -345,6 +777,7 @@ fn start_discovery_responder_inner(
                     let tailscale_payload = build_discovery_response_json_with_velox_id(
                         &config.host_name,
                         config.velox_id.as_deref(),
+                        live_user_tag.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
                         config.port,
@@ -354,6 +787,7 @@ fn start_discovery_responder_inner(
                     let lan_payload = build_discovery_response_json_with_velox_id(
                         &config.host_name,
                         config.velox_id.as_deref(),
+                        live_user_tag.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
                         config.port,
@@ -361,6 +795,7 @@ fn start_discovery_responder_inner(
                     );
                     cached = Some(CachedPayloads {
                         refreshed_at: Instant::now(),
+                        user_tag: live_user_tag,
                         tailscale_payload,
                         lan_payload,
                     });
@@ -419,7 +854,7 @@ fn start_discovery_responder_inner(
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use std::sync::{Arc, RwLock};
     use std::time::Duration;
 
     use crate::tray::TailscalePeer;
@@ -427,6 +862,7 @@ mod tests {
     use super::{
         build_discovery_response_json, build_discovery_response_json_with_velox_id,
         is_allowed_discovery_source, is_tailscale_or_loopback_source,
+        parse_discovered_tag_peer_json, resolve_peer_by_user_tag_on_targets,
         start_discovery_responder_inner, DiscoveryConfig, DISCOVERY_MAGIC, MAX_RESPONSE_BYTES,
     };
 
@@ -550,6 +986,7 @@ mod tests {
             DiscoveryConfig {
                 host_name: "COSMIN-FISSO".to_owned(),
                 velox_id: None,
+                user_tag: Arc::new(RwLock::new(None)),
                 lan_ip: "192.168.1.3".to_owned(),
                 tailscale_ip: Some("100.70.188.79".to_owned()),
                 port: 47984,
@@ -622,10 +1059,11 @@ mod tests {
     }
 
     #[test]
-    fn discovery_json_advertises_app_version_and_optional_velox_id() {
+    fn discovery_json_advertises_app_version_velox_id_and_user_tag() {
         let with_id = String::from_utf8(build_discovery_response_json_with_velox_id(
             "COSMIN-FISSO",
             Some("VLX-7F3A-9C1B"),
+            Some("Cosmin#48291"),
             "192.168.1.3",
             None,
             47984,
@@ -635,10 +1073,21 @@ mod tests {
         assert!(with_id.len() <= MAX_RESPONSE_BYTES);
         assert!(with_id.contains(&format!(r#""app_version":"{}""#, crate::updater::APP_VERSION)));
         assert!(with_id.contains(r#""velox_id":"VLX-7F3A-9C1B""#));
+        assert!(with_id.contains(r#""user_tag":"Cosmin#48291""#));
+
+        let parsed = parse_discovered_tag_peer_json(&with_id, "192.168.1.3")
+            .expect("discovery JSON with user_tag must parse");
+        assert_eq!(parsed.user_tag, "Cosmin#48291");
+        assert_eq!(parsed.host_name, "COSMIN-FISSO");
+        assert_eq!(parsed.velox_id.as_deref(), Some("VLX-7F3A-9C1B"));
+        assert_eq!(parsed.ip, "192.168.1.3");
+        assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.3"));
+        assert_eq!(parsed.port, 47984);
 
         let blank_id = String::from_utf8(build_discovery_response_json_with_velox_id(
             "COSMIN-FISSO",
             Some("   "),
+            Some("invalid_tag"),
             "192.168.1.3",
             None,
             47984,
@@ -646,5 +1095,61 @@ mod tests {
         ))
         .expect("valid utf-8");
         assert!(!blank_id.contains("velox_id"));
+        assert!(!blank_id.contains("user_tag"));
+        assert!(parse_discovered_tag_peer_json(&blank_id, "192.168.1.3").is_none());
+    }
+
+    #[test]
+    fn resolve_peer_by_user_tag_roundtrip_and_live_tag_hot_update() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tag_slot = Arc::new(RwLock::new(Some("Cosmin#48291".to_owned())));
+        let handle = start_discovery_responder_inner(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            DiscoveryConfig {
+                host_name: "STUDIO-PC".to_owned(),
+                velox_id: Some("VLX-1234-ABCD".to_owned()),
+                user_tag: Arc::clone(&tag_slot),
+                lan_ip: "192.168.1.44".to_owned(),
+                tailscale_ip: Some("100.70.188.79".to_owned()),
+                port: 47984,
+                shutdown: Arc::clone(&shutdown),
+            },
+            Box::new(|_| Vec::new()),
+            Box::new(|| ("192.168.1.44".to_owned(), Some("100.70.188.79".to_owned()))),
+        )
+        .expect("bind loopback responder");
+
+        let target_addr = handle.local_addr();
+        let found = resolve_peer_by_user_tag_on_targets(
+            "cosmin#48291",
+            &[target_addr],
+            Duration::from_millis(800),
+        )
+        .expect("case-insensitive tag lookup must succeed");
+        assert_eq!(found.user_tag, "Cosmin#48291");
+        assert_eq!(found.host_name, "STUDIO-PC");
+        assert_eq!(found.velox_id.as_deref(), Some("VLX-1234-ABCD"));
+        assert_eq!(found.ip, "100.70.188.79");
+        assert_eq!(found.lan_ip.as_deref(), Some("192.168.1.44"));
+
+        // Live username update should be served immediately without waiting for PEER_CACHE_TTL.
+        *tag_slot.write().expect("lock") = Some("CosminPro#99001".to_owned());
+        std::thread::sleep(Duration::from_millis(60));
+        let updated = resolve_peer_by_user_tag_on_targets(
+            "COSMINPRO#99001",
+            &[target_addr],
+            Duration::from_millis(800),
+        )
+        .expect("updated tag must resolve immediately");
+        assert_eq!(updated.user_tag, "CosminPro#99001");
+
+        let missing = resolve_peer_by_user_tag_on_targets(
+            "Nobody#00001",
+            &[target_addr],
+            Duration::from_millis(200),
+        );
+        assert!(missing.is_none());
+
+        handle.stop();
     }
 }

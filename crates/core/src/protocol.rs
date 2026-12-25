@@ -1,6 +1,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::friends::{derive_velox_id, parse_user_tag, FriendAccess};
 use crate::{MAX_DATAGRAM_PAYLOAD, MAX_FRAGMENTS, VIDEO_HEADER_LEN};
 
 const MEDIA_KIND_MASK: u8 = 0x0F;
@@ -300,6 +301,28 @@ pub enum ControlMessage {
     SetAudioMute {
         muted: bool,
     },
+    FriendRequest {
+        from_tag: String,
+        from_velox_id: String,
+        from_name: String,
+        from_os: String,
+        from_port: u16,
+        from_lan_ip: Option<String>,
+        from_tailscale_ip: Option<String>,
+        from_cert_sha256: String,
+        proposed_secret: String,
+    },
+    FriendRequestResponse {
+        accepted: bool,
+        access: Option<String>,
+        host_tag: String,
+        host_velox_id: String,
+        host_name: String,
+        host_os: String,
+        host_cert_sha256: String,
+        granted_secret: Option<String>,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,13 +409,94 @@ fn validate_video_codec(codec: CodecId) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+fn is_disallowed_format_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn has_disallowed_control_chars(s: &str, allow_newlines_tabs: bool) -> bool {
     s.chars().any(|c| {
         if allow_newlines_tabs && matches!(c, '\n' | '\r' | '\t') {
             return false;
         }
-        c.is_control()
+        c.is_control() || is_disallowed_format_or_bidi(c)
     })
+}
+
+fn validate_wire_os(os: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if os.is_empty()
+        || os.len() > 32
+        || !os
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'-'))
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_wire_user_tag(tag: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if tag.trim() != tag
+        || has_disallowed_control_chars(tag, false)
+        || parse_user_tag(tag).is_none()
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_wire_velox_id(id: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_wire_cert_sha256(fp: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_wire_secret(secret: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if secret.len() < 4
+        || secret.len() > 128
+        || secret.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_wire_opt_endpoint(
+    val: Option<&str>,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if let Some(ep) = val {
+        if ep.is_empty()
+            || ep.len() > MAX_PAIRING_FIELD_BYTES
+            || ep
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+        {
+            return Err(ProtocolError::InvalidField(field));
+        }
+    }
+    Ok(())
 }
 
 impl DisplayInfo {
@@ -555,6 +659,98 @@ impl ControlMessage {
             }
             Self::RequestResolutionMode { mode } => {
                 mode.validate()?;
+            }
+            Self::FriendRequest {
+                from_tag,
+                from_velox_id,
+                from_name,
+                from_os,
+                from_port,
+                from_lan_ip,
+                from_tailscale_ip,
+                from_cert_sha256,
+                proposed_secret,
+            } => {
+                validate_wire_user_tag(from_tag, "friend_request from_tag")?;
+                validate_wire_velox_id(from_velox_id, "friend_request from_velox_id")?;
+                if from_name.is_empty()
+                    || from_name.len() > MAX_CLIENT_NAME_BYTES
+                    || has_disallowed_control_chars(from_name, false)
+                {
+                    return Err(ProtocolError::InvalidField("friend_request from_name"));
+                }
+                validate_wire_os(from_os, "friend_request from_os")?;
+                if *from_port == 0 {
+                    return Err(ProtocolError::InvalidField("friend_request from_port"));
+                }
+                validate_wire_opt_endpoint(from_lan_ip.as_deref(), "friend_request from_lan_ip")?;
+                validate_wire_opt_endpoint(
+                    from_tailscale_ip.as_deref(),
+                    "friend_request from_tailscale_ip",
+                )?;
+                validate_wire_cert_sha256(from_cert_sha256, "friend_request from_cert_sha256")?;
+                if !from_velox_id.eq_ignore_ascii_case(&derive_velox_id(from_cert_sha256)) {
+                    return Err(ProtocolError::InvalidField(
+                        "friend_request from_velox_id does not match from_cert_sha256",
+                    ));
+                }
+                validate_wire_secret(proposed_secret, "friend_request proposed_secret")?;
+            }
+            Self::FriendRequestResponse {
+                accepted,
+                access,
+                host_tag,
+                host_velox_id,
+                host_name,
+                host_os,
+                host_cert_sha256,
+                granted_secret,
+                reason,
+            } => {
+                validate_wire_user_tag(host_tag, "friend_request_response host_tag")?;
+                validate_wire_velox_id(host_velox_id, "friend_request_response host_velox_id")?;
+                if host_name.is_empty()
+                    || host_name.len() > MAX_CLIENT_NAME_BYTES
+                    || has_disallowed_control_chars(host_name, false)
+                {
+                    return Err(ProtocolError::InvalidField(
+                        "friend_request_response host_name",
+                    ));
+                }
+                validate_wire_os(host_os, "friend_request_response host_os")?;
+                validate_wire_cert_sha256(
+                    host_cert_sha256,
+                    "friend_request_response host_cert_sha256",
+                )?;
+                if !host_velox_id.eq_ignore_ascii_case(&derive_velox_id(host_cert_sha256)) {
+                    return Err(ProtocolError::InvalidField(
+                        "friend_request_response host_velox_id does not match host_cert_sha256",
+                    ));
+                }
+                if let Some(acc) = access {
+                    if FriendAccess::parse_str(acc).is_none() {
+                        return Err(ProtocolError::InvalidField(
+                            "friend_request_response access",
+                        ));
+                    }
+                }
+                if let Some(sec) = granted_secret {
+                    validate_wire_secret(sec, "friend_request_response granted_secret")?;
+                }
+                if let Some(r) = reason {
+                    if r.len() > MAX_DISCONNECT_REASON_BYTES
+                        || has_disallowed_control_chars(r, false)
+                    {
+                        return Err(ProtocolError::InvalidField(
+                            "friend_request_response reason",
+                        ));
+                    }
+                }
+                if *accepted && (access.is_none() || granted_secret.is_none()) {
+                    return Err(ProtocolError::InvalidField(
+                        "friend_request_response accepted requires access and granted_secret",
+                    ));
+                }
             }
             Self::RequestKeyframe
             | Self::Ping { .. }
@@ -1436,5 +1632,116 @@ mod tests {
                 "expected bad file name {bad_name:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn friend_request_and_response_roundtrip_and_validate() {
+        // Verify existing SetAudioMute discriminant stays unchanged (12) for wire compat.
+        let mute_bytes = encode_message(&ControlMessage::SetAudioMute { muted: true })
+            .expect("encode mute");
+        assert_eq!(mute_bytes[0], 12);
+
+        let fp = "a1b2c3d4".to_owned() + &"e".repeat(56);
+        let req = ControlMessage::FriendRequest {
+            from_tag: "Cosmin#48291".to_owned(),
+            from_velox_id: "VLX-A1B2-C3D4".to_owned(),
+            from_name: "Desktop-Main".to_owned(),
+            from_os: "windows".to_owned(),
+            from_port: 47984,
+            from_lan_ip: Some("192.168.1.42".to_owned()),
+            from_tailscale_ip: Some("100.64.10.5".to_owned()),
+            from_cert_sha256: fp.clone(),
+            proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+        };
+        req.validate().expect("valid FriendRequest");
+        let req_bytes = encode_message(&req).expect("encode FriendRequest");
+        assert_eq!(req_bytes[0], 13);
+        let req_dec: ControlMessage = decode_message(&req_bytes).expect("decode FriendRequest");
+        assert_eq!(req_dec, req);
+
+        let resp = ControlMessage::FriendRequestResponse {
+            accepted: true,
+            access: Some("unattended".to_owned()),
+            host_tag: "HostPC#90123".to_owned(),
+            host_velox_id: "VLX-A1B2-C3D4".to_owned(),
+            host_name: "Studio RTX".to_owned(),
+            host_os: "windows".to_owned(),
+            host_cert_sha256: fp.clone(),
+            granted_secret: Some("EEEE-FFFF-2222-3333".to_owned()),
+            reason: None,
+        };
+        resp.validate().expect("valid FriendRequestResponse");
+        let resp_bytes = encode_message(&resp).expect("encode FriendRequestResponse");
+        assert_eq!(resp_bytes[0], 14);
+        let resp_dec: ControlMessage =
+            decode_message(&resp_bytes).expect("decode FriendRequestResponse");
+        assert_eq!(resp_dec, resp);
+
+        // Invalid tag, zero port, bad cert, or accepted without granted_secret fail validation.
+        let mut bad_tag = req.clone();
+        if let ControlMessage::FriendRequest {
+            ref mut from_tag, ..
+        } = bad_tag
+        {
+            *from_tag = "badtag".to_owned();
+        }
+        assert!(bad_tag.validate().is_err());
+
+        let mut zero_port = req.clone();
+        if let ControlMessage::FriendRequest {
+            ref mut from_port, ..
+        } = zero_port
+        {
+            *from_port = 0;
+        }
+        assert!(zero_port.validate().is_err());
+
+        // Spoofed velox_id mismatched with from_cert_sha256 MUST be rejected (anti-overwrite).
+        let mut spoofed_vid = req.clone();
+        if let ControlMessage::FriendRequest {
+            ref mut from_velox_id,
+            ..
+        } = spoofed_vid
+        {
+            *from_velox_id = "VLX-FFFF-FFFF".to_owned();
+        }
+        assert!(spoofed_vid.validate().is_err());
+
+        // Unicode line separator and Bidi override chars in names/reasons MUST be rejected.
+        for bad_name in ["Evil\u{202E}Admin", "Line\u{2028}Break", "Para\u{2029}Sep"] {
+            let mut bad_bidi = req.clone();
+            if let ControlMessage::FriendRequest {
+                ref mut from_name, ..
+            } = bad_bidi
+            {
+                *from_name = bad_name.to_owned();
+            }
+            assert!(bad_bidi.validate().is_err(), "expected {bad_name:?} rejected");
+        }
+
+        // Non-ASCII or punctuation in from_os MUST be rejected.
+        for bad_os in ["win/11", "windows\n", "win\u{00E9}", "android@15"] {
+            let mut bad = req.clone();
+            if let ControlMessage::FriendRequest {
+                ref mut from_os, ..
+            } = bad
+            {
+                *from_os = bad_os.to_owned();
+            }
+            assert!(bad.validate().is_err(), "expected os {bad_os:?} rejected");
+        }
+
+        let bad_accept = ControlMessage::FriendRequestResponse {
+            accepted: true,
+            access: Some("unattended".to_owned()),
+            host_tag: "HostPC#90123".to_owned(),
+            host_velox_id: "VLX-A1B2-C3D4".to_owned(),
+            host_name: "Studio RTX".to_owned(),
+            host_os: "windows".to_owned(),
+            host_cert_sha256: fp,
+            granted_secret: None,
+            reason: None,
+        };
+        assert!(bad_accept.validate().is_err());
     }
 }

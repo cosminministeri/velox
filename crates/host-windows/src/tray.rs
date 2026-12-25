@@ -176,6 +176,8 @@ impl TrayStatusNotifier {
 pub(crate) struct TrayConfig {
     pub host_name: String,
     pub velox_id: String,
+    pub initial_user_tag: Option<String>,
+    pub active_user_tag: Arc<RwLock<Option<String>>>,
     pub cert_sha256: String,
     pub pairing_uri: String,
     pub tailscale_uri: Option<String>,
@@ -365,13 +367,17 @@ mod platform {
     use std::time::Duration;
 
     use velox_core::friends::{
-        decode_friend_code, encode_friend_code, generate_friend_secret, ordered_connect_candidates,
+        decode_friend_code, derive_security_check_code, encode_friend_code, format_user_tag,
+        generate_friend_secret, ordered_connect_candidates, parse_user_tag, validate_username,
         FriendAccess, FriendEntry, FriendsStore,
     };
     use velox_core::protocol::PairingPayload;
     use velox_core::security::encode_pairing_uri;
     use velox_core::settings::{GraphicsEngine, VeloxSettings, SETTINGS_FILENAME};
-    use velox_signaling::client::{check_presence_on_socket, register_peer};
+    use velox_core::transport::{OutgoingFriendRequest, QuicClientSession};
+    use velox_signaling::client::{
+        check_presence_on_socket, punch_and_lookup_by_tag_on_socket, register_peer,
+    };
     use velox_signaling::protocol::{generate_auth_token, MAX_PRESENCE_QUERY_PEERS};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -424,8 +430,9 @@ mod platform {
         compute_grid_max_scroll, hit_test, BadgeTone, CardChip, D2dUiRenderer, DashboardHit,
         DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, HitRegion, HostStatusTone,
         ModalHit, ModalRenderVm, ModalVmKind, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W,
-        MODAL_INVITE_H, MODAL_INVITE_W, RECT_EDIT_ACCESS_KEY, RECT_EDIT_PIN, RECT_EDIT_TARGET,
-        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME,
+        MODAL_INVITE_H, MODAL_INVITE_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_EDIT_ACCESS_KEY,
+        RECT_EDIT_PIN, RECT_EDIT_TARGET, RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG,
+        RECT_MODAL_INVITE_NAME, RECT_MODAL_USERNAME_INPUT,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -438,8 +445,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.14.1";
-    const WINDOW_TITLE: &str = "Velox v0.14.1";
+    const APP_VERSION_TAG: &str = "v0.15.0";
+    const WINDOW_TITLE: &str = "Velox v0.15.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -449,6 +456,7 @@ mod platform {
     pub(super) const WM_VELOX_QUIT: u32 = WM_APP + 4;
     const WM_VELOX_UPDATE_EVENT: u32 = WM_APP + 5;
     const WM_VELOX_PEERS_UPDATED: u32 = WM_APP + 6;
+    const WM_VELOX_FRIEND_REQ_DONE: u32 = WM_APP + 7;
 
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
@@ -656,8 +664,11 @@ mod platform {
         }
 
         // Collect all identities covered by deduplicated RemoteFriends so we suppress redundant
-        // "Ospite" (LocalInvite) cards when Libero access exists AND redundant Tailscale cards.
+        // "Ospite" (LocalInvite) cards (both mutual friend-request pairs AND Libero devices)
+        // AND redundant raw Tailscale cards while keeping inbound `INV-*` secrets alive on disk.
         let mut unattended_names: HashSet<String> = HashSet::new();
+        let mut remote_vid_suffixes: HashSet<String> = HashSet::new();
+        let mut remote_user_tags: HashSet<String> = HashSet::new();
         let mut known_friend_ips: HashSet<String> = HashSet::new();
         let mut known_friend_names: HashSet<String> = HashSet::new();
         for (_, entry) in &dedup_remote {
@@ -668,6 +679,18 @@ mod platform {
                     unattended_names.insert(norm_name);
                 }
             }
+            let suffix = entry
+                .velox_id
+                .trim()
+                .strip_prefix("VLX-")
+                .unwrap_or(entry.velox_id.trim())
+                .to_ascii_lowercase();
+            if !suffix.is_empty() {
+                remote_vid_suffixes.insert(suffix);
+            }
+            if let Some(tag) = entry.user_tag.as_deref() {
+                remote_user_tags.insert(tag.trim().to_ascii_lowercase());
+            }
             if let Some(ip) = entry.tailscale_ip.as_deref() {
                 known_friend_ips.insert(normalize_device_key(ip));
             }
@@ -676,12 +699,24 @@ mod platform {
             }
         }
 
-        // 2. Keep only LocalInvites that are NOT superseded by an Unattended ("Libero") RemoteFriend,
-        //    and deduplicate multiple LocalInvites with the same name (highest privilege wins).
+        // 2. Keep only LocalInvites that are NOT paired with a RemoteFriend (mutual friend request
+        //    or Unattended "Libero" device), and deduplicate by name (highest privilege wins).
         let mut local_invites: Vec<FriendEntry> = Vec::new();
         for invite in raw_local_invites {
             let norm_name = normalize_device_key(&invite.name);
-            if !norm_name.is_empty() && unattended_names.contains(&norm_name) {
+            let inv_suffix = invite
+                .velox_id
+                .trim()
+                .strip_prefix("INV-")
+                .unwrap_or(invite.velox_id.trim())
+                .to_ascii_lowercase();
+            let covered_by_remote = (!norm_name.is_empty() && unattended_names.contains(&norm_name))
+                || (!inv_suffix.is_empty() && remote_vid_suffixes.contains(&inv_suffix))
+                || invite
+                    .user_tag
+                    .as_deref()
+                    .is_some_and(|t| remote_user_tags.contains(&t.trim().to_ascii_lowercase()));
+            if covered_by_remote {
                 continue;
             }
             if let Some(existing) = local_invites
@@ -794,15 +829,61 @@ mod platform {
         }
     }
 
-    fn parse_add_friend_modal_input(raw: &str) -> Result<FriendEntry, String> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum AddFriendInput {
+        UserTag(String),
+        FriendCode(Box<FriendEntry>),
+    }
+
+    fn parse_add_friend_input(
+        raw: &str,
+        own_tag: Option<&str>,
+    ) -> Result<AddFriendInput, String> {
         let trimmed = raw.trim();
+        if let Some((u, c)) = parse_user_tag(trimmed) {
+            let canonical = format_user_tag(&u, &c);
+            if own_tag.is_some_and(|mine| mine.trim().eq_ignore_ascii_case(&canonical)) {
+                return Err("Non puoi aggiungere te stesso agli amici.".to_owned());
+            }
+            return Ok(AddFriendInput::UserTag(canonical));
+        }
+        if starts_with_ignore_ascii_case(trimmed, "velox://friend?") {
+            return decode_friend_code(trimmed)
+                .map(|entry| AddFriendInput::FriendCode(Box::new(entry)))
+                .map_err(|err| format!("Codice non valido: {err}"));
+        }
         if starts_with_ignore_ascii_case(trimmed, "velox://pair") {
             return Err(
                 "Link rapido (velox://pair): sul PC da aggiungere clicca 'Invita Amico' per creare un codice permanente."
                     .to_owned(),
             );
         }
-        decode_friend_code(trimmed).map_err(|err| format!("Codice non valido: {err}"))
+        Err(
+            "Inserisci un tag valido (es. Cosmin#48291) oppure un link velox://friend?..."
+                .to_owned(),
+        )
+    }
+
+    #[cfg(test)]
+    fn parse_add_friend_modal_input(raw: &str) -> Result<FriendEntry, String> {
+        match parse_add_friend_input(raw, None)? {
+            AddFriendInput::FriendCode(entry) => Ok(*entry),
+            AddFriendInput::UserTag(tag) => Err(format!("Tag utente: {tag}")),
+        }
+    }
+
+    fn with_locked_friends_store<T>(
+        store_lock: &std::sync::RwLock<FriendsStore>,
+        f: impl FnOnce(&mut FriendsStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Strict global lock order across both `lib.rs` and `tray.rs`:
+        // `Global\VeloxFriendsLock` ALWAYS acquired BEFORE `friends_store.write()` (zero AB-BA deadlock).
+        crate::service::with_friends_store_lock(|| {
+            let mut store = store_lock
+                .write()
+                .map_err(|_| "lock friends_store fallito".to_owned())?;
+            f(&mut store)
+        })
     }
 
     fn upsert_and_save_friend(
@@ -810,14 +891,43 @@ mod platform {
         entry: FriendEntry,
         friends_path: &Path,
     ) -> Result<(), String> {
-        let mut staged = store.clone();
-        staged.upsert(entry)?;
-        staged
-            .save(friends_path)
-            .map_err(|e| format_config_write_error(&e))?;
-        apply_shared_secret_acl_if_needed(friends_path);
-        *store = staged;
-        Ok(())
+        crate::service::with_friends_store_lock(|| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            staged.upsert(entry)?;
+            staged
+                .save(friends_path)
+                .map_err(|e| format_config_write_error(&e))?;
+            apply_shared_secret_acl_if_needed(friends_path);
+            *store = staged;
+            Ok(())
+        })
+    }
+
+    fn upsert_pair_and_save_friends(
+        store: &mut FriendsStore,
+        first: FriendEntry,
+        second: FriendEntry,
+        friends_path: &Path,
+    ) -> Result<(), String> {
+        crate::service::with_friends_store_lock(|| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            staged.upsert(first)?;
+            staged.upsert(second)?;
+            staged
+                .save(friends_path)
+                .map_err(|e| format_config_write_error(&e))?;
+            apply_shared_secret_acl_if_needed(friends_path);
+            *store = staged;
+            Ok(())
+        })
     }
 
     fn remove_and_save_friend(
@@ -825,16 +935,50 @@ mod platform {
         velox_id: &str,
         friends_path: &Path,
     ) -> Result<bool, String> {
-        let mut staged = store.clone();
-        let did_remove = staged.remove(velox_id);
-        if did_remove {
-            staged
-                .save(friends_path)
-                .map_err(|e| format_config_write_error(&e))?;
-            apply_shared_secret_acl_if_needed(friends_path);
-            *store = staged;
-        }
-        Ok(did_remove)
+        crate::service::with_friends_store_lock(|| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            let target_meta = staged.find_by_id(velox_id).cloned();
+            let mut did_remove = staged.remove(velox_id);
+            // If removing a RemoteFriend (`VLX-...`), also revoke its paired mutual LocalInvite
+            // (`INV-...` with matching suffix or user_tag) so an ex-friend cannot reconnect inbound.
+            if let Some(removed_entry) = target_meta {
+                if !is_local_invite_entry(&removed_entry) {
+                    let suffix = removed_entry
+                        .velox_id
+                        .trim()
+                        .strip_prefix("VLX-")
+                        .unwrap_or(removed_entry.velox_id.trim());
+                    let paired_inv = format!("INV-{suffix}");
+                    if staged.remove(&paired_inv) {
+                        did_remove = true;
+                    }
+                    if let Some(ref tag) = removed_entry.user_tag {
+                        let before = staged.entries.len();
+                        staged.entries.retain(|e| {
+                            !(is_local_invite_entry(e)
+                                && e.user_tag
+                                    .as_deref()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(tag)))
+                        });
+                        if staged.entries.len() != before {
+                            did_remove = true;
+                        }
+                    }
+                }
+            }
+            if did_remove {
+                staged
+                    .save(friends_path)
+                    .map_err(|e| format_config_write_error(&e))?;
+                apply_shared_secret_acl_if_needed(friends_path);
+                *store = staged;
+            }
+            Ok(did_remove)
+        })
     }
 
     fn append_client_settings_args(args: &mut Vec<String>, settings: &VeloxSettings) {
@@ -1058,6 +1202,7 @@ mod platform {
     struct InviteBuildParams<'a> {
         host_name: &'a str,
         velox_id: &'a str,
+        user_tag: Option<&'a str>,
         cert_sha256: &'a str,
         port: u16,
         lan_ip: &'a str,
@@ -1108,6 +1253,11 @@ mod platform {
 
         let share_entry = FriendEntry {
             velox_id: params.velox_id.to_owned(),
+            user_tag: params
+                .user_tag
+                .map(str::trim)
+                .filter(|s| parse_user_tag(s).is_some())
+                .map(ToOwned::to_owned),
             name: clean_host_name,
             cert_sha256: params.cert_sha256.to_owned(),
             friend_secret: secret.clone(),
@@ -1136,6 +1286,7 @@ mod platform {
         let invite_id_suffix: String = secret.chars().take(9).collect();
         let local_guest = FriendEntry {
             velox_id: format!("INV-{invite_id_suffix}"),
+            user_tag: None,
             name: clean_friend_name,
             cert_sha256: params.cert_sha256.to_owned(),
             friend_secret: secret,
@@ -1509,6 +1660,7 @@ mod platform {
     #[derive(Clone)]
     struct LiveDisplayInfo {
         velox_id: String,
+        user_tag: Option<String>,
         cert_sha256: String,
         lan_ip: String,
         tailscale_ip: Option<String>,
@@ -1534,6 +1686,12 @@ mod platform {
                 .unwrap_or_default();
             Self {
                 velox_id: config.velox_id.clone(),
+                user_tag: config
+                    .active_user_tag
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| config.initial_user_tag.clone()),
                 cert_sha256: config.cert_sha256.clone(),
                 lan_ip: if snap.lan_ip.is_empty() {
                     config.lan_ip.clone()
@@ -1558,6 +1716,17 @@ mod platform {
         }
     }
 
+    struct FriendRequestUiResult {
+        message: String,
+        is_err: bool,
+        added_velox_id: Option<String>,
+    }
+
+    fn file_mtime_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
+
     struct DashboardState {
         combo_items: Vec<ComboEntry>,
         tailscale_peers: Vec<TailscalePeer>,
@@ -1574,6 +1743,9 @@ mod platform {
         mouse_tracked: bool,
         suppress_target_change: bool,
         live: LiveDisplayInfo,
+        edited_tag_guard: Option<(String, std::time::Instant)>,
+        last_friends_stamp: Option<(u64, std::time::SystemTime)>,
+        last_settings_stamp: Option<(u64, std::time::SystemTime)>,
         access_key_weak: bool,
         host_feedback: String,
         host_feedback_is_err: bool,
@@ -1599,6 +1771,8 @@ mod platform {
         update_ui: Arc<Mutex<UpdateUiState>>,
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
         peer_refresh_in_flight: Arc<AtomicBool>,
+        friend_req_in_flight: Arc<AtomicBool>,
+        friend_req_result: Arc<Mutex<Option<FriendRequestUiResult>>>,
         gdi: DashboardGdi,
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<DashboardHit>>>,
@@ -1759,6 +1933,17 @@ mod platform {
     fn sync_live_status_from_sources(ctx: &DashboardContext) {
         let mut live = ctx.state.borrow().live.clone();
 
+        let main_settings_path = ctx.config.config_dir.join(SETTINGS_FILENAME);
+        let new_settings_stamp = file_mtime_stamp(&main_settings_path);
+        let prev_settings_stamp = ctx.state.borrow().last_settings_stamp;
+        if new_settings_stamp != prev_settings_stamp {
+            let fallback = user_fallback_settings_path(&ctx.config.config_dir);
+            let reloaded = load_effective_settings(&ctx.config.config_dir, fallback.as_deref());
+            let mut st = ctx.state.borrow_mut();
+            st.last_settings_stamp = new_settings_stamp;
+            st.settings = reloaded;
+        }
+
         if ctx.config.companion_service_mode {
             live.service_online = crate::service::is_system_host_running();
             if let Some(ref dir) = ctx.config.live_status_dir {
@@ -1772,6 +1957,37 @@ mod platform {
                     }
                     if !status.velox_id.is_empty() {
                         live.velox_id = status.velox_id;
+                    }
+                    let guard_tag = {
+                        let mut st = ctx.state.borrow_mut();
+                        match st.edited_tag_guard.clone() {
+                            Some((expected, deadline)) => {
+                                if status.user_tag.as_deref() == Some(expected.as_str())
+                                    || std::time::Instant::now() >= deadline
+                                {
+                                    st.edited_tag_guard = None;
+                                    None
+                                } else {
+                                    Some(expected)
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    let live_status_mtime = file_mtime_stamp(&dir.join("live_status.json"))
+                        .map(|(_, m)| m);
+                    let settings_newer_than_live = new_settings_stamp
+                        .map(|(_, m)| m)
+                        .zip(live_status_mtime)
+                        .is_some_and(|(sm, lm)| sm > lm);
+                    if let Some(expected) = guard_tag {
+                        live.user_tag = Some(expected);
+                    } else if settings_newer_than_live {
+                        if let Some(tag) = ctx.state.borrow().settings.current_user_tag() {
+                            live.user_tag = Some(tag);
+                        }
+                    } else if status.user_tag.is_some() {
+                        live.user_tag = status.user_tag;
                     }
                     if !status.lan_ip.is_empty() {
                         live.lan_ip = status.lan_ip;
@@ -1835,9 +2051,32 @@ mod platform {
             live.upnp_active = snap.upnp_active;
             live.signaling_status = snap.signaling_status.clone();
             live.signaling_server = snap.signaling_server.clone();
+            if let Ok(tag_guard) = ctx.config.active_user_tag.read() {
+                if tag_guard.is_some() {
+                    live.user_tag = tag_guard.clone();
+                }
+            }
+        }
+
+        if live.user_tag.is_none() {
+            live.user_tag = ctx.state.borrow().settings.current_user_tag();
         }
 
         ctx.state.borrow_mut().live = live.clone();
+
+        // Reload `friends.json` if `--system-host` or another instance updated it (e.g. accepted
+        // an incoming friend request), refreshing Dashboard cards automatically.
+        let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+        let new_stamp = file_mtime_stamp(&friends_path);
+        let prev_stamp = ctx.state.borrow().last_friends_stamp;
+        if new_stamp != prev_stamp {
+            ctx.state.borrow_mut().last_friends_stamp = new_stamp;
+            let reloaded = FriendsStore::load(&friends_path);
+            if let Ok(mut guard) = ctx.config.friends_store.write() {
+                *guard = reloaded;
+            }
+            rebuild_combo_from_store(ctx, None);
+        }
 
         let effective_badge = if ctx.config.companion_service_mode {
             live.active_client
@@ -2754,6 +2993,7 @@ mod platform {
     enum ModalKind {
         InviteFriend,
         AddFriend,
+        EditUsername,
     }
 
     enum ModalOutcome {
@@ -2761,7 +3001,9 @@ mod platform {
             friend_name: String,
             access: FriendAccess,
         },
-        FriendAdded(FriendEntry),
+        FriendAdded(Box<FriendEntry>),
+        SendFriendRequest(String),
+        UsernameUpdated(String),
         SignalingUpdated(Option<String>),
     }
 
@@ -2782,6 +3024,7 @@ mod platform {
         gdi: &'a DashboardGdi,
         edit_primary: HWND,
         edit_signaling: HWND,
+        own_tag: Option<String>,
         on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<ModalHit>>>,
@@ -2810,8 +3053,9 @@ mod platform {
                 },
                 ModalKind::AddFriend => ModalRenderVm {
                     kind: ModalVmKind::AddFriend,
-                    title: "Aggiungi Amico & Signaling".to_owned(),
-                    subtitle: "Incolla un codice invito permanente (velox://friend?...)".to_owned(),
+                    title: "Aggiungi Amico".to_owned(),
+                    subtitle: "Inserisci il tag (es. Cosmin#48291) oppure incolla un codice velox://friend?..."
+                        .to_owned(),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
                     feedback_is_err: st.feedback.1,
@@ -2819,6 +3063,23 @@ mod platform {
                     hovered: st.hovered,
                     pressed: st.pressed,
                 },
+                ModalKind::EditUsername => {
+                    let sub = match mctx.own_tag.as_deref() {
+                        Some(tag) => format!("Tag attuale: {tag}"),
+                        None => "Scegli il tuo nome visibile agli amici".to_owned(),
+                    };
+                    ModalRenderVm {
+                        kind: ModalVmKind::EditUsername,
+                        title: "Modifica Username Velox".to_owned(),
+                        subtitle: sub,
+                        selected_access: 0,
+                        feedback: st.feedback.0.clone(),
+                        feedback_is_err: st.feedback.1,
+                        focused_edit: st.focused_edit,
+                        hovered: st.hovered,
+                        pressed: st.pressed,
+                    }
+                }
             }
         };
 
@@ -2878,9 +3139,17 @@ mod platform {
                     let _ = DestroyWindow(hwnd);
                 }
                 ModalKind::AddFriend => {
-                    let raw_code = read_window_text(mctx.edit_primary);
-                    match parse_add_friend_modal_input(&raw_code) {
-                        Ok(entry) => {
+                    let raw_input = read_window_text(mctx.edit_primary);
+                    match parse_add_friend_input(&raw_input, mctx.own_tag.as_deref()) {
+                        Ok(AddFriendInput::UserTag(target_tag)) => {
+                            {
+                                let mut st = mctx.state.borrow_mut();
+                                st.outcome = Some(ModalOutcome::SendFriendRequest(target_tag));
+                                st.done = true;
+                            }
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Ok(AddFriendInput::FriendCode(entry)) => {
                             {
                                 let mut st = mctx.state.borrow_mut();
                                 st.outcome = Some(ModalOutcome::FriendAdded(entry));
@@ -2890,6 +3159,27 @@ mod platform {
                         }
                         Err(msg) => {
                             mctx.state.borrow_mut().feedback = (msg, true);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                ModalKind::EditUsername => {
+                    let raw_user = read_window_text(mctx.edit_primary);
+                    match validate_username(&raw_user) {
+                        Ok(valid) => {
+                            {
+                                let mut st = mctx.state.borrow_mut();
+                                st.outcome = Some(ModalOutcome::UsernameUpdated(valid));
+                                st.done = true;
+                            }
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(_) => {
+                            mctx.state.borrow_mut().feedback = (
+                                "Username non valido: usa 3–24 caratteri (lettere, numeri, _ o -), iniziando con lettera o numero."
+                                    .to_owned(),
+                                true,
+                            );
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
@@ -3026,6 +3316,11 @@ mod platform {
                         ModalKind::AddFriend if dip_box_contains(RECT_MODAL_ADD_SIG, dx, dy) => {
                             Some(mctx.edit_signaling)
                         }
+                        ModalKind::EditUsername
+                            if dip_box_contains(RECT_MODAL_USERNAME_INPUT, dx, dy) =>
+                        {
+                            Some(mctx.edit_primary)
+                        }
                         _ => None,
                     };
                     let hit = hit_test(&mctx.hits.borrow(), dx, dy);
@@ -3108,6 +3403,7 @@ mod platform {
         kind: ModalKind,
         default_primary: &'a str,
         default_signaling: &'a str,
+        own_tag: Option<String>,
         on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
     }
 
@@ -3131,6 +3427,11 @@ mod platform {
         let (title, client_w, client_h) = match params.kind {
             ModalKind::InviteFriend => ("Invita Amico — Velox", MODAL_INVITE_W, MODAL_INVITE_H),
             ModalKind::AddFriend => ("Aggiungi Amico — Velox", MODAL_ADD_W, MODAL_ADD_H),
+            ModalKind::EditUsername => (
+                "Modifica Username — Velox",
+                MODAL_USERNAME_W,
+                MODAL_USERNAME_H,
+            ),
         };
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let ex_style = WS_EX_DLGMODALFRAME;
@@ -3217,6 +3518,21 @@ mod platform {
                 );
                 (edit_code, edit_sig)
             }
+            ModalKind::EditUsername => {
+                let edit_user = create_dark_edit(
+                    dlg,
+                    params.hinstance,
+                    params.dpi,
+                    DarkEditSpec {
+                        box_dip: RECT_MODAL_USERNAME_INPUT,
+                        id: ID_MODAL_EDIT_PRIMARY,
+                        text: params.default_primary,
+                        font: params.gdi.font_mono,
+                        limit: 24,
+                    },
+                );
+                (edit_user, HWND::default())
+            }
         };
 
         let d2d = D2dUiRenderer::new(params.dpi).ok();
@@ -3226,6 +3542,7 @@ mod platform {
             gdi: params.gdi,
             edit_primary,
             edit_signaling,
+            own_tag: params.own_tag,
             on_signaling_saved: params.on_signaling_saved,
             d2d: RefCell::new(d2d),
             hits: RefCell::new(Vec::new()),
@@ -3498,6 +3815,10 @@ mod platform {
         }));
         let peer_refresh_state = Arc::new(Mutex::new(PeerRefreshState::default()));
         let peer_refresh_in_flight = Arc::new(AtomicBool::new(false));
+        let friend_req_in_flight = Arc::new(AtomicBool::new(false));
+        let friend_req_result = Arc::new(Mutex::new(None));
+        let initial_friends_stamp = file_mtime_stamp(&config.config_dir.join(FRIENDS_FILENAME));
+        let initial_settings_stamp = file_mtime_stamp(&config.config_dir.join(SETTINGS_FILENAME));
 
         let badge_disconnect_cb: crate::session_badge::BadgeDisconnectCallback = config
             .on_disconnect_client
@@ -3521,6 +3842,8 @@ mod platform {
             update_ui,
             peer_refresh_state,
             peer_refresh_in_flight,
+            friend_req_in_flight,
+            friend_req_result,
             gdi,
             d2d: RefCell::new(d2d),
             hits: RefCell::new(Vec::new()),
@@ -3541,6 +3864,9 @@ mod platform {
                 mouse_tracked: false,
                 suppress_target_change: false,
                 live,
+                edited_tag_guard: None,
+                last_friends_stamp: initial_friends_stamp,
+                last_settings_stamp: initial_settings_stamp,
                 access_key_weak: initial_access_key_weak,
                 host_feedback: initial_feedback,
                 host_feedback_is_err: initial_feedback_err,
@@ -3725,10 +4051,25 @@ mod platform {
                         label: acc_lbl.to_owned(),
                         tone: acc_tone,
                     });
+                    let subtitle = if let Some(ref tag) = entry.user_tag {
+                        let ip_hint = entry
+                            .tailscale_ip
+                            .as_deref()
+                            .or(entry.lan_ip.as_deref())
+                            .or(entry.public_endpoint.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match ip_hint {
+                            Some(ip) => format!("{tag} · {ip}"),
+                            None => tag.clone(),
+                        }
+                    } else {
+                        entry.velox_id.clone()
+                    };
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: entry.name.clone(),
-                        subtitle: entry.velox_id.clone(),
+                        subtitle,
                         icon,
                         online: *online,
                         selected,
@@ -3949,6 +4290,12 @@ mod platform {
                 format!("{total_cnt} dispositivi · {online_cnt} online")
             };
 
+            let hero_identity_label = live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag())
+                .unwrap_or_else(|| live.velox_id.clone());
+
             DashboardRenderVm {
                 version_tag: APP_VERSION_TAG.to_owned(),
                 host_status_label,
@@ -3956,7 +4303,7 @@ mod platform {
                 host_status_clickable,
                 host_right_meta,
                 host_right_connected,
-                velox_id: live.velox_id.clone(),
+                velox_id: hero_identity_label,
                 net_badge_label,
                 net_badge_tone,
                 primary_addr,
@@ -4158,6 +4505,8 @@ mod platform {
             match save_res {
                 Ok(msg) => {
                     st.settings = candidate;
+                    st.last_settings_stamp =
+                        file_mtime_stamp(&ctx.config.config_dir.join(SETTINGS_FILENAME));
                     st.settings_feedback = msg;
                     st.settings_feedback_is_err = false;
                 }
@@ -4168,6 +4517,494 @@ mod platform {
             }
         }
         let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    fn is_ipv4_tailscale_cgnat(raw: &str) -> bool {
+        raw.trim()
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|v4| {
+                let o = v4.octets();
+                o[0] == 100 && (o[1] & 0xC0) == 0x40
+            })
+    }
+
+    fn is_ipv4_same_slash24(a: &str, b: &str) -> bool {
+        match (
+            a.trim().parse::<std::net::Ipv4Addr>(),
+            b.trim().parse::<std::net::Ipv4Addr>(),
+        ) {
+            (Ok(va), Ok(vb)) => {
+                let oa = va.octets();
+                let ob = vb.octets();
+                va.is_private() && vb.is_private() && oa[0] == ob[0] && oa[1] == ob[1] && oa[2] == ob[2]
+            }
+            _ => false,
+        }
+    }
+
+    struct AtomicBoolResetGuard(Arc<AtomicBool>);
+    impl Drop for AtomicBoolResetGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    unsafe fn spawn_background_friend_request(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_tag: String,
+    ) {
+        if ctx
+            .friend_req_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            set_client_feedback(
+                ctx,
+                "Una richiesta di amicizia è già in corso, attendi qualche secondo.".to_owned(),
+                true,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+
+        sync_live_status_from_sources(ctx);
+        let (live, own_tag, known_ts_ips) = {
+            let st = ctx.state.borrow();
+            let own_tag = st
+                .live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag());
+            let ts_ips: Vec<String> = st
+                .tailscale_peers
+                .iter()
+                .map(|p| p.ip.clone())
+                .collect();
+            (st.live.clone(), own_tag, ts_ips)
+        };
+
+        let Some(own_tag) = own_tag else {
+            ctx.friend_req_in_flight.store(false, Ordering::Release);
+            set_client_feedback(
+                ctx,
+                "Username Velox non pronto: clicca 'Modifica' per impostarlo.".to_owned(),
+                true,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        };
+        if live.cert_sha256.trim().is_empty() || live.velox_id.trim().is_empty() {
+            ctx.friend_req_in_flight.store(false, Ordering::Release);
+            set_client_feedback(
+                ctx,
+                "Identità host non ancora pronta: attendi 2 secondi e riprova.".to_owned(),
+                true,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        let Ok(proposed_secret) = generate_friend_secret() else {
+            ctx.friend_req_in_flight.store(false, Ordering::Release);
+            set_client_feedback(
+                ctx,
+                "Errore generazione credenziali di sicurezza.".to_owned(),
+                true,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        };
+
+        let my_sec_code = derive_security_check_code(&live.cert_sha256);
+        set_client_feedback(
+            ctx,
+            format!(
+                "In attesa di accettazione da {target_tag}... (Codice sicurezza: {my_sec_code})"
+            ),
+            false,
+        );
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let host_name = ctx.config.host_name.clone();
+        let config_dir = ctx.config.config_dir.clone();
+        let friends_store = Arc::clone(&ctx.config.friends_store);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let in_flight = Arc::clone(&ctx.friend_req_in_flight);
+        let result_slot = Arc::clone(&ctx.friend_req_result);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-friend-req".to_owned())
+            .spawn(move || {
+                let _reset_guard = AtomicBoolResetGuard(in_flight);
+
+                let mut ts_ips = known_ts_ips;
+                if ts_ips.is_empty() {
+                    ts_ips = super::discover_tailscale_status_peers(live.tailscale_ip.as_deref())
+                        .into_iter()
+                        .map(|p| p.ip)
+                        .collect();
+                }
+
+                let outgoing_req = OutgoingFriendRequest {
+                    from_tag: own_tag,
+                    from_velox_id: live.velox_id.clone(),
+                    from_name: host_name,
+                    from_os: "windows".to_owned(),
+                    from_port: live.port,
+                    from_lan_ip: (!live.lan_ip.trim().is_empty()).then(|| live.lan_ip.clone()),
+                    from_tailscale_ip: live.tailscale_ip.clone(),
+                    from_cert_sha256: live.cert_sha256.clone(),
+                    proposed_secret: proposed_secret.clone(),
+                };
+
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        if let Ok(mut slot) = result_slot.lock() {
+                            *slot = Some(FriendRequestUiResult {
+                                message: format!("Errore runtime rete: {err}"),
+                                is_err: true,
+                                added_velox_id: None,
+                            });
+                        }
+                        let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_FRIEND_REQ_DONE);
+                        return;
+                    }
+                };
+
+                let mut resolved_port = velox_core::DEFAULT_PORT;
+                let mut resolved_lan_ip: Option<String> = None;
+                let mut resolved_ts_ip: Option<String> = None;
+                let mut resolved_public_ep: Option<String> = None;
+                let mut found_anywhere = false;
+                let mut final_reply = None;
+
+                // 1) Local LAN broadcast + Tailscale peer probe (`VLXDISC1` UDP 47986)
+                if let Some(peer) =
+                    crate::discovery::resolve_peer_by_user_tag_lan_ts(&target_tag, &ts_ips)
+                {
+                    found_anywhere = true;
+                    resolved_port = peer.port;
+                    if is_ipv4_tailscale_cgnat(&peer.ip) {
+                        resolved_ts_ip = Some(peer.ip.clone());
+                    }
+                    if let Some(ref lan) = peer.lan_ip {
+                        resolved_lan_ip = Some(lan.clone());
+                    } else if !is_ipv4_tailscale_cgnat(&peer.ip) {
+                        resolved_lan_ip = Some(peer.ip.clone());
+                    }
+
+                    let mut candidates: Vec<std::net::SocketAddr> = Vec::with_capacity(2);
+                    let peer_ip_is_ts = is_ipv4_tailscale_cgnat(&peer.ip);
+                    let skip_unreachable_ts =
+                        live.tailscale_ip.is_none() && peer_ip_is_ts && peer.lan_ip.is_some();
+                    let prefer_lan = peer.lan_ip.as_deref().is_some_and(|lan| {
+                        is_ipv4_same_slash24(&live.lan_ip, lan)
+                            || (live.tailscale_ip.is_none() && peer_ip_is_ts)
+                    });
+
+                    let add_cand = |cands: &mut Vec<std::net::SocketAddr>, raw_ip: &str| {
+                        if let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() {
+                            let addr = std::net::SocketAddr::new(ip, peer.port);
+                            if !cands.contains(&addr) {
+                                cands.push(addr);
+                            }
+                        }
+                    };
+                    if prefer_lan {
+                        if let Some(ref lan) = peer.lan_ip {
+                            add_cand(&mut candidates, lan);
+                        }
+                        if !skip_unreachable_ts {
+                            add_cand(&mut candidates, &peer.ip);
+                        }
+                    } else {
+                        if !skip_unreachable_ts {
+                            add_cand(&mut candidates, &peer.ip);
+                        }
+                        if let Some(ref lan) = peer.lan_ip {
+                            add_cand(&mut candidates, lan);
+                        }
+                    }
+
+                    for addr in candidates {
+                        match rt.block_on(QuicClientSession::send_friend_request(
+                            addr,
+                            None,
+                            outgoing_req.clone(),
+                        )) {
+                            Ok(reply) => {
+                                final_reply = Some(reply);
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    target = %target_tag,
+                                    addr = %addr,
+                                    error = %err,
+                                    "LAN/TS friend request candidate failed"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 2) Signaling P2P hole-punch fallback (`LookupByTag` + `send_friend_request_with_socket`)
+                if final_reply.is_none() {
+                    if let Some(ref sig_str) = live.signaling_server {
+                        let sig_outcome = rt.block_on(async {
+                            let sig_addr = tokio::net::lookup_host(sig_str.as_str())
+                                .await
+                                .ok()?
+                                .next()?;
+                            let bind_addr = if sig_addr.is_ipv6() {
+                                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                            } else {
+                                std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                            };
+                            let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+                            let auth_token = generate_auth_token().ok()?;
+                            let requester_id = format!(
+                                "velox-req-{:02x}{:02x}{:02x}{:02x}",
+                                auth_token[0], auth_token[1], auth_token[2], auth_token[3]
+                            );
+                            let bound_port = sock
+                                .local_addr()
+                                .ok()
+                                .map(|a| a.port())
+                                .filter(|&p| p != 0)
+                                .unwrap_or_else(|| live.port.max(1));
+                            let local_hint = live
+                                .lan_ip
+                                .trim()
+                                .parse::<std::net::IpAddr>()
+                                .ok()
+                                .filter(|ip| ip.is_ipv6() == sig_addr.is_ipv6() && !ip.is_unspecified())
+                                .map(|ip| std::net::SocketAddr::new(ip, bound_port))
+                                .unwrap_or_else(|| {
+                                    if sig_addr.is_ipv6() {
+                                        std::net::SocketAddr::from((
+                                            std::net::Ipv6Addr::LOCALHOST,
+                                            bound_port,
+                                        ))
+                                    } else {
+                                        std::net::SocketAddr::from((
+                                            std::net::Ipv4Addr::LOCALHOST,
+                                            bound_port,
+                                        ))
+                                    }
+                                });
+                            register_peer(
+                                &sock,
+                                sig_addr,
+                                &requester_id,
+                                local_hint,
+                                auth_token,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            .ok()?;
+                            let (found, candidates) = punch_and_lookup_by_tag_on_socket(
+                                &sock,
+                                sig_addr,
+                                &requester_id,
+                                auth_token,
+                                &target_tag,
+                                Duration::from_secs(4),
+                            )
+                            .await
+                            .ok()?;
+                            let std_sock = sock.into_std().ok()?;
+                            Some((found, candidates, std_sock))
+                        });
+
+                        if let Some((found, candidates, std_sock)) = sig_outcome {
+                            found_anywhere = true;
+                            resolved_port = found.local_addr.port().max(1);
+                            if !found.public_addr.ip().is_unspecified()
+                                && !found.public_addr.ip().is_loopback()
+                            {
+                                resolved_public_ep = Some(found.public_addr.to_string());
+                            }
+                            if !found.local_addr.ip().is_unspecified()
+                                && !found.local_addr.ip().is_loopback()
+                            {
+                                let ip_s = found.local_addr.ip().to_string();
+                                if is_ipv4_tailscale_cgnat(&ip_s) {
+                                    resolved_ts_ip = Some(ip_s);
+                                } else {
+                                    resolved_lan_ip = Some(ip_s);
+                                }
+                            }
+
+                            if let Some(&first_addr) = candidates.first() {
+                                match rt.block_on(QuicClientSession::send_friend_request_with_socket(
+                                    std_sock,
+                                    first_addr,
+                                    None,
+                                    outgoing_req.clone(),
+                                )) {
+                                    Ok(reply) => final_reply = Some(reply),
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            target = %target_tag,
+                                            addr = %first_addr,
+                                            error = %err,
+                                            "WAN punched friend request failed; trying secondary candidate"
+                                        );
+                                        if let Some(&second_addr) = candidates.get(1) {
+                                            if let Ok(reply) = rt.block_on(
+                                                QuicClientSession::send_friend_request(
+                                                    second_addr,
+                                                    None,
+                                                    outgoing_req.clone(),
+                                                ),
+                                            ) {
+                                                final_reply = Some(reply);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3) Persist mutual credentials ONLY when the remote host accepted!
+                let ui_res = match final_reply {
+                    Some(reply) if reply.accepted => {
+                        let granted_secret = reply
+                            .granted_secret
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(granted_secret) = granted_secret {
+                            let remote_access = reply.access.unwrap_or(FriendAccess::AskApproval);
+                            let inv_suffix: String = reply
+                                .host_velox_id
+                                .trim()
+                                .strip_prefix("VLX-")
+                                .unwrap_or(reply.host_velox_id.trim())
+                                .chars()
+                                .take(60)
+                                .collect();
+                            let remote_friend = FriendEntry {
+                                velox_id: reply.host_velox_id.clone(),
+                                user_tag: Some(reply.host_tag.clone()),
+                                name: reply.host_name.clone(),
+                                cert_sha256: reply.host_cert_sha256.clone(),
+                                friend_secret: granted_secret,
+                                access: remote_access,
+                                os: reply.host_os.clone(),
+                                port: resolved_port,
+                                lan_ip: resolved_lan_ip.clone(),
+                                public_endpoint: resolved_public_ep,
+                                tailscale_ip: resolved_ts_ip.clone(),
+                                signaling_server: live.signaling_server.clone(),
+                            };
+                            // Security invariant [B3]: NEVER propagate the remote host's `reply.access`
+                            // into OUR inbound `local_invite`. Always require local approval (`AskApproval`)
+                            // so accepting our request can never silently grant `Unattended` control over our PC.
+                            let local_invite = FriendEntry {
+                                velox_id: format!("INV-{inv_suffix}"),
+                                user_tag: Some(reply.host_tag.clone()),
+                                name: reply.host_name.clone(),
+                                cert_sha256: reply.host_cert_sha256.clone(),
+                                friend_secret: proposed_secret,
+                                access: FriendAccess::AskApproval,
+                                os: "invite".to_owned(),
+                                port: resolved_port,
+                                lan_ip: resolved_lan_ip,
+                                public_endpoint: None,
+                                tailscale_ip: resolved_ts_ip,
+                                signaling_server: None,
+                            };
+
+                            let friends_path = config_dir.join(FRIENDS_FILENAME);
+                            let save_res = with_locked_friends_store(&friends_store, |store| {
+                                upsert_pair_and_save_friends(
+                                    store,
+                                    local_invite,
+                                    remote_friend,
+                                    &friends_path,
+                                )
+                            });
+                            match save_res {
+                                Ok(()) => FriendRequestUiResult {
+                                    message: format!("✓ {} aggiunto agli amici!", reply.host_tag),
+                                    is_err: false,
+                                    added_velox_id: Some(reply.host_velox_id),
+                                },
+                                Err(err) => FriendRequestUiResult {
+                                    message: format!("Accettato ma errore salvataggio: {err}"),
+                                    is_err: true,
+                                    added_velox_id: None,
+                                },
+                            }
+                        } else {
+                            FriendRequestUiResult {
+                                message: format!(
+                                    "Risposta incompleta da {target_tag} (segreto mancante)."
+                                ),
+                                is_err: true,
+                                added_velox_id: None,
+                            }
+                        }
+                    }
+                    Some(reply) => {
+                        let reason = reply.reason.as_deref().unwrap_or("").trim();
+                        let message = if reason.contains("Troppe richieste")
+                            || reason.contains("Altra richiesta")
+                        {
+                            reason.to_owned()
+                        } else if !reason.is_empty() && reason != "Richiesta rifiutata dall'utente"
+                        {
+                            format!("Richiesta rifiutata da {target_tag}: {reason}")
+                        } else {
+                            format!("Richiesta rifiutata da {target_tag}.")
+                        };
+                        FriendRequestUiResult {
+                            message,
+                            is_err: true,
+                            added_velox_id: None,
+                        }
+                    }
+                    None if found_anywhere => FriendRequestUiResult {
+                        message: format!(
+                            "Impossibile raggiungere {target_tag} (controlla Firewall o attendi che Velox sia pronto)."
+                        ),
+                        is_err: true,
+                        added_velox_id: None,
+                    },
+                    None => FriendRequestUiResult {
+                        message: format!(
+                            "{target_tag} non trovato (verifica che Velox sia aperto su entrambi i dispositivi)."
+                        ),
+                        is_err: true,
+                        added_velox_id: None,
+                    },
+                };
+
+                if let Ok(mut slot) = result_slot.lock() {
+                    *slot = Some(ui_res);
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_FRIEND_REQ_DONE);
+            });
+
+        if spawn_res.is_err() {
+            ctx.friend_req_in_flight.store(false, Ordering::Release);
+            set_client_feedback(
+                ctx,
+                "Impossibile avviare l'invio della richiesta di amicizia.".to_owned(),
+                true,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+        }
     }
 
     unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
@@ -4225,18 +5062,128 @@ mod platform {
             }
             DashboardHit::CopyVeloxId => {
                 sync_live_status_from_sources(ctx);
-                let id = ctx.state.borrow().live.velox_id.clone();
-                let ok = write_clipboard_text(&id);
+                let (tag_opt, fallback_id) = {
+                    let st = ctx.state.borrow();
+                    let tag = st
+                        .live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag());
+                    (tag, st.live.velox_id.clone())
+                };
+                let (to_copy, ok_msg) = match tag_opt {
+                    Some(tag) => (
+                        tag.clone(),
+                        format!("Tag {tag} copiato! Condividilo con gli amici."),
+                    ),
+                    None => (fallback_id.clone(), format!("Velox ID {fallback_id} copiato!")),
+                };
+                let ok = write_clipboard_text(&to_copy);
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.host_feedback = if ok {
-                        format!("Velox ID {id} copiato!")
+                        ok_msg
                     } else {
                         "Errore copia negli appunti.".to_owned()
                     };
                     st.host_feedback_is_err = !ok;
                 }
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::EditUsername => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(&ctx.modal_open) else {
+                    return;
+                };
+                sync_live_status_from_sources(ctx);
+                let (current_tag, current_name, cert_sha256) = {
+                    let st = ctx.state.borrow();
+                    let tag = st
+                        .live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag());
+                    let name = st
+                        .settings
+                        .user_name
+                        .clone()
+                        .or_else(|| {
+                            tag.as_deref()
+                                .and_then(parse_user_tag)
+                                .map(|(u, _)| u)
+                        })
+                        .unwrap_or_else(crate::default_windows_username);
+                    (tag, name, st.live.cert_sha256.clone())
+                };
+
+                if let Some(ModalOutcome::UsernameUpdated(new_username)) =
+                    run_modal_dialog(ModalDialogParams {
+                        parent: hwnd,
+                        hinstance: ctx.hinstance,
+                        dpi: ctx.dpi,
+                        gdi: &ctx.gdi,
+                        kind: ModalKind::EditUsername,
+                        default_primary: &current_name,
+                        default_signaling: "",
+                        own_tag: current_tag,
+                        on_signaling_saved: None,
+                    })
+                {
+                    let avoid_tags: Vec<String> = ctx
+                        .config
+                        .friends_store
+                        .read()
+                        .ok()
+                        .map(|s| s.entries.iter().filter_map(|e| e.user_tag.clone()).collect())
+                        .unwrap_or_default();
+                    let effective_cert = if cert_sha256.trim().is_empty() {
+                        velox_core::security::sha256_hex(ctx.config.host_name.as_bytes())
+                    } else {
+                        cert_sha256
+                    };
+
+                    let mut candidate = ctx.state.borrow().settings.clone();
+                    match candidate.set_username(&new_username, &effective_cert, &avoid_tags) {
+                        Ok(new_tag) => {
+                            let fallback = user_fallback_settings_path(&ctx.config.config_dir);
+                            match save_settings_with_fallback(
+                                &ctx.config.config_dir,
+                                fallback.as_deref(),
+                                &candidate,
+                                true,
+                            ) {
+                                Ok(_) => {
+                                    if let Ok(mut slot) = ctx.config.active_user_tag.write() {
+                                        *slot = Some(new_tag.clone());
+                                    }
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.settings = candidate;
+                                    st.last_settings_stamp = file_mtime_stamp(
+                                        &ctx.config.config_dir.join(SETTINGS_FILENAME),
+                                    );
+                                    st.live.user_tag = Some(new_tag.clone());
+                                    st.edited_tag_guard = Some((
+                                        new_tag.clone(),
+                                        std::time::Instant::now() + Duration::from_secs(3),
+                                    ));
+                                    st.host_feedback =
+                                        format!("Username aggiornato: {new_tag}!");
+                                    st.host_feedback_is_err = false;
+                                }
+                                Err(err) => {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.host_feedback = err;
+                                    st.host_feedback_is_err = true;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = ctx.state.borrow_mut();
+                            st.host_feedback = format!("Username non valido: {err}");
+                            st.host_feedback_is_err = true;
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             DashboardHit::CopyPin => {
                 sync_live_status_from_sources(ctx);
@@ -4301,11 +5248,13 @@ mod platform {
                     kind: ModalKind::InviteFriend,
                     default_primary: &default_name,
                     default_signaling: "",
+                    own_tag: live.user_tag.clone(),
                     on_signaling_saved: None,
                 }) {
                     let params = InviteBuildParams {
                         host_name: &ctx.config.host_name,
                         velox_id: &live.velox_id,
+                        user_tag: live.user_tag.as_deref(),
                         cert_sha256: &live.cert_sha256,
                         port: live.port,
                         lan_ip: &live.lan_ip,
@@ -4316,14 +5265,9 @@ mod platform {
                         access,
                     };
                     let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                    let result = ctx
-                        .config
-                        .friends_store
-                        .write()
-                        .map_err(|_| "lock friends_store fallito".to_owned())
-                        .and_then(|mut store| {
-                            create_and_store_friend_invite(&params, &mut store, &friends_path)
-                        });
+                    let result = with_locked_friends_store(&ctx.config.friends_store, |store| {
+                        create_and_store_friend_invite(&params, store, &friends_path)
+                    });
                     match result {
                         Ok((uri, guest)) => {
                             let copied = write_clipboard_text(&uri);
@@ -4354,16 +5298,27 @@ mod platform {
                     return;
                 };
                 sync_live_status_from_sources(ctx);
-                let current_sig = ctx
-                    .state
-                    .borrow()
-                    .live
-                    .signaling_server
-                    .clone()
-                    .unwrap_or_default();
+                let (current_sig, own_tag) = {
+                    let st = ctx.state.borrow();
+                    (
+                        st.live.signaling_server.clone().unwrap_or_default(),
+                        st.live
+                            .user_tag
+                            .clone()
+                            .or_else(|| st.settings.current_user_tag()),
+                    )
+                };
                 let clipboard_prefill = read_clipboard_text()
                     .map(|s| s.trim().to_owned())
-                    .filter(|s| starts_with_ignore_ascii_case(s, "velox://friend?"))
+                    .filter(|s| {
+                        starts_with_ignore_ascii_case(s, "velox://friend?")
+                            || parse_user_tag(s).is_some_and(|(u, c)| {
+                                let cand = format_user_tag(&u, &c);
+                                !own_tag
+                                    .as_deref()
+                                    .is_some_and(|mine| mine.eq_ignore_ascii_case(&cand))
+                            })
+                    })
                     .unwrap_or_default();
 
                 let outcome = run_modal_dialog(ModalDialogParams {
@@ -4374,19 +5329,20 @@ mod platform {
                     kind: ModalKind::AddFriend,
                     default_primary: &clipboard_prefill,
                     default_signaling: &current_sig,
+                    own_tag,
                     on_signaling_saved: ctx.config.on_signaling_saved.as_ref(),
                 });
                 match outcome {
-                    Some(ModalOutcome::FriendAdded(entry)) => {
+                    Some(ModalOutcome::SendFriendRequest(target_tag)) => {
+                        spawn_background_friend_request(hwnd, ctx, target_tag);
+                    }
+                    Some(ModalOutcome::FriendAdded(boxed_entry)) => {
+                        let entry = *boxed_entry;
                         sync_live_status_from_sources(ctx);
                         let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                        let save_res = ctx
-                            .config
-                            .friends_store
-                            .write()
-                            .map_err(|_| "lock friends_store fallito".to_owned())
-                            .and_then(|mut store| {
-                                upsert_and_save_friend(&mut store, entry.clone(), &friends_path)
+                        let save_res =
+                            with_locked_friends_store(&ctx.config.friends_store, |store| {
+                                upsert_and_save_friend(store, entry.clone(), &friends_path)
                             });
                         match save_res {
                             Ok(()) => {
@@ -4806,13 +5762,9 @@ mod platform {
                         .as_deref()
                         .is_some_and(|id| id.eq_ignore_ascii_case(&entry.velox_id));
                     let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                    let removed = ctx
-                        .config
-                        .friends_store
-                        .write()
-                        .map_err(|_| "lock friends_store fallito".to_owned())
-                        .and_then(|mut store| {
-                            remove_and_save_friend(&mut store, &entry.velox_id, &friends_path)
+                    let removed =
+                        with_locked_friends_store(&ctx.config.friends_store, |store| {
+                            remove_and_save_friend(store, &entry.velox_id, &friends_path)
                         });
                     match removed {
                         Ok(true) => {
@@ -5000,6 +5952,33 @@ mod platform {
             WM_VELOX_UPDATE_EVENT => {
                 if !ptr.is_null() {
                     sync_update_button_ui(hwnd, &*ptr);
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_FRIEND_REQ_DONE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let maybe_res = ctx
+                        .friend_req_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take());
+                    if let Some(res) = maybe_res {
+                        ctx.state.borrow_mut().last_friends_stamp =
+                            file_mtime_stamp(&ctx.config.config_dir.join(FRIENDS_FILENAME));
+                        rebuild_combo_from_store(ctx, res.added_velox_id.as_deref());
+                        if res.added_velox_id.is_some() {
+                            let sel_idx = ctx.state.borrow().selected_card_idx;
+                            if let Some(idx) = sel_idx {
+                                let _ = select_card_by_index(hwnd, ctx, idx);
+                            }
+                        }
+                        set_client_feedback(ctx, res.message, res.is_err);
+                        if res.added_velox_id.is_some() {
+                            spawn_background_peer_refresh(hwnd, ctx, false);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -5312,13 +6291,14 @@ mod platform {
         use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 
         use super::{
-            build_client_launch_args, build_friend_launch_args, build_unified_combo_entries,
-            codec_arg_from_combo_index, create_and_store_friend_invite,
-            extract_host_ip_from_target, finalize_settings_save, format_update_pill_label,
-            is_permission_denied_error_msg, load_effective_settings, parse_add_friend_modal_input,
-            parse_tailscale_status_output, parse_velox_window_version, remove_and_save_friend,
-            save_settings_with_fallback, summarize_client_failure, upsert_and_save_friend,
-            ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
+            build_client_launch_args, build_device_cards_vm, build_friend_launch_args,
+            build_unified_combo_entries, codec_arg_from_combo_index,
+            create_and_store_friend_invite, extract_host_ip_from_target, finalize_settings_save,
+            format_update_pill_label, is_permission_denied_error_msg, load_effective_settings,
+            parse_add_friend_input, parse_add_friend_modal_input, parse_tailscale_status_output,
+            parse_velox_window_version, remove_and_save_friend, save_settings_with_fallback,
+            summarize_client_failure, upsert_and_save_friend, upsert_pair_and_save_friends,
+            AddFriendInput, ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
         };
         use crate::tray::TailscalePeer;
 
@@ -5383,6 +6363,7 @@ mod platform {
             let defaults = VeloxSettings::default();
             let friend = FriendEntry {
                 velox_id: "VLX-7F3A-9C1B".to_owned(),
+                user_tag: Some("MarcoPC#48291".to_owned()),
                 name: "Marco-PC".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "ABCD-EFGH-JKLM-NPQR".to_owned(),
@@ -5509,6 +6490,7 @@ mod platform {
 
             let friend = FriendEntry {
                 velox_id: "VLX-1234-5678".to_owned(),
+                user_tag: None,
                 name: "TestPC".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
@@ -5615,7 +6597,19 @@ mod platform {
         }
 
         #[test]
-        fn add_friend_modal_explains_pair_links_clearly() {
+        fn add_friend_modal_parses_user_tags_rejects_self_and_explains_pair_links() {
+            assert_eq!(
+                parse_add_friend_input("  Cosmin#48291  ", Some("Other#11111")),
+                Ok(AddFriendInput::UserTag("Cosmin#48291".to_owned()))
+            );
+            let self_err = parse_add_friend_input("cosmin#48291", Some("Cosmin#48291"))
+                .expect_err("self-tag must be rejected");
+            assert!(self_err.contains("te stesso"));
+
+            let invalid_err = parse_add_friend_input("not-a-tag", None)
+                .expect_err("garbage input rejected");
+            assert!(invalid_err.contains("Cosmin#48291"));
+
             let err = parse_add_friend_modal_input(
                 "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
             )
@@ -5641,6 +6635,7 @@ mod platform {
 
             let existing = FriendEntry {
                 velox_id: "VLX-1111-2222".to_owned(),
+                user_tag: None,
                 name: "Existing".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
@@ -5668,6 +6663,7 @@ mod platform {
                 &InviteBuildParams {
                     host_name: "HOST",
                     velox_id: "VLX-9999-8888",
+                    user_tag: Some("HostUser#12345"),
                     cert_sha256: TEST_SHA,
                     port: 47984,
                     lan_ip: "192.168.1.2",
@@ -5709,6 +6705,7 @@ mod platform {
                 &InviteBuildParams {
                     host_name: "COSMIN-FISSO",
                     velox_id: "VLX-7F3A-9C1B",
+                    user_tag: Some("Cosmin#48291"),
                     cert_sha256: TEST_SHA,
                     port: 47984,
                     lan_ip: "192.168.1.3",
@@ -5727,6 +6724,7 @@ mod platform {
                 &InviteBuildParams {
                     host_name: "COSMIN-FISSO",
                     velox_id: "VLX-7F3A-9C1B",
+                    user_tag: Some("Cosmin#48291"),
                     cert_sha256: TEST_SHA,
                     port: 47984,
                     lan_ip: "192.168.1.3",
@@ -5778,6 +6776,7 @@ mod platform {
             let friends = vec![
                 FriendEntry {
                     velox_id: "VLX-AAAA-1111".to_owned(),
+                    user_tag: Some("Zeta#10001".to_owned()),
                     name: "Zeta".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "1111-2222-3333-4444".to_owned(),
@@ -5791,6 +6790,7 @@ mod platform {
                 },
                 FriendEntry {
                     velox_id: "VLX-BBBB-2222".to_owned(),
+                    user_tag: None,
                     name: "Alfa".to_owned(),
                     cert_sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                         .to_owned(),
@@ -5805,6 +6805,7 @@ mod platform {
                 },
                 FriendEntry {
                     velox_id: "INV-ABCD-1234".to_owned(),
+                    user_tag: None,
                     name: "Marco".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "ABCD-1234-EFGH-5678".to_owned(),
@@ -5855,6 +6856,7 @@ mod platform {
                 // Lower-privilege duplicate for PC Fisso (should be merged into Libero)
                 FriendEntry {
                     velox_id: "VLX-OLD1-0001".to_owned(),
+                    user_tag: None,
                     name: "cosmin-fisso".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "OLD1-2222-3333-4444".to_owned(),
@@ -5869,6 +6871,7 @@ mod platform {
                 // Full Unattended ("Libero") entry for the same PC Fisso
                 FriendEntry {
                     velox_id: "VLX-MAIN-1111".to_owned(),
+                    user_tag: Some("Cosmin#48291".to_owned()),
                     name: "cosmin-fisso".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
@@ -5883,6 +6886,7 @@ mod platform {
                 // Local guest invite ("Ospite") with same name -> MUST be hidden once Libero exists
                 FriendEntry {
                     velox_id: "INV-9999-8888".to_owned(),
+                    user_tag: None,
                     name: "cosmin-fisso".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "GUST-1111-2222-3333".to_owned(),
@@ -5897,6 +6901,7 @@ mod platform {
                 // Unrelated genuine guest invite -> MUST remain visible so it can be revoked
                 FriendEntry {
                     velox_id: "INV-7777-6666".to_owned(),
+                    user_tag: None,
                     name: "Amico-Esterno".to_owned(),
                     cert_sha256: TEST_SHA.to_owned(),
                     friend_secret: "EXT1-1111-2222-3333".to_owned(),
@@ -5988,14 +6993,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.12.0"), (0, 12, 0));
             assert_eq!(parse_velox_window_version("Velox v0.13.0"), (0, 13, 0));
             assert_eq!(parse_velox_window_version("Velox v0.14.0"), (0, 14, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 14, 1));
+            assert_eq!(parse_velox_window_version("Velox v0.14.1"), (0, 14, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 15, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.14.1")
-                    > parse_velox_window_version("Velox v0.14.0")
+                parse_velox_window_version("Velox v0.15.0")
+                    > parse_velox_window_version("Velox v0.14.1")
             );
             assert!(
-                parse_velox_window_version("Velox v0.14.2")
+                parse_velox_window_version("Velox v0.15.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(
@@ -6042,6 +7048,118 @@ mod platform {
             );
             assert_eq!(extract_host_ip_from_target("aaaaaaa€"), None);
             assert_eq!(extract_host_ip_from_target(""), None);
+        }
+
+        #[test]
+        fn mutual_friend_pair_dedups_single_card_displays_user_tag_and_revokes_both_on_remove() {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "velox-mutual-friend-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let friends_path = tmp_dir.join("friends.json");
+            let mut store = FriendsStore::default();
+
+            let remote = FriendEntry {
+                velox_id: "VLX-7391-ABCD".to_owned(),
+                user_tag: Some("CosminLaptop#73910".to_owned()),
+                name: "COSMIN-LAPTOP".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-2222-3333-4444".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.77".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: Some("100.70.188.79".to_owned()),
+                signaling_server: None,
+            };
+            let local_inv = FriendEntry {
+                velox_id: "INV-7391-ABCD".to_owned(),
+                user_tag: Some("CosminLaptop#73910".to_owned()),
+                name: "COSMIN-LAPTOP".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "BBBB-5555-6666-7777".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "invite".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.77".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: Some("100.70.188.79".to_owned()),
+                signaling_server: None,
+            };
+
+            upsert_pair_and_save_friends(&mut store, local_inv, remote, &friends_path)
+                .expect("save mutual pair");
+            assert_eq!(store.entries.len(), 2);
+
+            // Even with AskApproval, mutual pair MUST show ONLY ONE clean card!
+            let combo = build_unified_combo_entries(&store.entries, &HashSet::new(), &[]);
+            assert_eq!(combo.len(), 1);
+            let cards = build_device_cards_vm(&combo, &[], None, None);
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].title, "COSMIN-LAPTOP");
+            assert_eq!(cards[0].subtitle, "CosminLaptop#73910 · 100.70.188.79");
+
+            // Removing the RemoteFriend MUST ALSO revoke its paired INV- inbound secret!
+            assert!(remove_and_save_friend(&mut store, "VLX-7391-ABCD", &friends_path)
+                .expect("remove mutual friend"));
+            assert!(
+                store.entries.is_empty(),
+                "paired INV- inbound secret must also be revoked"
+            );
+
+            // Cross-process reload-before-mutate test [A3]: a concurrent writer saves Friend A to
+            // disk while another process has a stale empty store -> saving Friend B preserves BOTH!
+            let friend_a = FriendEntry {
+                velox_id: "VLX-1111-AAAA".to_owned(),
+                user_tag: Some("Alice#10001".to_owned()),
+                name: "ALICE-PC".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-1111-2222-3333".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.11".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+            };
+            let mut proc_a_store = FriendsStore::default();
+            upsert_and_save_friend(&mut proc_a_store, friend_a, &friends_path)
+                .expect("process A saves friend A");
+
+            let friend_b = FriendEntry {
+                velox_id: "VLX-2222-BBBB".to_owned(),
+                user_tag: Some("Bob#20002".to_owned()),
+                name: "BOB-PC".to_owned(),
+                cert_sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                    .to_owned(),
+                friend_secret: "BBBB-4444-5555-6666".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.12".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+            };
+            let mut stale_proc_b_store = FriendsStore::default();
+            upsert_and_save_friend(&mut stale_proc_b_store, friend_b, &friends_path)
+                .expect("process B reloads from disk before saving friend B");
+            assert_eq!(
+                stale_proc_b_store.entries.len(),
+                2,
+                "reload-before-mutate must preserve Friend A alongside Friend B"
+            );
+            let on_disk = FriendsStore::load(&friends_path);
+            assert!(on_disk.find_by_id("VLX-1111-AAAA").is_some());
+            assert!(on_disk.find_by_id("VLX-2222-BBBB").is_some());
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }
 }

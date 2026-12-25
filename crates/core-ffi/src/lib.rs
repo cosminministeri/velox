@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -19,8 +19,9 @@ use velox_core::file_sync::{
     MAX_TRANSFER_TOTAL_BYTES,
 };
 use velox_core::friends::{
-    decode_friend_code, derive_velox_id as core_derive_velox_id, encode_friend_code,
-    generate_friend_secret, FriendAccess, FriendEntry,
+    decode_friend_code, derive_security_check_code, derive_velox_id as core_derive_velox_id,
+    encode_friend_code, format_user_tag, generate_friend_secret, generate_unique_discriminator,
+    parse_user_tag, sanitize_username, validate_username, FriendAccess, FriendEntry,
 };
 use velox_core::nat::discover_public_endpoint_stun;
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
@@ -28,11 +29,14 @@ use velox_core::protocol::{
     AndroidAction, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, InputEvent,
     MediaKind, MouseButton, PlatformKind, SystemCommand, TouchPhase,
 };
-use velox_core::security::{decode_pairing_uri, HostIdentity};
+use velox_core::security::{constant_time_eq, decode_pairing_uri, HostIdentity};
 use velox_core::transport::{
-    ClientEvent, HostEvent, HostSessionConfig, QuicClientSession, QuicHostServer,
+    is_trusted_local_or_tailscale_ip, ClientEvent, FriendRequestDecision, HostAuthDecision,
+    HostEvent, HostSessionConfig, OutgoingFriendRequest, QuicClientSession, QuicHostServer,
 };
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
+use velox_signaling::client::{lookup_peer_by_tag, punch_and_lookup_by_tag_on_socket};
+use velox_signaling::protocol::validate_user_tag as validate_signaling_user_tag;
 use velox_signaling::{
     generate_auth_token, punch_and_lookup_on_socket, register_peer, validate_peer_id,
     DEFAULT_SIGNALING_PORT,
@@ -435,9 +439,10 @@ pub struct FfiPairingInfo {
     pub pairing_code: String,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiFriendInfo {
     pub velox_id: String,
+    pub user_tag: Option<String>,
     pub name: String,
     pub cert_sha256: String,
     pub friend_secret: String,
@@ -448,6 +453,74 @@ pub struct FfiFriendInfo {
     pub public_endpoint: Option<String>,
     pub tailscale_ip: Option<String>,
     pub signaling_server: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTagResult {
+    pub ok: bool,
+    pub value: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiParsedUserTag {
+    pub username: String,
+    pub code5: String,
+    pub normalized: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFriendRequestOutcome {
+    pub accepted: bool,
+    pub access: Option<String>,
+    pub friend: Option<FfiFriendInfo>,
+    pub security_code: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInboundFriendGrant {
+    pub velox_id: String,
+    pub name: String,
+    pub secret: String,
+    pub access: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTagLookupOutcome {
+    pub found: bool,
+    pub peer_id: Option<String>,
+    pub user_tag: Option<String>,
+    pub public_addr: Option<String>,
+    pub local_addr: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiIncomingFriendRequest {
+    pub remote_addr: String,
+    pub from_tag: String,
+    pub from_velox_id: String,
+    pub from_name: String,
+    pub from_os: String,
+    pub from_port: u16,
+    pub from_lan_ip: Option<String>,
+    pub from_tailscale_ip: Option<String>,
+    pub from_cert_sha256: String,
+    pub proposed_secret: String,
+    pub security_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFriendRequestDecision {
+    pub accepted: bool,
+    pub access: String,
+    pub host_tag: String,
+    pub host_velox_id: String,
+    pub host_name: String,
+    pub host_os: String,
+    pub granted_secret: String,
+    pub reject_reason: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -619,6 +692,25 @@ pub trait PhoneHostCallback: Send + Sync {
     fn on_clipboard_image(&self, width: u32, height: u32, png_bytes: Vec<u8>);
     fn on_file_received(&self, root_name: String, saved_path: String, files_count: u32);
     fn on_client_disconnected(&self, reason: String);
+}
+
+/// Optional callback interface for handling incoming encrypted TLS 1.3 Parsec-style
+/// friend requests on Android Phone Host without modifying [`PhoneHostCallback`].
+#[uniffi::export(callback_interface)]
+pub trait PhoneFriendRequestCallback: Send + Sync {
+    fn on_friend_request(&self, req: FfiIncomingFriendRequest) -> FfiFriendRequestDecision;
+}
+
+/// Optional callback interface for approving incoming connections from friends with
+/// `ask_approval` access on Android Phone Host (returns `"allow"`, `"view_only"`, or `"deny"`).
+#[uniffi::export(callback_interface)]
+pub trait PhoneConnectionApprovalCallback: Send + Sync {
+    fn on_connection_approval(
+        &self,
+        client_name: String,
+        remote_addr: String,
+        security_hint: String,
+    ) -> String;
 }
 
 #[derive(uniffi::Object)]
@@ -1661,6 +1753,8 @@ pub struct VeloxPhoneHostHandle {
     video_tx: mpsc::Sender<OutboundVideoFrame>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
+    inbound_grants: Arc<RwLock<Vec<FfiInboundFriendGrant>>>,
+    approval_callback: Arc<Mutex<Option<Arc<dyn PhoneConnectionApprovalCallback>>>>,
     transfer_state: Arc<Mutex<TransferState>>,
     active_cancels: Arc<Mutex<Vec<Weak<AtomicBool>>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1711,9 +1805,67 @@ impl VeloxPhoneHostHandle {
 
         let server = Arc::new(server);
         let file_receive_dir: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
+        let inbound_grants: Arc<RwLock<Vec<FfiInboundFriendGrant>>> =
+            Arc::new(RwLock::new(Vec::new()));
+        let approval_callback: Arc<Mutex<Option<Arc<dyn PhoneConnectionApprovalCallback>>>> =
+            Arc::new(Mutex::new(None));
         let transfer_state: Arc<Mutex<TransferState>> =
             Arc::new(Mutex::new(TransferState::default()));
         let active_cancels: Arc<Mutex<Vec<Weak<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Wire constant-time inbound friend grant authorization + AskApproval prompt callback.
+        {
+            let grants_slot = Arc::clone(&inbound_grants);
+            let approval_slot = Arc::clone(&approval_callback);
+            server.set_auth_hook(Some(Arc::new(move |req| {
+                let provided = req.provided_code.trim();
+                if provided.is_empty() {
+                    return HostAuthDecision::Deny("invalid pairing code".to_owned());
+                }
+                let snapshot = grants_slot
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                // Scan ALL inbound grants with constant-time comparison (zero short-circuiting).
+                let mut matched: Option<FfiInboundFriendGrant> = None;
+                for grant in snapshot {
+                    let sec = grant.secret.trim();
+                    let is_eq =
+                        !sec.is_empty() && constant_time_eq(sec.as_bytes(), provided.as_bytes());
+                    if is_eq && matched.is_none() {
+                        matched = Some(grant);
+                    }
+                }
+                let Some(grant) = matched else {
+                    return HostAuthDecision::Deny("invalid pairing code".to_owned());
+                };
+                match FriendAccess::parse_str(&grant.access) {
+                    Some(FriendAccess::Unattended) => HostAuthDecision::AllowFullControl,
+                    Some(FriendAccess::ViewOnly) => HostAuthDecision::AllowViewOnly,
+                    Some(FriendAccess::AskApproval) => {
+                        let cb = approval_slot.lock().ok().and_then(|g| g.clone());
+                        let Some(cb) = cb else {
+                            return HostAuthDecision::Deny(
+                                "Approvazione richiesta sul telefono".to_owned(),
+                            );
+                        };
+                        let decision = cb.on_connection_approval(
+                            req.client_name,
+                            req.remote_addr.to_string(),
+                            grant.name,
+                        );
+                        match decision.trim().to_ascii_lowercase().as_str() {
+                            "allow" => HostAuthDecision::AllowFullControl,
+                            "view_only" | "viewonly" => HostAuthDecision::AllowViewOnly,
+                            _ => HostAuthDecision::Deny(
+                                "Connessione rifiutata dal telefono".to_owned(),
+                            ),
+                        }
+                    }
+                    None => HostAuthDecision::Deny("invalid pairing code".to_owned()),
+                }
+            })));
+        }
 
         let cb: Arc<dyn PhoneHostCallback> = Arc::from(callback);
         let (cb_tx, cb_rx) = sync_channel::<PhoneHostCallbackMsg>(CALLBACK_CHANNEL_CAP);
@@ -1965,6 +2117,8 @@ impl VeloxPhoneHostHandle {
             video_tx,
             clipboard_tx,
             file_receive_dir,
+            inbound_grants,
+            approval_callback,
             transfer_state,
             active_cancels,
             shutdown_tx,
@@ -1987,6 +2141,73 @@ impl VeloxPhoneHostHandle {
     /// the one-time pairing PIN so PCs/phones can connect unattended without reading a new PIN.
     pub fn set_access_key(&self, access_key: Option<String>) -> bool {
         self.server.set_persistent_access_key(access_key.as_deref())
+    }
+
+    /// Sets or clears an optional callback invoked on incoming encrypted TLS 1.3 friend requests.
+    /// When `None`, incoming friend requests are cleanly rejected without disturbing active streams.
+    pub fn set_friend_request_callback(
+        &self,
+        callback: Option<Box<dyn PhoneFriendRequestCallback>>,
+    ) {
+        match callback {
+            Some(cb) => {
+                let cb: Arc<dyn PhoneFriendRequestCallback> = Arc::from(cb);
+                self.server.set_friend_request_hook(Some(Arc::new(move |req| {
+                    let ffi_req = FfiIncomingFriendRequest {
+                        remote_addr: req.remote_addr.to_string(),
+                        from_tag: req.from_tag,
+                        from_velox_id: req.from_velox_id,
+                        from_name: req.from_name,
+                        from_os: req.from_os,
+                        from_port: req.from_port,
+                        from_lan_ip: req.from_lan_ip,
+                        from_tailscale_ip: req.from_tailscale_ip,
+                        from_cert_sha256: req.from_cert_sha256,
+                        proposed_secret: req.proposed_secret,
+                        security_code: req.security_code,
+                    };
+                    let dec = cb.on_friend_request(ffi_req);
+                    if dec.accepted {
+                        let access = FriendAccess::parse_str(&dec.access)
+                            .unwrap_or(FriendAccess::AskApproval);
+                        FriendRequestDecision::Accept {
+                            access,
+                            host_tag: dec.host_tag,
+                            host_velox_id: dec.host_velox_id,
+                            host_name: dec.host_name,
+                            host_os: dec.host_os,
+                            granted_secret: dec.granted_secret,
+                        }
+                    } else {
+                        let reason = if dec.reject_reason.trim().is_empty() {
+                            "Richiesta rifiutata".to_owned()
+                        } else {
+                            dec.reject_reason
+                        };
+                        FriendRequestDecision::Reject(reason)
+                    }
+                })));
+            }
+            None => self.server.set_friend_request_hook(None),
+        }
+    }
+
+    /// Updates the authorized inbound friend grants checked via constant-time comparison when
+    /// remote friends connect to this Android Phone Host using their friend secret.
+    pub fn set_inbound_friend_grants(&self, grants: Vec<FfiInboundFriendGrant>) {
+        if let Ok(mut guard) = self.inbound_grants.write() {
+            *guard = grants;
+        }
+    }
+
+    /// Sets or clears the callback invoked for friends with `ask_approval` access.
+    pub fn set_connection_approval_callback(
+        &self,
+        callback: Option<Box<dyn PhoneConnectionApprovalCallback>>,
+    ) {
+        if let Ok(mut guard) = self.approval_callback.lock() {
+            *guard = callback.map(Arc::from);
+        }
     }
 
     pub fn pairing_uri(&self, advertised_host: String) -> Result<String, FfiError> {
@@ -2148,6 +2369,68 @@ pub fn derive_velox_id(cert_sha256: String) -> String {
     core_derive_velox_id(&cert_sha256)
 }
 
+/// Loads or generates the persistent TLS 1.3 `HostIdentity` (`host_cert.der`/`host_key.der`)
+/// in `identity_dir` and returns its real 64-char lowercase SHA-256 certificate fingerprint.
+#[uniffi::export]
+pub fn ensure_host_identity_cert_sha256_ffi(identity_dir: String) -> Option<String> {
+    let trimmed = identity_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    HostIdentity::load_or_generate(Path::new(trimmed))
+        .ok()
+        .map(|id| id.cert_sha256)
+}
+
+#[uniffi::export]
+pub fn sanitize_username_ffi(raw: String) -> String {
+    sanitize_username(&raw)
+}
+
+#[uniffi::export]
+pub fn validate_username_ffi(raw: String) -> FfiTagResult {
+    match validate_username(&raw) {
+        Ok(valid) => FfiTagResult {
+            ok: true,
+            value: valid,
+            error: None,
+        },
+        Err(err) => FfiTagResult {
+            ok: false,
+            value: String::new(),
+            error: Some(err),
+        },
+    }
+}
+
+#[uniffi::export]
+pub fn parse_user_tag_ffi(raw: String) -> Option<FfiParsedUserTag> {
+    let (username, code5) = parse_user_tag(&raw)?;
+    let normalized = format_user_tag(&username, &code5);
+    Some(FfiParsedUserTag {
+        username,
+        code5,
+        normalized,
+    })
+}
+
+#[uniffi::export]
+pub fn generate_unique_user_tag_ffi(
+    username: String,
+    cert_sha256: String,
+    avoid_tags: Vec<String>,
+    avoid_codes: Vec<String>,
+) -> String {
+    let clean = sanitize_username(&username);
+    let code5 = generate_unique_discriminator(&cert_sha256, &clean, &avoid_tags, &avoid_codes);
+    format_user_tag(&clean, &code5)
+}
+
+#[uniffi::export]
+pub fn derive_security_code_ffi(cert_sha256: String) -> String {
+    derive_security_check_code(&cert_sha256)
+}
+
 #[uniffi::export]
 pub fn generate_friend_secret_ffi() -> Result<String, FfiError> {
     generate_friend_secret().map_err(|e| FfiError::HostError {
@@ -2166,6 +2449,7 @@ pub fn encode_friend_code_ffi(info: FfiFriendInfo) -> Result<String, FfiError> {
     };
     let entry = FriendEntry {
         velox_id: info.velox_id,
+        user_tag: info.user_tag,
         name: info.name,
         cert_sha256: info.cert_sha256,
         friend_secret: info.friend_secret,
@@ -2189,6 +2473,7 @@ pub fn decode_friend_code_ffi(uri: String) -> Result<FfiFriendInfo, FfiError> {
     })?;
     Ok(FfiFriendInfo {
         velox_id: entry.velox_id,
+        user_tag: entry.user_tag,
         name: entry.name,
         cert_sha256: entry.cert_sha256,
         friend_secret: entry.friend_secret,
@@ -2199,6 +2484,393 @@ pub fn decode_friend_code_ffi(uri: String) -> Result<FfiFriendInfo, FfiError> {
         public_endpoint: entry.public_endpoint,
         tailscale_ip: entry.tailscale_ip,
         signaling_server: entry.signaling_server,
+    })
+}
+
+fn classify_endpoint_for_friend(
+    addr: SocketAddr,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 100 && (o[1] & 0xC0) == 0x40 {
+                (None, None, Some(v4.to_string()))
+            } else if is_trusted_local_or_tailscale_ip(IpAddr::V4(v4)) {
+                (Some(v4.to_string()), None, None)
+            } else {
+                (None, Some(addr.to_string()), None)
+            }
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                (None, None, Some(v6.to_string()))
+            } else if is_trusted_local_or_tailscale_ip(IpAddr::V6(v6)) {
+                (Some(v6.to_string()), None, None)
+            } else {
+                (None, Some(addr.to_string()), None)
+            }
+        }
+    }
+}
+
+fn outcome_from_friend_reply(
+    reply: velox_core::transport::FriendRequestReply,
+    addr: SocketAddr,
+    port_override: Option<u16>,
+    proposed_secret: String,
+    signaling_server: Option<String>,
+) -> FfiFriendRequestOutcome {
+    let sec_code = Some(reply.host_security_code);
+    if !reply.accepted {
+        return FfiFriendRequestOutcome {
+            accepted: false,
+            access: None,
+            friend: None,
+            security_code: sec_code,
+            error: reply
+                .reason
+                .or_else(|| Some("Richiesta rifiutata".to_owned())),
+        };
+    }
+    let access_str = reply
+        .access
+        .unwrap_or(FriendAccess::AskApproval)
+        .as_str()
+        .to_owned();
+    let (lan_ip, public_endpoint, tailscale_ip) = classify_endpoint_for_friend(addr);
+    let friend = FfiFriendInfo {
+        velox_id: reply.host_velox_id,
+        user_tag: Some(reply.host_tag),
+        name: reply.host_name,
+        cert_sha256: reply.host_cert_sha256,
+        friend_secret: reply.granted_secret.unwrap_or(proposed_secret),
+        access: access_str.clone(),
+        os: reply.host_os,
+        port: port_override.unwrap_or(addr.port()).max(1),
+        lan_ip,
+        public_endpoint,
+        tailscale_ip,
+        signaling_server,
+    };
+    FfiFriendRequestOutcome {
+        accepted: true,
+        access: Some(access_str),
+        friend: Some(friend),
+        security_code: sec_code,
+        error: None,
+    }
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn send_friend_request_ffi(
+    host: String,
+    port: u16,
+    expected_cert_sha256: Option<String>,
+    from_tag: String,
+    from_velox_id: String,
+    from_name: String,
+    from_os: String,
+    from_port: u16,
+    from_lan_ip: Option<String>,
+    from_tailscale_ip: Option<String>,
+    from_cert_sha256: String,
+    proposed_secret: String,
+) -> FfiFriendRequestOutcome {
+    let addr = match resolve_socket_addr(&host, port) {
+        Ok(a) => a,
+        Err(e) => {
+            return FfiFriendRequestOutcome {
+                accepted: false,
+                access: None,
+                friend: None,
+                security_code: None,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let rt = match shared_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            return FfiFriendRequestOutcome {
+                accepted: false,
+                access: None,
+                friend: None,
+                security_code: None,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let expected_fp = expected_cert_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let req = OutgoingFriendRequest {
+        from_tag,
+        from_velox_id,
+        from_name,
+        from_os,
+        from_port,
+        from_lan_ip,
+        from_tailscale_ip,
+        from_cert_sha256,
+        proposed_secret: proposed_secret.clone(),
+    };
+    match rt.block_on(QuicClientSession::send_friend_request(
+        addr,
+        expected_fp.as_deref(),
+        req,
+    )) {
+        Ok(reply) => outcome_from_friend_reply(reply, addr, Some(port), proposed_secret, None),
+        Err(e) => FfiFriendRequestOutcome {
+            accepted: false,
+            access: None,
+            friend: None,
+            security_code: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+#[uniffi::export]
+pub fn lookup_signaling_by_tag_ffi(
+    signaling_server: String,
+    _requester_id: String,
+    target_tag: String,
+) -> FfiTagLookupOutcome {
+    let fail = |msg: String| FfiTagLookupOutcome {
+        found: false,
+        peer_id: None,
+        user_tag: None,
+        public_addr: None,
+        local_addr: None,
+        error: Some(msg),
+    };
+    let server_addr = match resolve_host_port_addr(&signaling_server, DEFAULT_SIGNALING_PORT) {
+        Ok(a) => a,
+        Err(e) => return fail(e.to_string()),
+    };
+    let target_clean = target_tag.trim().to_owned();
+    if let Err(e) = validate_signaling_user_tag(&target_clean) {
+        return fail(e.to_string());
+    }
+    let token = match generate_auth_token() {
+        Ok(t) => t,
+        Err(e) => return fail(e.to_string()),
+    };
+    // Ephemeral requester_id per lookup prevents 60s auth_token collision on immediate retries.
+    let ephemeral_requester_id = format!(
+        "velox-req-{:02x}{:02x}{:02x}{:02x}",
+        token[0], token[1], token[2], token[3]
+    );
+    let rt = match shared_runtime() {
+        Ok(rt) => rt,
+        Err(e) => return fail(e.to_string()),
+    };
+    let step_timeout = Duration::from_secs(2);
+    rt.block_on(async move {
+        let bind_addr = if server_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let socket = match tokio::net::UdpSocket::bind(bind_addr).await {
+            Ok(s) => s,
+            Err(e) => return fail(format!("failed to bind signaling UDP socket: {e}")),
+        };
+        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT).max(1);
+        let local_hint = if server_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, local_port))
+        } else {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, local_port))
+        };
+        if let Err(e) = register_peer(
+            &socket,
+            server_addr,
+            &ephemeral_requester_id,
+            local_hint,
+            token,
+            step_timeout,
+        )
+        .await
+        {
+            return fail(format!("signaling register failed: {e}"));
+        }
+        match lookup_peer_by_tag(
+            &socket,
+            server_addr,
+            &ephemeral_requester_id,
+            token,
+            &target_clean,
+            step_timeout,
+        )
+        .await
+        {
+            Ok(res) => FfiTagLookupOutcome {
+                found: true,
+                peer_id: Some(res.peer_id),
+                user_tag: Some(res.user_tag),
+                public_addr: Some(res.public_addr.to_string()),
+                local_addr: Some(res.local_addr.to_string()),
+                error: None,
+            },
+            Err(e) => fail(e.to_string()),
+        }
+    })
+}
+
+/// Resolves a peer by `Username#12345` via signaling, hole-punches on a single UDP socket,
+/// and sends an encrypted TLS 1.3 friend request reusing that exact NAT-punched socket.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn send_friend_request_via_signaling_ffi(
+    signaling_server: String,
+    target_tag: String,
+    from_tag: String,
+    from_velox_id: String,
+    from_name: String,
+    from_os: String,
+    from_port: u16,
+    from_lan_ip: Option<String>,
+    from_tailscale_ip: Option<String>,
+    from_cert_sha256: String,
+    proposed_secret: String,
+) -> FfiFriendRequestOutcome {
+    let fail = |msg: String| FfiFriendRequestOutcome {
+        accepted: false,
+        access: None,
+        friend: None,
+        security_code: None,
+        error: Some(msg),
+    };
+    let server_addr = match resolve_host_port_addr(&signaling_server, DEFAULT_SIGNALING_PORT) {
+        Ok(a) => a,
+        Err(e) => return fail(e.to_string()),
+    };
+    let real_from_velox_id = from_velox_id.trim().to_owned();
+    let target_clean = target_tag.trim().to_owned();
+    if let Err(e) = validate_peer_id(&real_from_velox_id) {
+        return fail(e.to_string());
+    }
+    if let Err(e) = validate_signaling_user_tag(&target_clean) {
+        return fail(e.to_string());
+    }
+    let token = match generate_auth_token() {
+        Ok(t) => t,
+        Err(e) => return fail(e.to_string()),
+    };
+    // Ephemeral requester_id prevents 60s auth_token collision on immediate retries while
+    // keeping the sender's real `from_velox_id` inside `OutgoingFriendRequest`.
+    let ephemeral_requester_id = format!(
+        "velox-req-{:02x}{:02x}{:02x}{:02x}",
+        token[0], token[1], token[2], token[3]
+    );
+    let rt = match shared_runtime() {
+        Ok(rt) => rt,
+        Err(e) => return fail(e.to_string()),
+    };
+    let sig_trimmed = signaling_server.trim().to_owned();
+    rt.block_on(async move {
+        let bind_addr = if server_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let socket = match tokio::net::UdpSocket::bind(bind_addr).await {
+            Ok(s) => s,
+            Err(e) => return fail(format!("failed to bind UDP socket: {e}")),
+        };
+        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT).max(1);
+        let local_hint = if server_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, local_port))
+        } else {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, local_port))
+        };
+        if let Err(e) = register_peer(
+            &socket,
+            server_addr,
+            &ephemeral_requester_id,
+            local_hint,
+            token,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            return fail(format!("signaling register failed: {e}"));
+        }
+        let (found, candidates) = match punch_and_lookup_by_tag_on_socket(
+            &socket,
+            server_addr,
+            &ephemeral_requester_id,
+            token,
+            &target_clean,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return fail(format!("signaling lookup failed: {e}")),
+        };
+        let Some(&target_addr) = candidates.first() else {
+            return fail("signaling lookup returned no peer candidates".to_owned());
+        };
+        let std_sock = match socket.into_std() {
+            Ok(s) => s,
+            Err(e) => return fail(format!("UDP socket handoff failed: {e}")),
+        };
+        let req = OutgoingFriendRequest {
+            from_tag,
+            from_velox_id: real_from_velox_id,
+            from_name,
+            from_os,
+            from_port,
+            from_lan_ip,
+            from_tailscale_ip,
+            from_cert_sha256,
+            proposed_secret: proposed_secret.clone(),
+        };
+        let first_attempt = QuicClientSession::send_friend_request_with_socket(
+            std_sock,
+            target_addr,
+            None,
+            req.clone(),
+        )
+        .await;
+        let (reply_res, used_addr) = match first_attempt {
+            Ok(reply) => (Ok(reply), target_addr),
+            Err(first_err) => {
+                if let Some(&fallback_local) = candidates.get(1) {
+                    match QuicClientSession::send_friend_request(fallback_local, None, req).await {
+                        Ok(reply) => (Ok(reply), fallback_local),
+                        Err(_) => (Err(first_err), target_addr),
+                    }
+                } else {
+                    (Err(first_err), target_addr)
+                }
+            }
+        };
+        match reply_res {
+            Ok(reply) => {
+                let mut outcome = outcome_from_friend_reply(
+                    reply,
+                    used_addr,
+                    Some(found.local_addr.port()),
+                    proposed_secret,
+                    Some(sig_trimmed),
+                );
+                if let Some(ref mut friend) = outcome.friend {
+                    if friend.lan_ip.is_none()
+                        && is_trusted_local_or_tailscale_ip(found.local_addr.ip())
+                    {
+                        friend.lan_ip = Some(found.local_addr.ip().to_string());
+                    }
+                }
+                outcome
+            }
+            Err(e) => fail(e.to_string()),
+        }
     })
 }
 
@@ -2435,6 +3107,7 @@ mod tests {
 
         let info = FfiFriendInfo {
             velox_id: velox_id.clone(),
+            user_tag: Some("PixelUser#48291".to_owned()),
             name: "Android Pixel 9".to_owned(),
             cert_sha256: fp,
             friend_secret: secret,
@@ -2449,6 +3122,7 @@ mod tests {
         let uri = encode_friend_code_ffi(info.clone()).expect("encode ffi friend");
         let decoded = decode_friend_code_ffi(uri).expect("decode ffi friend");
         assert_eq!(decoded.velox_id, info.velox_id);
+        assert_eq!(decoded.user_tag, info.user_tag);
         assert_eq!(decoded.name, info.name);
         assert_eq!(decoded.cert_sha256, info.cert_sha256);
         assert_eq!(decoded.friend_secret, info.friend_secret);
@@ -2460,6 +3134,240 @@ mod tests {
         let mut bad_access = info;
         bad_access.access = "superuser".to_owned();
         assert!(encode_friend_code_ffi(bad_access).is_err());
+
+        assert_eq!(sanitize_username_ffi("  __Pixel 9! ".to_owned()), "Pixel9");
+        assert!(validate_username_ffi("Cosmin_PC".to_owned()).ok);
+        assert!(!validate_username_ffi("_bad".to_owned()).ok);
+        let parsed = parse_user_tag_ffi("Cosmin#48291".to_owned()).expect("parse tag");
+        assert_eq!(parsed.username, "Cosmin");
+        assert_eq!(parsed.code5, "48291");
+        assert_eq!(parsed.normalized, "Cosmin#48291");
+        assert!(parse_user_tag_ffi("bad".to_owned()).is_none());
+
+        let fp_sec = "a3f98b2c".to_owned() + &"0".repeat(56);
+        assert_eq!(derive_security_code_ffi(fp_sec.clone()), "A3F9-8B2C");
+        let generated = generate_unique_user_tag_ffi(
+            "Cosmin".to_owned(),
+            fp_sec,
+            vec!["Cosmin#11111".to_owned()],
+            vec!["22222".to_owned()],
+        );
+        let gen_parsed = parse_user_tag_ffi(generated).expect("generated tag parses");
+        assert_eq!(gen_parsed.username, "Cosmin");
+        assert_ne!(gen_parsed.code5, "11111");
+        assert_ne!(gen_parsed.code5, "22222");
+    }
+
+    struct NoopPhoneHostCallback;
+    impl PhoneHostCallback for NoopPhoneHostCallback {
+        fn on_client_connected(&self, _client_name: String, _client_platform: FfiPlatform) {}
+        fn on_remote_input(&self, _input: FfiRemoteInput) {}
+        fn on_keyframe_requested(&self) {}
+        fn on_bitrate_hint(&self, _target_kbps: u32) {}
+        fn on_clipboard(&self, _text: String) {}
+        fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+        fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+        fn on_client_disconnected(&self, _reason: String) {}
+    }
+
+    struct AcceptFriendCallback {
+        host_velox_id: String,
+    }
+    impl PhoneFriendRequestCallback for AcceptFriendCallback {
+        fn on_friend_request(&self, req: FfiIncomingFriendRequest) -> FfiFriendRequestDecision {
+            assert_eq!(req.from_tag, "Cosmin#48291");
+            FfiFriendRequestDecision {
+                accepted: true,
+                access: "ask_approval".to_owned(),
+                host_tag: "PixelHost#98765".to_owned(),
+                host_velox_id: self.host_velox_id.clone(),
+                host_name: "Pixel 9 Pro".to_owned(),
+                host_os: "android".to_owned(),
+                granted_secret: "QRST-UVWX-2345-6789".to_owned(),
+                reject_reason: String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_send_friend_request_and_lookup_by_tag_roundtrip() {
+        let host = VeloxPhoneHostHandle::start(
+            0,
+            1080,
+            2400,
+            60,
+            true,
+            String::new(),
+            Box::new(NoopPhoneHostCallback),
+        )
+        .expect("start phone host");
+        let host_fp = host.cert_sha256();
+        let host_vid = derive_velox_id(host_fp.clone());
+        let host_port = host.local_port();
+
+        host.set_friend_request_callback(Some(Box::new(AcceptFriendCallback {
+            host_velox_id: host_vid.clone(),
+        })));
+
+        let sender_fp = "b4c5d6e7".to_owned() + &"2".repeat(56);
+        let outcome = send_friend_request_ffi(
+            "127.0.0.1".to_owned(),
+            host_port,
+            Some(host_fp.clone()),
+            "Cosmin#48291".to_owned(),
+            derive_velox_id(sender_fp.clone()),
+            "Desktop PC".to_owned(),
+            "windows".to_owned(),
+            47984,
+            Some("192.168.1.15".to_owned()),
+            None,
+            sender_fp,
+            "AAAA-BBBB-CCCC-DDDD".to_owned(),
+        );
+        assert!(outcome.accepted, "expected accept, got {:?}", outcome.error);
+        assert_eq!(outcome.access.as_deref(), Some("ask_approval"));
+        assert_eq!(
+            outcome.security_code.as_deref(),
+            Some(derive_security_code_ffi(host_fp.clone()).as_str())
+        );
+        let friend = outcome.friend.expect("friend returned");
+        assert_eq!(friend.velox_id, host_vid);
+        assert_eq!(friend.user_tag.as_deref(), Some("PixelHost#98765"));
+        assert_eq!(friend.cert_sha256, host_fp);
+        assert_eq!(friend.friend_secret, "QRST-UVWX-2345-6789");
+
+        // Verify inbound friend grants + AskApproval callback + fail-closed behavior on PhoneHost.
+        host.set_inbound_friend_grants(vec![
+            FfiInboundFriendGrant {
+                velox_id: "VLX-FRND-0001".to_owned(),
+                name: "Unattended PC".to_owned(),
+                secret: "UNAT-TEND-ED01-2345".to_owned(),
+                access: "unattended".to_owned(),
+            },
+            FfiInboundFriendGrant {
+                velox_id: "VLX-FRND-0002".to_owned(),
+                name: "Ask PC".to_owned(),
+                secret: "ASKA-PPRO-VAL1-2345".to_owned(),
+                access: "ask_approval".to_owned(),
+            },
+        ]);
+
+        // Unattended friend grant connects without PIN!
+        let c1 = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            host_port,
+            Some(host_fp.clone()),
+            Some("UNAT-TEND-ED01-2345".to_owned()),
+            "Friend-PC".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Auto,
+            Box::new(NoopClientCallback),
+        )
+        .expect("unattended friend grant connects");
+        c1.disconnect();
+
+        // AskApproval without callback MUST fail closed!
+        let denied_no_cb = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            host_port,
+            Some(host_fp.clone()),
+            Some("ASKA-PPRO-VAL1-2345".to_owned()),
+            "Ask-PC".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Auto,
+            Box::new(NoopClientCallback),
+        );
+        assert!(denied_no_cb.is_err(), "ask_approval without callback must fail closed");
+
+        // AskApproval with callback returning "allow" succeeds!
+        struct AllowApprovalCb;
+        impl PhoneConnectionApprovalCallback for AllowApprovalCb {
+            fn on_connection_approval(
+                &self,
+                _client_name: String,
+                _remote_addr: String,
+                security_hint: String,
+            ) -> String {
+                assert_eq!(security_hint, "Ask PC");
+                "allow".to_owned()
+            }
+        }
+        host.set_connection_approval_callback(Some(Box::new(AllowApprovalCb)));
+        let c2 = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            host_port,
+            Some(host_fp.clone()),
+            Some("ASKA-PPRO-VAL1-2345".to_owned()),
+            "Ask-PC".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Auto,
+            Box::new(NoopClientCallback),
+        )
+        .expect("ask_approval with allow callback succeeds");
+        c2.disconnect();
+
+        // Verify ensure_host_identity_cert_sha256_ffi persists and reloads identical fingerprint.
+        let mut id_dir = std::env::temp_dir();
+        id_dir.push(format!("velox_ffi_id_test_{}", std::process::id()));
+        let dir_str = id_dir.to_string_lossy().into_owned();
+        let fp1 = ensure_host_identity_cert_sha256_ffi(dir_str.clone()).expect("first identity");
+        let fp2 = ensure_host_identity_cert_sha256_ffi(dir_str).expect("reloaded identity");
+        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1, fp2);
+        let _ = std::fs::remove_dir_all(&id_dir);
+
+        host.stop();
+
+        // Also test lookup_signaling_by_tag_ffi against loopback signaling server (twice back-to-back
+        // with the same requester_id string to verify ephemeral requester_id avoids 60s collision!).
+        let rt = shared_runtime().expect("runtime");
+        let (sig_addr, host_public, sd_tx, sig_task, _host_sock) = rt.block_on(async {
+            let server = velox_signaling::SignalingServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                velox_signaling::SignalingServerConfig::default(),
+            )
+            .await
+            .expect("bind sig");
+            let sig_addr = server.local_addr();
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let sig_task = tokio::spawn(server.run(sd_rx));
+
+            let host_sock = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("host sock");
+            let host_public = host_sock.local_addr().expect("host public");
+            let tok = generate_auth_token().expect("tok");
+            velox_signaling::client::register_peer_with_tag(
+                &host_sock,
+                sig_addr,
+                "VLX-HOST-9999",
+                "StudioPC#77777",
+                SocketAddr::from((Ipv4Addr::new(192, 168, 1, 55), 47984)),
+                tok,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("register tag");
+            (sig_addr, host_public, sd_tx, sig_task, host_sock)
+        });
+
+        for _ in 0..2 {
+            let lookup = lookup_signaling_by_tag_ffi(
+                sig_addr.to_string(),
+                "VLX-PHONE-1111".to_owned(),
+                "studiopc#77777".to_owned(),
+            );
+            assert!(lookup.found, "expected found, got {:?}", lookup.error);
+            assert_eq!(lookup.peer_id.as_deref(), Some("VLX-HOST-9999"));
+            assert_eq!(lookup.user_tag.as_deref(), Some("StudioPC#77777"));
+            assert_eq!(
+                lookup.public_addr.as_deref(),
+                Some(host_public.to_string().as_str())
+            );
+        }
+
+        let _ = sd_tx.send(true);
+        let _ = rt.block_on(sig_task);
     }
 
     #[test]

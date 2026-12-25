@@ -3,15 +3,23 @@ use std::fmt::Write as _;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::security::{constant_time_eq, normalize_fingerprint, sha256_hex, SecurityError};
 
 pub const MAX_FRIENDS: usize = 64;
 pub const MAX_FRIEND_CODE_BYTES: usize = 2048;
 pub const MAX_FRIENDS_STORE_BYTES: usize = 256 * 1024;
+pub const USER_TAG_DIGITS: usize = 5;
 
+const USER_NAME_MIN_LEN: usize = 3;
+const USER_NAME_MAX_LEN: usize = 24;
+const USER_TAG_SPACE: u64 = 100_000;
+const USER_TAG_PERM_STEP: u64 = 79_193;
 const FRIEND_SECRET_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const MAX_VELOX_ID_BYTES: usize = 64;
 const MAX_FRIEND_NAME_BYTES: usize = 128;
@@ -19,6 +27,160 @@ const MAX_FRIEND_SECRET_BYTES: usize = 128;
 const MAX_FRIEND_OS_BYTES: usize = 32;
 const MAX_ENDPOINT_FIELD_BYTES: usize = 256;
 const MAX_JSON_DEPTH: usize = 16;
+
+static TAG_FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Sanitizes an arbitrary string into a valid Velox username (`3..=24` ASCII alphanumeric / `_` / `-`,
+/// starting with ASCII alphanumeric), falling back to `"VeloxUser"` if shorter than 3 chars.
+pub fn sanitize_username(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let stripped = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let truncated: String = stripped.chars().take(USER_NAME_MAX_LEN).collect();
+    if truncated.len() < USER_NAME_MIN_LEN {
+        "VeloxUser".to_owned()
+    } else {
+        truncated
+    }
+}
+
+/// Validates a user-supplied Velox username (`3..=24` chars, starts with ASCII alphanumeric,
+/// all chars ASCII alphanumeric / `_` / `-`). Returns the trimmed validated username.
+pub fn validate_username(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("username must not contain control characters".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < USER_NAME_MIN_LEN || trimmed.len() > USER_NAME_MAX_LEN {
+        return Err(format!(
+            "username must be {USER_NAME_MIN_LEN}..={USER_NAME_MAX_LEN} characters"
+        ));
+    }
+    let Some(first) = trimmed.as_bytes().first() else {
+        return Err("username must not be empty".to_owned());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err("username must start with an ASCII letter or digit".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "username must contain only ASCII letters, digits, '_' or '-'".to_owned(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses `<username>#<5digits>` (e.g. `"Cosmin#48291"` -> `Some(("Cosmin", "48291"))`),
+/// strictly validating both the username and exact 5 ASCII digits.
+pub fn parse_user_tag(raw: &str) -> Option<(String, String)> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let (user_part, code_part) = trimmed.split_once('#')?;
+    if user_part.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let username = validate_username(user_part).ok()?;
+    if code_part.len() != USER_TAG_DIGITS || !code_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((username, code_part.to_owned()))
+}
+
+/// Formats a canonical Parsec-style user tag (`"{username}#{code5}"`).
+pub fn format_user_tag(username: &str, code5: &str) -> String {
+    format!("{username}#{code5}")
+}
+
+/// Generates a globally-unique, non-repeating 5-digit discriminator (`"00000"`..=`"99999"`) using
+/// a full-period bijective permutation `(seed + step * 79_193) % 100_000` seeded from
+/// `SHA-256(cert_sha256 || b":" || random_16B_salt)`.
+///
+/// Never returns any code that matches `avoid_codes` or forms a case-insensitive collision with
+/// `avoid_tags` for `username`.
+pub fn generate_unique_discriminator(
+    cert_sha256: &str,
+    username: &str,
+    avoid_tags: &[String],
+    avoid_codes: &[String],
+) -> String {
+    let clean_user = validate_username(username).unwrap_or_else(|_| sanitize_username(username));
+    let raw_user_trimmed = username.trim();
+    let mut forbidden: HashSet<u32> = HashSet::with_capacity(avoid_tags.len() + avoid_codes.len());
+
+    for code in avoid_codes {
+        let c = code.trim();
+        if c.len() == USER_TAG_DIGITS && c.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(val) = c.parse::<u32>() {
+                forbidden.insert(val);
+            }
+        }
+    }
+    for tag in avoid_tags {
+        if let Some((u, c)) = parse_user_tag(tag) {
+            if u.eq_ignore_ascii_case(&clean_user) || u.eq_ignore_ascii_case(raw_user_trimmed) {
+                if let Ok(val) = c.parse::<u32>() {
+                    forbidden.insert(val);
+                }
+            }
+        } else if let Some((u, c)) = tag.trim().split_once('#') {
+            if (u.eq_ignore_ascii_case(&clean_user) || u.eq_ignore_ascii_case(raw_user_trimmed))
+                && c.len() == USER_TAG_DIGITS
+                && c.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(val) = c.parse::<u32>() {
+                    forbidden.insert(val);
+                }
+            }
+        }
+    }
+
+    let mut salt = [0u8; 16];
+    if getrandom::getrandom(&mut salt).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let seq = TAG_FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed);
+        let fallback_lo = (nanos as u64) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let fallback_hi = ((nanos >> 64) as u64) ^ u64::from(std::process::id());
+        salt[..8].copy_from_slice(&fallback_lo.to_le_bytes());
+        salt[8..].copy_from_slice(&fallback_hi.to_le_bytes());
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(cert_sha256.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(salt);
+    let digest = hasher.finalize();
+    let seed = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]) % USER_TAG_SPACE;
+
+    for step in 0..USER_TAG_SPACE {
+        let val = ((seed + step * USER_TAG_PERM_STEP) % USER_TAG_SPACE) as u32;
+        if !forbidden.contains(&val) {
+            return format!("{val:05}");
+        }
+    }
+
+    format!("{seed:05}")
+}
+
+/// Derives an 8-hex-character visual MITM verification code (`XXXX-XXXX`, e.g. `A3F9-8B2C`)
+/// from the first 8 uppercase hex chars of a peer's TLS certificate SHA-256 fingerprint.
+pub fn derive_security_check_code(cert_sha256: &str) -> String {
+    let normalized =
+        normalize_fingerprint(cert_sha256).unwrap_or_else(|_| sha256_hex(cert_sha256.as_bytes()));
+    let upper = normalized[..8].to_ascii_uppercase();
+    format!("{}-{}", &upper[0..4], &upper[4..8])
+}
 
 /// Derives a deterministic, self-sovereign Velox ID (`VLX-XXXX-XXXX`) from the first
 /// 8 uppercase hex digits of a host's TLS certificate SHA-256 fingerprint.
@@ -76,6 +238,8 @@ impl FriendAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FriendEntry {
     pub velox_id: String,
+    #[serde(default)]
+    pub user_tag: Option<String>,
     pub name: String,
     pub cert_sha256: String,
     pub friend_secret: String,
@@ -116,6 +280,14 @@ impl FriendEntry {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err("invalid velox_id".to_owned());
+        }
+        if let Some(ref tag) = self.user_tag {
+            if tag.chars().any(char::is_control)
+                || tag.trim() != tag
+                || parse_user_tag(tag).is_none()
+            {
+                return Err("invalid user_tag".to_owned());
+            }
         }
         if self.name.is_empty()
             || self.name.len() > MAX_FRIEND_NAME_BYTES
@@ -159,6 +331,7 @@ impl FriendEntry {
 
     fn normalized(mut self) -> Result<Self, String> {
         self.velox_id = self.velox_id.trim().to_owned();
+        self.user_tag = clean_opt_field(self.user_tag);
         self.name = self.name.trim().to_owned();
         self.cert_sha256 =
             normalize_fingerprint(&self.cert_sha256).map_err(|_| "invalid cert_sha256".to_owned())?;
@@ -251,10 +424,17 @@ impl FriendsStore {
                 {
                     return true;
                 }
+                let same_tag = clean.user_tag.as_deref().is_some_and(|clean_tag| {
+                    existing
+                        .user_tag
+                        .as_deref()
+                        .is_some_and(|ex_tag| ex_tag.eq_ignore_ascii_case(clean_tag))
+                });
                 let same_device = existing
                     .cert_sha256
                     .eq_ignore_ascii_case(&clean.cert_sha256)
-                    || existing.name.eq_ignore_ascii_case(&clean.name);
+                    || existing.name.eq_ignore_ascii_case(&clean.name)
+                    || same_tag;
                 !(same_device && access_rank(existing.access) <= access_rank(clean.access))
             });
         }
@@ -307,6 +487,18 @@ impl FriendsStore {
             .iter()
             .find(|e| e.velox_id.eq_ignore_ascii_case(target))
     }
+
+    pub fn find_by_tag(&self, tag: &str) -> Option<&FriendEntry> {
+        let target = tag.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.entries.iter().find(|e| {
+            e.user_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(target))
+        })
+    }
 }
 
 /// Encodes a validated [`FriendEntry`] into a shareable `velox://friend?...` URI.
@@ -336,6 +528,9 @@ pub fn encode_friend_code(entry: &FriendEntry) -> Result<String, SecurityError> 
     }
     if let Some(ref sig) = clean.signaling_server {
         let _ = write!(&mut uri, "&sig={}", percent_encode_component(sig));
+    }
+    if let Some(ref tag) = clean.user_tag {
+        let _ = write!(&mut uri, "&tag={}", percent_encode_component(tag));
     }
     if clean.access != FriendAccess::AskApproval {
         let _ = write!(&mut uri, "&access={}", clean.access.as_str());
@@ -367,6 +562,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
     })?;
 
     let mut id: Option<String> = None;
+    let mut tag: Option<String> = None;
     let mut name: Option<String> = None;
     let mut fp: Option<String> = None;
     let mut key: Option<String> = None;
@@ -414,6 +610,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
             "pub" => pub_ep = Some(percent_decode_component(v)?),
             "ts" => ts = Some(percent_decode_component(v)?),
             "sig" => sig = Some(percent_decode_component(v)?),
+            "tag" => tag = Some(percent_decode_component(v)?),
             "access" => {
                 let decoded = percent_decode_component(v)?;
                 access = FriendAccess::parse_str(&decoded).ok_or_else(|| {
@@ -427,6 +624,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
     let entry = FriendEntry {
         velox_id: id
             .ok_or_else(|| SecurityError::InvalidPairingUri("missing id".to_owned()))?,
+        user_tag: tag,
         name: name.ok_or_else(|| SecurityError::InvalidPairingUri("missing name".to_owned()))?,
         cert_sha256: fp
             .ok_or_else(|| SecurityError::InvalidPairingUri("missing fp".to_owned()))?,
@@ -642,8 +840,9 @@ fn serialize_friends_store_json(store: &FriendsStore) -> String {
             &mut out,
             "signaling_server",
             entry.signaling_server.as_deref(),
-            false,
+            true,
         );
+        push_json_opt_str_field(&mut out, "user_tag", entry.user_tag.as_deref(), false);
         out.push_str("    }");
         if idx + 1 < store.entries.len() {
             out.push(',');
@@ -904,6 +1103,7 @@ impl<'a> JsonParser<'a> {
 
 fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntry, String> {
     let mut velox_id = None;
+    let mut user_tag = None;
     let mut name = None;
     let mut cert_sha256 = None;
     let mut friend_secret = None;
@@ -937,6 +1137,8 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
             ("tailscale_ip", JsonValue::Null) => tailscale_ip = None,
             ("signaling_server", JsonValue::Str(s)) => signaling_server = Some(s),
             ("signaling_server", JsonValue::Null) => signaling_server = None,
+            ("user_tag", JsonValue::Str(s)) => user_tag = Some(s),
+            ("user_tag", JsonValue::Null) => user_tag = None,
             (
                 _,
                 JsonValue::Null
@@ -951,6 +1153,7 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
 
     let entry = FriendEntry {
         velox_id: velox_id.ok_or_else(|| "missing velox_id".to_owned())?,
+        user_tag,
         name: name.ok_or_else(|| "missing name".to_owned())?,
         cert_sha256: cert_sha256.ok_or_else(|| "missing cert_sha256".to_owned())?,
         friend_secret: friend_secret.ok_or_else(|| "missing friend_secret".to_owned())?,
@@ -1011,6 +1214,7 @@ mod tests {
         let fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned();
         FriendEntry {
             velox_id: derive_velox_id(&fp),
+            user_tag: Some("Cosmin#48291".to_owned()),
             name: "PC Casa & Studio (RTX 3090) 🚀".to_owned(),
             cert_sha256: fp,
             friend_secret: generate_friend_secret().expect("secret"),
@@ -1054,6 +1258,7 @@ mod tests {
 
         // Optional fields omitted when None, non-default access preserved.
         let minimal = FriendEntry {
+            user_tag: None,
             access: FriendAccess::ViewOnly,
             lan_ip: None,
             public_endpoint: None,
@@ -1066,6 +1271,7 @@ mod tests {
         assert!(!min_uri.contains("&pub="));
         assert!(!min_uri.contains("&ts="));
         assert!(!min_uri.contains("&sig="));
+        assert!(!min_uri.contains("&tag="));
         let min_decoded = decode_friend_code(&min_uri).expect("decode minimal");
         assert_eq!(min_decoded, minimal);
 
@@ -1097,6 +1303,7 @@ mod tests {
         let mut e2 = sample_entry();
         e2.cert_sha256 = "f0e1d2c3".to_owned() + &"b".repeat(56);
         e2.velox_id = derive_velox_id(&e2.cert_sha256);
+        e2.user_tag = Some("LaptopUser#77889".to_owned());
         e2.name = "Laptop \"Lavoro\" \\ Test".to_owned();
         e2.friend_secret = generate_friend_secret().expect("secret 2");
         e2.access = FriendAccess::Unattended;
@@ -1160,6 +1367,138 @@ mod tests {
         assert_eq!(
             deduped,
             vec![("LAN".to_owned(), "192.168.1.50:47984".to_owned())]
+        );
+    }
+
+    #[test]
+    fn user_tag_validation_sanitization_and_security_code() {
+        assert_eq!(sanitize_username("  __Cosmin_PC!  "), "Cosmin_PC");
+        assert_eq!(sanitize_username("---ab"), "VeloxUser");
+        assert_eq!(sanitize_username(""), "VeloxUser");
+        assert_eq!(
+            sanitize_username("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"),
+            "ABCDEFGHIJKLMNOPQRSTUVWX"
+        );
+
+        assert_eq!(validate_username("Cosmin_01").as_deref(), Ok("Cosmin_01"));
+        assert_eq!(validate_username("  Alice-9  ").as_deref(), Ok("Alice-9"));
+        assert!(validate_username("ab").is_err());
+        assert!(validate_username("_abc").is_err());
+        assert!(validate_username("-abc").is_err());
+        assert!(validate_username("abc def").is_err());
+        assert!(validate_username("abc\n").is_err());
+        assert!(validate_username(&"a".repeat(25)).is_err());
+
+        assert_eq!(
+            parse_user_tag("Cosmin#48291"),
+            Some(("Cosmin".to_owned(), "48291".to_owned()))
+        );
+        assert_eq!(
+            parse_user_tag("  Alice_1#00007  "),
+            Some(("Alice_1".to_owned(), "00007".to_owned()))
+        );
+        assert_eq!(format_user_tag("Cosmin", "48291"), "Cosmin#48291");
+
+        for bad in [
+            "Cosmin#1234",
+            "Cosmin#123456",
+            "Cosmin#12a45",
+            "Cosmin #12345",
+            "Cosmin#12345#1",
+            "ab#12345",
+            "_abc#12345",
+            "Cosmin\n#12345",
+            "Cosmin",
+        ] {
+            assert_eq!(parse_user_tag(bad), None, "expected None for {bad:?}");
+        }
+
+        let fp = "a3f98b2c".to_owned() + &"0".repeat(56);
+        assert_eq!(derive_security_check_code(&fp), "A3F9-8B2C");
+    }
+
+    #[test]
+    fn generate_unique_discriminator_is_bijective_and_respects_avoids() {
+        let fp = "a1b2c3d4".to_owned() + &"e".repeat(56);
+        let code = generate_unique_discriminator(
+            &fp,
+            "Cosmin",
+            &["cosmin#12345".to_owned()],
+            &["54321".to_owned()],
+        );
+        assert_eq!(code.len(), USER_TAG_DIGITS);
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        assert_ne!(code, "12345");
+        assert_ne!(code, "54321");
+
+        // Block 99,999 codes out of 100,000: full-period permutation MUST find the sole survivor.
+        let survivor = 73_917u32;
+        let blocked_codes: Vec<String> = (0..100_000u32)
+            .filter(|&v| v != survivor)
+            .map(|v| format!("{v:05}"))
+            .collect();
+        let found = generate_unique_discriminator(&fp, "Cosmin", &[], &blocked_codes);
+        assert_eq!(found, format!("{survivor:05}"));
+    }
+
+    #[test]
+    fn friends_store_legacy_json_compat_find_by_tag_and_tag_dedup() {
+        let fp = "a1b2c3d4".to_owned() + &"1".repeat(56);
+        let legacy_json = format!(
+            r#"{{
+              "version": 1,
+              "entries": [
+                {{
+                  "velox_id": "VLX-A1B2-C3D4",
+                  "name": "Legacy PC",
+                  "cert_sha256": "{fp}",
+                  "friend_secret": "AAAA-BBBB-CCCC-DDDD",
+                  "access": "ask_approval",
+                  "os": "windows",
+                  "port": 47984,
+                  "lan_ip": "192.168.1.50",
+                  "public_endpoint": null,
+                  "tailscale_ip": null,
+                  "signaling_server": null
+                }}
+              ]
+            }}"#
+        );
+        let mut store = parse_friends_store_json(&legacy_json).expect("parse legacy json");
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].user_tag, None);
+
+        // Upsert entry with user_tag and verify case-insensitive lookup.
+        let mut tagged = sample_entry();
+        tagged.user_tag = Some("Cosmin#48291".to_owned());
+        tagged.access = FriendAccess::AskApproval;
+        store.upsert(tagged.clone()).expect("upsert tagged");
+        assert_eq!(
+            store.find_by_tag("cosmin#48291").map(|e| e.velox_id.as_str()),
+            Some(tagged.velox_id.as_str())
+        );
+
+        // Upgrading a different velox_id with the same user_tag to Unattended deduplicates lower-priv entry.
+        let mut upgraded = tagged;
+        upgraded.cert_sha256 = "f0f0f0f0".to_owned() + &"2".repeat(56);
+        upgraded.velox_id = derive_velox_id(&upgraded.cert_sha256);
+        upgraded.name = "Renamed Device".to_owned();
+        upgraded.access = FriendAccess::Unattended;
+        store.upsert(upgraded.clone()).expect("upsert upgraded");
+        assert_eq!(
+            store.find_by_tag("COSMIN#48291").map(|e| e.velox_id.as_str()),
+            Some(upgraded.velox_id.as_str())
+        );
+        assert_eq!(
+            store
+                .entries
+                .iter()
+                .filter(|e| e
+                    .user_tag
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Cosmin#48291")))
+                .count(),
+            1
         );
     }
 }

@@ -9,6 +9,7 @@ pub const MAX_PEER_ID_LEN: usize = 64;
 pub const MAX_ERROR_MESSAGE_LEN: usize = 256;
 pub const MAX_PRESENCE_QUERY_PEERS: usize = 32;
 pub const SIGNAL_AUTH_TOKEN_LEN: usize = 16;
+pub const USER_TAG_DIGITS: usize = 5;
 pub const DEFAULT_SIGNALING_PORT: u16 = 47985;
 pub const PUNCH_DATAGRAM_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
 
@@ -62,6 +63,40 @@ pub fn validate_peer_id(peer_id: &str) -> Result<(), SignalingError> {
         ));
     }
     Ok(())
+}
+
+/// Parses a Parsec-style `<username>#<5digits>` tag (`3..=24` ASCII alnum/`_`/`-` starting
+/// with ASCII alphanumeric, followed by `#` and exact 5 ASCII digits).
+pub fn parse_user_tag(tag: &str) -> Option<(&str, &str)> {
+    if tag.chars().any(char::is_control) {
+        return None;
+    }
+    let (user, code) = tag.split_once('#')?;
+    if user.len() < 3 || user.len() > 24 {
+        return None;
+    }
+    let first = *user.as_bytes().first()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !user
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    if code.len() != USER_TAG_DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((user, code))
+}
+
+pub fn validate_user_tag(tag: &str) -> Result<(), SignalingError> {
+    parse_user_tag(tag)
+        .map(|_| ())
+        .ok_or(SignalingError::InvalidField(
+            "user_tag must be <3..=24 ASCII alnum/_/- starting with alnum>#<5 digits>",
+        ))
 }
 
 pub fn generate_auth_token() -> Result<[u8; SIGNAL_AUTH_TOKEN_LEN], SignalingError> {
@@ -148,6 +183,29 @@ pub enum SignalMessage {
     PresenceStatus {
         online_peers: Vec<(String, SocketAddr)>,
     },
+    RegisterTag {
+        peer_id: String,
+        user_tag: String,
+        local_addr: SocketAddr,
+        auth_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+    },
+    TagRegistered {
+        peer_id: String,
+        user_tag: String,
+        observed_addr: SocketAddr,
+        ttl_secs: u16,
+    },
+    LookupByTag {
+        requester_peer_id: String,
+        requester_token: [u8; SIGNAL_AUTH_TOKEN_LEN],
+        target_tag: String,
+    },
+    PeerFoundByTag {
+        peer_id: String,
+        user_tag: String,
+        public_addr: SocketAddr,
+        local_addr: SocketAddr,
+    },
 }
 
 impl SignalMessage {
@@ -201,7 +259,13 @@ impl SignalMessage {
                 validate_nonzero_port(*from_public_addr, "from_public_addr port must be non-zero")?;
                 validate_nonzero_port(*from_local_addr, "from_local_addr port must be non-zero")
             }
-            Self::PeerNotFound { peer_id } => validate_peer_id(peer_id),
+            Self::PeerNotFound { peer_id } => {
+                if validate_peer_id(peer_id).is_ok() || validate_user_tag(peer_id).is_ok() {
+                    Ok(())
+                } else {
+                    validate_peer_id(peer_id)
+                }
+            }
             Self::Error { message } => {
                 if message.is_empty()
                     || message.len() > MAX_ERROR_MESSAGE_LEN
@@ -240,6 +304,51 @@ impl SignalMessage {
                     validate_peer_id(peer_id)?;
                 }
                 Ok(())
+            }
+            Self::RegisterTag {
+                peer_id,
+                user_tag,
+                local_addr,
+                auth_token,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_user_tag(user_tag)?;
+                validate_nonzero_port(*local_addr, "local_addr port must be non-zero")?;
+                validate_auth_token(auth_token)
+            }
+            Self::TagRegistered {
+                peer_id,
+                user_tag,
+                observed_addr,
+                ttl_secs,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_user_tag(user_tag)?;
+                validate_nonzero_port(*observed_addr, "observed_addr port must be non-zero")?;
+                if *ttl_secs == 0 {
+                    return Err(SignalingError::InvalidField("ttl_secs must be non-zero"));
+                }
+                Ok(())
+            }
+            Self::LookupByTag {
+                requester_peer_id,
+                requester_token,
+                target_tag,
+            } => {
+                validate_peer_id(requester_peer_id)?;
+                validate_auth_token(requester_token)?;
+                validate_user_tag(target_tag)
+            }
+            Self::PeerFoundByTag {
+                peer_id,
+                user_tag,
+                public_addr,
+                local_addr,
+            } => {
+                validate_peer_id(peer_id)?;
+                validate_user_tag(user_tag)?;
+                validate_nonzero_port(*public_addr, "public_addr port must be non-zero")?;
+                validate_nonzero_port(*local_addr, "local_addr port must be non-zero")
             }
         }
     }
@@ -342,6 +451,32 @@ mod tests {
             },
             SignalMessage::PresenceStatus {
                 online_peers: vec![("VLX-AAAA-BBBB".to_owned(), sample_v4(52341))],
+            },
+            SignalMessage::RegisterTag {
+                peer_id: "VLX-1111-2222".to_owned(),
+                user_tag: "Cosmin#48291".to_owned(),
+                local_addr: sample_v4(47984),
+                auth_token: token_a,
+            },
+            SignalMessage::TagRegistered {
+                peer_id: "VLX-1111-2222".to_owned(),
+                user_tag: "Cosmin#48291".to_owned(),
+                observed_addr: sample_v4(52341),
+                ttl_secs: 60,
+            },
+            SignalMessage::LookupByTag {
+                requester_peer_id: "VLX-3333-4444".to_owned(),
+                requester_token: token_b,
+                target_tag: "Cosmin#48291".to_owned(),
+            },
+            SignalMessage::PeerFoundByTag {
+                peer_id: "VLX-1111-2222".to_owned(),
+                user_tag: "Cosmin#48291".to_owned(),
+                public_addr: sample_v4(52341),
+                local_addr: sample_v4(47984),
+            },
+            SignalMessage::PeerNotFound {
+                peer_id: "Cosmin#99999".to_owned(),
             },
         ];
 
@@ -474,5 +609,26 @@ mod tests {
             bad_peer_presence.validate(),
             Err(SignalingError::InvalidPeerId(_))
         ));
+
+        assert!(validate_user_tag("Cosmin#48291").is_ok());
+        assert!(validate_user_tag("A1_-b#00000").is_ok());
+        for bad_tag in [
+            "ab#12345",
+            "_abc#12345",
+            "Cosmin#1234",
+            "Cosmin#123456",
+            "Cosmin#12a45",
+            "Cosmin #12345",
+            "Cosmin#12345\n",
+            &format!("{}#12345", "a".repeat(25)),
+        ] {
+            assert!(
+                matches!(
+                    validate_user_tag(bad_tag),
+                    Err(SignalingError::InvalidField(_))
+                ),
+                "expected invalid user_tag for {bad_tag:?}"
+            );
+        }
     }
 }
