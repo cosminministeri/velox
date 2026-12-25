@@ -27,6 +27,38 @@ pub const MAX_VIDEO_FPS: u8 = 240;
 pub const MAX_DISPLAYS: usize = 16;
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
+/// TwinDesk `tdv2`-style zero-HoL mouse move QUIC datagram magic byte (`'I'`).
+pub const INPUT_DATAGRAM_MAGIC: u8 = 0x49;
+/// Fixed wire length of a mouse move QUIC datagram (`[0x49, seq: u64 BE, x_norm: u16 BE, y_norm: u16 BE]`).
+pub const INPUT_DATAGRAM_LEN: usize = 13;
+
+/// Encodes an absolute normalized mouse move into a fixed 13-byte QUIC datagram.
+pub fn encode_mouse_move_datagram(
+    seq: u64,
+    x_norm: u16,
+    y_norm: u16,
+) -> [u8; INPUT_DATAGRAM_LEN] {
+    let mut buf = [0u8; INPUT_DATAGRAM_LEN];
+    buf[0] = INPUT_DATAGRAM_MAGIC;
+    buf[1..9].copy_from_slice(&seq.to_be_bytes());
+    buf[9..11].copy_from_slice(&x_norm.to_be_bytes());
+    buf[11..13].copy_from_slice(&y_norm.to_be_bytes());
+    buf
+}
+
+/// Decodes a fixed 13-byte `tdv2`-style mouse move QUIC datagram into `(seq, x_norm, y_norm)`.
+pub fn decode_mouse_move_datagram(bytes: &[u8]) -> Option<(u64, u16, u16)> {
+    if bytes.len() != INPUT_DATAGRAM_LEN || bytes[0] != INPUT_DATAGRAM_MAGIC {
+        return None;
+    }
+    let seq = u64::from_be_bytes([
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+    ]);
+    let x_norm = u16::from_be_bytes([bytes[9], bytes[10]]);
+    let y_norm = u16::from_be_bytes([bytes[11], bytes[12]]);
+    Some((seq, x_norm, y_norm))
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("buffer too short: expected at least {expected} bytes, got {actual}")]
@@ -240,6 +272,12 @@ pub enum ResolutionRequestMode {
     Fixed { width: u16, height: u16 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemotePowerAction {
+    Lock,
+    Sleep,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -323,7 +361,18 @@ pub enum ControlMessage {
         granted_secret: Option<String>,
         reason: Option<String>,
     },
+    PowerAction {
+        action: RemotePowerAction,
+    },
+    SetHostVolume {
+        level_percent: u8,
+        muted: bool,
+    },
 }
+
+/// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
+/// "toggle/set mute state only without modifying the host master volume scalar".
+pub const HOST_VOLUME_KEEP_LEVEL: u8 = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseButton {
@@ -752,11 +801,19 @@ impl ControlMessage {
                     ));
                 }
             }
+            Self::SetHostVolume { level_percent, .. } => {
+                if *level_percent > 100 && *level_percent != HOST_VOLUME_KEEP_LEVEL {
+                    return Err(ProtocolError::InvalidField(
+                        "set_host_volume level_percent must be 0..=100 or 255 (keep)",
+                    ));
+                }
+            }
             Self::RequestKeyframe
             | Self::Ping { .. }
             | Self::Pong { .. }
             | Self::ClientCapabilities { .. }
-            | Self::SetAudioMute { .. } => {}
+            | Self::SetAudioMute { .. }
+            | Self::PowerAction { .. } => {}
         }
         Ok(())
     }
@@ -1743,5 +1800,87 @@ mod tests {
             reason: None,
         };
         assert!(bad_accept.validate().is_err());
+    }
+
+    #[test]
+    fn v017_power_action_host_volume_and_tdv2_mouse_datagram_roundtrip() {
+        // Discriminants appended strictly at tail: PowerAction = 15, SetHostVolume = 16.
+        let lock_msg = ControlMessage::PowerAction {
+            action: RemotePowerAction::Lock,
+        };
+        lock_msg.validate().expect("valid lock");
+        let lock_wire = encode_message(&lock_msg).expect("encode lock");
+        assert_eq!(lock_wire[0], 15);
+        assert_eq!(
+            decode_message::<ControlMessage>(&lock_wire).expect("decode lock"),
+            lock_msg
+        );
+
+        let sleep_msg = ControlMessage::PowerAction {
+            action: RemotePowerAction::Sleep,
+        };
+        sleep_msg.validate().expect("valid sleep");
+        let sleep_wire = encode_message(&sleep_msg).expect("encode sleep");
+        assert_eq!(sleep_wire[0], 15);
+        assert_eq!(
+            decode_message::<ControlMessage>(&sleep_wire).expect("decode sleep"),
+            sleep_msg
+        );
+
+        let vol_msg = ControlMessage::SetHostVolume {
+            level_percent: 65,
+            muted: false,
+        };
+        vol_msg.validate().expect("valid volume");
+        let vol_wire = encode_message(&vol_msg).expect("encode volume");
+        assert_eq!(vol_wire[0], 16);
+        assert_eq!(
+            decode_message::<ControlMessage>(&vol_wire).expect("decode volume"),
+            vol_msg
+        );
+
+        let max_vol = ControlMessage::SetHostVolume {
+            level_percent: 100,
+            muted: true,
+        };
+        max_vol.validate().expect("100% valid");
+        let keep_vol = ControlMessage::SetHostVolume {
+            level_percent: HOST_VOLUME_KEEP_LEVEL,
+            muted: true,
+        };
+        keep_vol.validate().expect("keep-level mute valid");
+        let bad_vol = ControlMessage::SetHostVolume {
+            level_percent: 101,
+            muted: false,
+        };
+        assert!(bad_vol.validate().is_err());
+
+        // tdv2 zero-HoL mouse move datagram codec (13 bytes big-endian).
+        let encoded = encode_mouse_move_datagram(0x0102_0304_0506_0708, 32_768, 65_535);
+        assert_eq!(encoded.len(), INPUT_DATAGRAM_LEN);
+        assert_eq!(encoded[0], INPUT_DATAGRAM_MAGIC);
+        assert_eq!(
+            &encoded[1..9],
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        );
+        assert_eq!(&encoded[9..11], &32_768u16.to_be_bytes());
+        assert_eq!(&encoded[11..13], &65_535u16.to_be_bytes());
+        assert_eq!(
+            decode_mouse_move_datagram(&encoded),
+            Some((0x0102_0304_0506_0708, 32_768, 65_535))
+        );
+
+        let edge = encode_mouse_move_datagram(u64::MAX, 0, u16::MAX);
+        assert_eq!(decode_mouse_move_datagram(&edge), Some((u64::MAX, 0, u16::MAX)));
+
+        // Reject wrong magic or wrong length.
+        let mut wrong_magic = encoded;
+        wrong_magic[0] = 0xFE;
+        assert_eq!(decode_mouse_move_datagram(&wrong_magic), None);
+        assert_eq!(decode_mouse_move_datagram(&encoded[..12]), None);
+        assert_eq!(decode_mouse_move_datagram(&[]), None);
+        let mut too_long = encoded.to_vec();
+        too_long.push(0);
+        assert_eq!(decode_mouse_move_datagram(&too_long), None);
     }
 }

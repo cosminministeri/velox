@@ -7,6 +7,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use velox_core::friends::{format_user_tag, parse_user_tag};
+use velox_core::mdns::{
+    build_mdns_query_packet, build_mdns_response_packet, parse_mdns_packet, MdnsPacket,
+    MdnsPeerRecord, MDNS_MULTICAST_V4, MDNS_PORT,
+};
+use velox_core::settings::sanitize_device_name;
+use velox_core::wol::normalize_mac_address;
 
 use crate::tray::{discover_tailscale_status_peers, TailscalePeer};
 use crate::{discover_local_lan_ips, discover_tailscale_ipv4};
@@ -26,6 +32,9 @@ const PEER_CACHE_TTL: Duration = Duration::from_secs(10);
 /// Minimum interval between outbound discovery replies per source IP (anti-amplification).
 const MIN_REPLY_INTERVAL: Duration = Duration::from_millis(50);
 
+/// RFC 6762 §6 minimum interval between multicast replies sent to `224.0.0.251:5353`.
+const MDNS_MULTICAST_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Maximum tracked source IPs for per-IP discovery rate limiting.
 const MAX_RATE_LIMIT_IPS: usize = 256;
 
@@ -33,7 +42,8 @@ const MAX_RATE_LIMIT_IPS: usize = 256;
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 type PeerProvider = Box<dyn Fn(Option<&str>) -> Vec<TailscalePeer> + Send + 'static>;
-type NetworkProvider = Box<dyn Fn() -> (String, Option<String>) + Send + 'static>;
+type NetworkProvider =
+    Box<dyn Fn() -> (String, Option<String>, Option<String>) + Send + 'static>;
 
 /// Configuration for the Velox UDP peer discovery responder.
 #[derive(Clone)]
@@ -59,12 +69,95 @@ pub struct DiscoveredTagPeer {
     pub port: u16,
 }
 
-/// Handle for the background UDP discovery responder thread.
+/// Active Velox peer discovered on LAN via `VLXDISC1` UDP broadcast and/or mDNS `_velox._udp.local.`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredNamePeer {
+    pub name: String,
+    pub velox_id: Option<String>,
+    pub user_tag: Option<String>,
+    pub os: String,
+    pub ip: String,
+    pub lan_ip: Option<String>,
+    pub mac_address: Option<String>,
+    pub port: u16,
+    pub online: bool,
+    pub velox_ready: bool,
+}
+
+/// Resolves the unicast Ethernet MAC address (`AA:BB:CC:DD:EE:FF`) of the local Windows LAN
+/// interface bound to `lan_ip` via lightweight `iphlpapi::SendARP` (~0.1 ms, zero external crates).
+///
+/// Only accepts strictly private RFC1918 IPv4 LAN addresses; returns `None` for loopback,
+/// Tailscale CGNAT, public WAN IPs, or invalid/multicast/zero MACs.
+pub fn discover_primary_lan_mac(lan_ip: &str) -> Option<String> {
+    let v4 = lan_ip.trim().parse::<Ipv4Addr>().ok()?;
+    if !is_private_lan_ipv4(v4) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        #[link(name = "iphlpapi")]
+        extern "system" {
+            fn SendARP(
+                dest_ip: u32,
+                src_ip: u32,
+                mac_addr: *mut u32,
+                phy_addr_len: *mut u32,
+            ) -> u32;
+        }
+
+        // Win32 `IPAddr` is an IPv4 address in network byte order (`[a, b, c, d]` in memory,
+        // equivalent to `u32::from_ne_bytes(v4.octets())` / `u32::from(v4).to_be()`).
+        // `pMacAddr` is documented by Microsoft as a 4-byte-aligned array of at least 2 `ULONG`s.
+        let dest_ip = u32::from_ne_bytes(v4.octets());
+        let mut mac_words = [0u32; 2];
+        let mut phy_len: u32 = 6;
+        // SAFETY: `mac_words` provides 8 4-byte-aligned writable bytes (`>= phy_len = 6`) and `phy_len` is valid.
+        let status = unsafe { SendARP(dest_ip, 0, mac_words.as_mut_ptr(), &mut phy_len) };
+        if status != 0 || phy_len != 6 {
+            return None;
+        }
+        let w0 = mac_words[0].to_ne_bytes();
+        let w1 = mac_words[1].to_ne_bytes();
+        let raw_mac = format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            w0[0], w0[1], w0[2], w0[3], w1[0], w1[1]
+        );
+        normalize_mac_address(&raw_mac)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = v4;
+        None
+    }
+}
+
+/// Case-insensitive multi-token substring match against a device's readable `name` and optional `user_tag`.
+/// Returns `true` when `query` is empty or whitespace-only.
+pub fn matches_device_search_query(query: &str, name: &str, user_tag: Option<&str>) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let name_lower = name.to_lowercase();
+    let tag_lower = user_tag.map(str::to_lowercase);
+    trimmed.split_whitespace().all(|token| {
+        let tok = token.to_lowercase();
+        name_lower.contains(&tok) || tag_lower.as_deref().is_some_and(|t| t.contains(&tok))
+    })
+}
+
+/// Handle for the background UDP discovery + best-effort mDNS responder threads.
 pub struct DiscoveryHandle {
     #[cfg(test)]
     local_addr: SocketAddr,
+    #[cfg(test)]
+    mdns_local_addr: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    mdns_thread: Option<JoinHandle<()>>,
 }
 
 impl DiscoveryHandle {
@@ -73,7 +166,12 @@ impl DiscoveryHandle {
         self.local_addr
     }
 
-    /// Signals the discovery responder to exit and joins its background thread.
+    #[cfg(test)]
+    fn mdns_local_addr(&self) -> Option<SocketAddr> {
+        self.mdns_local_addr
+    }
+
+    /// Signals both discovery and mDNS responders to exit and joins their background threads.
     pub fn stop(mut self) {
         self.stop_inner();
     }
@@ -81,6 +179,9 @@ impl DiscoveryHandle {
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.mdns_thread.take() {
             let _ = handle.join();
         }
     }
@@ -95,6 +196,32 @@ impl Drop for DiscoveryHandle {
 fn is_allowed_ipv4(v4: Ipv4Addr) -> bool {
     let [a, b, _, _] = v4.octets();
     v4.is_loopback() || v4.is_private() || (a == 100 && (b & 0xC0) == 64)
+}
+
+fn is_private_lan_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    let is_cgnat = a == 100 && (b & 0xC0) == 64;
+    v4.is_private() && !v4.is_loopback() && !is_cgnat
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn validate_discovered_ip_field(raw: Option<String>, fallback_addr: IpAddr) -> Option<String> {
+    let parsed = raw?.trim().parse::<IpAddr>().ok()?;
+    if !is_allowed_discovery_source(parsed) {
+        return None;
+    }
+    if is_loopback_ip(parsed) && !is_loopback_ip(fallback_addr) {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 fn is_tailscale_or_loopback_ipv4(v4: Ipv4Addr) -> bool {
@@ -197,11 +324,36 @@ pub fn build_discovery_response_json_with_velox_id(
     port: u16,
     peers: &[TailscalePeer],
 ) -> Vec<u8> {
-    let clean_name = truncate_utf8(host_name.trim(), 64);
+    build_discovery_response_json_full(
+        host_name,
+        velox_id,
+        user_tag,
+        lan_ip,
+        tailscale_ip,
+        None,
+        port,
+        peers,
+    )
+}
+
+/// Builds a compact discovery JSON response optionally advertising `velox_id`, `user_tag`, and
+/// normalized LAN Ethernet `mac_address` (`AA:BB:CC:DD:EE:FF`) for 1-tap Wake-on-LAN.
+#[allow(clippy::too_many_arguments)]
+pub fn build_discovery_response_json_full(
+    host_name: &str,
+    velox_id: Option<&str>,
+    user_tag: Option<&str>,
+    lan_ip: &str,
+    tailscale_ip: Option<&str>,
+    mac_address: Option<&str>,
+    port: u16,
+    peers: &[TailscalePeer],
+) -> Vec<u8> {
+    let clean_name = sanitize_device_name(host_name);
     let display_name = if clean_name.is_empty() {
         "velox-host"
     } else {
-        clean_name
+        clean_name.as_str()
     };
     let clean_lan_ip = truncate_utf8(lan_ip.trim(), 64);
     let primary_ip = tailscale_ip
@@ -217,6 +369,7 @@ pub fn build_discovery_response_json_with_velox_id(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| parse_user_tag(s).map(|(u, c)| format_user_tag(&u, &c)));
+    let clean_mac = mac_address.and_then(normalize_mac_address);
 
     let mut json = String::with_capacity(MAX_RESPONSE_BYTES);
     let _ = write!(
@@ -234,6 +387,9 @@ pub fn build_discovery_response_json_with_velox_id(
     }
     if let Some(ref tag) = clean_user_tag {
         let _ = write!(json, ",\"user_tag\":\"{}\"", escape_json_str(tag));
+    }
+    if let Some(ref mac) = clean_mac {
+        let _ = write!(json, ",\"mac\":\"{mac}\"");
     }
     json.push_str("},\"peers\":[");
 
@@ -263,9 +419,50 @@ pub fn build_discovery_response_json_with_velox_id(
 
 struct CachedPayloads {
     refreshed_at: Instant,
+    display_name: String,
     user_tag: Option<String>,
     tailscale_payload: Vec<u8>,
     lan_payload: Vec<u8>,
+}
+
+struct CachedMdnsPayload {
+    refreshed_at: Instant,
+    display_name: String,
+    user_tag: Option<String>,
+    response_packet: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum MdnsBindMode {
+    ProductionMulticast,
+    #[cfg(test)]
+    Disabled,
+    #[cfg(test)]
+    TestLoopback,
+}
+
+fn resolve_live_display_name(
+    fallback_host_name: &str,
+    display_name: Option<&Arc<RwLock<String>>>,
+) -> String {
+    if let Some(slot) = display_name {
+        if let Ok(guard) = slot.read() {
+            let cleaned = sanitize_device_name(&guard);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    let fallback = sanitize_device_name(fallback_host_name);
+    if fallback.is_empty() {
+        "velox-host".to_owned()
+    } else {
+        fallback
+    }
+}
+
+fn is_accepting_live(flag: Option<&Arc<AtomicBool>>) -> bool {
+    flag.is_none_or(|f| f.load(Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,13 +707,18 @@ fn extract_json_u16(obj: &str, key: &str) -> Option<u16> {
 /// Parses a `VLXDISC1` JSON discovery reply and extracts the `host` descriptor if it carries
 /// a valid Parsec-style `user_tag` (`Username#12345`).
 pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<DiscoveredTagPeer> {
+    let fallback_addr = fallback_ip.trim().parse::<IpAddr>().ok()?;
+    if !is_allowed_discovery_source(fallback_addr) {
+        return None;
+    }
+
     let host_obj = find_json_obj_field(json, "host")?;
     let raw_tag = extract_json_string(host_obj, "user_tag")?;
     let (u, c) = parse_user_tag(&raw_tag)?;
     let user_tag = format_user_tag(&u, &c);
 
     let host_name = extract_json_string(host_obj, "name")
-        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .map(|s| sanitize_device_name(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| u.clone());
     let velox_id = extract_json_string(host_obj, "velox_id")
@@ -526,26 +728,19 @@ pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<D
         .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(32).collect::<String>())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "windows".to_owned());
-    let ip = extract_json_string(host_obj, "ip")
+    let ip = validate_discovered_ip_field(extract_json_string(host_obj, "ip"), fallback_addr)
+        .unwrap_or_else(|| fallback_addr.to_string());
+    let raw_lan_ip = extract_json_string(host_obj, "lan_ip")
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
-        .unwrap_or_else(|| fallback_ip.trim().to_owned());
-    let lan_ip = extract_json_string(host_obj, "lan_ip")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
-        .or_else(|| {
-            fallback_ip
-                .trim()
-                .parse::<Ipv4Addr>()
-                .ok()
-                .filter(|v4| v4.is_private())
-                .map(|v4| v4.to_string())
-        });
+        .filter(|s| !s.is_empty());
+    let lan_ip = match raw_lan_ip {
+        Some(raw) => validate_discovered_ip_field(Some(raw), fallback_addr),
+        None => match fallback_addr {
+            IpAddr::V4(v4) if v4.is_private() => Some(v4.to_string()),
+            _ => None,
+        },
+    };
     let port = extract_json_u16(host_obj, "port").unwrap_or(velox_core::DEFAULT_PORT);
-
-    if ip.is_empty() {
-        return None;
-    }
 
     Some(DiscoveredTagPeer {
         user_tag,
@@ -556,6 +751,414 @@ pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<D
         lan_ip,
         port,
     })
+}
+
+/// Parses any `VLXDISC1` JSON discovery reply into a [`DiscoveredNamePeer`] (with or without `user_tag`).
+pub fn parse_discovered_name_peer_json(
+    json: &str,
+    fallback_ip: &str,
+) -> Option<DiscoveredNamePeer> {
+    let fallback_addr = fallback_ip.trim().parse::<IpAddr>().ok()?;
+    if !is_allowed_discovery_source(fallback_addr) {
+        return None;
+    }
+
+    let host_obj = find_json_obj_field(json, "host")?;
+    let name = extract_json_string(host_obj, "name")
+        .map(|s| sanitize_device_name(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Velox PC".to_owned());
+    let velox_id = extract_json_string(host_obj, "velox_id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let user_tag = extract_json_string(host_obj, "user_tag")
+        .and_then(|raw| parse_user_tag(&raw).map(|(u, c)| format_user_tag(&u, &c)));
+    let os = extract_json_string(host_obj, "os")
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "windows".to_owned());
+    let ip = validate_discovered_ip_field(extract_json_string(host_obj, "ip"), fallback_addr)
+        .unwrap_or_else(|| fallback_addr.to_string());
+    let raw_lan_ip = extract_json_string(host_obj, "lan_ip")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let lan_ip = match raw_lan_ip {
+        Some(raw) => validate_discovered_ip_field(Some(raw), fallback_addr),
+        None => match fallback_addr {
+            IpAddr::V4(v4) if v4.is_private() => Some(v4.to_string()),
+            _ => None,
+        },
+    };
+    let mac_address =
+        extract_json_string(host_obj, "mac").and_then(|raw| normalize_mac_address(&raw));
+    let port = extract_json_u16(host_obj, "port").unwrap_or(velox_core::DEFAULT_PORT);
+
+    Some(DiscoveredNamePeer {
+        name,
+        velox_id,
+        user_tag,
+        os,
+        ip,
+        lan_ip,
+        mac_address,
+        port,
+        online: true,
+        velox_ready: true,
+    })
+}
+
+fn discovered_name_peer_from_mdns(
+    rec: MdnsPeerRecord,
+    src_ip: IpAddr,
+) -> Option<DiscoveredNamePeer> {
+    if !is_allowed_discovery_source(src_ip) {
+        return None;
+    }
+    let validated_rec_ip = rec
+        .ipv4
+        .trim()
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|v4| {
+            is_allowed_discovery_source(IpAddr::V4(*v4))
+                && !(v4.is_loopback() && !is_loopback_ip(src_ip))
+        })
+        .map(IpAddr::V4);
+    let effective_ip = validated_rec_ip.unwrap_or(src_ip);
+    let effective_ip_str = effective_ip.to_string();
+    let lan_ip = match effective_ip {
+        IpAddr::V4(v4) if v4.is_private() || (v4.is_loopback() && is_loopback_ip(src_ip)) => {
+            Some(effective_ip_str.clone())
+        }
+        _ => None,
+    };
+    let clean_name = {
+        let s = sanitize_device_name(&rec.name);
+        if s.is_empty() {
+            "Velox PC".to_owned()
+        } else {
+            s
+        }
+    };
+    Some(DiscoveredNamePeer {
+        name: clean_name,
+        velox_id: rec.velox_id,
+        user_tag: rec.user_tag,
+        os: rec.os,
+        ip: effective_ip_str,
+        lan_ip,
+        mac_address: None,
+        port: rec.port,
+        online: true,
+        velox_ready: true,
+    })
+}
+
+fn upsert_discovered_name_peer(peers: &mut Vec<DiscoveredNamePeer>, incoming: DiscoveredNamePeer) {
+    if let Some(existing) = peers.iter_mut().find(|ex| {
+        if let (Some(a), Some(b)) = (
+            ex.velox_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            incoming.velox_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
+        }
+        let same_vid = match (ex.velox_id.as_deref(), incoming.velox_id.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let same_endpoint = ex.port == incoming.port
+            && (ex.ip == incoming.ip
+                || ex.lan_ip.as_deref() == Some(incoming.ip.as_str())
+                || incoming.lan_ip.as_deref() == Some(ex.ip.as_str())
+                || (ex.lan_ip.is_some() && ex.lan_ip == incoming.lan_ip));
+        same_vid || same_endpoint
+    }) {
+        if existing.velox_id.is_none() && incoming.velox_id.is_some() {
+            existing.velox_id = incoming.velox_id;
+        }
+        if existing.user_tag.is_none() && incoming.user_tag.is_some() {
+            existing.user_tag = incoming.user_tag;
+        }
+        if existing.lan_ip.is_none() && incoming.lan_ip.is_some() {
+            existing.lan_ip = incoming.lan_ip;
+        }
+        if existing.mac_address.is_none() && incoming.mac_address.is_some() {
+            existing.mac_address = incoming.mac_address;
+        }
+        if existing.os.eq_ignore_ascii_case("unknown") && !incoming.os.eq_ignore_ascii_case("unknown")
+        {
+            existing.os = incoming.os;
+        }
+        if existing.name == "Velox PC" && !incoming.name.is_empty() {
+            existing.name = incoming.name;
+        }
+        existing.online |= incoming.online;
+        existing.velox_ready |= incoming.velox_ready;
+        return;
+    }
+    peers.push(incoming);
+}
+
+/// Probes LAN broadcasts (`VLXDISC1` on `:47986`) and mDNS multicast (`224.0.0.251:5353`)
+/// simultaneously, collecting and deduplicating all active Velox peers on the local network.
+pub fn discover_lan_and_mdns_peers(
+    timeout: Duration,
+    local_ips: &[String],
+) -> Vec<DiscoveredNamePeer> {
+    if timeout.is_zero() {
+        return Vec::new();
+    }
+
+    let mut udp_targets: Vec<SocketAddr> = Vec::with_capacity(local_ips.len() + 4);
+    let mut seen_targets: HashSet<SocketAddr> = HashSet::new();
+    let global_bcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    if seen_targets.insert(global_bcast) {
+        udp_targets.push(global_bcast);
+    }
+
+    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len());
+    let mut mdns_ifaces: Vec<Ipv4Addr> = Vec::new();
+    let mut seen_mdns_ifaces: HashSet<Ipv4Addr> = HashSet::new();
+
+    for raw in local_ips {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            exclude_ips.insert(trimmed.to_owned());
+        }
+        if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+            if !v4.is_loopback() && !v4.is_unspecified() {
+                let [a, b, c, _] = v4.octets();
+                let subnet_bcast =
+                    SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
+                if seen_targets.insert(subnet_bcast) {
+                    udp_targets.push(subnet_bcast);
+                }
+            }
+            if is_private_lan_ipv4(v4) && seen_mdns_ifaces.insert(v4) {
+                mdns_ifaces.push(v4);
+            }
+        }
+    }
+
+    for lan_str in discover_local_lan_ips() {
+        if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+            let [a, b, c, _] = v4.octets();
+            let subnet_bcast = SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
+            if seen_targets.insert(subnet_bcast) {
+                udp_targets.push(subnet_bcast);
+            }
+            if is_private_lan_ipv4(v4) && seen_mdns_ifaces.insert(v4) {
+                mdns_ifaces.push(v4);
+            }
+        }
+    }
+
+    let mdns_targets = [SocketAddr::from((MDNS_MULTICAST_V4, MDNS_PORT))];
+    let mdns_listener = bind_mdns_multicast_socket().ok();
+    if let Some(ref sock) = mdns_listener {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+    }
+
+    discover_lan_and_mdns_peers_on_targets(
+        timeout,
+        &udp_targets,
+        &mdns_targets,
+        &mdns_ifaces,
+        mdns_listener.as_ref(),
+        &exclude_ips,
+    )
+}
+
+/// Probes specific unicast IPv4 peers (e.g. online Tailscale hosts) with `VLXDISC1` on `:47986`
+/// to identify which ones are actually running Velox (`velox_ready = true`) and obtain their live names.
+pub fn probe_unicast_velox_peers(
+    target_ips: &[String],
+    timeout: Duration,
+    local_ips: &[String],
+) -> Vec<DiscoveredNamePeer> {
+    if timeout.is_zero() || target_ips.is_empty() {
+        return Vec::new();
+    }
+    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len());
+    for raw in local_ips {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            exclude_ips.insert(trimmed.to_owned());
+        }
+    }
+    let mut udp_targets: Vec<SocketAddr> = Vec::with_capacity(target_ips.len());
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    for raw in target_ips {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || exclude_ips.contains(trimmed) {
+            continue;
+        }
+        if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+            if !v4.is_unspecified() && !v4.is_loopback() {
+                let addr = SocketAddr::from((v4, DISCOVERY_PORT));
+                if seen.insert(addr) {
+                    udp_targets.push(addr);
+                }
+            }
+        }
+    }
+    if udp_targets.is_empty() {
+        return Vec::new();
+    }
+    discover_lan_and_mdns_peers_on_targets(timeout, &udp_targets, &[], &[], None, &exclude_ips)
+}
+
+fn discover_lan_and_mdns_peers_on_targets(
+    timeout: Duration,
+    udp_targets: &[SocketAddr],
+    mdns_targets: &[SocketAddr],
+    mdns_ifaces: &[Ipv4Addr],
+    mdns_listener: Option<&UdpSocket>,
+    exclude_ips: &HashSet<String>,
+) -> Vec<DiscoveredNamePeer> {
+    let Ok(socket) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) else {
+        return Vec::new();
+    };
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_multicast_ttl_v4(255);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(35)));
+
+    // Bind dedicated per-interface sockets (with explicit `IP_MULTICAST_IF`) so mDNS queries
+    // exit on every local private Wi-Fi/Ethernet adapter even with WSL2/Hyper-V/Tailscale present.
+    let mut mdns_iface_sockets: Vec<UdpSocket> = Vec::new();
+    if !mdns_targets.is_empty() {
+        for &lan_v4 in mdns_ifaces {
+            if !is_private_lan_ipv4(lan_v4) {
+                continue;
+            }
+            if let Ok(iface_sock) = UdpSocket::bind(SocketAddr::from((lan_v4, 0))) {
+                let _ = iface_sock.set_multicast_ttl_v4(255);
+                let _ = set_ipv4_multicast_if(&iface_sock, lan_v4);
+                let _ = iface_sock.set_nonblocking(true);
+                mdns_iface_sockets.push(iface_sock);
+            }
+        }
+    }
+
+    let mdns_query = build_mdns_query_packet();
+    let send_probes = |sock: &UdpSocket, iface_socks: &[UdpSocket]| {
+        for &target in udp_targets {
+            let _ = sock.send_to(DISCOVERY_MAGIC, target);
+        }
+        for &target in mdns_targets {
+            let _ = sock.send_to(&mdns_query, target);
+            if matches!(target.ip(), IpAddr::V4(v4) if v4.is_multicast()) {
+                for iface_sock in iface_socks {
+                    let _ = iface_sock.send_to(&mdns_query, target);
+                }
+            }
+        }
+    };
+    send_probes(&socket, &mdns_iface_sockets);
+
+    let start = Instant::now();
+    let mut resent = false;
+    let mut buf = [0u8; 2048];
+    let mut peers: Vec<DiscoveredNamePeer> = Vec::new();
+
+    let is_excluded = |peer: &DiscoveredNamePeer| -> bool {
+        exclude_ips.contains(&peer.ip)
+            || peer
+                .lan_ip
+                .as_deref()
+                .is_some_and(|lan| exclude_ips.contains(lan))
+    };
+
+    while start.elapsed() < timeout {
+        if !resent && start.elapsed() >= Duration::from_millis(250) && timeout > Duration::from_millis(300) {
+            resent = true;
+            send_probes(&socket, &mdns_iface_sockets);
+        }
+
+        // 1. Drain replies on ephemeral probe socket (VLXDISC1 JSON + RFC 6762 legacy unicast mDNS).
+        match socket.recv_from(&mut buf) {
+            Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
+                let data = &buf[..len];
+                if let Ok(text) = std::str::from_utf8(data) {
+                    if let Some(peer) =
+                        parse_discovered_name_peer_json(text, &src.ip().to_string())
+                    {
+                        if !is_excluded(&peer) {
+                            upsert_discovered_name_peer(&mut peers, peer);
+                        }
+                        continue;
+                    }
+                }
+                if let Some(MdnsPacket::Announcement(rec)) = parse_mdns_packet(data) {
+                    if let Some(peer) = discovered_name_peer_from_mdns(rec, src.ip()) {
+                        if !is_excluded(&peer) {
+                            upsert_discovered_name_peer(&mut peers, peer);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(_) => break,
+        }
+
+        // 2. Drain legacy unicast mDNS replies on per-interface probe sockets.
+        for iface_sock in &mdns_iface_sockets {
+            for _ in 0..16 {
+                match iface_sock.recv_from(&mut buf) {
+                    Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
+                        if let Some(MdnsPacket::Announcement(rec)) = parse_mdns_packet(&buf[..len])
+                        {
+                            if let Some(peer) = discovered_name_peer_from_mdns(rec, src.ip()) {
+                                if !is_excluded(&peer) {
+                                    upsert_discovered_name_peer(&mut peers, peer);
+                                }
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        // 3. Also drain multicast mDNS responses if port 5353 listener is available.
+        if let Some(m_sock) = mdns_listener {
+            if let Ok((len, src)) = m_sock.recv_from(&mut buf) {
+                if is_allowed_discovery_source(src.ip()) {
+                    if let Some(MdnsPacket::Announcement(rec)) = parse_mdns_packet(&buf[..len]) {
+                        if let Some(peer) = discovered_name_peer_from_mdns(rec, src.ip()) {
+                            if !is_excluded(&peer) {
+                                upsert_discovered_name_peer(&mut peers, peer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    peers.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    peers
 }
 
 /// Probes LAN broadcasts (`255.255.255.255:47986` + local `/24` subnet broadcasts) and all
@@ -672,34 +1275,408 @@ fn resolve_peer_by_user_tag_on_targets(
     None
 }
 
-/// Starts the background UDP discovery responder on `0.0.0.0:47986`.
-///
-/// Binding failure is non-fatal (logs a warning and returns `None`).
-pub fn start_discovery_responder(config: DiscoveryConfig) -> Option<DiscoveryHandle> {
-    let fallback_lan = config.lan_ip.clone();
-    let fallback_ts = config.tailscale_ip.clone();
-    let network_provider: NetworkProvider = Box::new(move || {
+#[cfg(windows)]
+fn bind_reuseaddr_udp_v4(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_UDP: i32 = 17;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_REUSEADDR: i32 = 0x0004;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: usize, name: *const u8, namelen: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    // Ensure WinSock2 is initialized by std before invoking raw ws2_32 functions.
+    let _wsa_init = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+
+    unsafe {
+        let raw = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if raw == usize::MAX {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        let yes: i32 = 1;
+        if setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (&yes as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            let err = WSAGetLastError();
+            closesocket(raw);
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        let addr = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: [0, 0, 0, 0],
+            sin_zero: [0; 8],
+        };
+        if bind(
+            raw,
+            (&addr as *const SockAddrIn).cast::<u8>(),
+            std::mem::size_of::<SockAddrIn>() as i32,
+        ) != 0
+        {
+            let err = WSAGetLastError();
+            closesocket(raw);
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        Ok(UdpSocket::from_raw_socket(raw as RawSocket))
+    }
+}
+
+#[cfg(not(windows))]
+fn bind_reuseaddr_udp_v4(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+}
+
+#[cfg(windows)]
+fn set_ipv4_multicast_if(sock: &UdpSocket, iface: Ipv4Addr) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+
+    const IPPROTO_IP: i32 = 0;
+    const IP_MULTICAST_IF: i32 = 9;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    let addr_bytes = iface.octets();
+    let res = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_MULTICAST_IF,
+            addr_bytes.as_ptr(),
+            addr_bytes.len() as i32,
+        )
+    };
+    if res != 0 {
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_ipv4_multicast_if(_sock: &UdpSocket, _iface: Ipv4Addr) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn bind_mdns_multicast_socket() -> std::io::Result<UdpSocket> {
+    let sock = bind_reuseaddr_udp_v4(MDNS_PORT)?;
+    let _ = sock.set_multicast_loop_v4(true);
+    let _ = sock.set_multicast_ttl_v4(255);
+    let mut joined_any = sock
+        .join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)
+        .is_ok();
+    for lan_str in discover_local_lan_ips() {
+        if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+            if sock.join_multicast_v4(&MDNS_MULTICAST_V4, &v4).is_ok() {
+                joined_any = true;
+            }
+        }
+    }
+    if !joined_any {
+        tracing::debug!("mDNS multicast join did not attach to any interface; continuing best-effort");
+    }
+    Ok(sock)
+}
+
+fn default_network_provider(fallback_lan: String, fallback_ts: Option<String>) -> NetworkProvider {
+    Box::new(move || {
         let lan = discover_local_lan_ips()
             .into_iter()
             .next()
             .unwrap_or_else(|| fallback_lan.clone());
         let ts = discover_tailscale_ipv4().or_else(|| fallback_ts.clone());
-        (lan, ts)
-    });
+        let mac = discover_primary_lan_mac(&lan);
+        (lan, ts, mac)
+    })
+}
+
+/// Starts the background UDP discovery responder on `0.0.0.0:47986` plus a best-effort mDNS
+/// responder on `224.0.0.251:5353`. Binding failure is non-fatal (logs a warning and returns `None`).
+#[allow(dead_code)]
+pub fn start_discovery_responder(config: DiscoveryConfig) -> Option<DiscoveryHandle> {
+    let network_provider =
+        default_network_provider(config.lan_ip.clone(), config.tailscale_ip.clone());
     start_discovery_responder_inner(
         SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)),
         config,
+        None,
+        None,
+        MdnsBindMode::ProductionMulticast,
+        Box::new(discover_tailscale_status_peers),
+        network_provider,
+    )
+    .ok()
+}
+
+/// Starts the background UDP discovery responder + best-effort mDNS responder with live hot-swappable
+/// `display_name` (overrides `config.host_name` when non-empty) and `accepting_connections` gate
+/// (silences both `VLXDISC1` and mDNS replies immediately when `false`).
+pub fn start_discovery_responder_with_controls(
+    config: DiscoveryConfig,
+    display_name: Arc<RwLock<String>>,
+    accepting_connections: Arc<AtomicBool>,
+) -> Result<DiscoveryHandle, String> {
+    let network_provider =
+        default_network_provider(config.lan_ip.clone(), config.tailscale_ip.clone());
+    start_discovery_responder_inner(
+        SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)),
+        config,
+        Some(display_name),
+        Some(accepting_connections),
+        MdnsBindMode::ProductionMulticast,
         Box::new(discover_tailscale_status_peers),
         network_provider,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_mdns_responder_thread(
+    mode: MdnsBindMode,
+    host_name: String,
+    velox_id: Option<String>,
+    user_tag: Arc<RwLock<Option<String>>>,
+    fallback_lan_ip: String,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    display_name: Option<Arc<RwLock<String>>>,
+    accepting_connections: Option<Arc<AtomicBool>>,
+) -> (Option<SocketAddr>, Option<JoinHandle<()>>) {
+    let socket = match mode {
+        #[cfg(test)]
+        MdnsBindMode::Disabled => return (None, None),
+        #[cfg(test)]
+        MdnsBindMode::TestLoopback => match UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(sock) => sock,
+            Err(_) => return (None, None),
+        },
+        MdnsBindMode::ProductionMulticast => match bind_mdns_multicast_socket() {
+            Ok(sock) => sock,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Velox mDNS responder unavailable on 224.0.0.251:5353; continuing with UDP discovery only"
+                );
+                return (None, None);
+            }
+        },
+    };
+
+    if let Err(err) = socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT)) {
+        tracing::warn!(error = %err, "failed to configure mDNS socket timeout; disabling mDNS responder");
+        return (None, None);
+    }
+
+    let local_addr = socket.local_addr().ok();
+    let is_multicast = matches!(mode, MdnsBindMode::ProductionMulticast);
+
+    let handle = match std::thread::Builder::new()
+        .name("velox-mdns".to_owned())
+        .spawn(move || {
+            tracing::info!(
+                bind_addr = ?local_addr,
+                host_port = port,
+                "Velox mDNS responder listening for _velox._udp.local."
+            );
+            let mut buf = [0u8; 1500];
+            let mut last_reply_by_ip: HashMap<IpAddr, Instant> = HashMap::new();
+            let mut last_multicast_reply: Option<Instant> = None;
+            let mut cached: Option<CachedMdnsPayload> = None;
+
+            while !shutdown.load(Ordering::Relaxed) {
+                let (len, src) = match socket.recv_from(&mut buf) {
+                    Ok(res) => res,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "mDNS recv_from error");
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+
+                if !is_accepting_live(accepting_connections.as_ref()) {
+                    continue;
+                }
+                if !is_allowed_discovery_source(src.ip()) {
+                    continue;
+                }
+                if !matches!(parse_mdns_packet(&buf[..len]), Some(MdnsPacket::Query)) {
+                    continue;
+                }
+
+                let reply_to_multicast = is_multicast && src.port() == MDNS_PORT;
+                let now = Instant::now();
+                if reply_to_multicast
+                    && last_multicast_reply.is_some_and(|prev| {
+                        now.saturating_duration_since(prev) < MDNS_MULTICAST_COOLDOWN
+                    })
+                {
+                    continue;
+                }
+                if last_reply_by_ip
+                    .get(&src.ip())
+                    .is_some_and(|prev| now.saturating_duration_since(*prev) < MIN_REPLY_INTERVAL)
+                {
+                    continue;
+                }
+
+                let live_name = resolve_live_display_name(&host_name, display_name.as_ref());
+                let live_user_tag = user_tag.read().ok().and_then(|g| g.clone());
+                let refresh = cached.as_ref().is_none_or(|c| {
+                    c.display_name != live_name
+                        || c.user_tag != live_user_tag
+                        || now.saturating_duration_since(c.refreshed_at) >= PEER_CACHE_TTL
+                });
+                if refresh {
+                    let live_lan = if is_multicast {
+                        discover_local_lan_ips()
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| fallback_lan_ip.clone())
+                    } else {
+                        fallback_lan_ip.clone()
+                    };
+                    let rec = MdnsPeerRecord {
+                        name: live_name.clone(),
+                        ipv4: live_lan,
+                        port,
+                        velox_id: velox_id.clone(),
+                        user_tag: live_user_tag.clone(),
+                        os: "windows".to_owned(),
+                    };
+                    cached = Some(CachedMdnsPayload {
+                        refreshed_at: Instant::now(),
+                        display_name: live_name,
+                        user_tag: live_user_tag,
+                        response_packet: build_mdns_response_packet(&rec),
+                    });
+                }
+
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                if let Some(ref payload) = cached {
+                    if last_reply_by_ip.len() >= MAX_RATE_LIMIT_IPS
+                        && !last_reply_by_ip.contains_key(&src.ip())
+                    {
+                        let cutoff = Duration::from_secs(5);
+                        last_reply_by_ip
+                            .retain(|_, ts| now.saturating_duration_since(*ts) < cutoff);
+                        if last_reply_by_ip.len() >= MAX_RATE_LIMIT_IPS {
+                            if let Some(oldest) = last_reply_by_ip
+                                .iter()
+                                .min_by_key(|(_, ts)| *ts)
+                                .map(|(&k, _)| k)
+                            {
+                                last_reply_by_ip.remove(&oldest);
+                            }
+                        }
+                    }
+                    last_reply_by_ip.insert(src.ip(), Instant::now());
+
+                    if reply_to_multicast {
+                        last_multicast_reply = Some(Instant::now());
+                        let dst = SocketAddr::from((MDNS_MULTICAST_V4, MDNS_PORT));
+                        let mut sent_any_iface = false;
+                        for lan_str in discover_local_lan_ips() {
+                            if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+                                if is_private_lan_ipv4(v4)
+                                    && set_ipv4_multicast_if(&socket, v4).is_ok()
+                                {
+                                    if let Err(err) =
+                                        socket.send_to(&payload.response_packet, dst)
+                                    {
+                                        tracing::debug!(
+                                            iface = %v4,
+                                            peer = %dst,
+                                            error = %err,
+                                            "mDNS multicast send_to failed"
+                                        );
+                                    } else {
+                                        sent_any_iface = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !sent_any_iface {
+                            if let Err(err) = socket.send_to(&payload.response_packet, dst) {
+                                tracing::debug!(peer = %dst, error = %err, "mDNS send_to failed");
+                            }
+                        }
+                    } else if let Err(err) = socket.send_to(&payload.response_packet, src) {
+                        tracing::debug!(peer = %src, error = %err, "mDNS send_to failed");
+                    }
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to spawn mDNS responder thread");
+            None
+        }
+    };
+
+    (local_addr, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_discovery_responder_inner(
     bind_addr: SocketAddr,
     config: DiscoveryConfig,
+    display_name: Option<Arc<RwLock<String>>>,
+    accepting_connections: Option<Arc<AtomicBool>>,
+    mdns_mode: MdnsBindMode,
     peer_provider: PeerProvider,
     network_provider: NetworkProvider,
-) -> Option<DiscoveryHandle> {
+) -> Result<DiscoveryHandle, String> {
     let socket = match UdpSocket::bind(bind_addr) {
         Ok(sock) => sock,
         Err(err) => {
@@ -708,7 +1685,7 @@ fn start_discovery_responder_inner(
                 error = %err,
                 "Velox UDP discovery responder unavailable; continuing without discovery"
             );
-            return None;
+            return Err(format!("failed to bind UDP discovery socket {bind_addr}: {err}"));
         }
     };
 
@@ -718,12 +1695,20 @@ fn start_discovery_responder_inner(
             error = %err,
             "failed to configure UDP discovery read timeout; continuing without discovery"
         );
-        return None;
+        return Err(format!("failed to configure UDP discovery read timeout: {err}"));
     }
 
     let local_addr = socket.local_addr().unwrap_or(bind_addr);
     let shutdown = Arc::clone(&config.shutdown);
     let shutdown_for_thread = Arc::clone(&shutdown);
+    let mdns_display_name = display_name.clone();
+    let mdns_accepting = accepting_connections.clone();
+    let mdns_host_name = config.host_name.clone();
+    let mdns_velox_id = config.velox_id.clone();
+    let mdns_user_tag = Arc::clone(&config.user_tag);
+    let mdns_lan_ip = config.lan_ip.clone();
+    let mdns_port = config.port;
+    let mdns_shutdown = Arc::clone(&shutdown);
 
     let thread = match std::thread::Builder::new()
         .name("velox-discovery".to_owned())
@@ -758,6 +1743,9 @@ fn start_discovery_responder_inner(
                     }
                 };
 
+                if !is_accepting_live(accepting_connections.as_ref()) {
+                    continue;
+                }
                 if !buf[..len].starts_with(DISCOVERY_MAGIC) {
                     continue;
                 }
@@ -773,35 +1761,41 @@ fn start_discovery_responder_inner(
                     continue;
                 }
 
+                let live_name =
+                    resolve_live_display_name(&config.host_name, display_name.as_ref());
                 let live_user_tag = config.user_tag.read().ok().and_then(|g| g.clone());
                 let refresh = cached.as_ref().is_none_or(|c| {
-                    c.user_tag != live_user_tag
+                    c.display_name != live_name
+                        || c.user_tag != live_user_tag
                         || now.saturating_duration_since(c.refreshed_at) >= PEER_CACHE_TTL
                 });
                 if refresh {
-                    let (live_lan_ip, live_ts_ip) = network_provider();
+                    let (live_lan_ip, live_ts_ip, live_mac) = network_provider();
                     let peers = peer_provider(live_ts_ip.as_deref());
-                    let tailscale_payload = build_discovery_response_json_with_velox_id(
-                        &config.host_name,
+                    let tailscale_payload = build_discovery_response_json_full(
+                        &live_name,
                         config.velox_id.as_deref(),
                         live_user_tag.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
+                        live_mac.as_deref(),
                         config.port,
                         &peers,
                     );
                     // LAN queries receive only this host's endpoint (never full Tailnet inventory).
-                    let lan_payload = build_discovery_response_json_with_velox_id(
-                        &config.host_name,
+                    let lan_payload = build_discovery_response_json_full(
+                        &live_name,
                         config.velox_id.as_deref(),
                         live_user_tag.as_deref(),
                         &live_lan_ip,
                         live_ts_ip.as_deref(),
+                        live_mac.as_deref(),
                         config.port,
                         &[],
                     );
                     cached = Some(CachedPayloads {
                         refreshed_at: Instant::now(),
+                        display_name: live_name,
                         user_tag: live_user_tag,
                         tailscale_payload,
                         lan_payload,
@@ -845,32 +1839,53 @@ fn start_discovery_responder_inner(
         Ok(handle) => handle,
         Err(err) => {
             tracing::warn!(error = %err, "failed to spawn UDP discovery responder thread");
-            return None;
+            return Err(format!("failed to spawn UDP discovery responder thread: {err}"));
         }
     };
 
-    Some(DiscoveryHandle {
+    let (_mdns_local_addr, mdns_thread) = spawn_mdns_responder_thread(
+        mdns_mode,
+        mdns_host_name,
+        mdns_velox_id,
+        mdns_user_tag,
+        mdns_lan_ip,
+        mdns_port,
+        mdns_shutdown,
+        mdns_display_name,
+        mdns_accepting,
+    );
+
+    Ok(DiscoveryHandle {
         #[cfg(test)]
         local_addr,
+        #[cfg(test)]
+        mdns_local_addr: _mdns_local_addr,
         shutdown,
         thread: Some(thread),
+        mdns_thread,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
     use std::time::Duration;
+
+    use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
 
     use crate::tray::TailscalePeer;
 
     use super::{
-        build_discovery_response_json, build_discovery_response_json_with_velox_id,
-        is_allowed_discovery_source, is_tailscale_or_loopback_source,
+        build_discovery_response_json, build_discovery_response_json_full,
+        build_discovery_response_json_with_velox_id, discover_lan_and_mdns_peers_on_targets,
+        discover_primary_lan_mac, is_allowed_discovery_source, is_tailscale_or_loopback_source,
+        matches_device_search_query, parse_discovered_name_peer_json,
         parse_discovered_tag_peer_json, resolve_peer_by_user_tag_on_targets,
-        start_discovery_responder_inner, DiscoveryConfig, DISCOVERY_MAGIC, MAX_RESPONSE_BYTES,
+        start_discovery_responder_inner, DiscoveryConfig, MdnsBindMode, DISCOVERY_MAGIC,
+        MAX_RESPONSE_BYTES,
     };
 
     #[test]
@@ -999,6 +2014,9 @@ mod tests {
                 port: 47984,
                 shutdown: Arc::clone(&shutdown),
             },
+            None,
+            None,
+            MdnsBindMode::Disabled,
             Box::new(|_| {
                 vec![
                     TailscalePeer {
@@ -1015,7 +2033,13 @@ mod tests {
                     },
                 ]
             }),
-            Box::new(|| ("192.168.1.3".to_owned(), Some("100.70.188.79".to_owned()))),
+            Box::new(|| {
+                (
+                    "192.168.1.3".to_owned(),
+                    Some("100.70.188.79".to_owned()),
+                    None,
+                )
+            }),
         )
         .expect("discovery responder should bind loopback ephemeral port");
 
@@ -1121,8 +2145,17 @@ mod tests {
                 port: 47984,
                 shutdown: Arc::clone(&shutdown),
             },
+            None,
+            None,
+            MdnsBindMode::Disabled,
             Box::new(|_| Vec::new()),
-            Box::new(|| ("192.168.1.44".to_owned(), Some("100.70.188.79".to_owned()))),
+            Box::new(|| {
+                (
+                    "192.168.1.44".to_owned(),
+                    Some("100.70.188.79".to_owned()),
+                    None,
+                )
+            }),
         )
         .expect("bind loopback responder");
 
@@ -1158,5 +2191,330 @@ mod tests {
         assert!(missing.is_none());
 
         handle.stop();
+    }
+
+    #[test]
+    fn responder_live_display_name_and_accepting_connections_gate_udp_and_mdns() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let display_name = Arc::new(RwLock::new("PC-Fisso-Casa".to_owned()));
+        let accepting = Arc::new(AtomicBool::new(true));
+        let tag_slot = Arc::new(RwLock::new(Some("Cosmin#48291".to_owned())));
+
+        let handle = start_discovery_responder_inner(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            DiscoveryConfig {
+                host_name: "DESKTOP-RAWOS".to_owned(),
+                velox_id: Some("VLX-CAFE-BEEF".to_owned()),
+                user_tag: Arc::clone(&tag_slot),
+                lan_ip: "192.168.1.44".to_owned(),
+                tailscale_ip: None,
+                port: 47984,
+                shutdown: Arc::clone(&shutdown),
+            },
+            Some(Arc::clone(&display_name)),
+            Some(Arc::clone(&accepting)),
+            MdnsBindMode::TestLoopback,
+            Box::new(|_| Vec::new()),
+            Box::new(|| ("192.168.1.44".to_owned(), None, None)),
+        )
+        .expect("bind loopback responder with controls + mDNS");
+
+        let udp_addr = handle.local_addr();
+        let mdns_addr = handle.mdns_local_addr().expect("mdns loopback addr");
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set timeout");
+        let mut resp = [0u8; 2048];
+
+        // 1. UDP VLXDISC1 responds with custom display_name ("PC-Fisso-Casa").
+        client
+            .send_to(DISCOVERY_MAGIC, udp_addr)
+            .expect("send udp probe");
+        let (len, _) = client.recv_from(&mut resp).expect("udp reply");
+        let parsed = parse_discovered_name_peer_json(
+            std::str::from_utf8(&resp[..len]).expect("utf8"),
+            "127.0.0.1",
+        )
+        .expect("parse discovered peer");
+        assert_eq!(parsed.name, "PC-Fisso-Casa");
+        assert_eq!(parsed.velox_id.as_deref(), Some("VLX-CAFE-BEEF"));
+        assert_eq!(parsed.user_tag.as_deref(), Some("Cosmin#48291"));
+
+        // 2. mDNS responder answers _velox._udp.local. query with same custom display_name.
+        let query = build_mdns_query_packet();
+        client.send_to(&query, mdns_addr).expect("send mdns query");
+        let (mlen, _) = client.recv_from(&mut resp).expect("mdns reply");
+        let Some(MdnsPacket::Announcement(mdns_rec)) = parse_mdns_packet(&resp[..mlen]) else {
+            panic!("expected valid mDNS announcement");
+        };
+        assert_eq!(mdns_rec.name, "PC-Fisso-Casa");
+        assert_eq!(mdns_rec.ipv4, "192.168.1.44");
+        assert_eq!(mdns_rec.port, 47984);
+        assert_eq!(mdns_rec.velox_id.as_deref(), Some("VLX-CAFE-BEEF"));
+        assert_eq!(mdns_rec.user_tag.as_deref(), Some("Cosmin#48291"));
+
+        // 3. Hot-updating display_name via RwLock updates BOTH UDP and mDNS immediately!
+        *display_name.write().expect("write display_name") = "Workstation Studio 4K".to_owned();
+        std::thread::sleep(Duration::from_millis(60));
+        client
+            .send_to(DISCOVERY_MAGIC, udp_addr)
+            .expect("send udp probe after rename");
+        let (len2, _) = client.recv_from(&mut resp).expect("udp reply after rename");
+        let parsed2 = parse_discovered_name_peer_json(
+            std::str::from_utf8(&resp[..len2]).expect("utf8"),
+            "127.0.0.1",
+        )
+        .expect("parse renamed peer");
+        assert_eq!(parsed2.name, "Workstation Studio 4K");
+
+        client
+            .send_to(&query, mdns_addr)
+            .expect("send mdns query after rename");
+        let (mlen2, _) = client.recv_from(&mut resp).expect("mdns reply after rename");
+        let Some(MdnsPacket::Announcement(mdns_rec2)) = parse_mdns_packet(&resp[..mlen2]) else {
+            panic!("expected renamed mDNS announcement");
+        };
+        assert_eq!(mdns_rec2.name, "Workstation Studio 4K");
+
+        // 4. Simultaneous UDP + mDNS discovery helper deduplicates into a single peer!
+        std::thread::sleep(Duration::from_millis(60));
+        let discovered = discover_lan_and_mdns_peers_on_targets(
+            Duration::from_millis(300),
+            &[udp_addr],
+            &[mdns_addr],
+            &[],
+            None,
+            &HashSet::new(),
+        );
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "Workstation Studio 4K");
+        assert_eq!(discovered[0].velox_id.as_deref(), Some("VLX-CAFE-BEEF"));
+        assert!(discovered[0].online && discovered[0].velox_ready);
+
+        // 5. Flipping accepting_connections -> false immediately silences BOTH UDP and mDNS.
+        accepting.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        client
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .expect("short timeout");
+        client
+            .send_to(DISCOVERY_MAGIC, udp_addr)
+            .expect("send udp while paused");
+        assert!(
+            client.recv_from(&mut resp).is_err(),
+            "UDP responder must stay silent when accepting_connections == false"
+        );
+        client
+            .send_to(&query, mdns_addr)
+            .expect("send mdns while paused");
+        assert!(
+            client.recv_from(&mut resp).is_err(),
+            "mDNS responder must stay silent when accepting_connections == false"
+        );
+
+        // 6. Flipping accepting_connections -> true resumes answering immediately!
+        accepting.store(true, Ordering::SeqCst);
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("restore timeout");
+        client
+            .send_to(DISCOVERY_MAGIC, udp_addr)
+            .expect("send udp after resume");
+        let (len3, _) = client.recv_from(&mut resp).expect("udp resumes");
+        let parsed3 = parse_discovered_name_peer_json(
+            std::str::from_utf8(&resp[..len3]).expect("utf8"),
+            "127.0.0.1",
+        )
+        .expect("parse resumed peer");
+        assert_eq!(parsed3.name, "Workstation Studio 4K");
+
+        client
+            .send_to(&query, mdns_addr)
+            .expect("send mdns after resume");
+        let (mlen3, _) = client.recv_from(&mut resp).expect("mdns resumes");
+        assert!(matches!(
+            parse_mdns_packet(&resp[..mlen3]),
+            Some(MdnsPacket::Announcement(r)) if r.name == "Workstation Studio 4K"
+        ));
+
+        handle.stop();
+    }
+
+    #[test]
+    fn device_search_query_matching_supports_empty_case_insensitive_and_multitoken() {
+        assert!(matches_device_search_query("", "PC-Fisso-Casa", None));
+        assert!(matches_device_search_query("   ", "PC-Fisso-Casa", None));
+        assert!(matches_device_search_query(
+            "fisso",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+        assert!(matches_device_search_query(
+            "pc casa",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+        assert!(matches_device_search_query(
+            "48291 casa",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+        assert!(matches_device_search_query(
+            "COSMIN#48291",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+        assert!(!matches_device_search_query(
+            "macbook",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+        assert!(!matches_device_search_query(
+            "casa laptop",
+            "PC-Fisso-Casa",
+            Some("Cosmin#48291")
+        ));
+
+        // Zero-timeout LAN/mDNS probe returns cleanly without blocking.
+        assert!(super::discover_lan_and_mdns_peers(Duration::ZERO, &[]).is_empty());
+    }
+
+    #[test]
+    fn discovery_rejects_public_wan_and_spoofed_loopback_ips_from_lan() {
+        // 1. JSON reply claiming public WAN IP 203.0.113.50 from LAN peer 192.168.1.50
+        //    must replace `ip` with fallback LAN IP and clear `lan_ip` to None.
+        let wan_json = r#"{"v":1,"host":{"name":"SpoofWan","os":"windows","ip":"203.0.113.50","lan_ip":"203.0.113.50","port":47984,"online":true,"velox":true}}"#;
+        let peer_wan = parse_discovered_name_peer_json(wan_json, "192.168.1.50")
+            .expect("LAN fallback remains valid");
+        assert_eq!(peer_wan.ip, "192.168.1.50");
+        assert_eq!(peer_wan.lan_ip, None);
+
+        // 2. JSON reply claiming spoofed loopback 127.0.0.1 from non-loopback LAN peer
+        //    must reject 127.0.0.1 for both `ip` and `lan_ip`.
+        let loopback_spoof_json = r#"{"v":1,"host":{"name":"SpoofLoopback","os":"windows","ip":"127.0.0.1","lan_ip":"127.0.0.1","port":47984,"online":true,"velox":true}}"#;
+        let peer_loop = parse_discovered_name_peer_json(loopback_spoof_json, "192.168.1.50")
+            .expect("LAN fallback replaces spoofed loopback");
+        assert_eq!(peer_loop.ip, "192.168.1.50");
+        assert_eq!(peer_loop.lan_ip, None);
+
+        // 3. Disallowed WAN fallback source MUST return None outright.
+        assert!(parse_discovered_name_peer_json(wan_json, "203.0.113.50").is_none());
+
+        // 4. Loopback source IS allowed to carry loopback IP (local unit tests / same-host).
+        let local_loop = parse_discovered_name_peer_json(loopback_spoof_json, "127.0.0.1")
+            .expect("loopback source may report loopback");
+        assert_eq!(local_loop.ip, "127.0.0.1");
+        assert_eq!(local_loop.lan_ip.as_deref(), Some("127.0.0.1"));
+
+        // 5. mDNS record with WAN IP or spoofed 127.0.0.1 from LAN source falls back to LAN src IP,
+        //    and any mDNS record from a WAN source is discarded completely.
+        let spoof_wan_rec = velox_core::mdns::MdnsPeerRecord {
+            name: "EvilMdns".to_owned(),
+            ipv4: "203.0.113.50".to_owned(),
+            port: 47984,
+            velox_id: Some("VLX-AAAA-1111".to_owned()),
+            user_tag: None,
+            os: "windows".to_owned(),
+        };
+        let mdns_from_lan = super::discovered_name_peer_from_mdns(
+            spoof_wan_rec.clone(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        )
+        .expect("LAN src replaces disallowed WAN A-record");
+        assert_eq!(mdns_from_lan.ip, "192.168.1.50");
+        assert_eq!(mdns_from_lan.lan_ip.as_deref(), Some("192.168.1.50"));
+
+        let spoof_loop_rec = velox_core::mdns::MdnsPeerRecord {
+            ipv4: "127.0.0.1".to_owned(),
+            ..spoof_wan_rec.clone()
+        };
+        let mdns_loop_from_lan = super::discovered_name_peer_from_mdns(
+            spoof_loop_rec,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        )
+        .expect("LAN src replaces spoofed 127.0.0.1 A-record");
+        assert_eq!(mdns_loop_from_lan.ip, "192.168.1.50");
+        assert_eq!(mdns_loop_from_lan.lan_ip.as_deref(), Some("192.168.1.50"));
+
+        assert!(super::discovered_name_peer_from_mdns(
+            spoof_wan_rec,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
+        )
+        .is_none());
+
+        // 6. Sanitization of fallback_host_name and discovery JSON host_name strips Bidi/control chars.
+        assert_eq!(
+            super::resolve_live_display_name("PC\u{202E}Evil\x07 Casa", None),
+            "PCEvil Casa"
+        );
+        let sanitized_json = String::from_utf8(build_discovery_response_json_with_velox_id(
+            "PC\u{202E}Evil\x07 Casa",
+            None,
+            None,
+            "192.168.1.44",
+            None,
+            47984,
+            &[],
+        ))
+        .expect("utf8");
+        assert!(sanitized_json.contains(r#""name":"PCEvil Casa""#));
+    }
+
+    #[test]
+    fn discovery_advertises_and_parses_valid_lan_mac_and_rejects_invalid_mac() {
+        let json_valid = String::from_utf8(build_discovery_response_json_full(
+            "GAMING-PC",
+            Some("VLX-AAAA-1111"),
+            Some("Cosmin#48291"),
+            "192.168.1.44",
+            Some("100.70.188.79"),
+            Some("02-1a-2b-3c-4d-5e"),
+            47984,
+            &[],
+        ))
+        .expect("utf8");
+        assert!(json_valid.contains(r#""mac":"02:1A:2B:3C:4D:5E""#));
+        let parsed = parse_discovered_name_peer_json(&json_valid, "192.168.1.44")
+            .expect("parse peer with mac");
+        assert_eq!(parsed.mac_address.as_deref(), Some("02:1A:2B:3C:4D:5E"));
+
+        // Invalid/multicast/broadcast MACs must be omitted from JSON and rejected on parse.
+        let json_bad = String::from_utf8(build_discovery_response_json_full(
+            "GAMING-PC",
+            Some("VLX-AAAA-1111"),
+            None,
+            "192.168.1.44",
+            None,
+            Some("FF:FF:FF:FF:FF:FF"),
+            47984,
+            &[],
+        ))
+        .expect("utf8");
+        assert!(!json_bad.contains(r#""mac""#));
+
+        let spoofed_multicast = r#"{"v":1,"host":{"name":"BadMac","os":"windows","ip":"192.168.1.44","lan_ip":"192.168.1.44","mac":"01:00:5E:00:00:01","port":47984,"online":true,"velox":true}}"#;
+        let parsed_bad = parse_discovered_name_peer_json(spoofed_multicast, "192.168.1.44")
+            .expect("peer parses without bad mac");
+        assert_eq!(parsed_bad.mac_address, None);
+
+        // Non-private IPs must return None immediately from discover_primary_lan_mac.
+        assert_eq!(discover_primary_lan_mac("127.0.0.1"), None);
+        assert_eq!(discover_primary_lan_mac("8.8.8.8"), None);
+        assert_eq!(discover_primary_lan_mac("100.70.188.79"), None);
+        assert_eq!(discover_primary_lan_mac("not-an-ip"), None);
+
+        // On Windows hosts with an active private LAN interface, SendARP resolves a valid unicast MAC.
+        #[cfg(windows)]
+        {
+            for lan_ip in crate::discover_local_lan_ips() {
+                if let Some(mac) = discover_primary_lan_mac(&lan_ip) {
+                    assert!(
+                        velox_core::wol::normalize_mac_address(&mac).is_some(),
+                        "SendARP returned non-normalized MAC {mac:?}"
+                    );
+                }
+            }
+        }
     }
 }

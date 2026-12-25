@@ -676,6 +676,22 @@ fn decode_clipboard_utf16(wide_slice: &[u16], has_more_units: bool) -> Option<St
     }
 }
 
+/// Pure privacy gate used by `is_clipboard_sensitive_locked` to decide whether the current
+/// Windows clipboard item was marked concealed/sensitive by a password manager
+/// (Bitwarden, 1Password, KeePass/KeePassXC, Windows Hello).
+#[cfg(any(windows, test))]
+pub(crate) fn should_skip_sensitive_clipboard(
+    has_exclude_from_monitor: bool,
+    has_viewer_ignore: bool,
+    can_include_in_history_dword: Option<u32>,
+    can_upload_to_cloud_dword: Option<u32>,
+) -> bool {
+    has_exclude_from_monitor
+        || has_viewer_ignore
+        || can_include_in_history_dword == Some(0)
+        || can_upload_to_cloud_dword == Some(0)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::collections::VecDeque;
@@ -684,7 +700,7 @@ mod platform {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
     use std::sync::mpsc as std_mpsc;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     use tokio::sync::mpsc as tokio_mpsc;
@@ -730,10 +746,10 @@ mod platform {
 
     use super::{
         build_bmp_from_dib, build_bottom_up_bgra_dib, decode_clipboard_utf16,
-        encode_dropfiles_bytes, hash_clipboard_file_paths, parse_png_dimensions, trim_png_to_iend,
-        ClipboardCommand, ClipboardSyncTracker, LocalClipboardContent, LocalClipboardEvent,
-        ReadClipboardOutcome, BITMAP_INFO_HEADER_LEN, DROPFILES_HEADER_LEN,
-        MAX_CLIPBOARD_DIB_BYTES,
+        encode_dropfiles_bytes, hash_clipboard_file_paths, parse_png_dimensions,
+        should_skip_sensitive_clipboard, trim_png_to_iend, ClipboardCommand, ClipboardSyncTracker,
+        LocalClipboardContent, LocalClipboardEvent, ReadClipboardOutcome, BITMAP_INFO_HEADER_LEN,
+        DROPFILES_HEADER_LEN, MAX_CLIPBOARD_DIB_BYTES,
     };
 
     // Compile-time verification that our portable DROPFILES header length matches Win32's struct.
@@ -750,6 +766,90 @@ mod platform {
     const DROPEFFECT_COPY: u32 = 1;
 
     static CLIP_WND_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// Cached Win32 registered clipboard format IDs used by Windows password managers
+    /// (Bitwarden, 1Password, KeePass, KeePassXC, Windows Hello) to mark secrets private.
+    /// Layout: `[ExcludeClipboardContentFromMonitorProcessing, Clipboard Viewer Ignore, CanIncludeInClipboardHistory, CanUploadToCloudClipboard]`.
+    static SENSITIVE_CLIPBOARD_FORMATS: OnceLock<Vec<u32>> = OnceLock::new();
+
+    fn sensitive_clipboard_formats() -> &'static [u32] {
+        SENSITIVE_CLIPBOARD_FORMATS
+            .get_or_init(|| {
+                // SAFETY: `RegisterClipboardFormatW` is thread-safe and idempotent across the session.
+                let cf_exclude_monitor =
+                    unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+                let cf_viewer_ignore =
+                    unsafe { RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")) };
+                let cf_can_include_history =
+                    unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+                let cf_can_upload_cloud =
+                    unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
+                vec![
+                    cf_exclude_monitor,
+                    cf_viewer_ignore,
+                    cf_can_include_history,
+                    cf_can_upload_cloud,
+                ]
+            })
+            .as_slice()
+    }
+
+    /// Reads a 4-byte little-endian `DWORD` clipboard payload while the clipboard is already open.
+    fn read_dword_while_open(fmt: u32) -> Option<u32> {
+        if fmt == 0 {
+            return None;
+        }
+        // SAFETY: Caller holds an active `OpenClipboard` lock on this thread.
+        let handle = unsafe { GetClipboardData(fmt) }.ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let byte_len = unsafe { GlobalSize(hglobal) };
+        if byte_len < 4 {
+            return None;
+        }
+        let locked = GlobalLockGuard::lock(hglobal)?;
+        // SAFETY: `locked.ptr` is valid for at least 4 bytes while locked.
+        let bytes = unsafe { std::slice::from_raw_parts(locked.ptr.cast::<u8>(), 4) };
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Returns `true` when the currently open Windows clipboard contains a password-manager
+    /// privacy marker (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+    /// or `CanIncludeInClipboardHistory == 0`), so secrets never leave the local PC.
+    ///
+    /// Precondition: caller already holds an open Win32 clipboard lock (`OpenClipboard`).
+    pub(super) fn is_clipboard_sensitive_locked() -> bool {
+        let fmts = sensitive_clipboard_formats();
+        let cf_exclude_monitor = fmts.first().copied().unwrap_or(0);
+        let cf_viewer_ignore = fmts.get(1).copied().unwrap_or(0);
+        let cf_can_include_history = fmts.get(2).copied().unwrap_or(0);
+        let cf_can_upload_cloud = fmts.get(3).copied().unwrap_or(0);
+
+        let has_exclude = cf_exclude_monitor != 0
+            && unsafe { IsClipboardFormatAvailable(cf_exclude_monitor) }.is_ok();
+        let has_viewer_ignore = cf_viewer_ignore != 0
+            && unsafe { IsClipboardFormatAvailable(cf_viewer_ignore) }.is_ok();
+        let can_include_history = if cf_can_include_history != 0
+            && unsafe { IsClipboardFormatAvailable(cf_can_include_history) }.is_ok()
+        {
+            read_dword_while_open(cf_can_include_history)
+        } else {
+            None
+        };
+        let can_upload_cloud = if cf_can_upload_cloud != 0
+            && unsafe { IsClipboardFormatAvailable(cf_can_upload_cloud) }.is_ok()
+        {
+            read_dword_while_open(cf_can_upload_cloud)
+        } else {
+            None
+        };
+
+        should_skip_sensitive_clipboard(
+            has_exclude,
+            has_viewer_ignore,
+            can_include_history,
+            can_upload_cloud,
+        )
+    }
 
     /// RAII guard for apartment-threaded COM initialization (`CoInitializeEx` / `CoUninitialize`).
     struct ComStaGuard {
@@ -1294,6 +1394,12 @@ mod platform {
             return ReadClipboardOutcome::Busy;
         };
 
+        // Privacy gate: never exfiltrate secrets marked by Bitwarden, 1Password, KeePass, or Windows Hello.
+        if is_clipboard_sensitive_locked() {
+            tracing::debug!("skipping password-manager marked clipboard content");
+            return ReadClipboardOutcome::Read(None);
+        }
+
         // 1. File Explorer Ctrl+C (`CF_HDROP`)
         if has_hdrop {
             if let Some(paths) = read_hdrop_while_open() {
@@ -1821,6 +1927,11 @@ mod platform {
     }
 
     #[cfg(test)]
+    pub(super) fn test_sensitive_clipboard_formats() -> Vec<u32> {
+        sensitive_clipboard_formats().to_vec()
+    }
+
+    #[cfg(test)]
     pub(super) fn test_wic_dib_png_dib_roundtrip(dib: &[u8]) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
         let _com = ComStaGuard::init();
         let factory = create_wic_factory()?;
@@ -2145,5 +2256,41 @@ mod tests {
         assert_eq!(dib.len(), BITMAP_INFO_HEADER_LEN + pixel_bytes);
         let bmp = build_bmp_from_dib(&dib).expect("4096x4096 BMP wrap must succeed");
         assert_eq!(bmp.len(), BITMAP_FILE_HEADER_LEN + dib.len());
+    }
+
+    #[test]
+    fn password_manager_privacy_formats_block_clipboard_exfiltration() {
+        // Normal clipboard content (no privacy markers or history/cloud DWORD == 1) passes.
+        assert!(!should_skip_sensitive_clipboard(false, false, None, None));
+        assert!(!should_skip_sensitive_clipboard(false, false, Some(1), Some(1)));
+
+        // Bitwarden / 1Password / Windows Hello: ExcludeClipboardContentFromMonitorProcessing.
+        assert!(should_skip_sensitive_clipboard(true, false, None, None));
+        assert!(should_skip_sensitive_clipboard(true, false, Some(1), Some(1)));
+
+        // KeePass / KeePassXC: Clipboard Viewer Ignore.
+        assert!(should_skip_sensitive_clipboard(false, true, None, None));
+        assert!(should_skip_sensitive_clipboard(false, true, Some(1), Some(1)));
+
+        // Windows 10/11 Clipboard History & Cloud Clipboard exclusion DWORD == 0.
+        assert!(should_skip_sensitive_clipboard(false, false, Some(0), None));
+        assert!(should_skip_sensitive_clipboard(false, false, None, Some(0)));
+
+        // On Windows, verify all 4 OS clipboard formats register as distinct non-zero IDs
+        // (and reading sensitive status on an untouched clipboard does not panic).
+        #[cfg(windows)]
+        {
+            let fmts = platform::test_sensitive_clipboard_formats();
+            assert_eq!(fmts.len(), 4);
+            assert!(fmts.iter().all(|&f| f != 0), "all 4 privacy formats must register: {fmts:?}");
+            assert_ne!(fmts[0], fmts[1]);
+            assert_ne!(fmts[0], fmts[2]);
+            assert_ne!(fmts[0], fmts[3]);
+            assert_ne!(fmts[1], fmts[2]);
+            assert_ne!(fmts[1], fmts[3]);
+            assert_ne!(fmts[2], fmts[3]);
+            // Smoke-check helper invocation when clipboard is not opened (safe no-panic fallback).
+            let _ = platform::is_clipboard_sensitive_locked();
+        }
     }
 }

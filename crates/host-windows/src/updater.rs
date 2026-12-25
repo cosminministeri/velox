@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.16.0";
+pub const APP_VERSION: &str = "0.17.0";
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,10 +25,12 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.16.0";
+const USER_AGENT: &str = "Velox-Updater/0.17.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_ANDROID_META_BYTES: u64 = 16 * 1024;
+const ANDROID_META_FILENAME: &str = "android_meta.json";
 const MAX_UPDATE_EXE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_UPDATE_EXE_BYTES: u64 = 512 * 1024;
 const MAX_HTTP_REQUEST_BYTES: usize = 4 * 1024;
@@ -37,7 +39,6 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 22;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -1139,6 +1140,100 @@ fn read_static_manifest(updates_dir: &Path) -> Option<Vec<u8>> {
     Some(raw.into_bytes())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedAndroidMeta {
+    version: String,
+    version_code: u32,
+    sha256: String,
+}
+
+fn parse_staged_android_meta(raw: &str) -> Option<StagedAndroidMeta> {
+    let version = json_get_string(raw, "version")?.trim().to_owned();
+    if parse_semver(&version).is_none()
+        || version.len() > 64
+        || version.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let version_code_u64 = json_get_u64(raw, "version_code")?;
+    let version_code = u32::try_from(version_code_u64).ok().filter(|&c| c > 0)?;
+    let sha256 = normalize_sha256_hex(&json_get_string(raw, "sha256")?)?;
+    Some(StagedAndroidMeta {
+        version,
+        version_code,
+        sha256,
+    })
+}
+
+fn read_staged_android_meta(updates_dir: &Path) -> Option<StagedAndroidMeta> {
+    if !is_safe_non_reparse_dir(updates_dir) {
+        return None;
+    }
+    let path = updates_dir.join(ANDROID_META_FILENAME);
+    if !is_safe_non_reparse_file(&path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_ANDROID_META_BYTES {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    parse_staged_android_meta(&raw)
+}
+
+/// Atomically writes `android_meta.json` inside `updates_dir` describing the exact semantic
+/// version, Android `versionCode`, and SHA-256 of the staged `Velox-Android.apk`.
+///
+/// The P2P HTTP update server only advertises `Velox-Android.apk` in `/velox-update/manifest.json`
+/// when this sidecar exists and its `sha256` matches the actual `.apk` bytes on disk.
+pub fn write_staged_android_meta(
+    updates_dir: &Path,
+    version: &str,
+    version_code: u32,
+    apk_sha256: &str,
+) -> Result<(), String> {
+    let clean_version = version.trim();
+    if parse_semver(clean_version).is_none()
+        || clean_version.len() > 64
+        || clean_version.chars().any(char::is_control)
+    {
+        return Err("versione Android non valida per android_meta.json".to_owned());
+    }
+    if version_code == 0 {
+        return Err("version_code Android deve essere maggiore di zero".to_owned());
+    }
+    let clean_sha = normalize_sha256_hex(apk_sha256)
+        .ok_or_else(|| "SHA-256 APK non valido (attesi 64 caratteri hex)".to_owned())?;
+
+    fs::create_dir_all(updates_dir)
+        .map_err(|e| format!("impossibile creare directory updates: {e}"))?;
+    if !is_safe_non_reparse_dir(updates_dir) {
+        return Err("directory updates non sicura (symlink/reparse point)".to_owned());
+    }
+    let meta_path = updates_dir.join(ANDROID_META_FILENAME);
+    if meta_path.exists() && !is_safe_non_reparse_file(&meta_path) {
+        return Err("android_meta.json non sicuro (symlink/reparse point)".to_owned());
+    }
+
+    let payload = format!(
+        "{{\"version\":\"{}\",\"version_code\":{},\"sha256\":\"{}\"}}\n",
+        escape_json_str(clean_version),
+        version_code,
+        clean_sha,
+    );
+    let tmp_path = updates_dir.join(format!("{ANDROID_META_FILENAME}.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, payload.as_bytes())
+        .map_err(|e| format!("impossibile scrivere android_meta.json temporaneo: {e}"))?;
+    let _ = crate::service::restrict_file_to_system_and_admins(&tmp_path);
+    if let Err(err) = fs::rename(&tmp_path, &meta_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("impossibile salvare android_meta.json: {err}"));
+    }
+    let _ = crate::service::restrict_file_to_system_and_admins(&meta_path);
+    crate::service::allow_authenticated_users_read(&meta_path);
+    Ok(())
+}
+
 fn build_manifest_response(
     updates_dir: &Path,
     cache: &DigestCache,
@@ -1165,14 +1260,28 @@ fn build_manifest_response(
         .then(|| compute_or_get_cached_sha256(cache, &apk_path).ok())
         .flatten();
     if let Some((apk_size, apk_sha256)) = apk_digest {
-        let _ = write!(
-            json,
-            ",\"android_version\":\"{}\",\"android_version_code\":{},\"android_url\":\"/velox-update/Velox-Android.apk\",\"android_sha256\":\"{}\",\"android_size\":{}",
-            escape_json_str(APP_VERSION),
-            DEFAULT_ANDROID_VERSION_CODE,
-            apk_sha256,
-            apk_size,
-        );
+        if let Some(meta) = read_staged_android_meta(updates_dir) {
+            if meta.sha256.eq_ignore_ascii_case(&apk_sha256) {
+                let _ = write!(
+                    json,
+                    ",\"android_version\":\"{}\",\"android_version_code\":{},\"android_url\":\"/velox-update/Velox-Android.apk\",\"android_sha256\":\"{}\",\"android_size\":{}",
+                    escape_json_str(&meta.version),
+                    meta.version_code,
+                    apk_sha256,
+                    apk_size,
+                );
+            } else {
+                tracing::warn!(
+                    expected_sha256 = %meta.sha256,
+                    actual_sha256 = %apk_sha256,
+                    "omitting Velox-Android.apk from P2P manifest: android_meta.json SHA-256 mismatch"
+                );
+            }
+        } else {
+            tracing::debug!(
+                "omitting Velox-Android.apk from P2P manifest: missing or invalid android_meta.json"
+            );
+        }
     }
 
     json.push('}');
@@ -3322,9 +3431,56 @@ mod tests {
         .expect("download Velox.exe");
         assert_eq!(dl_exe, fake_exe_bytes);
 
-        // 3. Adding APK exposes android_* fields and serves the APK.
+        // 3a. Adding Velox-Android.apk WITHOUT android_meta.json must OMIT all android_* fields
+        //     from manifest.json so stale APKs are never disguised as APP_VERSION.
         let apk_bytes = b"PK\x03\x04dummy-velox-apk-payload";
+        let apk_sha256 = encode_hex_lower(&Sha256::digest(apk_bytes));
         fs::write(updates_dir.join("Velox-Android.apk"), apk_bytes).expect("write fake apk");
+        let mut manifest_no_meta = Vec::new();
+        http_peer_get_to_sink(
+            addr,
+            "/velox-update/manifest.json",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            MAX_MANIFEST_BYTES as u64,
+            |c| {
+                manifest_no_meta.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .expect("fetch manifest without android_meta");
+        let manifest_no_meta_str = String::from_utf8(manifest_no_meta).expect("utf-8");
+        assert_eq!(json_get_string(&manifest_no_meta_str, "android_url"), None);
+        assert_eq!(json_get_string(&manifest_no_meta_str, "android_version"), None);
+        assert_eq!(json_get_u64(&manifest_no_meta_str, "android_version_code"), None);
+        assert_eq!(json_get_string(&manifest_no_meta_str, "android_sha256"), None);
+        assert_eq!(json_get_u64(&manifest_no_meta_str, "android_size"), None);
+
+        // 3b. Writing android_meta.json with a MISMATCHED SHA-256 must ALSO omit android_* fields.
+        write_staged_android_meta(&updates_dir, "0.17.0", 23, &"0".repeat(64))
+            .expect("write mismatched android_meta");
+        let mut manifest_bad_sha = Vec::new();
+        http_peer_get_to_sink(
+            addr,
+            "/velox-update/manifest.json",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            MAX_MANIFEST_BYTES as u64,
+            |c| {
+                manifest_bad_sha.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .expect("fetch manifest with mismatched android_meta");
+        let manifest_bad_sha_str = String::from_utf8(manifest_bad_sha).expect("utf-8");
+        assert_eq!(json_get_string(&manifest_bad_sha_str, "android_url"), None);
+        assert_eq!(json_get_string(&manifest_bad_sha_str, "android_version"), None);
+        assert_eq!(json_get_u64(&manifest_bad_sha_str, "android_version_code"), None);
+
+        // 3c. Writing android_meta.json with matching SHA-256 exposes the meta's exact version
+        //     and version_code (NOT blindly APP_VERSION) and serves the APK.
+        write_staged_android_meta(&updates_dir, "0.16.4", 22, &apk_sha256.to_ascii_uppercase())
+            .expect("write matching android_meta");
         let mut manifest_with_apk = Vec::new();
         http_peer_get_to_sink(
             addr,
@@ -3337,16 +3493,34 @@ mod tests {
                 Ok(())
             },
         )
-        .expect("fetch manifest with apk");
+        .expect("fetch manifest with valid android_meta");
         let manifest_apk_str = String::from_utf8(manifest_with_apk).expect("utf-8");
+        assert_eq!(
+            json_get_string(&manifest_apk_str, "android_version").as_deref(),
+            Some("0.16.4")
+        );
+        assert_eq!(
+            json_get_u64(&manifest_apk_str, "android_version_code"),
+            Some(22)
+        );
         assert_eq!(
             json_get_string(&manifest_apk_str, "android_url").as_deref(),
             Some("/velox-update/Velox-Android.apk")
         );
         assert_eq!(
-            json_get_u64(&manifest_apk_str, "android_version_code"),
-            Some(u64::from(DEFAULT_ANDROID_VERSION_CODE))
+            json_get_string(&manifest_apk_str, "android_sha256").as_deref(),
+            Some(apk_sha256.as_str())
         );
+        assert_eq!(
+            json_get_u64(&manifest_apk_str, "android_size"),
+            Some(apk_bytes.len() as u64)
+        );
+
+        // Validation guards on write_staged_android_meta reject bad version, version_code=0, bad sha.
+        assert!(write_staged_android_meta(&updates_dir, "not-semver", 23, &apk_sha256).is_err());
+        assert!(write_staged_android_meta(&updates_dir, "0.17.0", 0, &apk_sha256).is_err());
+        assert!(write_staged_android_meta(&updates_dir, "0.17.0", 23, "short-sha").is_err());
+
         let mut dl_apk = Vec::new();
         http_peer_get_to_sink(
             addr,
@@ -3394,7 +3568,7 @@ mod tests {
         assert_eq!(major_upd.version, "1.0.0");
         assert!(major_upd.is_installer);
         assert!(is_major_update(APP_VERSION, &major_upd.version));
-        assert!(!is_major_update(APP_VERSION, "0.16.0"));
+        assert!(!is_major_update(APP_VERSION, "0.17.0"));
 
         // 7. Local location classifier keeps private/Tailscale IPs strictly offline.
         assert_eq!(

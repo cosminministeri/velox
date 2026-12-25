@@ -3,13 +3,16 @@ pub mod audio;
 pub mod fec;
 pub mod file_sync;
 pub mod friends;
+pub mod mdns;
 pub mod nat;
 pub mod packetizer;
 pub mod protocol;
+pub mod qr;
 pub mod security;
 pub mod settings;
 pub mod stats;
 pub mod transport;
+pub mod wol;
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u16 = 1;

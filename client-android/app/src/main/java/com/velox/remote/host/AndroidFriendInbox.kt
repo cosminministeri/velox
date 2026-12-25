@@ -1,7 +1,6 @@
 package com.velox.remote.host
 
 import android.content.Context
-import android.os.Build
 import android.os.SystemClock
 import com.velox.remote.bridge.InboundFriendSecret
 import com.velox.remote.bridge.SavedFriend
@@ -158,11 +157,12 @@ internal class VeloxUdpDiscoveryResponder(
                 val tsIp = cachedIps.firstOrNull { isTailscaleCgnatIpv4(it) }
                 val lanIp = cachedIps.firstOrNull { isPrivateLanIpv4(it) }
                 val primaryIp = tsIp ?: lanIp ?: cachedIps.firstOrNull()
+                val announcedName = VeloxPrefs.getDeviceName(context).ifBlank { hostName }
                 val userTag = VeloxPrefs.getSavedUserTag(context)
-                    ?: VeloxPrefs.getOrCreateUserTag(context, certSha256, hostName)
+                    ?: VeloxPrefs.getOrCreateUserTag(context, certSha256, announcedName)
 
                 val hostJson = JSONObject()
-                    .put("name", hostName)
+                    .put("name", announcedName)
                     .put("os", "android")
                     .put("port", hostPort)
                     .put("online", true)
@@ -530,7 +530,7 @@ object AndroidFriendInbox {
             } catch (_: RuntimeException) {
                 return reject("Velox ID telefono non disponibile.")
             }
-            val hostName = VeloxPrefs.sanitizeDisplayText(Build.MODEL, 64) ?: "Velox Android"
+            val hostName = VeloxPrefs.getDeviceName(appCtx)
             val hostTag = VeloxPrefs.getOrCreateUserTag(appCtx, hostCert, hostName)
 
             // Security [B1]: ALWAYS mint a unique per-friend 80-bit secret; NEVER leak personalKey/PIN.
@@ -577,7 +577,7 @@ object AndroidFriendInbox {
                 ),
             )
             onFriendSaved?.invoke()
-            _lastAcceptedFriendBanner.value = "✓ $safeTag aggiunto agli amici!"
+            _lastAcceptedFriendBanner.value = "✓ $safeName aggiunto ai tuoi dispositivi"
             _friendsUpdatedVersion.value = _friendsUpdatedVersion.value + 1L
 
             FfiFriendRequestDecision(
@@ -624,7 +624,7 @@ object AndroidFriendInbox {
             DEFAULT_PORT_FALLBACK.toUShort()
         }
 
-        val hostName = VeloxPrefs.sanitizeDisplayText(Build.MODEL, 64) ?: "Velox Android"
+        val hostName = VeloxPrefs.getDeviceName(appCtx)
 
         // Only advance `inboxGeneration` when creating a fresh QUIC handle so retrying UDP
         // `:47986` discovery never invalidates an already-live QUIC inbox callback.

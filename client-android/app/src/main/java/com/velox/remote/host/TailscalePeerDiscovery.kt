@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Base64
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.ffi.buildMdnsQueryFfi
+import com.velox.remote.ffi.parseMdnsAnnouncementFfi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -22,6 +24,7 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -40,6 +43,10 @@ import java.util.Locale
 object TailscalePeerDiscovery {
     private const val DISCOVERY_PORT = 47986
     private const val DEFAULT_VELOX_PORT = 47984
+    private const val MDNS_MULTICAST_IP = "224.0.0.251"
+    private const val MDNS_PORT = 5353
+    private const val MDNS_SO_TIMEOUT_MS = 250
+    private const val MDNS_WINDOW_MS = 650L
     private const val DISCOVERY_MAGIC = "VLXDISC1"
     private const val MAX_PACKET_BYTES = 2048
     private const val MAX_PACKETS_PER_ROUND = 32
@@ -74,8 +81,42 @@ object TailscalePeerDiscovery {
         var online: Boolean,
         var veloxActive: Boolean,
         var userTag: String?,
-        var authority: Int, // 3 = confirmed Velox UDP host, 2 = API / UDP peer list, 1 = cached
+        var veloxId: String?,
+        var macAddress: String?,
+        var authority: Int, // 3 = confirmed Velox UDP/mDNS host, 2 = API / UDP peer list, 1 = cached
     )
+
+    private data class UsbTetherSubnet(
+        val localIp: String,
+        val networkInt: Int,
+        val maskInt: Int,
+    )
+
+    private val SEARCH_WHITESPACE_REGEX = Regex("\\s+")
+
+    /**
+     * Multi-token case-insensitive device search matching against readable device name and optional user tag.
+     * Blank queries match everything (`true`).
+     */
+    fun matchesDeviceSearch(
+        query: String,
+        name: String,
+        userTag: String? = null,
+    ): Boolean {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return true
+        val haystack = buildString(name.length + (userTag?.length ?: 0) + 1) {
+            append(name.lowercase(Locale.ROOT))
+            if (!userTag.isNullOrBlank()) {
+                append(' ')
+                append(userTag.lowercase(Locale.ROOT))
+            }
+        }
+        val tokens = trimmed.lowercase(Locale.ROOT)
+            .split(SEARCH_WHITESPACE_REGEX)
+            .filter { it.isNotEmpty() }
+        return tokens.all { token -> haystack.contains(token) }
+    }
 
     suspend fun findPeerByUserTag(
         context: Context,
@@ -137,7 +178,8 @@ object TailscalePeerDiscovery {
         cachedPeers: List<DiscoveredPeer>,
         tailscaleApiKey: String?,
     ): List<DiscoveredPeer> = withContext(Dispatchers.IO) {
-        val cleanSelfIps = selfIps.mapNotNull { normalizeIpv4(it) }.toSet()
+        val usbSubnets = collectUsbTetheringSubnets()
+        val cleanSelfIps = (selfIps.mapNotNull { normalizeIpv4(it) } + usbSubnets.map { it.localIp }).toSet()
         val phoneHasTailscale = cleanSelfIps.any { isTailscaleCgnatIpv4(it) }
         val normalizedApiKey = VeloxPrefs.normalizeTailscaleApiKey(tailscaleApiKey)
 
@@ -160,22 +202,25 @@ object TailscalePeerDiscovery {
 
         val probedIps = HashSet<String>(round1UnicastTargets)
 
-        val (round1Result, apiPeers) = coroutineScope {
+        val (round1Result, mdnsPeers, apiPeers) = coroutineScope {
             val apiDeferred = if (normalizedApiKey != null) {
                 async { fetchTailscaleApiDevices(normalizedApiKey, cleanSelfIps) }
             } else {
                 null
             }
+            val mdnsDeferred = async { runMdnsProbeRound(cleanSelfIps) }
             val r1 = runUdpProbeRound(
                 unicastTargets = round1UnicastTargets,
                 includeBroadcast = true,
                 selfIps = cleanSelfIps,
                 phoneHasTailscale = phoneHasTailscale,
+                usbSubnets = usbSubnets,
                 soTimeoutMs = ROUND1_SO_TIMEOUT_MS,
                 windowMs = ROUND1_WINDOW_MS,
             )
+            val mdns = mdnsDeferred.await()
             val api = apiDeferred?.await().orEmpty()
-            r1 to api
+            Triple(r1, mdns, api)
         }
 
         currentCoroutineContext().ensureActive()
@@ -184,7 +229,7 @@ object TailscalePeerDiscovery {
         // that were not already probed in Round 1 and not already confirmed Velox-active.
         val confirmedIps = HashSet<String>()
         var sawTailscaleReply = phoneHasTailscale
-        round1Result.confirmedHosts.forEach { host ->
+        (round1Result.confirmedHosts + mdnsPeers).forEach { host ->
             confirmedIps.add(host.ip)
             if (isTailscaleCgnatIpv4(host.ip)) sawTailscaleReply = true
             host.lanIp?.let { confirmedIps.add(it) }
@@ -209,6 +254,7 @@ object TailscalePeerDiscovery {
                 includeBroadcast = false,
                 selfIps = cleanSelfIps,
                 phoneHasTailscale = phoneHasTailscale,
+                usbSubnets = usbSubnets,
                 soTimeoutMs = ROUND2_SO_TIMEOUT_MS,
                 windowMs = ROUND2_WINDOW_MS,
             )
@@ -217,11 +263,259 @@ object TailscalePeerDiscovery {
         }
 
         mergePeers(
-            confirmedHosts = round1Result.confirmedHosts + round2Result.confirmedHosts,
+            confirmedHosts = round1Result.confirmedHosts + mdnsPeers + round2Result.confirmedHosts,
             announcedPeers = round1Result.announcedPeers + round2Result.announcedPeers + apiPeers,
             cachedPeers = cachedPeers,
             selfIps = cleanSelfIps,
         )
+    }
+
+    /**
+     * Best-effort RFC 6762 one-shot LAN mDNS discovery (`224.0.0.251:5353`, `_velox._udp.local.`).
+     * Never throws on networks or OEMs that block multicast.
+     */
+    private suspend fun runMdnsProbeRound(selfIps: Set<String>): List<DiscoveredPeer> {
+        val queryBytes = try {
+            buildMdnsQueryFfi()
+        } catch (_: LinkageError) {
+            return emptyList()
+        } catch (_: RuntimeException) {
+            return emptyList()
+        }
+        if (queryBytes.isEmpty()) return emptyList()
+
+        val multicastAddr = try {
+            val raw = parseIpv4Bytes(MDNS_MULTICAST_IP) ?: return emptyList()
+            InetAddress.getByAddress(raw)
+        } catch (_: IllegalArgumentException) {
+            return emptyList()
+        }
+
+        val socket = try {
+            MulticastSocket().apply {
+                soTimeout = MDNS_SO_TIMEOUT_MS
+                try {
+                    timeToLive = 1
+                } catch (_: IOException) {
+                    // Best-effort TTL.
+                }
+            }
+        } catch (_: IOException) {
+            return emptyList()
+        } catch (_: SecurityException) {
+            return emptyList()
+        }
+
+        val found = ArrayList<DiscoveredPeer>()
+        try {
+            var anySent = false
+            val queryPacket = DatagramPacket(queryBytes, queryBytes.size, multicastAddr, MDNS_PORT)
+
+            // Best-effort send across active LAN IPv4 interfaces (Wi-Fi / Ethernet) first so
+            // Tailscale/cellular default routes don't swallow LAN multicast probes.
+            val lanInterfaces = collectMulticastLanInterfaces()
+            for (iface in lanInterfaces) {
+                try {
+                    socket.networkInterface = iface
+                    socket.send(queryPacket)
+                    anySent = true
+                } catch (_: IOException) {
+                    // Ignore per-interface multicast block.
+                } catch (_: SecurityException) {
+                    // Ignore permission restrictions.
+                } catch (_: IllegalArgumentException) {
+                    // Ignore incompatible interface.
+                }
+            }
+
+            if (!anySent) {
+                try {
+                    socket.send(queryPacket)
+                    anySent = true
+                } catch (_: IOException) {
+                    // Multicast blocked on this network.
+                } catch (_: SecurityException) {
+                    // Multicast blocked on this network.
+                }
+            }
+
+            if (!anySent) return emptyList()
+
+            val buf = ByteArray(MAX_PACKET_BYTES)
+            val rxPacket = DatagramPacket(buf, buf.size)
+            val deadlineNs = System.nanoTime() + MDNS_WINDOW_MS * 1_000_000L
+            var receivedCount = 0
+
+            while (receivedCount < MAX_PACKETS_PER_ROUND && currentCoroutineContext().isActive) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) break
+
+                try {
+                    socket.soTimeout = remainingMs.coerceAtMost(MDNS_SO_TIMEOUT_MS.toLong()).toInt().coerceAtLeast(1)
+                    rxPacket.setData(buf, 0, buf.size)
+                    socket.receive(rxPacket)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: IOException) {
+                    break
+                } catch (_: SecurityException) {
+                    break
+                }
+
+                receivedCount += 1
+                val len = rxPacket.length
+                val offset = rxPacket.offset
+                if (len < 12 || offset < 0 || offset + len > buf.size) continue
+
+                val senderIp = extractIpv4FromInetAddress(rxPacket.address)
+                if (senderIp != null && senderIp in selfIps) continue
+
+                val payload = buf.copyOfRange(offset, offset + len)
+                val parsed = try {
+                    parseMdnsAnnouncementFfi(payload)
+                } catch (_: LinkageError) {
+                    break
+                } catch (_: RuntimeException) {
+                    null
+                } ?: continue
+
+                val announcedIp = normalizeIpv4(parsed.ipv4)
+                    ?.takeIf { it !in selfIps && isAllowedDiscoveryIpv4(it) }
+                val fallbackSenderIp = senderIp?.let(::normalizeIpv4)
+                    ?.takeIf { it !in selfIps && isAllowedDiscoveryIpv4(it) }
+                val peerIp = announcedIp ?: fallbackSenderIp ?: continue
+
+                val peerName = sanitizeLabel(parsed.name, 64) ?: peerIp
+                val peerOs = sanitizeLabel(parsed.os, 24)?.lowercase(Locale.US) ?: "windows"
+                val peerPort = parsed.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
+                val peerUserTag = VeloxPrefs.sanitizeUserTag(parsed.userTag)
+                val peerVeloxId = sanitizeVeloxId(parsed.veloxId)
+
+                found.add(
+                    DiscoveredPeer(
+                        name = peerName,
+                        ip = peerIp,
+                        lanIp = null,
+                        os = peerOs,
+                        port = peerPort,
+                        online = true,
+                        veloxActive = true,
+                        userTag = peerUserTag,
+                        veloxId = peerVeloxId,
+                    ),
+                )
+            }
+        } finally {
+            try {
+                socket.close()
+            } catch (_: RuntimeException) {
+                // Ignore close failures.
+            }
+        }
+        return found
+    }
+
+    private fun isUsbTetheringInterface(ifNameLower: String): Boolean =
+        ifNameLower.startsWith("rndis") ||
+            ifNameLower.startsWith("usb") ||
+            ifNameLower.startsWith("ncm")
+
+    private fun collectUsbTetheringSubnets(): List<UsbTetherSubnet> {
+        val subnets = ArrayList<UsbTetherSubnet>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement() ?: continue
+                val ifName = iface.name.orEmpty().lowercase(Locale.US)
+                if (!isUsbTetheringInterface(ifName)) continue
+                val isUp = try {
+                    iface.isUp && !iface.isLoopback
+                } catch (_: SocketException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (!isUp) continue
+                for (ifAddr in iface.interfaceAddresses.orEmpty()) {
+                    val ipv4 = (ifAddr?.address as? Inet4Address)?.hostAddress?.let(::normalizeIpv4)
+                        ?: continue
+                    if (!isAllowedDiscoveryIpv4(ipv4) || isTailscaleCgnatIpv4(ipv4)) continue
+                    val ipInt = ipv4ToInt(ipv4) ?: continue
+                    val prefix = ifAddr.networkPrefixLength.toInt().takeIf { it in 8..30 } ?: 24
+                    val maskInt = (-1) shl (32 - prefix)
+                    subnets.add(
+                        UsbTetherSubnet(
+                            localIp = ipv4,
+                            networkInt = ipInt and maskInt,
+                            maskInt = maskInt,
+                        ),
+                    )
+                }
+            }
+        } catch (_: SocketException) {
+            // Best-effort USB tethering enumeration.
+        } catch (_: SecurityException) {
+            // Best-effort USB tethering enumeration.
+        } catch (_: NullPointerException) {
+            // Best-effort USB tethering enumeration.
+        }
+        return subnets
+    }
+
+    private fun isOnUsbTetheringSubnet(ipv4: String, usbSubnets: List<UsbTetherSubnet>): Boolean {
+        if (usbSubnets.isEmpty()) return false
+        val ipInt = ipv4ToInt(ipv4) ?: return false
+        return usbSubnets.any { (ipInt and it.maskInt) == it.networkInt }
+    }
+
+    private fun collectMulticastLanInterfaces(): List<NetworkInterface> {
+        val usbResult = ArrayList<NetworkInterface>()
+        val lanResult = ArrayList<NetworkInterface>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement() ?: continue
+                val ifName = iface.name.orEmpty().lowercase(Locale.US)
+                if (ifName.startsWith("tailscale") ||
+                    ifName.startsWith("wg") ||
+                    ifName.startsWith("tun") ||
+                    ifName.startsWith("rmnet") ||
+                    ifName.startsWith("ccmni")
+                ) {
+                    continue
+                }
+                val isUsbTether = isUsbTetheringInterface(ifName)
+                val usable = try {
+                    iface.isUp &&
+                        !iface.isLoopback &&
+                        (isUsbTether || !iface.isPointToPoint) &&
+                        iface.supportsMulticast()
+                } catch (_: SocketException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (!usable) continue
+                val hasPrivateIpv4 = iface.interfaceAddresses.orEmpty().any { addr ->
+                    val ipv4 = (addr?.address as? Inet4Address)?.hostAddress?.let(::normalizeIpv4)
+                    ipv4 != null && isAllowedDiscoveryIpv4(ipv4) && !isTailscaleCgnatIpv4(ipv4)
+                }
+                if (hasPrivateIpv4) {
+                    if (isUsbTether) {
+                        usbResult.add(iface)
+                    } else {
+                        lanResult.add(iface)
+                    }
+                }
+            }
+        } catch (_: SocketException) {
+            // Best-effort enumeration.
+        } catch (_: SecurityException) {
+            // Best-effort enumeration.
+        } catch (_: NullPointerException) {
+            // Best-effort enumeration.
+        }
+        return usbResult + lanResult
     }
 
     private suspend fun runUdpProbeRound(
@@ -229,6 +523,7 @@ object TailscalePeerDiscovery {
         includeBroadcast: Boolean,
         selfIps: Set<String>,
         phoneHasTailscale: Boolean,
+        usbSubnets: List<UsbTetherSubnet>,
         soTimeoutMs: Int,
         windowMs: Long,
     ): UdpRoundResult {
@@ -318,6 +613,7 @@ object TailscalePeerDiscovery {
                     senderIp = senderIp,
                     selfIps = selfIps,
                     phoneHasTailscale = phoneHasTailscale,
+                    usbSubnets = usbSubnets,
                     confirmedHostsOut = confirmedHosts,
                     announcedPeersOut = announcedPeers,
                 )
@@ -341,6 +637,7 @@ object TailscalePeerDiscovery {
         senderIp: String?,
         selfIps: Set<String>,
         phoneHasTailscale: Boolean,
+        usbSubnets: List<UsbTetherSubnet>,
         confirmedHostsOut: MutableList<DiscoveredPeer>,
         announcedPeersOut: MutableList<DiscoveredPeer>,
     ) {
@@ -362,9 +659,11 @@ object TailscalePeerDiscovery {
             val reportedVelox = hostObj.optBoolean("velox", true)
             val reportedOnline = hostObj.optBoolean("online", true)
 
-            // Prefer proven-reachable senderIp on Tailscale CGNAT or when phone is LAN-only;
-            // upgrade a LAN broadcast reply to Tailscale IP only when phone has Tailscale active.
+            // Prefer direct USB tethering link when available (zero-latency wired path),
+            // otherwise prefer proven-reachable Tailscale CGNAT senderIp or upgrade LAN reply
+            // to Tailscale IP when Tailscale is active on this phone.
             val candidatePrimary = when {
+                validSenderIp != null && isOnUsbTetheringSubnet(validSenderIp, usbSubnets) -> validSenderIp
                 validSenderIp != null && isTailscaleCgnatIpv4(validSenderIp) -> validSenderIp
                 phoneHasTailscale && validHostIp != null && isTailscaleCgnatIpv4(validHostIp) -> validHostIp
                 validSenderIp != null -> validSenderIp
@@ -381,6 +680,8 @@ object TailscalePeerDiscovery {
                 val hostPort = hostObj.optInt("port", DEFAULT_VELOX_PORT)
                     .takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
                 val hostUserTag = VeloxPrefs.sanitizeUserTag(hostObj.optNonNullString("user_tag"))
+                val hostVeloxId = sanitizeVeloxId(hostObj.optNonNullString("velox_id"))
+                val hostMac = VeloxPrefs.normalizeMacAddress(hostObj.optNonNullString("mac"))
 
                 confirmedHostsOut.add(
                     DiscoveredPeer(
@@ -392,6 +693,8 @@ object TailscalePeerDiscovery {
                         online = reportedOnline || reportedVelox,
                         veloxActive = reportedVelox,
                         userTag = hostUserTag,
+                        veloxId = hostVeloxId,
+                        macAddress = hostMac,
                     ),
                 )
             }
@@ -414,6 +717,8 @@ object TailscalePeerDiscovery {
             // Never trust third-party "velox":true assertions in peers[]; Round 2 probes verify it.
             val peerOnline = obj.optBoolean("online", false)
             val peerUserTag = VeloxPrefs.sanitizeUserTag(obj.optNonNullString("user_tag"))
+            val peerVeloxId = sanitizeVeloxId(obj.optNonNullString("velox_id"))
+            val peerMac = VeloxPrefs.normalizeMacAddress(obj.optNonNullString("mac"))
 
             announcedPeersOut.add(
                 DiscoveredPeer(
@@ -425,6 +730,8 @@ object TailscalePeerDiscovery {
                     online = peerOnline,
                     veloxActive = false,
                     userTag = peerUserTag,
+                    veloxId = peerVeloxId,
+                    macAddress = peerMac,
                 ),
             )
         }
@@ -584,10 +891,20 @@ object TailscalePeerDiscovery {
     ): List<DiscoveredPeer> {
         val slots = ArrayList<PeerSlot>()
 
-        fun findMatchingSlot(ip: String, lanIp: String?): PeerSlot? {
+        fun findMatchingSlot(ip: String, lanIp: String?, veloxId: String?): PeerSlot? {
+            if (veloxId != null) {
+                slots.firstOrNull { it.veloxId?.equals(veloxId, ignoreCase = true) == true }
+                    ?.let { return it }
+            }
             val ipIsTs = isTailscaleCgnatIpv4(ip)
             return slots.firstOrNull { slot ->
-                if (ipIsTs && isTailscaleCgnatIpv4(slot.ip) && !slot.ip.equals(ip, ignoreCase = true)) {
+                if (veloxId != null &&
+                    slot.veloxId != null &&
+                    !slot.veloxId.equals(veloxId, ignoreCase = true)
+                ) {
+                    // Never merge two distinct Velox identities even if they share a private LAN IP.
+                    false
+                } else if (ipIsTs && isTailscaleCgnatIpv4(slot.ip) && !slot.ip.equals(ip, ignoreCase = true)) {
                     // Never collapse two distinct Tailscale hosts even if they share a LAN subnet IP.
                     false
                 } else {
@@ -606,11 +923,13 @@ object TailscalePeerDiscovery {
             val cleanOs = sanitizeLabel(peer.os, 24)?.lowercase(Locale.US) ?: "windows"
             val cleanPort = peer.port.takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
             val cleanUserTag = VeloxPrefs.sanitizeUserTag(peer.userTag)
-            // Only direct host UDP replies (authority >= 3) can assert live Velox availability.
+            val cleanVeloxId = sanitizeVeloxId(peer.veloxId)
+            val cleanMac = VeloxPrefs.normalizeMacAddress(peer.macAddress)
+            // Only direct host UDP/mDNS replies (authority >= 3) can assert live Velox availability.
             val liveVelox = authority >= 3 && peer.veloxActive
             val liveOnline = authority >= 2 && (peer.online || liveVelox)
 
-            val existing = findMatchingSlot(cleanIp, cleanLanIp)
+            val existing = findMatchingSlot(cleanIp, cleanLanIp, cleanVeloxId)
             if (existing == null) {
                 slots.add(
                     PeerSlot(
@@ -622,6 +941,8 @@ object TailscalePeerDiscovery {
                         online = liveOnline,
                         veloxActive = liveVelox,
                         userTag = cleanUserTag,
+                        veloxId = cleanVeloxId,
+                        macAddress = cleanMac,
                         authority = authority,
                     ),
                 )
@@ -643,6 +964,8 @@ object TailscalePeerDiscovery {
                 if (cleanOs.isNotEmpty()) existing.os = cleanOs
                 existing.port = cleanPort
                 if (cleanUserTag != null) existing.userTag = cleanUserTag
+                if (cleanVeloxId != null) existing.veloxId = cleanVeloxId
+                if (cleanMac != null) existing.macAddress = cleanMac
                 existing.authority = authority
             } else {
                 if (existing.lanIp == null) {
@@ -660,6 +983,12 @@ object TailscalePeerDiscovery {
                 }
                 if (existing.userTag == null && cleanUserTag != null) {
                     existing.userTag = cleanUserTag
+                }
+                if (existing.veloxId == null && cleanVeloxId != null) {
+                    existing.veloxId = cleanVeloxId
+                }
+                if (existing.macAddress == null && cleanMac != null) {
+                    existing.macAddress = cleanMac
                 }
             }
         }
@@ -684,6 +1013,8 @@ object TailscalePeerDiscovery {
                     online = slot.online || slot.veloxActive,
                     veloxActive = slot.veloxActive,
                     userTag = slot.userTag,
+                    veloxId = slot.veloxId,
+                    macAddress = slot.macAddress,
                 )
             }
             .sortedWith(
@@ -724,8 +1055,9 @@ object TailscalePeerDiscovery {
                 if (ifName.startsWith("tailscale") || ifName.startsWith("wg") || ifName.startsWith("tun")) {
                     continue
                 }
+                val isUsbTether = isUsbTetheringInterface(ifName)
                 val usable = try {
-                    iface.isUp && !iface.isLoopback && !iface.isPointToPoint
+                    iface.isUp && !iface.isLoopback && (isUsbTether || !iface.isPointToPoint)
                 } catch (_: SocketException) {
                     false
                 } catch (_: SecurityException) {
@@ -733,13 +1065,24 @@ object TailscalePeerDiscovery {
                 }
                 if (!usable) continue
                 for (ifAddr in iface.interfaceAddresses.orEmpty()) {
-                    val bcast = ifAddr?.broadcast as? Inet4Address ?: continue
-                    val bcastIp = normalizeIpv4(bcast.hostAddress) ?: continue
-                    if (bcastIp != "0.0.0.0" &&
+                    val bcast = ifAddr?.broadcast as? Inet4Address
+                    val bcastIp = bcast?.hostAddress?.let(::normalizeIpv4)
+                    if (bcastIp != null &&
+                        bcastIp != "0.0.0.0" &&
                         !bcastIp.startsWith("127.") &&
                         !isTailscaleCgnatIpv4(bcastIp)
                     ) {
                         targets.add(bcastIp)
+                    } else if (isUsbTether) {
+                        val localIpv4 = (ifAddr?.address as? Inet4Address)?.hostAddress?.let(::normalizeIpv4)
+                        if (localIpv4 != null &&
+                            isAllowedDiscoveryIpv4(localIpv4) &&
+                            !isTailscaleCgnatIpv4(localIpv4)
+                        ) {
+                            computeSubnetBroadcast(localIpv4, ifAddr.networkPrefixLength)?.let {
+                                targets.add(it)
+                            }
+                        }
                     }
                 }
             }
@@ -826,6 +1169,22 @@ object TailscalePeerDiscovery {
         return out
     }
 
+    private fun ipv4ToInt(ipv4: String): Int? {
+        val bytes = parseIpv4Bytes(ipv4) ?: return null
+        return ((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF)
+    }
+
+    private fun computeSubnetBroadcast(ipv4: String, prefixLen: Short): String? {
+        val prefix = prefixLen.toInt().takeIf { it in 8..30 } ?: 24
+        val ipInt = ipv4ToInt(ipv4) ?: return null
+        val mask = (-1) shl (32 - prefix)
+        val bcast = ipInt or mask.inv()
+        return "${(bcast ushr 24) and 0xFF}.${(bcast ushr 16) and 0xFF}.${(bcast ushr 8) and 0xFF}.${bcast and 0xFF}"
+    }
+
     private fun normalizeIpv4(raw: String?): String? {
         val bytes = parseIpv4Bytes(raw) ?: return null
         return "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
@@ -854,6 +1213,15 @@ object TailscalePeerDiscovery {
 
     private fun sanitizeLabel(raw: String?, maxLen: Int): String? =
         VeloxPrefs.sanitizeDisplayText(raw, maxLen)
+
+    private fun sanitizeVeloxId(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 64) return null
+        if (!trimmed.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }) {
+            return null
+        }
+        return trimmed
+    }
 
     private fun JSONObject.optNonNullString(key: String): String? {
         if (!has(key) || isNull(key)) return null

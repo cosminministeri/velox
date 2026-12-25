@@ -1,6 +1,9 @@
 package com.velox.remote.ui
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
@@ -11,11 +14,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,11 +35,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -49,8 +62,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,20 +74,32 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -92,7 +119,10 @@ import com.velox.remote.input.VideoViewportGeometry
 import com.velox.remote.input.veloxTouchInput
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.video.HardwareDecoder
+import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Full-screen hardware-accelerated remote streaming UI.
@@ -122,6 +152,8 @@ fun StreamScreen(
     val activeDisplayIndex by session.activeDisplayIndex.collectAsState()
     val hostTelemetry by session.hostTelemetry.collectAsState()
     val audioMuted by session.audioMuted.collectAsState()
+    val hostVolumePercent by session.hostVolumePercent.collectAsState()
+    val hostVolumeMuted by session.hostVolumeMuted.collectAsState()
     val decodeMs by session.decodeMs.collectAsState()
     val fileTransferStatus by session.fileTransferStatus.collectAsState()
     val remoteDirListing by session.remoteDirListing.collectAsState()
@@ -142,12 +174,15 @@ fun StreamScreen(
     val touchState = remember(session) { TouchControllerState(initialInputMode = defaultMode) }
 
     var showStatsHud by remember(context) { mutableStateOf(VeloxPrefs.isStatsHudEnabled(context)) }
+    var showControlsPanel by remember(session) { mutableStateOf(false) }
     var showImeBar by remember { mutableStateOf(false) }
     var showFileTransferSheet by remember(session) { mutableStateOf(false) }
     var smartExcludeEnabled by remember { mutableStateOf(true) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
+    var handleDockedRight by remember(session) { mutableStateOf(true) }
+    var handleVerticalFraction by remember(session) { mutableFloatStateOf(0.10f) }
 
     val pickFilesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -194,12 +229,36 @@ fun StreamScreen(
         }
     }
 
-    // Keep display awake while streaming.
-    DisposableEffect(view) {
-        val previous = view.keepScreenOn
+    // Keep display awake and enable transient immersive system bars while streaming.
+    DisposableEffect(view, lifecycleOwner) {
+        val previousKeepScreenOn = view.keepScreenOn
         view.keepScreenOn = true
+        val window = view.context.findStreamActivity()?.window
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, view) }
+        val previousBehavior = insetsController?.systemBarsBehavior
+        val applyImmersive: () -> Unit = {
+            if (insetsController != null) {
+                insetsController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                insetsController.hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        applyImmersive()
+        val resumeObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                applyImmersive()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(resumeObserver)
         onDispose {
-            view.keepScreenOn = previous
+            lifecycleOwner.lifecycle.removeObserver(resumeObserver)
+            view.keepScreenOn = previousKeepScreenOn
+            if (insetsController != null) {
+                if (previousBehavior != null) {
+                    insetsController.systemBarsBehavior = previousBehavior
+                }
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 
@@ -377,193 +436,152 @@ fun StreamScreen(
         }
     }
 
-    // System back button: exit immediately if disconnected, close sheets/IME first, otherwise confirm disconnect.
+    // System back button: exit immediately if disconnected, close panels/sheets/IME first, otherwise confirm disconnect.
     BackHandler {
         when {
             disconnectReason != null -> exitStreamSafely()
             showFileTransferSheet -> showFileTransferSheet = false
+            showControlsPanel -> showControlsPanel = false
             showImeBar -> showImeBar = false
             else -> showDisconnectConfirm = true
         }
     }
 
-    BoxWithConstraints(
+    val effectiveShowImeBar = showImeBar && disconnectReason == null
+    val effectiveShowControlsPanel = showControlsPanel && disconnectReason == null
+
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .clipToBounds(),
+            .background(Color.Black),
     ) {
-        val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val viewportHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-        val geometry = remember(viewportWidthPx, viewportHeightPx, videoSize) {
-            VideoViewportGeometry.compute(
-                viewportWidth = viewportWidthPx,
-                viewportHeight = viewportHeightPx,
-                videoWidth = videoSize.first,
-                videoHeight = videoSize.second,
-            )
-        }
-        val latestGeometry by rememberUpdatedState(geometry)
-
-        LaunchedEffect(geometry) {
-            touchState.clampToGeometry(geometry)
-        }
-
-        val fittedWidthDp = with(density) { geometry.fittedWidth.toDp() }
-        val fittedHeightDp = with(density) { geometry.fittedHeight.toDp() }
-        val effectiveShowImeBar = showImeBar && disconnectReason == null
-
-        // Hardware-decoded TextureView centered with exact aspect ratio and frame-locked zoom/pan transform
-        Box(
+        // Video viewport + multi-touch input + virtual cursor isolated safely away from display cutout / notch
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = touchState.scale
-                    scaleY = touchState.scale
-                    translationX = touchState.panX
-                    translationY = touchState.panY
-                },
-            contentAlignment = Alignment.Center,
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .clipToBounds(),
         ) {
-            AndroidView(
-                factory = { viewContext ->
-                    TextureView(viewContext).apply {
-                        isOpaque = true
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(
-                                surfaceTexture: SurfaceTexture,
-                                width: Int,
-                                height: Int,
-                            ) {
-                                recoveryState.reset(mainHandler)
-                                val previous = surfaceHolder[0]
-                                if (previous != null) {
-                                    session.detachDecoder()
-                                    surfaceHolder[0] = null
-                                    previous.release()
-                                }
-                                val surface = AndroidSurface(surfaceTexture)
-                                surfaceHolder[0] = surface
-                                latestAttachDecoder(surface)
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(
-                                surfaceTexture: SurfaceTexture,
-                                width: Int,
-                                height: Int,
-                            ) = Unit
-
-                            override fun onSurfaceTextureDestroyed(
-                                surfaceTexture: SurfaceTexture,
-                            ): Boolean {
-                                recoveryState.cancel(mainHandler)
-                                // Must release MediaCodec synchronously before Surface & SurfaceTexture.
-                                session.detachDecoder()
-                                val surfaceToRelease = surfaceHolder[0]
-                                surfaceHolder[0] = null
-                                surfaceToRelease?.release()
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) =
-                                Unit
-                        }
-                    }
-                },
-                modifier = Modifier.size(width = fittedWidthDp, height = fittedHeightDp),
-            )
-        }
-
-        // Full-viewport multi-touch gesture layer (Trackpad / Direct Touch / Pinch-Zoom / Swipes)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .veloxTouchInput(
-                    state = touchState,
-                    session = session.handle,
-                    hostPlatform = welcome.hostPlatform,
-                    geometryProvider = { latestGeometry },
-                    density = density.density,
-                    onAltReleased = { altSticky = false },
-                ),
-        )
-
-        // Crisp virtual cursor overlay in Trackpad mode
-        if (touchState.inputMode == InputMode.TRACKPAD) {
-            VirtualCursorOverlay(
-                cursorPos = touchState.videoNormToScreen(
-                    xNorm = touchState.cursorXNorm,
-                    yNorm = touchState.cursorYNorm,
-                    geometry = geometry,
-                ),
-                isDragging = touchState.isDraggingLeftButton,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // Floating collapsible QuickKeyBar + translucent Stats HUD pill stacked safely below safeDrawing insets
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+            val viewportHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+            val geometry = remember(viewportWidthPx, viewportHeightPx, videoSize) {
+                VideoViewportGeometry.compute(
+                    viewportWidth = viewportWidthPx,
+                    viewportHeight = viewportHeightPx,
+                    videoWidth = videoSize.first,
+                    videoHeight = videoSize.second,
                 )
-                .padding(top = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            QuickKeyBar(
-                session = session.handle,
-                hostPlatform = welcome.hostPlatform,
-                touchState = touchState,
-                qualityProfile = qualityProfile,
-                ctrlSticky = ctrlSticky,
-                altSticky = altSticky,
-                showStatsHud = showStatsHud,
-                showImeBar = effectiveShowImeBar,
-                onToggleCtrl = {
-                    val next = !ctrlSticky
-                    ctrlSticky = next
-                    KeyMapper.sendKeyState(session.handle, KeyMapper.LCTRL, pressed = next)
-                },
-                onToggleAlt = {
-                    val next = !altSticky
-                    altSticky = next
-                    KeyMapper.sendKeyState(session.handle, KeyMapper.LALT, pressed = next)
-                },
-                onClearCtrlSticky = { ctrlSticky = false },
-                onClearAltSticky = { altSticky = false },
-                onToggleImeBar = { showImeBar = it },
-                onToggleStatsHud = {
-                    val next = !showStatsHud
-                    showStatsHud = next
-                    VeloxPrefs.setStatsHudEnabled(context, next)
-                },
-                onSelectQualityProfile = { profile -> session.setQualityProfileSafe(profile) },
-                onSendCtrlAltDel = { session.sendCtrlAltDel() },
-                displays = displays,
-                activeDisplayIndex = activeDisplayIndex,
-                audioMuted = audioMuted,
-                onSwitchDisplay = { displayIndex -> session.switchDisplay(displayIndex) },
-                onToggleAudioMute = { session.toggleAudioMute() },
-                fileTransferActive = fileTransferStatus.active,
-                onOpenFileTransfer = {
-                    showImeBar = false
-                    showFileTransferSheet = true
-                },
-                onSendClipboardNow = {
-                    session.sendClipboardNow()
-                },
-                onDisconnectClick = {
-                    showImeBar = false
-                    showFileTransferSheet = false
-                    showDisconnectConfirm = true
-                },
-                modifier = Modifier.fillMaxWidth(),
+            }
+            val latestGeometry by rememberUpdatedState(geometry)
+
+            LaunchedEffect(geometry) {
+                touchState.clampToGeometry(geometry)
+            }
+
+            val fittedWidthDp = with(density) { geometry.fittedWidth.toDp() }
+            val fittedHeightDp = with(density) { geometry.fittedHeight.toDp() }
+
+            // Hardware-decoded TextureView centered with exact aspect ratio and frame-locked zoom/pan transform
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = touchState.scale
+                        scaleY = touchState.scale
+                        translationX = touchState.panX
+                        translationY = touchState.panY
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AndroidView(
+                    factory = { viewContext ->
+                        TextureView(viewContext).apply {
+                            isOpaque = true
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(
+                                    surfaceTexture: SurfaceTexture,
+                                    width: Int,
+                                    height: Int,
+                                ) {
+                                    recoveryState.reset(mainHandler)
+                                    val previous = surfaceHolder[0]
+                                    if (previous != null) {
+                                        session.detachDecoder()
+                                        surfaceHolder[0] = null
+                                        previous.release()
+                                    }
+                                    val surface = AndroidSurface(surfaceTexture)
+                                    surfaceHolder[0] = surface
+                                    latestAttachDecoder(surface)
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(
+                                    surfaceTexture: SurfaceTexture,
+                                    width: Int,
+                                    height: Int,
+                                ) = Unit
+
+                                override fun onSurfaceTextureDestroyed(
+                                    surfaceTexture: SurfaceTexture,
+                                ): Boolean {
+                                    recoveryState.cancel(mainHandler)
+                                    // Must release MediaCodec synchronously before Surface & SurfaceTexture.
+                                    session.detachDecoder()
+                                    val surfaceToRelease = surfaceHolder[0]
+                                    surfaceHolder[0] = null
+                                    surfaceToRelease?.release()
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) =
+                                    Unit
+                            }
+                        }
+                    },
+                    modifier = Modifier.size(width = fittedWidthDp, height = fittedHeightDp),
+                )
+            }
+
+            // Full-viewport multi-touch gesture layer (Trackpad / Direct Touch / Pinch-Zoom / Swipes)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .veloxTouchInput(
+                        state = touchState,
+                        session = session.handle,
+                        hostPlatform = welcome.hostPlatform,
+                        geometryProvider = { latestGeometry },
+                        density = density.density,
+                        onAltReleased = { altSticky = false },
+                    ),
             )
 
-            if (showStatsHud) {
+            // Crisp virtual cursor overlay in Trackpad mode
+            if (touchState.inputMode == InputMode.TRACKPAD) {
+                VirtualCursorOverlay(
+                    cursorPos = touchState.videoNormToScreen(
+                        xNorm = touchState.cursorXNorm,
+                        yNorm = touchState.cursorYNorm,
+                        geometry = geometry,
+                    ),
+                    isDragging = touchState.isDraggingLeftButton,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+
+        // Optional Stats HUD (hidden by default unless explicitly enabled in Quick Controls / Settings)
+        if (showStatsHud && disconnectReason == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    )
+                    .padding(top = 8.dp, start = 8.dp, end = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 StatsHudBadge(
                     stats = stats,
                     hostTelemetry = hostTelemetry,
@@ -571,12 +589,128 @@ fun StreamScreen(
                     codec = activeCodec,
                     videoWidth = videoSize.first,
                     videoHeight = videoSize.second,
-                    modifier = Modifier.padding(horizontal = 8.dp),
                 )
             }
         }
 
-        // Compact IME bar above soft keyboard when toggled on (PC hosts only)
+        // Single discreet draggable Velox floating button (+ inline Reset Zoom chip only when zoomed)
+        if (disconnectReason == null) {
+            FloatingVeloxHandleLayer(
+                dockedRight = handleDockedRight,
+                verticalFraction = handleVerticalFraction,
+                panelOpen = effectiveShowControlsPanel,
+                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted,
+                isZoomed = touchState.isZoomed,
+                zoomScale = touchState.scale,
+                onDockChanged = { right, fraction ->
+                    handleDockedRight = right
+                    handleVerticalFraction = fraction
+                },
+                onTogglePanel = { showControlsPanel = !showControlsPanel },
+                onResetZoom = { touchState.resetZoom() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Quick Controls Panel opened by tapping the floating handle (tap outside to dismiss)
+        AnimatedVisibility(
+            visible = effectiveShowControlsPanel,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        showControlsPanel = false
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(12.dp),
+                    contentAlignment = if (handleDockedRight) Alignment.TopEnd else Alignment.TopStart,
+                ) {
+                    Box(
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            // Consume taps inside the panel so they don't dismiss via backdrop.
+                        },
+                    ) {
+                        QuickControlsPanel(
+                            hostLabel = session.hostLabel,
+                            session = session.handle,
+                            hostPlatform = welcome.hostPlatform,
+                            touchState = touchState,
+                            qualityProfile = qualityProfile,
+                            ctrlSticky = ctrlSticky,
+                            altSticky = altSticky,
+                            showStatsHud = showStatsHud,
+                            showImeBar = effectiveShowImeBar,
+                            onToggleCtrl = {
+                                val next = !ctrlSticky
+                                ctrlSticky = next
+                                KeyMapper.sendKeyState(session.handle, KeyMapper.LCTRL, pressed = next)
+                            },
+                            onToggleAlt = {
+                                val next = !altSticky
+                                altSticky = next
+                                KeyMapper.sendKeyState(session.handle, KeyMapper.LALT, pressed = next)
+                            },
+                            onClearCtrlSticky = { ctrlSticky = false },
+                            onClearAltSticky = { altSticky = false },
+                            onToggleImeBar = { showImeBar = it },
+                            onToggleStatsHud = {
+                                val next = !showStatsHud
+                                showStatsHud = next
+                                VeloxPrefs.setStatsHudEnabled(context, next)
+                            },
+                            onSelectQualityProfile = { profile ->
+                                session.setQualityProfileSafe(profile)
+                            },
+                            onSendCtrlAltDel = { session.sendCtrlAltDel() },
+                            displays = displays,
+                            activeDisplayIndex = activeDisplayIndex,
+                            audioMuted = audioMuted,
+                            onSwitchDisplay = { displayIndex -> session.switchDisplay(displayIndex) },
+                            onToggleAudioMute = { session.toggleAudioMute() },
+                            fileTransferActive = fileTransferStatus.active,
+                            onOpenFileTransfer = {
+                                showImeBar = false
+                                showFileTransferSheet = true
+                            },
+                            onSendClipboardNow = {
+                                session.sendClipboardNow()
+                            },
+                            hostVolumePercent = hostVolumePercent,
+                            hostVolumeMuted = hostVolumeMuted,
+                            onSetHostVolume = { level, muted ->
+                                session.setHostVolume(level, muted)
+                            },
+                            onSendPowerAction = { action ->
+                                session.sendPowerAction(action)
+                            },
+                            onDisconnectClick = {
+                                showImeBar = false
+                                showFileTransferSheet = false
+                                showDisconnectConfirm = true
+                            },
+                            onDismiss = { showControlsPanel = false },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact IME bar above soft keyboard when toggled on
         if (effectiveShowImeBar) {
             CompactImeInputBar(
                 session = session.handle,
@@ -676,15 +810,15 @@ fun StreamScreen(
         // Confirm disconnect modal overlay
         if (showDisconnectConfirm && disconnectReason == null) {
             StreamModalOverlay(
-                title = "Disconnect Session?",
-                body = "End live streaming session with ${session.hostLabel}?",
-                primaryLabel = "Disconnect",
+                title = "Disconnettere la sessione?",
+                body = "Terminare lo streaming attivo con ${session.hostLabel}?",
+                primaryLabel = "Disconnetti",
                 primaryDanger = true,
                 onPrimaryClick = {
                     showDisconnectConfirm = false
                     exitStreamSafely()
                 },
-                secondaryLabel = "Stay Connected",
+                secondaryLabel = "Rimani connesso",
                 onSecondaryClick = { showDisconnectConfirm = false },
             )
         }
@@ -692,14 +826,256 @@ fun StreamScreen(
         // Remote disconnection overlay
         if (disconnectReason != null) {
             StreamModalOverlay(
-                title = "Session Ended",
-                body = disconnectReason ?: "Disconnected from host.",
-                primaryLabel = "Return to Connect",
+                title = "Sessione terminata",
+                body = disconnectReason ?: "Disconnesso dall'host.",
+                primaryLabel = "Torna alla Home",
                 primaryDanger = false,
                 onPrimaryClick = exitStreamSafely,
             )
         }
     }
+}
+
+@Composable
+private fun FloatingVeloxHandleLayer(
+    dockedRight: Boolean,
+    verticalFraction: Float,
+    panelOpen: Boolean,
+    hasActiveBadge: Boolean,
+    isZoomed: Boolean,
+    zoomScale: Float,
+    onDockChanged: (dockedRight: Boolean, verticalFraction: Float) -> Unit,
+    onTogglePanel: () -> Unit,
+    onResetZoom: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+
+    BoxWithConstraints(
+        modifier = modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(10.dp),
+    ) {
+        val handleSizeDp = 48.dp
+        val containerW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val containerH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val handleSizePx = with(density) { handleSizeDp.toPx() }
+        val maxX = (containerW - handleSizePx).coerceAtLeast(0f)
+        val maxY = (containerH - handleSizePx).coerceAtLeast(0f)
+
+        var isDragging by remember { mutableStateOf(false) }
+        var liveX by remember { mutableFloatStateOf(if (dockedRight) maxX else 0f) }
+        var liveY by remember { mutableFloatStateOf((verticalFraction * maxY).coerceIn(0f, maxY)) }
+        val snapOffsetX = remember { Animatable(0f) }
+        val placedOffset = remember { floatArrayOf(0f, 0f) }
+
+        val latestContainerW by rememberUpdatedState(containerW)
+        val latestMaxX by rememberUpdatedState(maxX)
+        val latestMaxY by rememberUpdatedState(maxY)
+        val latestDockedRight by rememberUpdatedState(dockedRight)
+        val latestVerticalFraction by rememberUpdatedState(verticalFraction)
+        val latestOnDockChanged by rememberUpdatedState(onDockChanged)
+        val latestOnTogglePanel by rememberUpdatedState(onTogglePanel)
+
+        val displayX = if (isDragging) {
+            liveX.coerceIn(0f, maxX)
+        } else {
+            ((if (dockedRight) maxX else 0f) + snapOffsetX.value).coerceIn(0f, maxX)
+        }
+        val displayY = if (isDragging) {
+            liveY.coerceIn(0f, maxY)
+        } else {
+            (verticalFraction * maxY).coerceIn(0f, maxY)
+        }
+
+        // Discreet inline Zoom Reset chip beside the floating handle when zoomed in (> 1.05x)
+        AnimatedVisibility(
+            visible = isZoomed && !panelOpen && !isDragging,
+            enter = fadeIn() + scaleIn(initialScale = 0.92f),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier
+                .align(if (dockedRight) Alignment.TopEnd else Alignment.TopStart)
+                .offset { IntOffset(0, displayY.roundToInt()) }
+                .padding(
+                    end = if (dockedRight) handleSizeDp + 8.dp else 0.dp,
+                    start = if (!dockedRight) handleSizeDp + 8.dp else 0.dp,
+                ),
+        ) {
+            Surface(
+                onClick = onResetZoom,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = String.format(
+                            Locale.US,
+                            "Reimposta zoom da %.1f per",
+                            zoomScale,
+                        )
+                    },
+                shape = RoundedCornerShape(24.dp),
+                color = VeloxColors.Obsidian.copy(alpha = 0.84f),
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "Reset %.1f×", zoomScale),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.CyanOnContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Single discreet draggable floating handle with automatic left/right edge snap
+        val borderColor = when {
+            panelOpen || isDragging || hasActiveBadge -> VeloxColors.Cyan
+            else -> VeloxColors.Cyan.copy(alpha = 0.62f)
+        }
+        val bgAlpha = if (panelOpen || isDragging) 0.92f else 0.72f
+
+        Surface(
+            modifier = Modifier
+                .offset {
+                    val ox = displayX.roundToInt()
+                    val oy = displayY.roundToInt()
+                    placedOffset[0] = ox.toFloat()
+                    placedOffset[1] = oy.toFloat()
+                    IntOffset(ox, oy)
+                }
+                .size(handleSizeDp)
+                .semantics {
+                    contentDescription = if (panelOpen) {
+                        "Chiudi controlli Velox"
+                    } else {
+                        "Apri controlli Velox"
+                    }
+                    role = Role.Button
+                    onClick {
+                        latestOnTogglePanel()
+                        true
+                    }
+                }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pointerId = down.id
+                        val startHandleX = (
+                            (if (latestDockedRight) latestMaxX else 0f) + snapOffsetX.value
+                            ).coerceIn(0f, latestMaxX)
+                        val startHandleY =
+                            (latestVerticalFraction * latestMaxY).coerceIn(0f, latestMaxY)
+                        val startParentX = placedOffset[0] + down.position.x
+                        val startParentY = placedOffset[1] + down.position.y
+                        var currentX = startHandleX
+                        var currentY = startHandleY
+                        var dragged = false
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            val parentX = placedOffset[0] + change.position.x
+                            val parentY = placedOffset[1] + change.position.y
+                            val totalDx = parentX - startParentX
+                            val totalDy = parentY - startParentY
+
+                            if (!dragged && hypot(totalDx, totalDy) > touchSlop) {
+                                dragged = true
+                                isDragging = true
+                            }
+                            if (dragged) {
+                                currentX = (startHandleX + totalDx).coerceIn(0f, latestMaxX)
+                                currentY = (startHandleY + totalDy).coerceIn(0f, latestMaxY)
+                                liveX = currentX
+                                liveY = currentY
+                                change.consume()
+                            }
+                        }
+
+                        if (!dragged) {
+                            latestOnTogglePanel()
+                        } else {
+                            val targetRight =
+                                (currentX + handleSizePx * 0.5f) >= latestContainerW * 0.5f
+                            val targetFraction = if (latestMaxY > 0f) {
+                                (currentY / latestMaxY).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                            val edgeX = if (targetRight) latestMaxX else 0f
+                            val deltaFromEdge = currentX - edgeX
+                            latestOnDockChanged(targetRight, targetFraction)
+                            isDragging = false
+                            coroutineScope.launch {
+                                snapOffsetX.snapTo(deltaFromEdge)
+                                snapOffsetX.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 520f,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                },
+            shape = CircleShape,
+            color = VeloxColors.Obsidian.copy(alpha = bgAlpha),
+            border = BorderStroke(1.25.dp, borderColor),
+            shadowElevation = 6.dp,
+        ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(modifier = Modifier.size(20.dp)) {
+                    val vPath = Path().apply {
+                        moveTo(size.width * 0.16f, size.height * 0.22f)
+                        lineTo(size.width * 0.50f, size.height * 0.80f)
+                        lineTo(size.width * 0.84f, size.height * 0.22f)
+                    }
+                    drawPath(
+                        path = vPath,
+                        color = if (panelOpen) VeloxColors.Cyan else VeloxColors.TextPrimary,
+                        style = Stroke(
+                            width = 2.6.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                        ),
+                    )
+                }
+
+                if (hasActiveBadge) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .size(7.dp)
+                            .background(VeloxColors.Cyan, CircleShape),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun Context.findStreamActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return current as? Activity
 }
 
 @Composable
@@ -1036,6 +1412,13 @@ private fun StreamModalOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.72f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
+                // Consume background touches so they never leak to the remote desktop.
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {

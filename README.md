@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.16.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.17.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,7 +27,10 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.15.0 (Amici `Username#12345` · DX11/DX12 · Kick · Fortress)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.17.0 (Zero-Friction UI · QR & mDNS · TwinDesk Engine `tdv2`/WoL · DX12)** | Client tradizionali (Electron / Cloud) |
+|---|---|---|
+| **Interfaccia Zero-Attrito & Discovery Automatico per Nome** | **Home ultra-pulita PC + Android** (solo barra di ricerca in tempo reale + pulsante **QR Code** + card grandi con Nome, pallino Online/Offline e bottone **`Connetti`**; tutti i parametri tecnici nascosti in **`⚙ Impostazioni → Avanzate`**) · **Auto-Discovery LAN mDNS (`_velox._udp.local`) + UDP Broadcast + Tailscale + USB Tethering** con nome PC modificabile e toggle reale **"Pronto per la connessione" ON/OFF** · **primo collegamento in 1 tap o QR Code** con conferma sul PC e salvataggio automatico | Interfacce affollate di IP/porte, account cloud o Electron pesante |
+| **Input Lane `tdv2`, Wake-on-LAN, Azioni PC & Share Sheet** | **Movimenti mouse su datagrammi QUIC da 13B** (zero Head-of-Line blocking, retransmit `+8ms/+24ms` + click fence + **DSCP CS4 QoS**) · **Wake-on-LAN 1-tap (`Accendi` + `Connetti`)** con MAC rilevato via `SendARP` · **`Blocca PC`, `Sospendi PC` e Volume PC** dal telefono · **Clipboard sicura Password-Manager** (skip automatico Bitwarden/1Password/KeePass/Windows Hello) · **Android Share Sheet (`Condividi → Invia al PC con Velox`)** · **Streaming Android pulito + Safe-Area Notch** con singolo bottone flottante | Mouse bloccato dietro file/video, nessun WoL o clipboard che esporta password |
 |---|---|---|
 | **Aggiunta Amici stile Parsec (`Username#12345`)** | **Username personalizzabile durante l'installazione** (e modificabile in app) + **codice a 5 cifre `#XXXXX` generato automaticamente in modo univoco e mai ripetibile** · aggiungi PC o smartphone digitando solo **`Cosmin#48291`** → richiesta live cifrata TLS 1.3 con codice anti-MITM e approvazione 1-click (`Libero` / `Conferma` / `Rifiuta`) | Account cloud obbligatori o link complessi da copiare manualmente |
 | **Motore Grafico Client PC (DirectX 11 / DirectX 12)** | **Scelta diretta in `⚙ Impostazioni → Client (Viewer) → Motore Grafico`**: **DirectX 11** *(default)* oppure **DirectX 12 nativo** (`ID3D12Device`, `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING`, shader HLSL BT.709 anti-bleed e **Zero-Copy GPU-to-GPU D3D11→D3D12** con shared fence, fallback automatico a DX11 e badge live **`DX12`** in HUD/Overlay) | Solo un backend fisso o compositing browser/WebGL |
@@ -57,13 +60,13 @@ Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un 
       <img src="docs/assets/windows-dashboard.png" alt="Velox — App Desktop Windows Nativa" width="380" />
       <br />
       <strong>Windows Desktop App (<code>Velox.exe</code>)</strong><br />
-      <sub>GPU Direct2D + DirectWrite widescreen stile Parsec · 1-Click <code>Attiva Admin + UAC</code> · Griglia card dispositivi · Viewer DX11/DX12 integrato</sub>
+      <sub>Home Zero-Attrito GPU Direct2D · Nome modificabile + <code>Pronto ON/OFF</code> + <code>QR Code</code> nativo · Ricerca per nome mDNS/LAN · Viewer DX11/DX12</sub>
     </td>
     <td align="center" width="28%">
       <img src="docs/assets/android-connect.png" alt="Velox Android — Tab Connetti" width="235" />
       <br />
       <strong>Android — Connetti</strong><br />
-      <sub>Pulsante <code>↻ Aggiorna</code> 1-tap in cima · Card dispositivi 1-tap <code>▶</code> · Qualità 1440p &amp; Codec H.264/HEVC</sub>
+      <sub>Home Zero-Attrito con ricerca per nome + scanner QR nativo offline · Card grandi <code>Connetti</code> / <code>Accendi</code> WoL · Stream pulito Safe-Area Notch</sub>
     </td>
     <td align="center" width="28%">
       <img src="docs/assets/android-share.png" alt="Velox Android — Tab Condividi" width="235" />
@@ -109,7 +112,16 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.15.0 — Amici Parsec-Style `Username#12345`, DirectX 12 Nativo, Kick/Blocca dal Badge & Always-Admin Zero-UAC)
+### Scelte tecniche chiave (Velox v0.17.0 — Zero-Friction UI, QR & mDNS, Engine `tdv2`/WoL/Safe-Clipboard & Bulletproof Updater)
+- **Interfaccia Zero-Attrito, QR Code Nativo & Auto-Discovery mDNS/UDP (`qr.rs`, `mdns.rs`, `ui_d2d.rs`, `QrScannerDialog.kt`, `ConnectScreen.kt`, `StreamScreen.kt`):**
+  - La Home PC e Android mostra solo **barra di ricerca per nome**, **QR Code** (encoder ISO/IEC 18004 puro Rust renderizzato pixel-perfect in Direct2D su PC; scanner Camera2 + ZXing offline su Android) e **card grandi con Nome, pallino Online/Offline e pulsante `Connetti`** — spostando tutte le opzioni tecniche dentro **`⚙ Impostazioni → Avanzate`**.
+  - Auto-discovery simultaneo su **LAN UDP Broadcast (`:47986`)**, **mDNS (`_velox._udp.local.` su `224.0.0.251:5353`, regola Firewall `LocalSubnet`)**, **Tailscale** e **USB Tethering** con nome PC modificabile e interruttore reale **"Pronto per la connessione" ON/OFF** (sospende QUIC, discovery e Signaling). Primo collegamento in **1 tap** o via QR con verifica certificato TLS 1.3 SHA-256 e conferma sul PC.
+  - Su Android durante lo streaming: schermo intero pulito con adattamento automatico **notch/cutout/safe-area** (`displayCutout` + `safeDrawing`), telemetria spenta di default e **un solo bottone discreto flottante** draggabile per tastiera, trackpad/touch, file, appunti, azioni PC e disconnessione.
+- **Punti di Forza TwinDesk in Nativo Rust/Kotlin (Zero Electron):**
+  - **Input Lane `tdv2` Zero-HoL & DSCP QoS:** movimenti mouse su datagrammi QUIC da 13 byte (`0x49`) con sequenza monotonica, ritrasmissione posizione finale a `+8ms`/`+24ms`, click fence FIFO e priorità **DSCP CS4 (`0x80`)**.
+  - **Wake-on-LAN 1-Tap & Azioni PC Remote:** rilevamento automatico MAC LAN via `SendARP`, tasti **`Accendi` + `Connetti`** affiancati sulle card Offline, e sezione collassabile **`Azioni PC`** su Android (**Volume PC** + **Muto** senza alterare il livello Windows, **`Blocca PC`** e **`Sospendi PC`** con conferma 2-step e audit log).
+  - **Clipboard Password-Manager Safe & Android Share Sheet:** salta automaticamente segreti copiati da password manager (Windows `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` / `CanIncludeInClipboardHistory==0` / `CanUploadToCloudClipboard==0` e Android `EXTRA_IS_SENSITIVE`); condivisione file/foto/link da qualsiasi app Android verso il PC tramite **`Condividi → Invia al PC con Velox`**.
+  - **Updater Android Blindato (`PackageInstaller` Session API + `android_meta.json`):** verifica rigorosa `versionCode` + firma + SHA-256 `android_meta.json` lato server P2P, installazione nativa via `PackageInstaller.Session` con esiti reali e auto-ripresa dopo *"Origini sconosciute"*.
 - **Sistema Amici Parsec-Style (`Username#12345` non ripetibile):**
   - Durante l'installazione con **`Velox-Setup.exe`** scegli direttamente il tuo **Username** (modificabile anche in seguito da Windows e Android); Velox genera automaticamente un **codice univoco a 5 cifre (`#XXXXX`)** tramite permutazione biiettiva CSPRNG a periodo completo su `00000..99999` con cronologia `retired_tags` e registro anti-collisione su `velox-signaling` (garantendo combinazioni mai ripetibili e protette da hijacking).
   - Per aggiungere un amico non servono più link lunghi: apri **`+ Aggiungi Amico`** su PC o smartphone, digita **`Cosmin#48291`** e clicca **`Invia Richiesta`**. Velox risolve automaticamente il dispositivo su LAN, Tailscale o Signaling P2P, apre un canale **TLS 1.3** con verifica reale del certificato leaf SHA-256 + codice di controllo `XXXX-XXXX` su entrambi gli schermi e mostra il popup di accettazione (`Libero` / `Conferma` / `Rifiuta`) scambiando automaticamente segreti 80-bit unici per-amico (mantenendo anche il fallback per link `velox://friend?...`).

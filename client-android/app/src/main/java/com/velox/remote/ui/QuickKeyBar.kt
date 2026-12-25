@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
 import android.text.Selection
 import android.util.TypedValue
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -39,12 +41,22 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -64,6 +76,7 @@ import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
+import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.VeloxClientHandleInterface
 import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
@@ -80,15 +93,17 @@ private const val MAX_TEXT_PACKET_UTF16 = 256
 private const val MAX_EDITTEXT_BUFFER_CHARS = 64
 private const val KEEP_EDITTEXT_BUFFER_CHARS = 32
 private const val IME_SHOW_FALLBACK_DELAY_MS = 120L
+private const val HOST_VOLUME_THROTTLE_MS = 80L
 
 /**
- * Collapsible floating developer quick-action bar overlaid on top of the live video stream.
+ * Compact semi-transparent Quick Controls panel opened from the single floating Velox handle.
  *
- * Uses dark translucent obsidian glass matching [VeloxColors], WCAG AA contrast (>= 4.5:1),
- * and minimum 48dp touch targets across every interactive pill and key.
+ * Uses clear Italian labels, >= 48dp touch targets, collapsible PC/Android keys and Advanced
+ * sections, and vertical scrolling so every action remains accessible in short landscape viewports.
  */
 @Composable
-fun QuickKeyBar(
+fun QuickControlsPanel(
+    hostLabel: String,
     session: VeloxClientHandleInterface,
     hostPlatform: FfiPlatform,
     touchState: TouchControllerState,
@@ -105,6 +120,7 @@ fun QuickKeyBar(
     onToggleStatsHud: () -> Unit,
     onSelectQualityProfile: (FfiQualityProfile) -> Unit,
     onDisconnectClick: () -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     onSendCtrlAltDel: () -> Unit = {},
     displays: List<FfiDisplayInfo> = emptyList(),
@@ -115,8 +131,28 @@ fun QuickKeyBar(
     fileTransferActive: Boolean = false,
     onOpenFileTransfer: () -> Unit = {},
     onSendClipboardNow: () -> Unit = {},
+    hostVolumePercent: Int = 80,
+    hostVolumeMuted: Boolean = false,
+    onSetHostVolume: (Int, Boolean) -> Unit = { _, _ -> },
+    onSendPowerAction: (FfiRemotePowerAction) -> Unit = {},
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var keysExpanded by remember(hostPlatform) { mutableStateOf(ctrlSticky || altSticky) }
+    var pcActionsExpanded by remember(hostPlatform) { mutableStateOf(false) }
+    var pendingPowerAction by remember(hostPlatform) { mutableStateOf<FfiRemotePowerAction?>(null) }
+    var advancedExpanded by remember { mutableStateOf(false) }
+
+    var sliderVolume by remember { mutableFloatStateOf(hostVolumePercent.coerceIn(0, 100).toFloat()) }
+    var isDraggingVolume by remember { mutableStateOf(false) }
+    var lastSentVolumeStep by remember { mutableIntStateOf(hostVolumePercent.coerceIn(0, 100)) }
+    var lastVolumeSendMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(hostVolumePercent) {
+        if (!isDraggingVolume) {
+            val clamped = hostVolumePercent.coerceIn(0, 100)
+            sliderVolume = clamped.toFloat()
+            lastSentVolumeStep = clamped
+        }
+    }
 
     val sendAndroidActionSafe: (FfiAndroidAction) -> Unit = { action ->
         try {
@@ -126,419 +162,762 @@ fun QuickKeyBar(
         }
     }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 396.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = VeloxColors.Obsidian.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
     ) {
-        // Collapse / Expand pill handle + 1-tap Keyboard toggle (min 48dp touch targets)
-        Row(
+        Column(
             modifier = Modifier
-                .padding(horizontal = 8.dp)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Surface(
-                onClick = { expanded = !expanded },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .widthIn(min = 48.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.88f),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (expanded) VeloxColors.CyanBorder else VeloxColors.SlateBorder,
-                ),
+            // Panel header: Host name + active mode subtitle + optional Zoom reset + Close button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    val modeShort = if (touchState.inputMode == InputMode.TRACKPAD) "Trackpad" else "Touch"
-                    val modifierBadge = buildString {
+                    Text(
+                        text = hostLabel,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val modeDesc = if (touchState.inputMode == InputMode.TRACKPAD) {
+                        "Trackpad attivo"
+                    } else {
+                        "Touch diretto attivo"
+                    }
+                    val statusSuffix = buildString {
                         if (ctrlSticky) append(" · Ctrl")
                         if (altSticky) append(" · Alt")
                         if (audioMuted) append(" · Muto")
                     }
                     Text(
-                        text = if (expanded) {
-                            "Controls ▴"
-                        } else {
-                            "$modeShort$modifierBadge ▾"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (expanded) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+                        text = "$modeDesc$statusSuffix",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+
+                if (touchState.isZoomed) {
+                    QuickKeyChip(
+                        label = String.format(Locale.US, "Reset %.1f×", touchState.scale),
+                        active = true,
+                        onClick = { touchState.resetZoom() },
+                    )
+                }
+
+                Surface(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = "Chiudi controlli rapidi" },
+                    shape = CircleShape,
+                    color = VeloxColors.SlateContainer,
+                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "✕",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.TextPrimary,
+                        )
+                    }
+                }
             }
 
-            Surface(
-                onClick = { onToggleImeBar(!showImeBar) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .widthIn(min = 48.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = if (showImeBar) {
-                    VeloxColors.CyanContainer.copy(alpha = 0.94f)
+            // Primary actions grid (2-column, >= 48dp touch targets, clear Italian labels)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickActionTile(
+                    title = "Tastiera",
+                    subtitle = if (showImeBar) "Aperta" else "Scrivi testo",
+                    active = showImeBar,
+                    onClick = {
+                        val next = !showImeBar
+                        onToggleImeBar(next)
+                        if (next) onDismiss()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
+                val isTrackpad = touchState.inputMode == InputMode.TRACKPAD
+                QuickActionTile(
+                    title = if (isTrackpad) "Trackpad" else "Touch diretto",
+                    subtitle = if (isTrackpad) "Passa a Touch" else "Passa a Trackpad",
+                    active = true,
+                    onClick = {
+                        touchState.inputMode = if (isTrackpad) {
+                            InputMode.DIRECT_TOUCH
+                        } else {
+                            InputMode.TRACKPAD
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickActionTile(
+                    title = "File",
+                    subtitle = if (fileTransferActive) "Trasferimento attivo" else "Invia o scarica",
+                    active = fileTransferActive,
+                    showIndicatorDot = fileTransferActive,
+                    onClick = {
+                        onDismiss()
+                        onOpenFileTransfer()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
+                QuickActionTile(
+                    title = "Appunti",
+                    subtitle = "Invia subito",
+                    active = false,
+                    onClick = {
+                        onSendClipboardNow()
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickActionTile(
+                    title = if (audioMuted) "Muto" else "Audio",
+                    subtitle = if (audioMuted) "Tocca per riattivare" else "Audio attivo",
+                    active = !audioMuted,
+                    isWarning = audioMuted,
+                    onClick = onToggleAudioMute,
+                    modifier = Modifier.weight(1f),
+                )
+
+                if (displays.size > 1) {
+                    val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
+                    val displayNumber = if (currentPos >= 0) {
+                        currentPos + 1
+                    } else {
+                        (activeDisplayIndex + 1).coerceIn(1, displays.size)
+                    }
+                    val nextDisplay = if (currentPos >= 0) {
+                        displays[(currentPos + 1) % displays.size]
+                    } else {
+                        displays.first()
+                    }
+                    QuickActionTile(
+                        title = "Monitor $displayNumber/${displays.size}",
+                        subtitle = "Cambia schermo",
+                        active = true,
+                        onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Collapsible PC / Android quick keys section
+            val keysSectionTitle = if (hostPlatform == FfiPlatform.ANDROID) {
+                "Tasti Android"
+            } else {
+                "Tasti PC"
+            }
+            val keysSummary = buildString {
+                if (ctrlSticky) append("Ctrl")
+                if (altSticky) {
+                    if (isNotEmpty()) append(" + ")
+                    append("Alt")
+                }
+            }
+            PanelSectionToggleRow(
+                title = keysSectionTitle,
+                summary = keysSummary.ifEmpty { null },
+                expanded = keysExpanded,
+                onClick = { keysExpanded = !keysExpanded },
+            )
+
+            AnimatedVisibility(
+                visible = keysExpanded,
+                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+            ) {
+                if (hostPlatform == FfiPlatform.ANDROID) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QuickKeyChip(
+                            label = "Indietro",
+                            onClick = { sendAndroidActionSafe(FfiAndroidAction.BACK) },
+                        )
+                        QuickKeyChip(
+                            label = "Home",
+                            onClick = { sendAndroidActionSafe(FfiAndroidAction.HOME) },
+                        )
+                        QuickKeyChip(
+                            label = "Recenti",
+                            onClick = { sendAndroidActionSafe(FfiAndroidAction.RECENTS) },
+                        )
+                        QuickKeyChip(
+                            label = "Notifiche",
+                            onClick = { sendAndroidActionSafe(FfiAndroidAction.NOTIFICATIONS) },
+                        )
+                        QuickKeyChip(
+                            label = "Blocca",
+                            onClick = { sendAndroidActionSafe(FfiAndroidAction.LOCK_SCREEN) },
+                        )
+                    }
                 } else {
-                    VeloxColors.Obsidian.copy(alpha = 0.88f)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QuickKeyChip(
+                            label = "Esc",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.ESC) },
+                        )
+                        QuickKeyChip(
+                            label = "Tab",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.TAB) },
+                        )
+                        QuickKeyChip(
+                            label = "Ctrl",
+                            active = ctrlSticky,
+                            onClick = onToggleCtrl,
+                        )
+                        QuickKeyChip(
+                            label = "Alt",
+                            active = altSticky,
+                            onClick = onToggleAlt,
+                        )
+                        QuickKeyChip(
+                            label = "Win",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.LWIN) },
+                        )
+                        QuickKeyChip(
+                            label = "Win+X",
+                            onClick = { KeyMapper.sendCombo(session, KeyMapper.LWIN, KeyMapper.X) },
+                        )
+                        QuickKeyChip(
+                            label = "Alt+Tab",
+                            onClick = {
+                                KeyMapper.sendCombo(session, KeyMapper.LALT, KeyMapper.TAB)
+                                onClearAltSticky()
+                            },
+                        )
+                        QuickKeyChip(
+                            label = "←",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.LEFT) },
+                        )
+                        QuickKeyChip(
+                            label = "↑",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.UP) },
+                        )
+                        QuickKeyChip(
+                            label = "↓",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.DOWN) },
+                        )
+                        QuickKeyChip(
+                            label = "→",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.RIGHT) },
+                        )
+                        QuickKeyChip(
+                            label = "Ctrl+C",
+                            onClick = {
+                                KeyMapper.sendCombo(session, KeyMapper.LCTRL, KeyMapper.C)
+                                onClearCtrlSticky()
+                            },
+                        )
+                        QuickKeyChip(
+                            label = "Ctrl+V",
+                            onClick = {
+                                KeyMapper.sendCombo(session, KeyMapper.LCTRL, KeyMapper.V)
+                                onClearCtrlSticky()
+                            },
+                        )
+                        QuickKeyChip(
+                            label = "Invio",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.ENTER) },
+                        )
+                        QuickKeyChip(
+                            label = "Canc",
+                            onClick = { KeyMapper.sendTap(session, KeyMapper.DELETE) },
+                        )
+                        QuickKeyChip(
+                            label = "Ctrl+Alt+Del",
+                            isDanger = true,
+                            onClick = onSendCtrlAltDel,
+                        )
+                    }
+                }
+            }
+
+            // Collapsible PC Actions section (Volume PC + Lock / Sleep with inline confirmation)
+            if (hostPlatform != FfiPlatform.ANDROID) {
+                val pcActionsSummary = if (hostVolumeMuted) {
+                    "Muto"
+                } else {
+                    "Vol ${sliderVolume.roundToInt()}%"
+                }
+                PanelSectionToggleRow(
+                    title = "Azioni PC",
+                    summary = pcActionsSummary,
+                    expanded = pcActionsExpanded,
+                    onClick = {
+                        val next = !pcActionsExpanded
+                        pcActionsExpanded = next
+                        if (!next) {
+                            pendingPowerAction = null
+                        }
+                    },
+                )
+
+                AnimatedVisibility(
+                    visible = pcActionsExpanded,
+                    enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+                    exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Volume PC",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = VeloxColors.TextSecondary,
+                                )
+                                Text(
+                                    text = if (hostVolumeMuted) "Muto" else "${sliderVolume.roundToInt()}%",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                )
+                            }
+
+                            Surface(
+                                onClick = {
+                                    onSetHostVolume(
+                                        com.velox.remote.bridge.ActiveClientSession.HOST_VOLUME_KEEP_LEVEL,
+                                        !hostVolumeMuted,
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription = if (hostVolumeMuted) {
+                                            "Riattiva audio PC"
+                                        } else {
+                                            "Silenzia audio PC"
+                                        }
+                                    },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hostVolumeMuted) {
+                                    VeloxColors.AmberContainer
+                                } else {
+                                    VeloxColors.SlateContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (hostVolumeMuted) VeloxColors.AmberBorder else VeloxColors.SlateBorder,
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Muto",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.TextPrimary,
+                                    )
+                                }
+                            }
+                        }
+
+                        Slider(
+                            value = sliderVolume,
+                            onValueChange = { raw ->
+                                isDraggingVolume = true
+                                val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 100)
+                                sliderVolume = snapped.toFloat()
+                                val now = SystemClock.elapsedRealtime()
+                                if (snapped != lastSentVolumeStep &&
+                                    now - lastVolumeSendMs >= HOST_VOLUME_THROTTLE_MS
+                                ) {
+                                    lastSentVolumeStep = snapped
+                                    lastVolumeSendMs = now
+                                    val nextMuted = if (snapped > 0) false else hostVolumeMuted
+                                    onSetHostVolume(snapped, nextMuted)
+                                }
+                            },
+                            onValueChangeFinished = {
+                                isDraggingVolume = false
+                                val finalLevel = sliderVolume.roundToInt().coerceIn(0, 100)
+                                val nextMuted = if (finalLevel > 0 && hostVolumeMuted) false else hostVolumeMuted
+                                lastSentVolumeStep = finalLevel
+                                lastVolumeSendMs = SystemClock.elapsedRealtime()
+                                onSetHostVolume(finalLevel, nextMuted)
+                            },
+                            valueRange = 0f..100f,
+                            steps = 19,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                activeTrackColor = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                inactiveTrackColor = VeloxColors.SlateContainer,
+                                activeTickColor = Color.Transparent,
+                                inactiveTickColor = Color.Transparent,
+                            ),
+                        )
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                        Text(
+                            text = "Potenza PC",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.TextSecondary,
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val lockSelected = pendingPowerAction == FfiRemotePowerAction.LOCK
+                            Surface(
+                                onClick = {
+                                    pendingPowerAction = if (lockSelected) null else FfiRemotePowerAction.LOCK
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (lockSelected) {
+                                    VeloxColors.AmberContainer
+                                } else {
+                                    VeloxColors.SlateContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (lockSelected) VeloxColors.AmberBorder else VeloxColors.SlateBorder,
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Blocca PC",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (lockSelected) VeloxColors.Amber else VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            val sleepSelected = pendingPowerAction == FfiRemotePowerAction.SLEEP
+                            Surface(
+                                onClick = {
+                                    pendingPowerAction = if (sleepSelected) null else FfiRemotePowerAction.SLEEP
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sleepSelected) {
+                                    VeloxColors.RoseContainer
+                                } else {
+                                    VeloxColors.SlateContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (sleepSelected) VeloxColors.RoseBorder else VeloxColors.SlateBorder,
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Sospendi PC",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (sleepSelected) VeloxColors.RoseOnContainer else VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = pendingPowerAction != null,
+                            enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+                            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                        ) {
+                            val action = pendingPowerAction
+                            if (action != null) {
+                                val isSleep = action == FfiRemotePowerAction.SLEEP
+                                val promptText = if (isSleep) {
+                                    "Confermi Sospendi?"
+                                } else {
+                                    "Confermi Blocca?"
+                                }
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isSleep) VeloxColors.RoseContainer else VeloxColors.AmberContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSleep) VeloxColors.RoseBorder else VeloxColors.AmberBorder,
+                                    ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = promptText,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = if (isSleep) {
+                                                VeloxColors.RoseOnContainer
+                                            } else {
+                                                VeloxColors.Amber
+                                            },
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Surface(
+                                                onClick = { pendingPowerAction = null },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = VeloxColors.Obsidian.copy(alpha = 0.55f),
+                                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = "Annulla",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = VeloxColors.TextPrimary,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+
+                                            Surface(
+                                                onClick = {
+                                                    pendingPowerAction = null
+                                                    onSendPowerAction(action)
+                                                },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (isSleep) VeloxColors.Rose else VeloxColors.Amber,
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = "Sì",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                        ),
+                                                        color = VeloxColors.Obsidian,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Advanced section (Quality selector + Stats HUD toggle)
+            val advSummary = buildString {
+                append(qualityProfileShortLabel(qualityProfile))
+                if (showStatsHud) append(" · Stats")
+            }
+            PanelSectionToggleRow(
+                title = "Avanzate",
+                summary = advSummary,
+                expanded = advancedExpanded,
+                onClick = { advancedExpanded = !advancedExpanded },
+            )
+
+            AnimatedVisibility(
+                visible = advancedExpanded,
+                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
+                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Qualità video",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextSecondary,
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val profiles = listOf(
+                            FfiQualityProfile.AUTO,
+                            FfiQualityProfile.CELLULAR_LOW,
+                            FfiQualityProfile.BALANCED,
+                            FfiQualityProfile.LAN_ULTRA,
+                        )
+                        profiles.forEach { profile ->
+                            QuickKeyChip(
+                                label = qualityProfileShortLabel(profile),
+                                active = qualityProfile == profile,
+                                onClick = { onSelectQualityProfile(profile) },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                    Surface(
+                        onClick = onToggleStatsHud,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.Transparent,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Mostra statistiche",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Latenza, FPS e bitrate in sovraimpressione",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Switch(
+                                checked = showStatsHud,
+                                onCheckedChange = { onToggleStatsHud() },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VeloxColors.CyanDeep,
+                                    checkedTrackColor = VeloxColors.Cyan,
+                                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                                    uncheckedTrackColor = VeloxColors.SlateContainer,
+                                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+            // Clearly separated red Disconnect button
+            Surface(
+                onClick = {
+                    onDismiss()
+                    onDisconnectClick()
                 },
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (showImeBar) VeloxColors.Cyan else VeloxColors.SlateBorder,
-                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = VeloxColors.RoseContainer,
+                border = BorderStroke(1.dp, VeloxColors.RoseBorder),
             ) {
                 Box(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "Tastiera",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (showImeBar) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+                        text = "Disconnetti",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = VeloxColors.RoseOnContainer,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-            }
-
-            Surface(
-                onClick = onOpenFileTransfer,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .widthIn(min = 48.dp)
-                    .semantics {
-                        contentDescription = if (fileTransferActive) {
-                            "Trasferimento file attivo, apri pannello"
-                        } else {
-                            "Apri trasferimento file e progetti"
-                        }
-                    },
-                shape = RoundedCornerShape(24.dp),
-                color = if (fileTransferActive) {
-                    VeloxColors.CyanContainer.copy(alpha = 0.96f)
-                } else {
-                    VeloxColors.Obsidian.copy(alpha = 0.88f)
-                },
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (fileTransferActive) VeloxColors.Cyan else VeloxColors.SlateBorder,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (fileTransferActive) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(VeloxColors.Cyan, CircleShape),
-                        )
-                    }
-                    Text(
-                        text = "File",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (fileTransferActive) {
-                            VeloxColors.CyanOnContainer
-                        } else {
-                            VeloxColors.TextPrimary
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Surface(
-                onClick = onSendClipboardNow,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .widthIn(min = 48.dp)
-                    .semantics {
-                        contentDescription = "Invia subito appunti locali al PC"
-                    },
-                shape = RoundedCornerShape(24.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.88f),
-                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Appunti",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (displays.size > 1) {
-                val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
-                val displayNumber = if (currentPos >= 0) {
-                    currentPos + 1
-                } else {
-                    (activeDisplayIndex + 1).coerceIn(1, displays.size)
-                }
-                val nextDisplay = if (currentPos >= 0) {
-                    displays[(currentPos + 1) % displays.size]
-                } else {
-                    displays.first()
-                }
-                val monitorLabel = "M$displayNumber/${displays.size}"
-                Surface(
-                    onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .widthIn(min = 48.dp)
-                        .semantics {
-                            contentDescription = "Cambia monitor $displayNumber di ${displays.size}"
-                        },
-                    shape = RoundedCornerShape(24.dp),
-                    color = VeloxColors.CyanContainer.copy(alpha = 0.92f),
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = monitorLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = VeloxColors.CyanOnContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-
-            if (!expanded && touchState.isZoomed) {
-                QuickGlassPill(
-                    label = String.format(Locale.US, "Reset %.1f×", touchState.scale),
-                    active = true,
-                    onClick = { touchState.resetZoom() },
-                )
-            }
-        }
-
-        AnimatedVisibility(
-            visible = expanded,
-            enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
-        ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.90f),
-                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // Row 1: Mode switch, Zoom reset, Quality selector, Stats HUD, Disconnect
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        QuickGlassPill(
-                            label = if (touchState.inputMode == InputMode.TRACKPAD) {
-                                "Mode: Trackpad"
-                            } else {
-                                "Mode: Direct Touch"
-                            },
-                            active = true,
-                            onClick = {
-                                touchState.inputMode = if (touchState.inputMode == InputMode.TRACKPAD) {
-                                    InputMode.DIRECT_TOUCH
-                                } else {
-                                    InputMode.TRACKPAD
-                                }
-                            },
-                        )
-
-                        if (touchState.isZoomed) {
-                            QuickGlassPill(
-                                label = String.format(Locale.US, "Reset %.1f×", touchState.scale),
-                                active = true,
-                                onClick = { touchState.resetZoom() },
-                            )
-                        }
-
-                        QuickGlassPill(
-                            label = "Quality: ${qualityProfileShortLabel(qualityProfile)}",
-                            active = false,
-                            onClick = {
-                                onSelectQualityProfile(nextQualityProfile(qualityProfile))
-                            },
-                        )
-
-                        QuickGlassPill(
-                            label = if (showStatsHud) "HUD: On" else "HUD: Off",
-                            active = showStatsHud,
-                            onClick = onToggleStatsHud,
-                        )
-
-                        QuickGlassPill(
-                            label = if (audioMuted) "Muto" else "Audio",
-                            active = !audioMuted,
-                            isWarning = audioMuted,
-                            onClick = onToggleAudioMute,
-                        )
-
-                        QuickGlassPill(
-                            label = "Disconnect",
-                            active = false,
-                            isDanger = true,
-                            onClick = onDisconnectClick,
-                        )
-                    }
-
-                    if (hostPlatform == FfiPlatform.ANDROID) {
-                        // Row 2 (Android Host): Native Android navigation controls
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            QuickGlassPill(
-                                label = "Back",
-                                active = false,
-                                onClick = { sendAndroidActionSafe(FfiAndroidAction.BACK) },
-                            )
-                            QuickGlassPill(
-                                label = "Home",
-                                active = false,
-                                onClick = { sendAndroidActionSafe(FfiAndroidAction.HOME) },
-                            )
-                            QuickGlassPill(
-                                label = "Recents",
-                                active = false,
-                                onClick = { sendAndroidActionSafe(FfiAndroidAction.RECENTS) },
-                            )
-                            QuickGlassPill(
-                                label = "Notifications",
-                                active = false,
-                                onClick = { sendAndroidActionSafe(FfiAndroidAction.NOTIFICATIONS) },
-                            )
-                            QuickGlassPill(
-                                label = "Lock Screen",
-                                active = false,
-                                onClick = { sendAndroidActionSafe(FfiAndroidAction.LOCK_SCREEN) },
-                            )
-                        }
-                    } else {
-                        // Row 2 (PC Host): Scrollable developer keyboard strip
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            QuickKeyChip(
-                                label = "Esc",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.ESC) },
-                            )
-                            QuickKeyChip(
-                                label = "Tab",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.TAB) },
-                            )
-                            QuickKeyChip(
-                                label = "Ctrl",
-                                active = ctrlSticky,
-                                onClick = onToggleCtrl,
-                            )
-                            QuickKeyChip(
-                                label = "Alt",
-                                active = altSticky,
-                                onClick = onToggleAlt,
-                            )
-                            QuickKeyChip(
-                                label = "Win",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.LWIN) },
-                            )
-                            QuickKeyChip(
-                                label = "Win+X",
-                                onClick = {
-                                    KeyMapper.sendCombo(session, KeyMapper.LWIN, KeyMapper.X)
-                                },
-                            )
-                            QuickKeyChip(
-                                label = "Ctrl+Alt+Del",
-                                isDanger = true,
-                                onClick = onSendCtrlAltDel,
-                            )
-                            QuickKeyChip(
-                                label = "Alt+Tab",
-                                onClick = {
-                                    KeyMapper.sendCombo(session, KeyMapper.LALT, KeyMapper.TAB)
-                                    onClearAltSticky()
-                                },
-                            )
-                            QuickKeyChip(
-                                label = "Ctrl+C",
-                                onClick = {
-                                    KeyMapper.sendCombo(session, KeyMapper.LCTRL, KeyMapper.C)
-                                    onClearCtrlSticky()
-                                },
-                            )
-                            QuickKeyChip(
-                                label = "Ctrl+V",
-                                onClick = {
-                                    KeyMapper.sendCombo(session, KeyMapper.LCTRL, KeyMapper.V)
-                                    onClearCtrlSticky()
-                                },
-                            )
-                            QuickKeyChip(
-                                label = "←",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.LEFT) },
-                            )
-                            QuickKeyChip(
-                                label = "↑",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.UP) },
-                            )
-                            QuickKeyChip(
-                                label = "↓",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.DOWN) },
-                            )
-                            QuickKeyChip(
-                                label = "→",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.RIGHT) },
-                            )
-                            QuickKeyChip(
-                                label = "Enter",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.ENTER) },
-                            )
-                            QuickKeyChip(
-                                label = "Del",
-                                onClick = { KeyMapper.sendTap(session, KeyMapper.DELETE) },
-                            )
-                            QuickKeyChip(
-                                label = if (showImeBar) "Hide KB" else "Keyboard",
-                                active = showImeBar,
-                                onClick = { onToggleImeBar(!showImeBar) },
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -624,7 +1003,7 @@ fun CompactImeInputBar(
                     view.ctrlStickyProvider = { latestCtrlSticky }
                     view.altStickyProvider = { latestAltSticky }
                     val targetHint = if (effectiveModifierHeld) {
-                        "Modifier held · tap key…"
+                        "Tasto modificatore attivo…"
                     } else {
                         "Scrivi sul PC…"
                     }
@@ -1513,62 +1892,137 @@ private fun safeTailChars(s: String, keepChars: Int): String {
 }
 
 @Composable
-private fun QuickGlassPill(
-    label: String,
+private fun QuickActionTile(
+    title: String,
+    subtitle: String,
     active: Boolean,
-    isDanger: Boolean = false,
-    isWarning: Boolean = false,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isWarning: Boolean = false,
+    showIndicatorDot: Boolean = false,
 ) {
     val containerColor: Color
     val borderColor: Color
-    val textColor: Color
+    val titleColor: Color
+    val subtitleColor: Color
     when {
-        isDanger -> {
-            containerColor = VeloxColors.RoseContainer
-            borderColor = VeloxColors.RoseBorder
-            textColor = VeloxColors.RoseOnContainer
-        }
-
         isWarning -> {
             containerColor = VeloxColors.AmberContainer
             borderColor = VeloxColors.AmberBorder
-            textColor = VeloxColors.Amber
+            titleColor = VeloxColors.Amber
+            subtitleColor = VeloxColors.Amber.copy(alpha = 0.82f)
         }
 
         active -> {
             containerColor = VeloxColors.CyanContainer
             borderColor = VeloxColors.CyanBorder
-            textColor = VeloxColors.CyanOnContainer
+            titleColor = VeloxColors.CyanOnContainer
+            subtitleColor = VeloxColors.CyanOnContainer.copy(alpha = 0.78f)
         }
 
         else -> {
-            containerColor = VeloxColors.SlateElevated
+            containerColor = VeloxColors.SlateContainer
             borderColor = VeloxColors.SlateBorder
-            textColor = VeloxColors.TextPrimary
+            titleColor = VeloxColors.TextPrimary
+            subtitleColor = VeloxColors.TextSecondary
         }
     }
 
     Surface(
         onClick = onClick,
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .widthIn(min = 48.dp),
-        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.heightIn(min = 54.dp),
+        shape = RoundedCornerShape(14.dp),
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
     ) {
-        Box(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-            contentAlignment = Alignment.Center,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (showIndicatorDot) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(VeloxColors.Cyan, CircleShape),
+                    )
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = textColor,
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = subtitleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun PanelSectionToggleRow(
+    title: String,
+    summary: String?,
+    expanded: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (expanded) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = VeloxColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (!summary.isNullOrBlank()) {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.CyanOnContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = if (expanded) "▴" else "▾",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = VeloxColors.TextSecondary,
+                )
+            }
         }
     }
 }
@@ -1630,13 +2084,6 @@ private fun QuickKeyChip(
 private fun qualityProfileShortLabel(profile: FfiQualityProfile): String = when (profile) {
     FfiQualityProfile.AUTO -> "Auto"
     FfiQualityProfile.CELLULAR_LOW -> "4G"
-    FfiQualityProfile.BALANCED -> "Balanced"
+    FfiQualityProfile.BALANCED -> "1080p"
     FfiQualityProfile.LAN_ULTRA -> "Ultra"
-}
-
-private fun nextQualityProfile(current: FfiQualityProfile): FfiQualityProfile = when (current) {
-    FfiQualityProfile.AUTO -> FfiQualityProfile.CELLULAR_LOW
-    FfiQualityProfile.CELLULAR_LOW -> FfiQualityProfile.BALANCED
-    FfiQualityProfile.BALANCED -> FfiQualityProfile.LAN_ULTRA
-    FfiQualityProfile.LAN_ULTRA -> FfiQualityProfile.AUTO
 }

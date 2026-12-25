@@ -12,7 +12,7 @@ mod session_badge;
 mod tray;
 #[cfg(windows)]
 mod ui_d2d;
-mod updater;
+pub mod updater;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -36,7 +36,7 @@ use velox_core::nat::{
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
     ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload,
-    PlatformKind, ResolutionRequestMode, MAX_DISPLAYS,
+    PlatformKind, RemotePowerAction, ResolutionRequestMode, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -59,7 +59,7 @@ use crate::capture::dxgi::{
 };
 use crate::clipboard::{HostClipboardDaemon, LocalClipboardEvent};
 use crate::file_sync_host::ClipboardFilePushGuard;
-use crate::discovery::{start_discovery_responder, DiscoveryConfig};
+use crate::discovery::{start_discovery_responder_with_controls, DiscoveryConfig};
 use crate::display_mgr::{
     display_rect_for_index, enumerate_displays, DisplayRect, DisplayResolutionGuard,
 };
@@ -1193,26 +1193,26 @@ fn build_approval_prompt_body(friend_name: &str, client_name: &str) -> String {
 #[cfg(any(windows, test))]
 fn build_friend_request_prompt_body(
     req: &IncomingFriendRequest,
-    location: &str,
     already_known: bool,
 ) -> String {
-    let clean_tag = sanitize_prompt_label(&req.from_tag, "Utente", 40);
-    let clean_os = sanitize_prompt_label(&req.from_os, "dispositivo", 32);
+    let raw_name = sanitize_prompt_label(&req.from_name, "", 40);
+    let clean_name = if raw_name.is_empty() {
+        sanitize_prompt_label(&req.from_tag, "Un dispositivo", 40)
+    } else {
+        raw_name
+    };
     let clean_code = sanitize_prompt_label(&req.security_code, "----", 16);
-    let clean_loc = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
-    let ip = req.remote_addr.ip();
     let known_note = if already_known {
-        "\n(Dispositivo già noto — aggiornerà l'accesso)"
+        "\n(Dispositivo già salvato — aggiornerà il permesso)"
     } else {
         ""
     };
     format!(
-        "{clean_tag} ({clean_os}) vuole aggiungerti agli amici!\n\
-         IP: {ip} · {clean_loc}\n\
-         Codice sicurezza: {clean_code}{known_note}\n\n\
-         • SÌ = Accetta con Accesso Libero\n\
-         • NO = Accetta con Conferma ogni volta\n\
-         • ANNULLA = Rifiuta richiesta"
+        "\"{clean_name}\" vuole collegarsi a questo PC.\n\
+         Codice di sicurezza: {clean_code}{known_note}\n\n\
+         Sì = Consenti sempre e salva tra \"I miei dispositivi\"\n\
+         No = Chiedi conferma ogni volta\n\
+         Annulla = Rifiuta"
     )
 }
 
@@ -1389,12 +1389,11 @@ fn prompt_friend_approval(
 #[cfg(windows)]
 fn prompt_incoming_friend_request(
     req: &IncomingFriendRequest,
-    location: &str,
     already_known: bool,
     use_wts: bool,
 ) -> Result<FriendAccess, String> {
-    let title = "Velox — Richiesta di amicizia";
-    let body = build_friend_request_prompt_body(req, location, already_known);
+    let title = "Velox — Richiesta di connessione";
+    let body = build_friend_request_prompt_body(req, already_known);
     match show_yes_no_cancel_prompt(title, &body, use_wts, FRIEND_REQUEST_PROMPT_TIMEOUT_SECS) {
         YesNoCancelChoice::Yes => Ok(FriendAccess::Unattended),
         YesNoCancelChoice::No => Ok(FriendAccess::AskApproval),
@@ -1407,7 +1406,6 @@ fn prompt_incoming_friend_request(
 #[cfg(not(windows))]
 fn prompt_incoming_friend_request(
     _req: &IncomingFriendRequest,
-    _location: &str,
     _already_known: bool,
     _use_wts: bool,
 ) -> Result<FriendAccess, String> {
@@ -1465,7 +1463,7 @@ fn sanitize_audit_field(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
+fn append_security_audit_line(id_dir: &Path, line: &str) {
     use std::io::Write;
     let log_path = id_dir.join(SECURITY_AUDIT_LOG_FILENAME);
     let backup_path = id_dir.join(SECURITY_AUDIT_LOG_BACKUP);
@@ -1494,6 +1492,19 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
         }
     }
 
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = file.write_all(line.as_bytes());
+        if !existed {
+            let _ = service::restrict_file_to_system_and_admins(&log_path);
+        }
+    }
+}
+
+fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
     let kind_str = match ev.kind {
         SecurityAuditKind::AuthAllowed => "AUTH_ALLOW",
         SecurityAuditKind::AuthDenied => "AUTH_DENY",
@@ -1513,17 +1524,356 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
         "[{ts}] {kind_str} remote={} client=\"{client}\" method={method} detail=\"{detail}\"\n",
         ev.remote_addr
     );
+    append_security_audit_line(id_dir, &line);
+}
 
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = file.write_all(line.as_bytes());
-        if !existed {
-            let _ = service::restrict_file_to_system_and_admins(&log_path);
+fn append_power_action_audit_log(
+    id_dir: &Path,
+    remote_addr: Option<SocketAddr>,
+    client_name: &str,
+    action: RemotePowerAction,
+    outcome: &str,
+) {
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let remote = remote_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let client = sanitize_audit_field(client_name, 64);
+    let action_name = match action {
+        RemotePowerAction::Lock => "lock",
+        RemotePowerAction::Sleep => "sleep",
+    };
+    let detail = sanitize_audit_field(outcome, 128);
+    let line = format!(
+        "[{ts}] POWER_ACTION remote={remote} client=\"{client}\" method={action_name} detail=\"{detail}\"\n"
+    );
+    append_security_audit_line(id_dir, &line);
+}
+
+#[cfg(windows)]
+fn lock_workstation_for_active_console_user() -> Result<(), String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityIdentification, TokenPrimary, TOKEN_ACCESS_MASK,
+    };
+    const TOKEN_MAXIMUM_ALLOWED: TOKEN_ACCESS_MASK = TOKEN_ACCESS_MASK(0x0200_0000);
+    use windows::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    struct WinHandleGuard(HANDLE);
+    impl Drop for WinHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                // SAFETY: Closes a valid Win32 kernel handle owned by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
         }
     }
+
+    // SAFETY: Queries the active physical console session ID.
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return Err("nessuna sessione console attiva".to_owned());
+    }
+
+    let mut user_token_raw = HANDLE::default();
+    // SAFETY: Requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`).
+    unsafe { WTSQueryUserToken(session_id, &mut user_token_raw) }
+        .map_err(|e| format!("WTSQueryUserToken(session={session_id}) failed: {e}"))?;
+    let user_token = WinHandleGuard(user_token_raw);
+
+    let mut primary_raw = HANDLE::default();
+    // SAFETY: Duplicates the interactive user token into a primary token for `CreateProcessAsUserW`.
+    unsafe {
+        DuplicateTokenEx(
+            user_token.0,
+            TOKEN_MAXIMUM_ALLOWED,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary_raw,
+        )
+    }
+    .map_err(|e| format!("DuplicateTokenEx(console user) failed: {e}"))?;
+    let primary_token = WinHandleGuard(primary_raw);
+
+    let mut sys_dir_buf = [0u16; 260];
+    // SAFETY: Resolves the real `%SystemRoot%\System32` directory (prevents PATH hijacking).
+    let sys_len = unsafe { GetSystemDirectoryW(Some(&mut sys_dir_buf)) } as usize;
+    if sys_len == 0 || sys_len >= sys_dir_buf.len() {
+        return Err("GetSystemDirectoryW failed".to_owned());
+    }
+    let sys_dir = String::from_utf16_lossy(&sys_dir_buf[..sys_len]);
+    let exe_path = format!("{sys_dir}\\rundll32.exe");
+    let cmd_line = format!("\"{exe_path}\" user32.dll,LockWorkStation");
+
+    let exe_wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut desktop_wide: Vec<u16> = "winsta0\\default"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR::from_raw(desktop_wide.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+
+    // SAFETY: All wide buffers, `startup`, and `primary_token` remain valid for the duration of the call.
+    unsafe {
+        CreateProcessAsUserW(
+            primary_token.0,
+            PCWSTR::from_raw(exe_wide.as_ptr()),
+            PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut proc_info,
+        )
+    }
+    .map_err(|e| format!("CreateProcessAsUserW(LockWorkStation) failed: {e}"))?;
+
+    let _t = WinHandleGuard(proc_info.hThread);
+    let _p = WinHandleGuard(proc_info.hProcess);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn enable_shutdown_privilege_best_effort() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    // SAFETY: Opens the current process token with privilege-adjust access.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+
+    let mut luid = LUID::default();
+    if unsafe { LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid) }.is_ok() {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: `tp` contains 1 valid `LUID_AND_ATTRIBUTES` entry matching `PrivilegeCount = 1`.
+        let _ = unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) };
+    }
+
+    // SAFETY: Closes the token handle opened above.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+}
+
+/// Executes a remote `Lock` or `Sleep` power action on Windows (caller must already have enforced
+/// non-`ViewOnly` authorization in `transport.rs` and should invoke this on a dedicated OS thread).
+fn execute_remote_power_action(action: RemotePowerAction) -> Result<&'static str, String> {
+    release_all_modifiers();
+
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        #[link(name = "powrprof")]
+        extern "system" {
+            fn SetSuspendState(
+                hibernate: u8,
+                force_critical: u8,
+                disable_wake_event: u8,
+            ) -> u8;
+        }
+
+        match action {
+            RemotePowerAction::Lock => {
+                if service::is_running_as_system() {
+                    if let Ok(()) = lock_workstation_for_active_console_user() {
+                        return Ok("locked_via_console_user");
+                    }
+                    let _ = service::sync_thread_to_active_input_desktop();
+                }
+                // SAFETY: Standard Win32 workstation lock call with no pointer arguments.
+                if unsafe { LockWorkStation() } != 0 {
+                    Ok("locked_direct")
+                } else {
+                    Err("LockWorkStation returned FALSE".to_owned())
+                }
+            }
+            RemotePowerAction::Sleep => {
+                enable_shutdown_privilege_best_effort();
+                // SAFETY: Requests graceful Sleep (hibernate=0, force=0, disable_wake=0 so WoL stays armed).
+                if unsafe { SetSuspendState(0, 0, 0) } != 0 {
+                    Ok("suspended_sleep")
+                } else {
+                    Err("SetSuspendState(Sleep) returned FALSE".to_owned())
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err("remote power actions are only supported on Windows hosts".to_owned())
+    }
+}
+
+/// Adjusts the default Windows render audio endpoint master volume (`0..=100%`) and mute flag via
+/// native WASAPI `IMMDeviceEnumerator` + `IAudioEndpointVolume` with zero extra crate dependencies.
+#[cfg(windows)]
+fn apply_host_master_volume(level_percent: u8, muted: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
+    use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    // Official Windows Core Audio `IAudioEndpointVolume` IID & COM vtable layout
+    // (exact match to `endpointvolume.h` / `Win32::Media::Audio::Endpoints`).
+    const IID_IAUDIO_ENDPOINT_VOLUME: GUID =
+        GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a);
+
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct AudioEndpointVolumeVtbl {
+        base__: IUnknown_Vtbl,
+        RegisterControlChangeNotify:
+            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+        UnregisterControlChangeNotify:
+            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+        GetChannelCount: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        SetMasterVolumeLevel: unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> HRESULT,
+        SetMasterVolumeLevelScalar:
+            unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> HRESULT,
+        GetMasterVolumeLevel: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT,
+        GetMasterVolumeLevelScalar: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT,
+        SetChannelVolumeLevel:
+            unsafe extern "system" fn(*mut c_void, u32, f32, *const GUID) -> HRESULT,
+        SetChannelVolumeLevelScalar:
+            unsafe extern "system" fn(*mut c_void, u32, f32, *const GUID) -> HRESULT,
+        GetChannelVolumeLevel: unsafe extern "system" fn(*mut c_void, u32, *mut f32) -> HRESULT,
+        GetChannelVolumeLevelScalar:
+            unsafe extern "system" fn(*mut c_void, u32, *mut f32) -> HRESULT,
+        SetMute: unsafe extern "system" fn(*mut c_void, BOOL, *const GUID) -> HRESULT,
+        GetMute: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT,
+    }
+
+    struct ComMtaGuard(bool);
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: Initializes COM MTA on this blocking worker thread; `RPC_E_CHANGED_MODE` indicates
+    // COM is already initialized on the thread, in which case we must not call `CoUninitialize`.
+    let hr_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_needs_uninit = if hr_com == S_OK || hr_com == S_FALSE {
+        true
+    } else if hr_com == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return Err(format!("CoInitializeEx(MTA) failed: {hr_com:?}"));
+    };
+    let _com_guard = ComMtaGuard(com_needs_uninit);
+
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| format!("GetDefaultAudioEndpoint(eRender, eConsole): {e}"))?;
+
+    let mut raw_vol: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Calls `IMMDevice::Activate` with `IID_IAUDIO_ENDPOINT_VOLUME`; on `S_OK`,
+    // `raw_vol` receives an owned COM interface pointer (refcount = 1).
+    let hr_act = unsafe {
+        (Interface::vtable(&device).Activate)(
+            Interface::as_raw(&device),
+            &IID_IAUDIO_ENDPOINT_VOLUME,
+            CLSCTX_ALL,
+            std::ptr::null(),
+            &mut raw_vol,
+        )
+    };
+    hr_act
+        .ok()
+        .map_err(|e| format!("IMMDevice::Activate(IAudioEndpointVolume): {e}"))?;
+    if raw_vol.is_null() {
+        return Err("IMMDevice::Activate returned null IAudioEndpointVolume".to_owned());
+    }
+    // SAFETY: Wraps `raw_vol` in an owning `IUnknown` so `Release()` always executes on scope exit.
+    let vol_owner = unsafe { IUnknown::from_raw(raw_vol) };
+
+    // SAFETY: Every COM object's first pointer-sized field is its vtable pointer.
+    let vtbl = unsafe { &*(*(raw_vol as *const *const AudioEndpointVolumeVtbl)) };
+    let apply_scalar = level_percent != velox_core::protocol::HOST_VOLUME_KEEP_LEVEL;
+    let scalar = (f32::from(level_percent.min(100)) / 100.0).clamp(0.0, 1.0);
+    let mute_bool = BOOL::from(muted);
+
+    if muted {
+        unsafe { (vtbl.SetMute)(raw_vol, mute_bool, std::ptr::null()) }
+            .ok()
+            .map_err(|e| format!("IAudioEndpointVolume::SetMute(true): {e}"))?;
+        if apply_scalar {
+            unsafe { (vtbl.SetMasterVolumeLevelScalar)(raw_vol, scalar, std::ptr::null()) }
+                .ok()
+                .map_err(|e| format!("IAudioEndpointVolume::SetMasterVolumeLevelScalar: {e}"))?;
+        }
+    } else {
+        if apply_scalar {
+            unsafe { (vtbl.SetMasterVolumeLevelScalar)(raw_vol, scalar, std::ptr::null()) }
+                .ok()
+                .map_err(|e| format!("IAudioEndpointVolume::SetMasterVolumeLevelScalar: {e}"))?;
+        }
+        unsafe { (vtbl.SetMute)(raw_vol, mute_bool, std::ptr::null()) }
+            .ok()
+            .map_err(|e| format!("IAudioEndpointVolume::SetMute(false): {e}"))?;
+    }
+
+    drop(vol_owner);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_host_master_volume(_level_percent: u8, _muted: bool) -> Result<(), String> {
+    Err("WASAPI volume control is only supported on Windows hosts".to_owned())
 }
 
 fn spawn_nat_upnp_thread(cfg: NatUpnpTaskConfig) -> Option<std::thread::JoinHandle<()>> {
@@ -1752,6 +2102,26 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                 continue;
             };
 
+            if !server.is_accepting_connections() {
+                server.set_signaling_peer(None);
+                update_signaling_status_state(
+                    &network_snapshot,
+                    &live_status_dirty,
+                    &notify_ui,
+                    "Offline",
+                    None,
+                );
+                tokio::select! {
+                    maybe_pkt = signaling_rx.recv() => {
+                        if maybe_pkt.is_none() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                continue;
+            }
+
             let server_is_v6 = server.local_addr().is_ipv6();
             let resolved = match tokio::net::lookup_host(sig_addr_str.as_str()).await {
                 Ok(addrs) => {
@@ -1815,6 +2185,17 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                 {
                     break;
                 }
+                if !server.is_accepting_connections() {
+                    server.set_signaling_peer(None);
+                    update_signaling_status_state(
+                        &network_snapshot,
+                        &live_status_dirty,
+                        &notify_ui,
+                        "Offline",
+                        None,
+                    );
+                    break;
+                }
 
                 let lan_ip = network_snapshot
                     .lock()
@@ -1870,6 +2251,7 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                             .and_then(|g| g.clone())
                             .as_deref()
                             != Some(sig_addr_str.as_str())
+                            || !server.is_accepting_connections()
                         {
                             break;
                         }
@@ -1893,6 +2275,9 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                         .as_deref()
                         != Some(sig_addr_str.as_str())
                     {
+                        break;
+                    }
+                    if !server.is_accepting_connections() {
                         break;
                     }
                     // Immediately re-register if the user renamed their `Username#12345` tag.
@@ -1976,6 +2361,13 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                     from_public_addr,
                                     from_local_addr,
                                 }) => {
+                                    if !server.is_accepting_connections() {
+                                        tracing::debug!(
+                                            from_peer = %from_peer_id,
+                                            "ignoring PunchNotify while host_accepting_connections is false"
+                                        );
+                                        continue;
+                                    }
                                     tracing::info!(
                                         from_peer = %from_peer_id,
                                         from_public = %from_public_addr,
@@ -1984,6 +2376,9 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                         "received PunchNotify on QUIC mux socket; punching UDP port"
                                     );
                                     for idx in 0..4u8 {
+                                        if !server.is_accepting_connections() {
+                                            break;
+                                        }
                                         if from_public_addr.is_ipv6() == server_is_v6 {
                                             let _ = server.send_raw_udp(
                                                 from_public_addr,
@@ -2006,7 +2401,11 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                     }
                                 }
                                 Ok(SignalMessage::Error { message }) => {
-                                    if sent_register_tag && !registered_ok && !fallback_legacy_sent {
+                                    if sent_register_tag
+                                        && !registered_ok
+                                        && !fallback_legacy_sent
+                                        && server.is_accepting_connections()
+                                    {
                                         tracing::debug!(
                                             server = %sig_addr_str,
                                             error = %message,
@@ -2043,6 +2442,7 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                             if sent_register_tag
                                 && !registered_ok
                                 && !fallback_legacy_sent
+                                && server.is_accepting_connections()
                                 && Instant::now() >= fallback_deadline
                             {
                                 tracing::debug!(
@@ -2078,6 +2478,7 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                         .and_then(|g| g.clone())
                                         .as_deref()
                                         != Some(sig_addr_str.as_str())
+                                        || !server.is_accepting_connections()
                                     {
                                         break;
                                     }
@@ -2997,11 +3398,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let server = Arc::new(server);
         server.set_fec_enabled(current_settings.host_fec_enabled);
         server.set_allow_public_wan(current_settings.host_allow_public_wan);
+        server.set_accepting_connections(current_settings.host_accepting_connections);
 
         let audit_log_dir = id_dir.clone();
         let audit_log_lock = Arc::new(Mutex::new(()));
+        let audit_log_lock_for_cb = Arc::clone(&audit_log_lock);
         server.set_security_audit_callback(Some(Arc::new(move |ev: SecurityAuditEvent| {
-            let _guard = audit_log_lock.lock().ok();
+            let _guard = audit_log_lock_for_cb.lock().ok();
             append_security_audit_log(&audit_log_dir, &ev);
         })));
 
@@ -3203,6 +3606,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Velox-PC".to_owned());
+        let active_device_name: Arc<RwLock<String>> = Arc::new(RwLock::new(
+            current_settings.effective_device_name(&host_name),
+        ));
+        let host_accepting_connections: Arc<AtomicBool> =
+            Arc::new(AtomicBool::new(current_settings.host_accepting_connections));
 
         let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
             Arc::new(Mutex::new(None));
@@ -3220,7 +3628,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let active_tag_for_req = Arc::clone(&active_user_tag);
         let sig_cfg_for_req = Arc::clone(&signaling_server_cfg);
         let velox_id_for_req = velox_id.clone();
-        let host_name_for_req = host_name.clone();
+        let device_name_for_req = Arc::clone(&active_device_name);
+        let fallback_host_name_for_req = host_name.clone();
         let cert_for_req = server.cert_sha256().to_owned();
         let notify_ui_for_req = Arc::clone(&notify_ui);
         let friend_request_hook: HostFriendRequestHook = Arc::new(move |req: IncomingFriendRequest| {
@@ -3238,15 +3647,15 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             });
             tracing::info!(
                 from_tag = %req.from_tag,
+                from_name = %req.from_name,
                 from_velox_id = %req.from_velox_id,
                 remote = %req.remote_addr,
                 location = %location,
                 already_known,
-                "incoming encrypted friend request; prompting host user"
+                "incoming encrypted connection request; prompting host user"
             );
             let chosen_access = match prompt_incoming_friend_request(
                 &req,
-                &location,
                 already_known,
                 use_wts_for_auth,
             ) {
@@ -3310,6 +3719,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 public_endpoint: None,
                 tailscale_ip: effective_ts_ip.clone(),
                 signaling_server: None,
+                mac_address: None,
             };
             let remote_friend = FriendEntry {
                 velox_id: req.from_velox_id.clone(),
@@ -3324,6 +3734,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 public_endpoint: None,
                 tailscale_ip: effective_ts_ip,
                 signaling_server: current_sig,
+                mac_address: None,
             };
 
             let save_res = service::with_friends_store_lock(|| {
@@ -3359,26 +3770,42 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 access = ?chosen_access,
                 "accepted mutual friend request and persisted credentials"
             );
+            let live_host_name = device_name_for_req
+                .read()
+                .ok()
+                .map(|g| g.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| fallback_host_name_for_req.clone());
             FriendRequestDecision::Accept {
                 access: chosen_access,
                 host_tag,
                 host_velox_id: velox_id_for_req.clone(),
-                host_name: host_name_for_req.clone(),
+                host_name: live_host_name,
                 host_os: "windows".to_owned(),
                 granted_secret,
             }
         });
         server.set_friend_request_hook(Some(friend_request_hook));
 
-        let discovery_handle = start_discovery_responder(DiscoveryConfig {
-            host_name: host_name.clone(),
-            velox_id: Some(velox_id.clone()),
-            user_tag: Arc::clone(&active_user_tag),
-            lan_ip: primary_lan_ip.clone(),
-            tailscale_ip: tailscale_ip.clone(),
-            port: server.local_addr().port(),
-            shutdown: Arc::clone(&shutdown),
-        });
+        let discovery_handle = match start_discovery_responder_with_controls(
+            DiscoveryConfig {
+                host_name: host_name.clone(),
+                velox_id: Some(velox_id.clone()),
+                user_tag: Arc::clone(&active_user_tag),
+                lan_ip: primary_lan_ip.clone(),
+                tailscale_ip: tailscale_ip.clone(),
+                port: server.local_addr().port(),
+                shutdown: Arc::clone(&shutdown),
+            },
+            Arc::clone(&active_device_name),
+            Arc::clone(&host_accepting_connections),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(error = %err, "Velox UDP discovery responder unavailable");
+                None
+            }
+        };
 
         let update_server_handle = updater::start_update_server(
             id_dir.join("updates"),
@@ -3407,12 +3834,23 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             });
         });
 
+        let server_for_accepting = Arc::clone(&server);
+        let accepting_flag_for_cb = Arc::clone(&host_accepting_connections);
+        let dirty_for_accepting = Arc::clone(&live_status_dirty);
+        let on_accepting_connections_changed: crate::tray::AcceptingConnectionsCallback =
+            Arc::new(move |accepting: bool| {
+                accepting_flag_for_cb.store(accepting, Ordering::Release);
+                server_for_accepting.set_accepting_connections(accepting);
+                dirty_for_accepting.store(true, Ordering::Release);
+            });
+
         let active_client_info: Arc<Mutex<Option<(session_badge::RemoteSessionBadgeInfo, u64)>>> =
             Arc::new(Mutex::new(None));
 
         let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
                 host_name: host_name.clone(),
+                active_device_name: Arc::clone(&active_device_name),
                 velox_id: velox_id.clone(),
                 initial_user_tag: active_user_tag.read().ok().and_then(|g| g.clone()),
                 active_user_tag: Arc::clone(&active_user_tag),
@@ -3423,7 +3861,6 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 tailscale_ip: tailscale_ip.clone(),
                 port: server.local_addr().port(),
                 pairing_code: server.pairing_code().to_owned(),
-                resolution: format!("{width}x{height}"),
                 fps: host_max_fps,
                 elevated,
                 running_as_system,
@@ -3438,6 +3875,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 on_access_key_saved: Some(on_access_key_saved),
                 on_signaling_saved: Some(on_signaling_saved),
                 on_disconnect_client: Some(on_disconnect_client),
+                on_accepting_connections_changed: Some(on_accepting_connections_changed),
                 shutdown: Arc::clone(&shutdown),
             })
         } else {
@@ -3519,6 +3957,12 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 cert_sha256: server.cert_sha256().to_owned(),
                 velox_id: velox_id.clone(),
                 user_tag: active_user_tag.read().ok().and_then(|g| g.clone()),
+                device_name: active_device_name
+                    .read()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|| host_name.clone()),
+                host_accepting_connections: host_accepting_connections.load(Ordering::Acquire),
                 lan_ip: snap.lan_ip,
                 tailscale_ip: snap.tailscale_ip,
                 public_endpoint: snap.public_endpoint,
@@ -3713,6 +4157,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut last_access_key_stamp = file_stamp(&access_key_path);
         let mut last_friends_stamp = file_stamp(&friends_path);
         let mut last_signaling_stamp = file_stamp(&signaling_conf_path);
+        let mut active_client_remote: Option<(SocketAddr, String)> = None;
+        let mut last_power_action: Option<Instant> = None;
+        let power_action_in_flight = Arc::new(AtomicBool::new(false));
+        let pending_host_volume: Arc<Mutex<Option<(u8, bool)>>> = Arc::new(Mutex::new(None));
+        let host_volume_worker_running = Arc::new(AtomicBool::new(false));
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
@@ -3760,6 +4209,32 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             let new_settings = VeloxSettings::load(&settings_path);
                             server.set_fec_enabled(new_settings.host_fec_enabled);
                             server.set_allow_public_wan(new_settings.host_allow_public_wan);
+                            server.set_accepting_connections(
+                                new_settings.host_accepting_connections,
+                            );
+                            let prev_accepting = host_accepting_connections.swap(
+                                new_settings.host_accepting_connections,
+                                Ordering::AcqRel,
+                            );
+                            let new_effective_name =
+                                new_settings.effective_device_name(&host_name);
+                            let name_changed = active_device_name
+                                .write()
+                                .ok()
+                                .is_some_and(|mut slot| {
+                                    if *slot != new_effective_name {
+                                        *slot = new_effective_name.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            if name_changed
+                                || prev_accepting != new_settings.host_accepting_connections
+                            {
+                                live_status_dirty.store(true, Ordering::Release);
+                                notify_ui();
+                            }
 
                             host_max_fps = new_settings.host_fps.max(1);
                             host_max_bitrate_kbps = new_settings
@@ -4118,6 +4593,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 clip.sync_baseline();
                             }
                             let peer_ip = peer.remote_addr.ip();
+                            active_client_remote = Some((peer.remote_addr, peer.client_name.clone()));
                             let peer_ip_str = peer_ip.to_string();
                             let plat_label = match peer.client_platform {
                                 PlatformKind::Windows => "Windows",
@@ -4243,6 +4719,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 if let Ok(mut guard) = active_client_info.lock() {
                                     *guard = None;
                                 }
+                                active_client_remote = None;
                                 live_status_dirty.store(true, Ordering::Release);
                                 if opts.system_host_mode {
                                     publish_live_status();
@@ -4365,6 +4842,153 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 host_audio_enabled = current_settings.host_audio_enabled,
                                 "updated host audio mute state"
                             );
+                        }
+                        HostEvent::PowerAction(action) => {
+                            let now = Instant::now();
+                            if last_power_action
+                                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(2))
+                                || power_action_in_flight
+                                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_err()
+                            {
+                                tracing::debug!(
+                                    ?action,
+                                    "ignoring duplicate/rapid remote power action during cooldown"
+                                );
+                                continue;
+                            }
+                            last_power_action = Some(now);
+                            let (remote_addr, client_name) = active_client_remote
+                                .as_ref()
+                                .map(|(addr, name)| (Some(*addr), name.clone()))
+                                .unwrap_or_else(|| (None, "unknown".to_owned()));
+                            tracing::info!(
+                                ?action,
+                                remote = ?remote_addr,
+                                client = %client_name,
+                                "received authorized remote power action"
+                            );
+                            let audit_dir = id_dir.clone();
+                            let audit_lock = Arc::clone(&audit_log_lock);
+                            // Flush audit entry immediately BEFORE invoking Sleep/Lock so it persists even across suspend.
+                            {
+                                let _guard = audit_lock.lock().ok();
+                                append_power_action_audit_log(
+                                    &audit_dir,
+                                    remote_addr,
+                                    &client_name,
+                                    action,
+                                    "requested",
+                                );
+                            }
+                            let in_flight_flag = Arc::clone(&power_action_in_flight);
+                            let spawn_res = std::thread::Builder::new()
+                                .name("velox-power-action".to_owned())
+                                .spawn(move || {
+                                    struct ResetFlagGuard(Arc<AtomicBool>);
+                                    impl Drop for ResetFlagGuard {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = ResetFlagGuard(in_flight_flag);
+                                    match execute_remote_power_action(action) {
+                                        Ok(detail) => {
+                                            tracing::info!(
+                                                ?action,
+                                                detail,
+                                                "remote power action executed"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_power_action_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                &client_name,
+                                                action,
+                                                detail,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                ?action,
+                                                error = %err,
+                                                "remote power action failed"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_power_action_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                &client_name,
+                                                action,
+                                                &format!("failed:{err}"),
+                                            );
+                                        }
+                                    }
+                                });
+                            if spawn_res.is_err() {
+                                power_action_in_flight.store(false, Ordering::Release);
+                            }
+                        }
+                        HostEvent::SetHostVolume {
+                            level_percent,
+                            muted,
+                        } => {
+                            let normalized_pct = if level_percent
+                                == velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
+                            {
+                                velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
+                            } else {
+                                level_percent.min(100)
+                            };
+                            if let Ok(mut slot) = pending_host_volume.lock() {
+                                let merged_pct = if normalized_pct
+                                    == velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
+                                {
+                                    slot.map_or(
+                                        velox_core::protocol::HOST_VOLUME_KEEP_LEVEL,
+                                        |(prev, _)| prev,
+                                    )
+                                } else {
+                                    normalized_pct
+                                };
+                                *slot = Some((merged_pct, muted));
+                            }
+                            if host_volume_worker_running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                let slot_arc = Arc::clone(&pending_host_volume);
+                                let running_arc = Arc::clone(&host_volume_worker_running);
+                                tokio::task::spawn_blocking(move || loop {
+                                    let next = slot_arc.lock().ok().and_then(|mut g| g.take());
+                                    let Some((pct, is_muted)) = next else {
+                                        running_arc.store(false, Ordering::Release);
+                                        let has_more =
+                                            slot_arc.lock().ok().is_some_and(|g| g.is_some());
+                                        if has_more
+                                            && running_arc
+                                                .compare_exchange(
+                                                    false,
+                                                    true,
+                                                    Ordering::AcqRel,
+                                                    Ordering::Acquire,
+                                                )
+                                                .is_ok()
+                                        {
+                                            continue;
+                                        }
+                                        break;
+                                    };
+                                    if let Err(err) = apply_host_master_volume(pct, is_muted) {
+                                        tracing::debug!(
+                                            level_percent = pct,
+                                            muted = is_muted,
+                                            error = %err,
+                                            "SetHostVolume skipped/failed"
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -4586,12 +5210,6 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
             Err(err) => Err(format_config_write_error(&err)),
         });
 
-    let caps = probe_capabilities();
-    let resolution = if caps.has_valid_display() {
-        format!("{}x{}", caps.primary_width, caps.primary_height)
-    } else {
-        "Servizio SYSTEM".to_owned()
-    };
     let host_name = std::env::var("COMPUTERNAME")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -4613,9 +5231,16 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         .and_then(|s| s.user_tag.clone())
         .or_else(|| effective_settings.current_user_tag());
     let active_user_tag = Arc::new(RwLock::new(initial_user_tag.clone()));
+    let initial_device_name = live
+        .as_ref()
+        .map(|s| s.device_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| effective_settings.effective_device_name(&host_name));
+    let active_device_name = Arc::new(RwLock::new(initial_device_name));
 
     let Some(tray_handle) = start_tray(TrayConfig {
         host_name,
+        active_device_name,
         velox_id,
         initial_user_tag,
         active_user_tag,
@@ -4626,7 +5251,6 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         tailscale_ip,
         port,
         pairing_code,
-        resolution,
         fps: effective_settings.host_fps.max(1),
         elevated: true,
         running_as_system: live.as_ref().is_none_or(|s| s.running_as_system),
@@ -4650,6 +5274,7 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
                 }
             }
         })),
+        on_accepting_connections_changed: None,
         shutdown,
     }) else {
         tracing::error!("failed to start Companion Dashboard window thread");
@@ -5157,7 +5782,7 @@ mod tests {
             remote_addr: SocketAddr::from((Ipv4Addr::new(100, 70, 188, 79), 51234)),
             from_tag: "CosminLaptop#73910\r\n\u{202E}EVIL\u{2066}\u{2028}".to_owned(),
             from_velox_id: "VLX-7391-ABCD".to_owned(),
-            from_name: "COSMIN-LAPTOP".to_owned(),
+            from_name: "Portatile-Lavoro\r\n\u{202E}SPOOF\u{2066}\u{2028}".to_owned(),
             from_os: "windows\x07\u{200F}\u{061C}".to_owned(),
             from_port: 47984,
             from_lan_ip: Some("192.168.1.40".to_owned()),
@@ -5167,22 +5792,21 @@ mod tests {
             proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
             security_code: "A3F9-8B2C".to_owned(),
         };
-        let req_body = build_friend_request_prompt_body(&req, "Rete privata Tailscale", false);
-        assert!(req_body.contains("CosminLaptop#73910EVIL (windows) vuole aggiungerti agli amici!"));
+        let req_body = build_friend_request_prompt_body(&req, false);
+        assert!(req_body.contains("\"Portatile-LavoroSPOOF\" vuole collegarsi a questo PC."));
         assert!(!req_body.contains('\u{202E}'));
         assert!(!req_body.contains('\u{2066}'));
         assert!(!req_body.contains('\u{2028}'));
         assert!(!req_body.contains('\u{200F}'));
         assert!(!req_body.contains('\u{061C}'));
-        assert!(!req_body.contains("Dispositivo già noto"));
-        assert!(req_body.contains("IP: 100.70.188.79 · Rete privata Tailscale"));
-        assert!(req_body.contains("Codice sicurezza: A3F9-8B2C"));
-        assert!(req_body.contains("• SÌ = Accetta con Accesso Libero"));
-        assert!(req_body.contains("• NO = Accetta con Conferma ogni volta"));
-        assert!(req_body.contains("• ANNULLA = Rifiuta richiesta"));
+        assert!(!req_body.contains("Dispositivo già salvato"));
+        assert!(req_body.contains("Codice di sicurezza: A3F9-8B2C"));
+        assert!(req_body.contains("Sì = Consenti sempre e salva tra \"I miei dispositivi\""));
+        assert!(req_body.contains("No = Chiedi conferma ogni volta"));
+        assert!(req_body.contains("Annulla = Rifiuta"));
 
-        let known_body = build_friend_request_prompt_body(&req, "Rete locale (LAN)", true);
-        assert!(known_body.contains("(Dispositivo già noto — aggiornerà l'accesso)"));
+        let known_body = build_friend_request_prompt_body(&req, true);
+        assert!(known_body.contains("(Dispositivo già salvato — aggiornerà il permesso)"));
 
         // Verify deterministic signaling auth token stability across restarts & sensitivity to key.
         let tmp_tok_dir = std::env::temp_dir().join(format!(
@@ -5205,5 +5829,46 @@ mod tests {
 
         let def_user = default_windows_username();
         assert!(velox_core::friends::validate_username(&def_user).is_ok());
+    }
+
+    #[test]
+    fn power_action_audit_log_sanitizes_fields_and_appends_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-power-audit-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        let addr: SocketAddr = "192.168.1.44:51234".parse().expect("addr");
+        append_power_action_audit_log(
+            &tmp_dir,
+            Some(addr),
+            "Pixel\"Evil\r\nFAKE",
+            RemotePowerAction::Lock,
+            "requested",
+        );
+        append_power_action_audit_log(
+            &tmp_dir,
+            None,
+            "Phone",
+            RemotePowerAction::Sleep,
+            "suspended_sleep",
+        );
+
+        let content = std::fs::read_to_string(tmp_dir.join(SECURITY_AUDIT_LOG_FILENAME))
+            .expect("read security_audit.log");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "CRLF injection must never split audit lines");
+        assert!(lines[0].contains("POWER_ACTION remote=192.168.1.44:51234"));
+        assert!(lines[0].contains("client=\"PixelEvilFAKE\""));
+        assert!(lines[0].contains("method=lock detail=\"requested\""));
+        assert!(lines[1].contains("POWER_ACTION remote=unknown"));
+        assert!(lines[1].contains("method=sleep detail=\"suspended_sleep\""));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

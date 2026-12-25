@@ -24,6 +24,7 @@ import com.velox.remote.ffi.FfiFileTransferStatus
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteDirListing
+import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
@@ -418,11 +419,14 @@ class ActiveClientSession private constructor(
     private val sinkLock = Any()
     private val ptsLock = Any()
     private val muteLock = Any()
+    private val hostVolumeLock = Any()
     private val stageLock = Any()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlMutex = Mutex()
     private var ptsEpochUs: Long = 0L
     private var lastRawPtsUs: Long = -1L
+    private var pendingHostVolume: Pair<Int, Boolean>? = null
+    private var volumeSendRunning: Boolean = false
 
     @Volatile
     private var appContext: Context? = null
@@ -485,6 +489,12 @@ class ActiveClientSession private constructor(
 
     private val _audioMuted = MutableStateFlow(false)
     val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
+
+    private val _hostVolumePercent = MutableStateFlow(80)
+    val hostVolumePercent: StateFlow<Int> = _hostVolumePercent.asStateFlow()
+
+    private val _hostVolumeMuted = MutableStateFlow(false)
+    val hostVolumeMuted: StateFlow<Boolean> = _hostVolumeMuted.asStateFlow()
 
     private val _decodeMs = MutableStateFlow(0f)
     val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
@@ -801,17 +811,35 @@ class ActiveClientSession private constructor(
      * Stages one or more SAF document URIs into a temporary cache directory on `Dispatchers.IO`,
      * streams them via `sendStagedEntries`, tracks progress every 200ms, and cleans up staging.
      */
-    fun sendFilesFromUris(uris: List<Uri>, smartExclude: Boolean = true) {
-        if (closed.get() || uris.isEmpty() || !::handle.isInitialized) return
-        val ctx = appContext ?: return
+    fun sendFilesFromUris(
+        uris: List<Uri>,
+        smartExclude: Boolean = true,
+        onStagingFinished: (() -> Unit)? = null,
+    ) {
+        if (closed.get() || uris.isEmpty() || !::handle.isInitialized) {
+            onStagingFinished?.invoke()
+            return
+        }
+        val ctx = appContext ?: run {
+            onStagingFinished?.invoke()
+            return
+        }
         if (!transferOpActive.compareAndSet(false, true)) {
             postTransferNotice("Trasferimento già in corso")
+            onStagingFinished?.invoke()
             return
         }
         stagingCancelled.set(false)
 
         sessionScope.launch {
             var stageDir: File? = null
+            var stagingNotified = false
+            fun notifyStagingFinishedOnce() {
+                if (!stagingNotified) {
+                    stagingNotified = true
+                    onStagingFinished?.invoke()
+                }
+            }
             try {
                 stageDir = FileSyncStorage.createUploadStageDir(ctx.cacheDir)
                 setActiveStageDir(stageDir)
@@ -881,6 +909,9 @@ class ActiveClientSession private constructor(
                     return@launch
                 }
 
+                // All input URIs are now staged in cacheDir; caller may safely finish/release URI grants.
+                notifyStagingFinishedOnce()
+
                 val rootName = if (entries.size == 1) {
                     entries[0].relPath
                 } else {
@@ -902,6 +933,7 @@ class ActiveClientSession private constructor(
             } catch (e: RuntimeException) {
                 emitErrorStatus("Invio file", e.message ?: "Errore durante l'invio", isUpload = true)
             } finally {
+                notifyStagingFinishedOnce()
                 clearAndDeleteStageDir(stageDir)
                 transferOpActive.set(false)
             }
@@ -1262,6 +1294,100 @@ class ActiveClientSession private constructor(
                     // Local AudioPlayer stays synced with user's mute toggle.
                 } catch (_: IllegalStateException) {
                     // Handle already destroyed.
+                }
+            }
+        }
+    }
+
+    /**
+     * Dispatches a remote PC power action (Lock / Sleep) off the main thread (`Dispatchers.IO`)
+     * and posts a discreet confirmation notice on success.
+     */
+    fun sendPowerAction(action: FfiRemotePowerAction) {
+        if (closed.get() || !::handle.isInitialized) return
+        val successNotice = when (action) {
+            FfiRemotePowerAction.LOCK -> "Comando Blocca schermo inviato"
+            FfiRemotePowerAction.SLEEP -> "Comando Sospendi PC inviato"
+        }
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.sendPowerAction(action)
+                    postTransferNotice(successNotice)
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        postTransferNotice("Impossibile inviare il comando al PC")
+                    }
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                }
+            }
+        }
+    }
+
+    /**
+     * Updates the remote PC master volume (0–100%) and mute state on `Dispatchers.IO`,
+     * coalescing rapid slider updates so the tunnel is never flooded.
+     */
+    fun setHostVolume(levelPercent: Int, muted: Boolean) {
+        if (closed.get() || !::handle.isInitialized) return
+        val keepLevel = levelPercent == HOST_VOLUME_KEEP_LEVEL
+        val wireLevel = if (keepLevel) HOST_VOLUME_KEEP_LEVEL else levelPercent.coerceIn(0, 100)
+        val shouldLaunch = synchronized(hostVolumeLock) {
+            if (!keepLevel) {
+                _hostVolumePercent.value = wireLevel
+            }
+            _hostVolumeMuted.value = muted
+            val mergedLevel = if (keepLevel) {
+                pendingHostVolume?.first ?: HOST_VOLUME_KEEP_LEVEL
+            } else {
+                wireLevel
+            }
+            pendingHostVolume = mergedLevel to muted
+            if (!volumeSendRunning) {
+                volumeSendRunning = true
+                true
+            } else {
+                false
+            }
+        }
+        if (!shouldLaunch) return
+        sessionScope.launch {
+            var releasedFlag = false
+            try {
+                controlMutex.withLock {
+                    while (true) {
+                        val next = synchronized(hostVolumeLock) {
+                            val value = pendingHostVolume
+                            pendingHostVolume = null
+                            if (value == null || closed.get() || !::handle.isInitialized) {
+                                volumeSendRunning = false
+                                releasedFlag = true
+                                null
+                            } else {
+                                value
+                            }
+                        } ?: break
+                        try {
+                            handle.setHostVolume(next.first.toUByte(), next.second)
+                        } catch (_: FfiException) {
+                            // Best-effort: host may reject or session closing.
+                        } catch (_: IllegalStateException) {
+                            synchronized(hostVolumeLock) {
+                                pendingHostVolume = null
+                                volumeSendRunning = false
+                                releasedFlag = true
+                            }
+                            break
+                        }
+                    }
+                }
+            } finally {
+                if (!releasedFlag) {
+                    synchronized(hostVolumeLock) {
+                        volumeSendRunning = false
+                    }
                 }
             }
         }
@@ -1670,6 +1796,8 @@ class ActiveClientSession private constructor(
     )
 
     companion object {
+        /** Sentinel matching `velox_core::protocol::HOST_VOLUME_KEEP_LEVEL` (toggle mute without altering volume scalar). */
+        const val HOST_VOLUME_KEEP_LEVEL = 255
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
         private const val INITIAL_TELEMETRY_POLL_DELAY_MS = 250L
         private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L

@@ -61,7 +61,7 @@ pub enum DesktopSyncResult {
 }
 
 /// Runtime snapshot published by `--system-host` into `live_status.json` for Companion Dashboard mode.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceLiveStatus {
     pub pid: u32,
     pub port: u16,
@@ -69,6 +69,8 @@ pub struct ServiceLiveStatus {
     pub cert_sha256: String,
     pub velox_id: String,
     pub user_tag: Option<String>,
+    pub device_name: String,
+    pub host_accepting_connections: bool,
     pub lan_ip: String,
     pub tailscale_ip: Option<String>,
     pub public_endpoint: Option<String>,
@@ -81,6 +83,33 @@ pub struct ServiceLiveStatus {
     pub active_client_view_only: bool,
     pub active_client_location: Option<String>,
     pub active_client_since_unix: Option<u64>,
+}
+
+impl Default for ServiceLiveStatus {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            port: 0,
+            pairing_code: String::new(),
+            cert_sha256: String::new(),
+            velox_id: String::new(),
+            user_tag: None,
+            device_name: String::new(),
+            host_accepting_connections: true,
+            lan_ip: String::new(),
+            tailscale_ip: None,
+            public_endpoint: None,
+            upnp_active: false,
+            signaling_status: String::new(),
+            running_as_system: false,
+            active_client_name: None,
+            active_client_ip: None,
+            active_client_platform: None,
+            active_client_view_only: false,
+            active_client_location: None,
+            active_client_since_unix: None,
+        }
+    }
 }
 
 /// RAII guard owning the global `Global\VeloxSystemHostAlive` kernel event handle.
@@ -1025,6 +1054,16 @@ fn serialize_live_status_json(status: &ServiceLiveStatus) -> String {
     push_json_key(&mut out, "user_tag", false);
     push_json_opt_str(&mut out, status.user_tag.as_deref());
 
+    push_json_key(&mut out, "device_name", false);
+    push_json_str(&mut out, &status.device_name);
+
+    push_json_key(&mut out, "host_accepting_connections", false);
+    out.push_str(if status.host_accepting_connections {
+        "true"
+    } else {
+        "false"
+    });
+
     push_json_key(&mut out, "lan_ip", false);
     push_json_str(&mut out, &status.lan_ip);
 
@@ -1148,6 +1187,10 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
             "cert_sha256" => status.cert_sha256 = parser.parse_string()?,
             "velox_id" => status.velox_id = parser.parse_string()?,
             "user_tag" => status.user_tag = parser.parse_opt_string()?,
+            "device_name" => status.device_name = parser.parse_string()?,
+            "host_accepting_connections" => {
+                status.host_accepting_connections = parser.parse_bool()?;
+            }
             "lan_ip" => status.lan_ip = parser.parse_string()?,
             "tailscale_ip" => status.tailscale_ip = parser.parse_opt_string()?,
             "public_endpoint" => status.public_endpoint = parser.parse_opt_string()?,
@@ -3486,6 +3529,7 @@ mod win {
             "Velox Service Tailscale (UDP 47984)".to_owned(),
             "Velox Service Discovery LAN (UDP 47986)".to_owned(),
             "Velox Service Discovery Tailscale (UDP 47986)".to_owned(),
+            "Velox Service mDNS LAN (UDP 5353)".to_owned(),
             "Velox Service Updates Tailscale (TCP 47987)".to_owned(),
             "Velox Service Updates LAN (TCP 47987)".to_owned(),
             "Velox Host (UDP 47984)".to_owned(),
@@ -3592,6 +3636,14 @@ mod win {
                 Some("100.64.0.0/10"),
             );
         }
+        // mDNS LAN discovery (`_velox._udp.local.`, UDP 5353) scoped strictly to Private/Domain LocalSubnet.
+        add_rule(
+            "Velox Service mDNS LAN (UDP 5353)",
+            "UDP",
+            velox_core::mdns::MDNS_PORT,
+            "private,domain",
+            Some("LocalSubnet"),
+        );
         // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on LAN/Public Wi-Fi).
         add_rule(
             "Velox Service Updates Tailscale (TCP 47987)",
@@ -5608,6 +5660,8 @@ mod tests {
                 .to_owned(),
             velox_id: "VELOX-ABCD-1234".to_owned(),
             user_tag: Some("Cosmin#48291".to_owned()),
+            device_name: "PC-Fisso-Casa".to_owned(),
+            host_accepting_connections: false,
             lan_ip: "192.168.1.50".to_owned(),
             tailscale_ip: Some("100.64.12.34".to_owned()),
             public_endpoint: Some("203.0.113.10:47984".to_owned()),
@@ -5648,6 +5702,8 @@ mod tests {
         assert_eq!(parsed.pid, 100);
         assert_eq!(parsed.port, 47984);
         assert_eq!(parsed.user_tag, None);
+        assert_eq!(parsed.device_name, "");
+        assert!(parsed.host_accepting_connections);
         assert_eq!(parsed.tailscale_ip, None);
         assert_eq!(parsed.public_endpoint, None);
         assert!(!parsed.upnp_active);
@@ -5669,6 +5725,8 @@ mod tests {
             cert_sha256: "abcd".to_owned(),
             velox_id: "VLX-1".to_owned(),
             user_tag: Some("VeloxUser#12345".to_owned()),
+            device_name: "Ufficio-PC".to_owned(),
+            host_accepting_connections: true,
             lan_ip: "192.168.1.2".to_owned(),
             tailscale_ip: None,
             public_endpoint: Some("198.51.100.7:47984".to_owned()),

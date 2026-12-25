@@ -14,7 +14,12 @@ use crate::friends::{
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
 pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
+pub const MAX_DEVICE_NAME_CHARS: usize = 32;
 pub const MAX_RETIRED_TAGS: usize = 32;
+
+fn default_true() -> bool {
+    true
+}
 
 const MAX_JSON_DEPTH: usize = 16;
 const MIN_HOST_FPS: u8 = 15;
@@ -112,6 +117,12 @@ pub struct VeloxSettings {
     pub user_tag_code: Option<String>,
     #[serde(default)]
     pub retired_tags: Vec<String>,
+
+    // Human-readable customizable device name & host availability toggle
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default = "default_true")]
+    pub host_accepting_connections: bool,
 }
 
 impl Default for VeloxSettings {
@@ -133,14 +144,66 @@ impl Default for VeloxSettings {
             client_vsync: false,
             client_immersive_default: true,
             client_show_overlay_button: true,
-            client_show_stats_hud: true,
+            client_show_stats_hud: false,
             client_relative_mouse_default: false,
             client_fec_enabled: false,
             user_name: None,
             user_tag_code: None,
             retired_tags: Vec::new(),
+            device_name: String::new(),
+            host_accepting_connections: true,
         }
     }
+}
+
+/// Returns `true` for control, Unicode Bidi override/isolate, or invisible spoofing characters.
+pub(crate) fn is_forbidden_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Sanitizes a human-readable device name: removes control/Bidi/invisible chars, collapses
+/// consecutive whitespace to single spaces, trims edges, and caps at 32 printable Unicode chars.
+pub fn sanitize_device_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_DEVICE_NAME_CHARS * 4));
+    let mut char_count = 0usize;
+    let mut last_was_space = false;
+
+    for ch in raw.chars() {
+        if ch == '\t' || (!is_forbidden_display_char(ch) && ch.is_whitespace()) {
+            if !out.is_empty() && !last_was_space {
+                if char_count >= MAX_DEVICE_NAME_CHARS {
+                    break;
+                }
+                out.push(' ');
+                char_count += 1;
+                last_was_space = true;
+            }
+            continue;
+        }
+        if is_forbidden_display_char(ch) {
+            continue;
+        }
+        if char_count >= MAX_DEVICE_NAME_CHARS {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+        last_was_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn sanitize_tag_code(raw: Option<&str>) -> Option<String> {
@@ -206,6 +269,21 @@ impl VeloxSettings {
             .and_then(|u| validate_username(u).ok());
         self.user_tag_code = sanitize_tag_code(self.user_tag_code.as_deref());
         self.retired_tags = sanitize_retired_tags(&self.retired_tags);
+        self.device_name = sanitize_device_name(&self.device_name);
+    }
+
+    /// Returns the effective sanitized device name, falling back to `os_fallback` when
+    /// `device_name` is empty, and to `"Velox PC"` if both are empty.
+    pub fn effective_device_name(&self, os_fallback: &str) -> String {
+        let custom = sanitize_device_name(&self.device_name);
+        if !custom.is_empty() {
+            return custom;
+        }
+        let fallback = sanitize_device_name(os_fallback);
+        if !fallback.is_empty() {
+            return fallback;
+        }
+        "Velox PC".to_owned()
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -596,7 +674,15 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         }
         push_json_escaped(&mut out, tag);
     }
-    out.push_str("]\n");
+    out.push_str("],\n");
+    out.push_str("  \"device_name\": ");
+    push_json_escaped(&mut out, &s.device_name);
+    out.push_str(",\n");
+    let _ = writeln!(
+        &mut out,
+        "  \"host_accepting_connections\": {}",
+        s.host_accepting_connections
+    );
     out.push_str("}\n");
     out
 }
@@ -924,6 +1010,11 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
                     })
                     .collect();
             }
+            ("device_name", JsonValue::Str(s)) => out.device_name = s,
+            ("device_name", JsonValue::Null) => out.device_name.clear(),
+            ("host_accepting_connections", JsonValue::Bool(b)) => {
+                out.host_accepting_connections = b;
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -952,9 +1043,11 @@ mod tests {
         assert!(!def.client_vsync);
         assert!(def.client_immersive_default);
         assert!(def.client_show_overlay_button);
-        assert!(def.client_show_stats_hud);
+        assert!(!def.client_show_stats_hud);
         assert!(!def.client_relative_mouse_default);
         assert!(!def.client_fec_enabled);
+        assert!(def.device_name.is_empty());
+        assert!(def.host_accepting_connections);
         assert_eq!(def.host_fps, 60);
         assert_eq!(def.host_max_bitrate_kbps, 25_000);
         assert_eq!(def.host_resolution_mode, ResolutionMode::KeepHost);
@@ -986,17 +1079,54 @@ mod tests {
             client_vsync: true,
             client_immersive_default: false,
             client_show_overlay_button: false,
-            client_show_stats_hud: false,
+            client_show_stats_hud: true,
             client_relative_mouse_default: true,
             client_fec_enabled: true,
             user_name: Some("Cosmin_PC".to_owned()),
             user_tag_code: Some("48291".to_owned()),
             retired_tags: vec!["OldName#11111".to_owned(), "PrevUser#22222".to_owned()],
+            device_name: "PC-Fisso-Casa".to_owned(),
+            host_accepting_connections: false,
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
         assert_eq!(loaded, custom);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn device_name_sanitization_and_effective_fallback() {
+        assert_eq!(sanitize_device_name("  PC   Fisso\tCasa  "), "PC Fisso Casa");
+        assert_eq!(
+            sanitize_device_name("\u{202E}Admin\u{202C}\x00\u{200B}PC\n"),
+            "AdminPC"
+        );
+        assert_eq!(sanitize_device_name("   \t\r\n  "), "");
+        assert_eq!(sanitize_device_name(&"A".repeat(50)), "A".repeat(32));
+        // Trailing space at char 32 must be trimmed cleanly.
+        let edge = format!("{} B", "a".repeat(31));
+        assert_eq!(sanitize_device_name(&edge), "a".repeat(31));
+
+        let mut s = VeloxSettings::default();
+        assert_eq!(s.effective_device_name("DESKTOP-ABC123"), "DESKTOP-ABC123");
+        assert_eq!(s.effective_device_name("   "), "Velox PC");
+        s.device_name = "  PC Fisso Casa  ".to_owned();
+        assert_eq!(s.effective_device_name("DESKTOP-ABC123"), "PC Fisso Casa");
+
+        // Legacy settings.json without device_name / host_accepting_connections preserves
+        // explicit client_show_stats_hud: true while inheriting new defaults safely.
+        let legacy_path = temp_settings_path("legacy_v016");
+        std::fs::write(
+            &legacy_path,
+            r#"{"version":1,"host_fps":120,"client_show_stats_hud":true}"#,
+        )
+        .expect("write legacy");
+        let legacy = VeloxSettings::load(&legacy_path);
+        assert_eq!(legacy.host_fps, 120);
+        assert!(legacy.client_show_stats_hud);
+        assert!(legacy.device_name.is_empty());
+        assert!(legacy.host_accepting_connections);
+        let _ = std::fs::remove_file(&legacy_path);
     }
 
     #[test]

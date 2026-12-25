@@ -1,10 +1,12 @@
 package com.velox.remote.bridge
 
 import android.content.Context
+import android.os.Build
 import androidx.core.content.edit
 import com.velox.remote.ffi.ensureHostIdentityCertSha256Ffi
 import com.velox.remote.ffi.generateUniqueUserTagFfi
 import com.velox.remote.ffi.parseUserTagFfi
+import com.velox.remote.ffi.sanitizeDeviceNameFfi
 import com.velox.remote.ffi.sanitizeUsernameFfi
 import com.velox.remote.ffi.validateUsernameFfi
 import org.json.JSONArray
@@ -27,6 +29,7 @@ data class SavedFriend(
     val tailscaleIp: String? = null,
     val signalingServer: String? = null,
     val userTag: String? = null,
+    val macAddress: String? = null,
 ) {
     override fun toString(): String =
         "SavedFriend(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access, os=$os, port=$port)"
@@ -60,6 +63,8 @@ data class DiscoveredPeer(
     val online: Boolean = false,
     val veloxActive: Boolean = false,
     val userTag: String? = null,
+    val veloxId: String? = null,
+    val macAddress: String? = null,
 )
 
 /**
@@ -71,8 +76,10 @@ object VeloxPrefs {
     private val friendsLock = Any()
     private val peerIdLock = Any()
     private val userTagLock = Any()
+    private val deviceNameLock = Any()
     private val inboundSecretsLock = Any()
     private const val PREFS_NAME = "velox_device_prefs"
+    private const val KEY_DEVICE_NAME = "device_name"
     private const val KEY_PERSONAL_ACCESS_KEY = "personal_access_key"
     private const val KEY_LAST_HOST = "last_host"
     private const val KEY_LAST_PORT = "last_port"
@@ -98,6 +105,7 @@ object VeloxPrefs {
     private const val MAX_INBOUND_SECRETS = 64
     private const val MAX_RETIRED_TAGS = 32
     private const val DEFAULT_PORT = 47984
+    const val MAX_DEVICE_NAME_CHARS = 32
     const val PHONE_HOST_IDENTITY_DIR_NAME = "velox_phone_host"
     const val DEFAULT_SIGNALING_PORT = 47985
     const val CODEC_H264 = "h264"
@@ -126,13 +134,71 @@ object VeloxPrefs {
     fun isStatsHudEnabled(context: Context): Boolean {
         val prefs = (context.applicationContext ?: context)
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_STATS_HUD_ENABLED, true)
+        return prefs.getBoolean(KEY_STATS_HUD_ENABLED, false)
     }
 
     fun setStatsHudEnabled(context: Context, enabled: Boolean) {
         val prefs = (context.applicationContext ?: context)
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_STATS_HUD_ENABLED, enabled).apply()
+    }
+
+    fun getDeviceName(context: Context): String = synchronized(deviceNameLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = sanitizeDeviceNameSafe(prefs.getString(KEY_DEVICE_NAME, null).orEmpty())
+        if (saved.isNotEmpty()) return@synchronized saved
+        defaultDeviceName()
+    }
+
+    fun setDeviceName(context: Context, raw: String): String = synchronized(deviceNameLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val sanitized = sanitizeDeviceNameSafe(raw)
+        if (sanitized.isEmpty()) {
+            prefs.edit { remove(KEY_DEVICE_NAME) }
+            defaultDeviceName()
+        } else {
+            prefs.edit { putString(KEY_DEVICE_NAME, sanitized) }
+            sanitized
+        }
+    }
+
+    private fun defaultDeviceName(): String {
+        val model = Build.MODEL.orEmpty()
+        return sanitizeDeviceNameSafe(model).ifEmpty { "Velox Android" }
+    }
+
+    private fun sanitizeDeviceNameSafe(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val viaFfi = try {
+            sanitizeDeviceNameFfi(trimmed).trim()
+        } catch (_: LinkageError) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (viaFfi != null) {
+            return viaFfi.take(MAX_DEVICE_NAME_CHARS).trim()
+        }
+        val sb = StringBuilder(minOf(trimmed.length, MAX_DEVICE_NAME_CHARS))
+        var lastWasSpace = false
+        for (ch in trimmed) {
+            if (isUnsafeDisplayChar(ch)) continue
+            if (ch.isWhitespace()) {
+                if (sb.isNotEmpty() && !lastWasSpace) {
+                    if (sb.length >= MAX_DEVICE_NAME_CHARS) break
+                    sb.append(' ')
+                    lastWasSpace = true
+                }
+            } else {
+                if (sb.length >= MAX_DEVICE_NAME_CHARS) break
+                sb.append(ch)
+                lastWasSpace = false
+            }
+        }
+        return sb.toString().trim()
     }
 
     fun normalizeAccessKey(raw: String?): String? {
@@ -480,6 +546,7 @@ object VeloxPrefs {
                 tailscaleIp = obj.optNonNullString("tailscaleIp"),
                 signalingServer = obj.optNonNullString("signalingServer"),
                 userTag = obj.optNonNullString("userTag"),
+                macAddress = obj.optNonNullString("macAddress") ?: obj.optNonNullString("mac"),
             )
             val sanitized = sanitizeFriend(candidate) ?: continue
             if (seenIds.add(sanitized.veloxId.lowercase(Locale.US))) {
@@ -499,6 +566,9 @@ object VeloxPrefs {
         friend.veloxId.startsWith("INV-", ignoreCase = true) ||
             friend.os.equals("invite", ignoreCase = true)
 
+    fun saveFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
+        upsertSavedFriend(context, friend)
+
     fun upsertSavedFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
         synchronized(friendsLock) {
             val existing = getSavedFriends(context)
@@ -507,38 +577,53 @@ object VeloxPrefs {
             val incomingRank = accessRank(sanitized.access)
             val updated = ArrayList<SavedFriend>(minOf(existing.size + 1, MAX_SAVED_FRIENDS))
             var mergedSanitized = sanitized
-            var replaced = false
+            var replacedIndex = -1
             for (item in existing) {
-                if (item.veloxId.equals(sanitized.veloxId, ignoreCase = true)) {
-                    mergedSanitized = sanitized.copy(
-                        userTag = sanitized.userTag ?: item.userTag,
-                        lanIp = sanitized.lanIp ?: item.lanIp,
-                        tailscaleIp = sanitized.tailscaleIp ?: item.tailscaleIp,
-                        publicEndpoint = sanitized.publicEndpoint ?: item.publicEndpoint,
-                        signalingServer = sanitized.signalingServer ?: item.signalingServer,
+                val sameVeloxId = item.veloxId.equals(sanitized.veloxId, ignoreCase = true)
+                val samePhysicalCert = !incomingIsInvite && !isLocalGuestInvite(item) &&
+                    item.certSha256.equals(sanitized.certSha256, ignoreCase = true)
+                if (sameVeloxId || samePhysicalCert) {
+                    mergedSanitized = mergedSanitized.copy(
+                        userTag = mergedSanitized.userTag ?: item.userTag,
+                        lanIp = mergedSanitized.lanIp ?: item.lanIp,
+                        tailscaleIp = mergedSanitized.tailscaleIp ?: item.tailscaleIp,
+                        publicEndpoint = mergedSanitized.publicEndpoint ?: item.publicEndpoint,
+                        signalingServer = mergedSanitized.signalingServer ?: item.signalingServer,
+                        macAddress = mergedSanitized.macAddress ?: item.macAddress,
                     )
-                    updated.add(mergedSanitized)
-                    replaced = true
+                    if (replacedIndex < 0) {
+                        updated.add(mergedSanitized)
+                        replacedIndex = updated.lastIndex
+                    } else {
+                        updated[replacedIndex] = mergedSanitized
+                    }
                     continue
                 }
                 // If saving a full "Libero" (unattended) remote device, drop superseded duplicate
                 // remote entries for the exact same physical device (by cert, unique Tailscale IP, or name;
                 // never solely by private RFC1918 LAN IP which can collide across separate home networks).
                 if (!incomingIsInvite && sanitized.access.equals("unattended", ignoreCase = true) && !isLocalGuestInvite(item)) {
-                    val sameCert = item.certSha256.equals(sanitized.certSha256, ignoreCase = true)
                     val sameTs = !item.tailscaleIp.isNullOrBlank() &&
                         item.tailscaleIp.equals(sanitized.tailscaleIp, ignoreCase = true)
                     val sameName = item.name.trim().equals(sanitized.name.trim(), ignoreCase = true)
-                    if ((sameCert || sameTs || sameName) && accessRank(item.access) <= incomingRank) {
-                        if (mergedSanitized.userTag == null && item.userTag != null) {
-                            mergedSanitized = mergedSanitized.copy(userTag = item.userTag)
+                    if ((sameTs || sameName) && accessRank(item.access) <= incomingRank) {
+                        val mergedTag = mergedSanitized.userTag ?: item.userTag
+                        val mergedMac = mergedSanitized.macAddress ?: item.macAddress
+                        if (mergedTag != mergedSanitized.userTag || mergedMac != mergedSanitized.macAddress) {
+                            mergedSanitized = mergedSanitized.copy(
+                                userTag = mergedTag,
+                                macAddress = mergedMac,
+                            )
+                            if (replacedIndex >= 0) {
+                                updated[replacedIndex] = mergedSanitized
+                            }
                         }
                         continue
                     }
                 }
                 updated.add(item)
             }
-            if (!replaced) {
+            if (replacedIndex < 0) {
                 updated.add(0, mergedSanitized)
             }
             val capped = if (updated.size > MAX_SAVED_FRIENDS) {
@@ -548,6 +633,40 @@ object VeloxPrefs {
             }
             persistFriendsLocked(context, capped)
             capped
+        }
+
+    /**
+     * Atomically updates `macAddress` on an already-saved friend inside `friendsLock`.
+     * Never resurrects or inserts a friend that was removed concurrently; returns `null` if
+     * the friend no longer exists or already has the same normalized MAC.
+     */
+    fun updateSavedFriendMacAddress(
+        context: Context,
+        veloxId: String,
+        macAddress: String,
+    ): List<SavedFriend>? =
+        synchronized(friendsLock) {
+            val cleanId = veloxId.trim()
+            val cleanMac = normalizeMacAddress(macAddress) ?: return null
+            if (cleanId.isEmpty()) return null
+            val existing = getSavedFriends(context)
+            var changed = false
+            val updated = existing.map { item ->
+                if (item.veloxId.equals(cleanId, ignoreCase = true)) {
+                    val currentMac = normalizeMacAddress(item.macAddress)
+                    if (!cleanMac.equals(currentMac, ignoreCase = true)) {
+                        changed = true
+                        item.copy(macAddress = cleanMac)
+                    } else {
+                        item
+                    }
+                } else {
+                    item
+                }
+            }
+            if (!changed) return null
+            persistFriendsLocked(context, updated)
+            updated
         }
 
     fun removeSavedFriend(context: Context, veloxId: String): List<SavedFriend> =
@@ -720,6 +839,8 @@ object VeloxPrefs {
                     online = false,
                     veloxActive = false,
                     userTag = obj.optNonNullString("userTag"),
+                    veloxId = obj.optNonNullString("veloxId"),
+                    macAddress = obj.optNonNullString("macAddress") ?: obj.optNonNullString("mac"),
                 ),
             ) ?: continue
             if (seenIps.add(sanitized.ip.lowercase(Locale.US))) {
@@ -747,6 +868,12 @@ object VeloxPrefs {
             }
             if (sanitized.userTag != null) {
                 obj.put("userTag", sanitized.userTag)
+            }
+            if (sanitized.veloxId != null) {
+                obj.put("veloxId", sanitized.veloxId)
+            }
+            if (sanitized.macAddress != null) {
+                obj.put("macAddress", sanitized.macAddress)
             }
             array.put(obj)
         }
@@ -840,6 +967,7 @@ object VeloxPrefs {
             friend.tailscaleIp?.let { obj.put("tailscaleIp", it) }
             friend.signalingServer?.let { obj.put("signalingServer", it) }
             friend.userTag?.let { obj.put("userTag", it) }
+            friend.macAddress?.let { obj.put("macAddress", it) }
             array.put(obj)
         }
         prefs.edit().apply {
@@ -1015,6 +1143,42 @@ object VeloxPrefs {
             else -> "ask_approval"
         }
 
+    fun normalizeMacAddress(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length != 17) return null
+        val sep = trimmed[2]
+        if (sep != ':' && sep != '-') return null
+        val octets = IntArray(6)
+        for (i in 0 until 6) {
+            val base = i * 3
+            if (i > 0 && trimmed[base - 1] != sep) return null
+            val hi = hexDigitValue(trimmed[base]) ?: return null
+            val lo = hexDigitValue(trimmed[base + 1]) ?: return null
+            octets[i] = (hi shl 4) or lo
+        }
+        // Reject all-zero, broadcast (FF:FF:FF:FF:FF:FF), and IEEE 802 multicast addresses (LSB of first octet == 1).
+        if (octets.all { it == 0 }) return null
+        if (octets.all { it == 0xFF }) return null
+        if ((octets[0] and 0x01) != 0) return null
+        return buildString(17) {
+            for (i in 0 until 6) {
+                if (i > 0) append(':')
+                val v = octets[i]
+                append(UPPER_HEX_CHARS[v ushr 4])
+                append(UPPER_HEX_CHARS[v and 0x0F])
+            }
+        }
+    }
+
+    private fun hexDigitValue(ch: Char): Int? = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> null
+    }
+
+    private const val UPPER_HEX_CHARS = "0123456789ABCDEF"
+
     private fun sanitizeFriend(friend: SavedFriend): SavedFriend? {
         val cleanId = sanitizeVeloxId(friend.veloxId) ?: return null
         val cleanCert = sanitizeFingerprint(friend.certSha256) ?: return null
@@ -1037,6 +1201,7 @@ object VeloxPrefs {
                 normalizeSignalingServer(it) ?: sanitizeEndpointToken(it)
             },
             userTag = sanitizeUserTag(friend.userTag),
+            macAddress = normalizeMacAddress(friend.macAddress),
         )
     }
 
@@ -1066,6 +1231,8 @@ object VeloxPrefs {
             online = peer.online,
             veloxActive = peer.veloxActive,
             userTag = sanitizeUserTag(peer.userTag),
+            veloxId = sanitizeVeloxId(peer.veloxId),
+            macAddress = normalizeMacAddress(peer.macAddress),
         )
     }
 

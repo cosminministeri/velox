@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::abr::{AbrController, QualityProfile};
 use crate::fec::{
@@ -21,9 +21,10 @@ use crate::fec::{
 use crate::friends::{derive_security_check_code, derive_velox_id, FriendAccess};
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
-    decode_message, decode_message_with_limit, encode_message, encode_message_with_limit,
-    ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent,
-    MediaKind, PairingPayload, PlatformKind, ProtocolError, ResolutionRequestMode,
+    decode_message, decode_message_with_limit, decode_mouse_move_datagram, encode_message,
+    encode_message_with_limit, encode_mouse_move_datagram, ClipboardPayload, CodecId,
+    ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent, MediaKind, PairingPayload,
+    PlatformKind, ProtocolError, RemotePowerAction, ResolutionRequestMode, INPUT_DATAGRAM_LEN,
     MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
 };
 use crate::security::{
@@ -90,6 +91,139 @@ const MUX_SIGNALING_RX_CAP: usize = 128;
 const MUX_MAX_DRAIN_ITERS: usize = 32;
 const PUNCHED_WAN_PEER_TTL: Duration = Duration::from_secs(120);
 const MAX_PUNCHED_WAN_PEERS: usize = 64;
+/// DSCP CS4 (`32 << 2 = 0x80`): real-time interactive / multimedia low-latency traffic class.
+const DSCP_CS4_TOS: i32 = 0x80;
+/// TwinDesk `tdv2` resting-position mouse datagram retransmit schedule (`+8ms`, `+24ms`).
+const MOUSE_RETRANSMIT_DELAYS: [Duration; 2] = [
+    Duration::from_millis(8),
+    Duration::from_millis(24),
+];
+
+/// Applies best-effort DSCP CS4 (`0x80` = `32 << 2`) QoS marking via `IP_TOS` (IPv4) and
+/// `IPV6_TCLASS` (IPv6) on a `std::net::UdpSocket`. Never fails if the OS denies the option.
+fn apply_low_latency_dscp(socket: &std::net::UdpSocket) {
+    let dscp_val: i32 = DSCP_CS4_TOS;
+    let is_v6 = matches!(socket.local_addr(), Ok(SocketAddr::V6(_)));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+
+        const IPPROTO_IP: i32 = 0;
+        const IP_TOS: i32 = 3;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_TCLASS: i32 = 39;
+
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+
+        let raw = socket.as_raw_socket() as usize;
+        let opt_ptr = (&dscp_val as *const i32).cast::<u8>();
+        let opt_len = std::mem::size_of::<i32>() as i32;
+        unsafe {
+            if is_v6 {
+                let _ = setsockopt(raw, IPPROTO_IPV6, IPV6_TCLASS, opt_ptr, opt_len);
+                let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            } else {
+                let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        const IPPROTO_IP: i32 = 0;
+        const IP_TOS: i32 = 1;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_TCLASS: i32 = 67;
+
+        extern "C" {
+            fn setsockopt(
+                sockfd: i32,
+                level: i32,
+                optname: i32,
+                optval: *const std::ffi::c_void,
+                optlen: u32,
+            ) -> i32;
+        }
+
+        let fd = socket.as_raw_fd();
+        let opt_ptr = (&dscp_val as *const i32).cast::<std::ffi::c_void>();
+        let opt_len = std::mem::size_of::<i32>() as u32;
+        unsafe {
+            if is_v6 {
+                let _ = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, opt_ptr, opt_len);
+                let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            } else {
+                let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        const IPPROTO_IP: i32 = 0;
+        const IP_TOS: i32 = 3;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_TCLASS: i32 = 36;
+
+        extern "C" {
+            fn setsockopt(
+                sockfd: i32,
+                level: i32,
+                optname: i32,
+                optval: *const std::ffi::c_void,
+                optlen: u32,
+            ) -> i32;
+        }
+
+        let fd = socket.as_raw_fd();
+        let opt_ptr = (&dscp_val as *const i32).cast::<std::ffi::c_void>();
+        let opt_len = std::mem::size_of::<i32>() as u32;
+        unsafe {
+            if is_v6 {
+                let _ = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, opt_ptr, opt_len);
+                let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            } else {
+                let _ = setsockopt(fd, IPPROTO_IP, IP_TOS, opt_ptr, opt_len);
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (dscp_val, is_v6);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMouseDatagram {
+    seq: u64,
+    x_norm: u16,
+    y_norm: u16,
+    sent_at: Instant,
+    retransmits_sent: u8,
+    unconfirmed: bool,
+}
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -1097,6 +1231,7 @@ struct HostSharedState {
     file_transfer_sem: Arc<Semaphore>,
     reject_loopback_clients: Arc<AtomicBool>,
     friend_inbox_only: Arc<AtomicBool>,
+    accepting_connections: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
@@ -1141,6 +1276,8 @@ pub enum HostEvent {
     SwitchDisplayRequested(u8),
     ResolutionModeRequested(ResolutionRequestMode),
     AudioMuteChanged(bool),
+    PowerAction(RemotePowerAction),
+    SetHostVolume { level_percent: u8, muted: bool },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -1162,6 +1299,7 @@ pub struct QuicHostServer {
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     reject_loopback_clients: Arc<AtomicBool>,
     friend_inbox_only: Arc<AtomicBool>,
+    accepting_connections: Arc<AtomicBool>,
     fec_enabled: Arc<AtomicBool>,
     socket_dropped: Arc<(Mutex<bool>, Condvar)>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
@@ -1239,6 +1377,7 @@ impl QuicHostServer {
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let server_cfg = build_server_config(&identity)?;
         let _ = socket.set_read_timeout(None);
+        apply_low_latency_dscp(&socket);
         socket.set_nonblocking(true)?;
         let raw_send_socket = socket.try_clone()?;
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
@@ -1310,6 +1449,7 @@ impl QuicHostServer {
         let file_transfer_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
         let friend_inbox_only = Arc::new(AtomicBool::new(friend_inbox_only_initial));
+        let accepting_connections = Arc::new(AtomicBool::new(true));
         let fec_enabled = Arc::new(AtomicBool::new(false));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let friend_request_limiter = Arc::new(Mutex::new(FriendRequestLimiter::default()));
@@ -1333,6 +1473,7 @@ impl QuicHostServer {
             file_transfer_sem,
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             friend_inbox_only: Arc::clone(&friend_inbox_only),
+            accepting_connections: Arc::clone(&accepting_connections),
             active_client: Arc::clone(&active_client),
             active_client_fec: Arc::clone(&active_client_fec),
             authenticated_wan_ip: Arc::clone(&mux_socket.authenticated_wan_ip),
@@ -1438,6 +1579,7 @@ impl QuicHostServer {
                 file_sync_handler,
                 reject_loopback_clients,
                 friend_inbox_only,
+                accepting_connections,
                 fec_enabled,
                 socket_dropped,
                 active_client,
@@ -1455,6 +1597,18 @@ impl QuicHostServer {
     /// unconditionally rejects all streaming sessions.
     pub fn is_friend_inbox_only(&self) -> bool {
         self.friend_inbox_only.load(Ordering::Acquire)
+    }
+
+    /// Toggles whether this host accepts new incoming streaming (`Hello`) and pairing
+    /// (`FriendRequest`) connections. Defaults to `true`.
+    pub fn set_accepting_connections(&self, accepting: bool) {
+        self.accepting_connections
+            .store(accepting, Ordering::Release);
+    }
+
+    /// Returns `true` when this host is currently accepting new incoming connections.
+    pub fn is_accepting_connections(&self) -> bool {
+        self.accepting_connections.load(Ordering::Acquire)
     }
 
     /// Returns a signal notified strictly AFTER the underlying OS UDP socket has been closed
@@ -1507,6 +1661,9 @@ impl QuicHostServer {
             )));
         }
         if data.starts_with(MUX_PUNCH_MAGIC) {
+            if !self.accepting_connections.load(Ordering::Acquire) {
+                return Ok(());
+            }
             // Never hole-punch or re-allowlist a WAN IP that is currently locked out or kicked-and-blocked.
             let blocked = self
                 .pairing_limiter
@@ -2169,6 +2326,31 @@ async fn handle_incoming_friend_request(
         reason: Some(sanitize_disconnect_reason(&reason)),
     };
 
+    if !shared.accepting_connections.load(Ordering::Acquire) {
+        tracing::info!(
+            remote = %remote_addr,
+            from_tag = %req.from_tag,
+            "rejecting FriendRequest while host is paused (not accepting connections)"
+        );
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "paused",
+            format!("from={} rejected: host paused", req.from_tag),
+        );
+        let resp = make_reject("Host paused".to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            5,
+            b"host paused",
+        )
+        .await;
+    }
+
     let now = Instant::now();
     if let Some(reason_msg) = shared
         .pairing_limiter
@@ -2547,6 +2729,18 @@ async fn handle_host_connection(
         return Err(TransportError::PairingRejected);
     }
 
+    // Host paused toggle ("Pronto per la connessione" OFF): reject new sessions cleanly.
+    if !shared.accepting_connections.load(Ordering::Acquire) {
+        let reject = encode_message(&ControlMessage::Disconnect {
+            reason: "Host paused (not accepting connections)".to_owned(),
+        })?;
+        let _ = write_framed(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        conn.close(3u32.into(), b"host paused");
+        return Err(TransportError::PairingRejected);
+    }
+
     // Authorize outside the 5s network handshake timeout so interactive Parsec-style approval
     // prompts via `auth_hook` have up to 30s without blocking Tokio or timing out prematurely.
     let mut input_allowed = true;
@@ -2820,6 +3014,22 @@ async fn handle_host_connection(
                 ControlMessage::SetAudioMute { muted } => {
                     let _ = evt_ctrl.try_send(HostEvent::AudioMuteChanged(muted));
                 }
+                ControlMessage::PowerAction { action } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::PowerAction(action));
+                    }
+                }
+                ControlMessage::SetHostVolume {
+                    level_percent,
+                    muted,
+                } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::SetHostVolume {
+                            level_percent,
+                            muted,
+                        });
+                    }
+                }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
                     break;
@@ -2873,6 +3083,37 @@ async fn handle_host_connection(
                 if write_res.is_err() {
                     break;
                 }
+            }
+        }
+    });
+
+    // Inbound QUIC datagram reader for TwinDesk tdv2 zero-HoL mouse move lane.
+    let evt_dgram = shared.event_tx.clone();
+    let conn_dgram_in = conn.clone();
+    let allow_dgram_input = input_allowed;
+    let mut sd_dgram = shutdown_rx.clone();
+    let dgram_in_task = tokio::spawn(async move {
+        let mut last_applied_mouse_seq: u64 = 0;
+        loop {
+            let bytes = tokio::select! {
+                _ = wait_for_shutdown(&mut sd_dgram) => break,
+                res = conn_dgram_in.read_datagram() => {
+                    let Ok(bytes) = res else { break; };
+                    bytes
+                }
+            };
+            if !allow_dgram_input {
+                continue;
+            }
+            if let Some((seq, x_norm, y_norm)) = decode_mouse_move_datagram(&bytes) {
+                if seq <= last_applied_mouse_seq {
+                    continue;
+                }
+                last_applied_mouse_seq = seq;
+                let _ = evt_dgram.try_send(HostEvent::Input(InputEvent::MouseMoveAbs {
+                    x_norm,
+                    y_norm,
+                }));
             }
         }
     });
@@ -2983,6 +3224,7 @@ async fn handle_host_connection(
     ctrl_task.abort();
     ctrl_out_task.abort();
     clip_out_task.abort();
+    dgram_in_task.abort();
 
     let was_active = {
         let mut guard = shared.active_client.write().await;
@@ -3068,6 +3310,9 @@ pub struct QuicClientSession {
     input_tx: mpsc::Sender<InputEvent>,
     control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
+    mouse_datagram_seq: Arc<AtomicU64>,
+    mouse_retransmit_state: Arc<Mutex<Option<PendingMouseDatagram>>>,
+    mouse_retransmit_notify: Arc<Notify>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     abr: Arc<Mutex<AbrController>>,
     closed: Arc<AtomicBool>,
@@ -3358,6 +3603,7 @@ impl QuicClientSession {
         let mut endpoint = match socket {
             Some(std_sock) => {
                 let _ = std_sock.set_read_timeout(None);
+                apply_low_latency_dscp(&std_sock);
                 std_sock.set_nonblocking(true)?;
                 quinn::Endpoint::new(
                     quinn::EndpointConfig::default(),
@@ -3376,7 +3622,16 @@ impl QuicClientSession {
                         TransportError::Connection(e.to_string())
                     })?
                 };
-                quinn::Endpoint::client(bind_addr)?
+                let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+                let _ = std_sock.set_read_timeout(None);
+                apply_low_latency_dscp(&std_sock);
+                std_sock.set_nonblocking(true)?;
+                quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    std_sock,
+                    Arc::new(quinn::TokioRuntime),
+                )?
             }
         };
         endpoint.set_default_client_config(client_cfg);
@@ -3549,6 +3804,10 @@ impl QuicClientSession {
         });
 
         let closed = Arc::new(AtomicBool::new(false));
+        let mouse_datagram_seq = Arc::new(AtomicU64::new(0));
+        let mouse_retransmit_state: Arc<Mutex<Option<PendingMouseDatagram>>> =
+            Arc::new(Mutex::new(None));
+        let mouse_retransmit_notify = Arc::new(Notify::new());
         let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
             Arc::new(Mutex::new(None));
         let abr = Arc::new(Mutex::new(AbrController::new(profile)));
@@ -3690,6 +3949,86 @@ impl QuicClientSession {
                     };
                     if write_res.is_err() {
                         break;
+                    }
+                }
+            }
+        });
+
+        // 3b. Single per-session TwinDesk tdv2 resting-position mouse datagram retransmit task
+        // (+8ms, +24ms). Zero task spawns per mouse move.
+        let conn_mouse_rtx = conn.clone();
+        let mouse_state_rtx = Arc::clone(&mouse_retransmit_state);
+        let mouse_notify_rtx = Arc::clone(&mouse_retransmit_notify);
+        let mut sd_mouse_rtx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let next_action = {
+                    let Ok(guard) = mouse_state_rtx.lock() else {
+                        break;
+                    };
+                    match *guard {
+                        Some(pending)
+                            if usize::from(pending.retransmits_sent)
+                                < MOUSE_RETRANSMIT_DELAYS.len() =>
+                        {
+                            let target_delay =
+                                MOUSE_RETRANSMIT_DELAYS[usize::from(pending.retransmits_sent)];
+                            let wait_dur = target_delay.saturating_sub(pending.sent_at.elapsed());
+                            Some((
+                                pending.seq,
+                                pending.x_norm,
+                                pending.y_norm,
+                                pending.retransmits_sent,
+                                wait_dur,
+                            ))
+                        }
+                        _ => None,
+                    }
+                };
+
+                match next_action {
+                    None => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_mouse_rtx) => break,
+                            _ = conn_mouse_rtx.closed() => break,
+                            _ = mouse_notify_rtx.notified() => {}
+                        }
+                    }
+                    Some((seq, x_norm, y_norm, stage, wait_dur)) => {
+                        if !wait_dur.is_zero() {
+                            tokio::select! {
+                                _ = wait_for_shutdown(&mut sd_mouse_rtx) => break,
+                                _ = conn_mouse_rtx.closed() => break,
+                                _ = mouse_notify_rtx.notified() => continue,
+                                _ = tokio::time::sleep(wait_dur) => {}
+                            }
+                        }
+
+                        let should_send = {
+                            let Ok(mut guard) = mouse_state_rtx.lock() else {
+                                break;
+                            };
+                            if let Some(ref mut pending) = *guard {
+                                if pending.seq == seq && pending.retransmits_sent == stage {
+                                    pending.retransmits_sent = stage + 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if should_send {
+                            let pkt = encode_mouse_move_datagram(seq, x_norm, y_norm);
+                            if matches!(
+                                conn_mouse_rtx.send_datagram(Bytes::copy_from_slice(&pkt)),
+                                Err(quinn::SendDatagramError::ConnectionLost(_))
+                            ) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -4301,6 +4640,9 @@ impl QuicClientSession {
                 input_tx,
                 control_tx,
                 clipboard_tx,
+                mouse_datagram_seq,
+                mouse_retransmit_state,
+                mouse_retransmit_notify,
                 file_sync_handler,
                 abr,
                 closed,
@@ -4316,6 +4658,111 @@ impl QuicClientSession {
 
     pub fn send_input(&self, event: InputEvent) -> Result<(), TransportError> {
         event.validate()?;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+
+        // TwinDesk tdv2 Zero-HoL Mouse Datagram Lane (client -> host):
+        // bypasses reliable stream Head-of-Line blocking and schedules +8ms/+24ms
+        // resting-position retransmits on a single per-session background task.
+        if let InputEvent::MouseMoveAbs { x_norm, y_norm } = event {
+            if self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|max| max >= INPUT_DATAGRAM_LEN)
+            {
+                let seq = self.mouse_datagram_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let pkt = encode_mouse_move_datagram(seq, x_norm, y_norm);
+                match self.conn.send_datagram(Bytes::copy_from_slice(&pkt)) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = self.mouse_retransmit_state.lock() {
+                            if guard.is_none_or(|prev| seq > prev.seq) {
+                                *guard = Some(PendingMouseDatagram {
+                                    seq,
+                                    x_norm,
+                                    y_norm,
+                                    sent_at: Instant::now(),
+                                    retransmits_sent: 0,
+                                    unconfirmed: true,
+                                });
+                            }
+                        }
+                        self.mouse_retransmit_notify.notify_one();
+                        return Ok(());
+                    }
+                    Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                        return Err(TransportError::ChannelClosed);
+                    }
+                    Err(
+                        quinn::SendDatagramError::UnsupportedByPeer
+                        | quinn::SendDatagramError::Disabled
+                        | quinn::SendDatagramError::TooLarge,
+                    ) => {
+                        // Fall through to reliable stream and suppress stale datagram retransmits.
+                    }
+                }
+            }
+            if let Ok(mut guard) = self.mouse_retransmit_state.lock() {
+                *guard = None;
+            }
+        }
+
+        // Fence: clicks, wheel scrolls, and keystrokes on the reliable stream must never
+        // overtake the most recent unconfirmed datagram mouse position.
+        let needs_mouse_fence = matches!(
+            event,
+            InputEvent::MouseButton { .. }
+                | InputEvent::MouseScroll { .. }
+                | InputEvent::Key { .. }
+                | InputEvent::TextInput { .. }
+        );
+        if needs_mouse_fence {
+            let has_unconfirmed = self
+                .mouse_retransmit_state
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.is_some_and(|p| p.unconfirmed));
+            if has_unconfirmed {
+                let fence_permit = self
+                    .input_tx
+                    .try_reserve()
+                    .map_err(|_| TransportError::ChannelClosed)?;
+                match self.input_tx.try_reserve() {
+                    Ok(event_permit) => {
+                        let fence_pos =
+                            self.mouse_retransmit_state
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| {
+                                    let pending = guard.as_mut()?;
+                                    if pending.unconfirmed {
+                                        pending.unconfirmed = false;
+                                        pending.retransmits_sent =
+                                            MOUSE_RETRANSMIT_DELAYS.len() as u8;
+                                        Some((pending.x_norm, pending.y_norm))
+                                    } else {
+                                        None
+                                    }
+                                });
+                        if let Some((x_norm, y_norm)) = fence_pos {
+                            fence_permit.send(InputEvent::MouseMoveAbs { x_norm, y_norm });
+                        } else {
+                            drop(fence_permit);
+                        }
+                        event_permit.send(event);
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        fence_permit.send(event);
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        return Err(TransportError::ChannelClosed);
+                    }
+                }
+            }
+        }
+
         self.input_tx
             .try_send(event)
             .map_err(|_| TransportError::ChannelClosed)
@@ -4367,6 +4814,31 @@ impl QuicClientSession {
 
     pub fn set_audio_mute(&self, muted: bool) -> Result<(), TransportError> {
         let msg = ControlMessage::SetAudioMute { muted };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn send_power_action(&self, action: RemotePowerAction) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::PowerAction { action };
+        msg.validate()?;
+        self.control_tx
+            .try_send(msg)
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub fn set_host_volume(&self, level_percent: u8, muted: bool) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::SetHostVolume {
+            level_percent,
+            muted,
+        };
         msg.validate()?;
         self.control_tx
             .try_send(msg)
@@ -6754,5 +7226,481 @@ mod tests {
         )
         .expect("immediate rebind on exact same UDP port after socket drop");
         rebound.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn set_accepting_connections_false_rejects_hello_and_friend_request_until_resumed() {
+        let identity = HostIdentity::generate(&["127.0.0.1", "localhost"]).expect("host id");
+        let host_fp = identity.cert_sha256.clone();
+        let host_vid = derive_velox_id(&host_fp);
+        let host_vid_hook = host_vid.clone();
+
+        let (server, _rx) = QuicHostServer::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: true,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        server.set_friend_request_hook(Some(Arc::new(move |_incoming| {
+            FriendRequestDecision::Accept {
+                access: FriendAccess::Unattended,
+                host_tag: "HostPC#12345".to_owned(),
+                host_velox_id: host_vid_hook.clone(),
+                host_name: "PC-Fisso-Casa".to_owned(),
+                host_os: "windows".to_owned(),
+                granted_secret: "1111-2222-3333-4444".to_owned(),
+            }
+        })));
+
+        let addr = server.local_addr();
+        let pin = server.pairing_code().to_owned();
+        assert!(server.is_accepting_connections());
+
+        // 1. Pause host: both valid Hello and FriendRequest must be rejected,
+        // and outbound NAT hole-punching datagrams must be suppressed.
+        server.set_accepting_connections(false);
+        assert!(!server.is_accepting_connections());
+
+        let punch_sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind punch sink");
+        let punch_sink_addr = punch_sink.local_addr().expect("punch sink addr");
+        punch_sink
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .expect("punch sink timeout");
+        server
+            .send_raw_udp(punch_sink_addr, MUX_PUNCH_MAGIC)
+            .expect("paused punch returns Ok without sending");
+        let mut punch_buf = [0u8; 64];
+        assert!(
+            punch_sink.recv_from(&mut punch_buf).is_err(),
+            "paused host must not send outbound MUX_PUNCH_MAGIC datagrams"
+        );
+
+        let paused_hello = QuicClientSession::connect(
+            addr,
+            Some(&host_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "Laptop".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some(pin.clone()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await;
+        assert!(
+            paused_hello.is_err(),
+            "paused host must reject Hello even with valid PIN"
+        );
+        assert!(!server.has_client().await);
+
+        let sender_fp = "b4e89c1d".to_owned() + &"3".repeat(56);
+        let req = OutgoingFriendRequest {
+            from_tag: "Laptop#54321".to_owned(),
+            from_velox_id: derive_velox_id(&sender_fp),
+            from_name: "Portatile-Lavoro".to_owned(),
+            from_os: "windows".to_owned(),
+            from_port: 47984,
+            from_lan_ip: Some("192.168.1.44".to_owned()),
+            from_tailscale_ip: None,
+            from_cert_sha256: sender_fp,
+            proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+        };
+        let paused_reply = QuicClientSession::send_friend_request(addr, Some(&host_fp), req.clone())
+            .await
+            .expect("paused friend request receives clean rejection response");
+        assert!(!paused_reply.accepted);
+        assert_eq!(paused_reply.reason.as_deref(), Some("Host paused"));
+
+        // 2. Resume host: punch, FriendRequest, and Hello succeed cleanly.
+        server.set_accepting_connections(true);
+        assert!(server.is_accepting_connections());
+
+        punch_sink
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("punch sink resumed timeout");
+        server
+            .send_raw_udp(punch_sink_addr, MUX_PUNCH_MAGIC)
+            .expect("resumed punch succeeds");
+        let (plen, _) = punch_sink
+            .recv_from(&mut punch_buf)
+            .expect("resumed host sends MUX_PUNCH_MAGIC");
+        assert_eq!(&punch_buf[..plen], MUX_PUNCH_MAGIC);
+
+        let ok_reply = QuicClientSession::send_friend_request(addr, Some(&host_fp), req)
+            .await
+            .expect("resumed friend request succeeds");
+        assert!(ok_reply.accepted);
+        assert_eq!(ok_reply.host_velox_id, host_vid);
+
+        let ok_client = QuicClientSession::connect(
+            addr,
+            Some(&host_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "Laptop".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some(pin),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("resumed host accepts Hello");
+        assert!(server.has_client().await);
+
+        drop(ok_client);
+        server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn tdv2_mouse_datagram_lane_orders_seq_discards_stale_and_fences_clicks() {
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind addr"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+        let addr = server.local_addr();
+        let pin = server.pairing_code().to_owned();
+
+        let (client, _client_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "TDv2-MouseClient".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some(pin),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("client connected event")
+            .expect("event present");
+        assert!(matches!(ev, HostEvent::ClientConnected(_)));
+
+        async fn next_input_event(rx: &mut mpsc::Receiver<HostEvent>) -> InputEvent {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let ev = tokio::time::timeout(rem, rx.recv())
+                    .await
+                    .expect("timed out waiting for HostEvent::Input")
+                    .expect("host_events channel closed");
+                if let HostEvent::Input(inp) = ev {
+                    return inp;
+                }
+            }
+        }
+
+        // 1. High-level MouseMoveAbs uses the QUIC datagram lane (seq = 1) and reaches host.
+        client
+            .send_input(InputEvent::MouseMoveAbs {
+                x_norm: 1_234,
+                y_norm: 5_678,
+            })
+            .expect("send first move");
+        assert_eq!(client.mouse_datagram_seq.load(Ordering::Relaxed), 1);
+
+        let inp1 = next_input_event(&mut host_events).await;
+        assert_eq!(
+            inp1,
+            InputEvent::MouseMoveAbs {
+                x_norm: 1_234,
+                y_norm: 5_678
+            }
+        );
+
+        // Let the +8ms and +24ms resting-position retransmits fire and verify host drops duplicates.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rtx_count = client
+            .mouse_retransmit_state
+            .lock()
+            .expect("lock")
+            .expect("pending")
+            .retransmits_sent;
+        assert_eq!(rtx_count, 2, "resting-position retransmits (+8ms, +24ms) must run");
+        while let Ok(ev) = host_events.try_recv() {
+            assert!(
+                !matches!(ev, HostEvent::Input(_)),
+                "host must discard duplicate seq retransmits cleanly, got {ev:?}"
+            );
+        }
+
+        // 2. Inject out-of-order / stale / duplicate datagrams directly on the QUIC connection:
+        // seq=10 -> accepted, seq=5 (stale) -> dropped, seq=10 (dup) -> dropped, seq=11 -> accepted.
+        let p10 = encode_mouse_move_datagram(10, 10_000, 20_000);
+        client
+            .conn
+            .send_datagram(Bytes::copy_from_slice(&p10))
+            .expect("send seq 10");
+        assert_eq!(
+            next_input_event(&mut host_events).await,
+            InputEvent::MouseMoveAbs {
+                x_norm: 10_000,
+                y_norm: 20_000
+            }
+        );
+
+        let stale = encode_mouse_move_datagram(5, 5_555, 5_555);
+        let dup = encode_mouse_move_datagram(10, 9_999, 9_999);
+        let next = encode_mouse_move_datagram(11, 11_111, 22_222);
+        client
+            .conn
+            .send_datagram(Bytes::copy_from_slice(&stale))
+            .expect("send stale");
+        client
+            .conn
+            .send_datagram(Bytes::copy_from_slice(&dup))
+            .expect("send dup");
+        client
+            .conn
+            .send_datagram(Bytes::copy_from_slice(&next))
+            .expect("send seq 11");
+
+        let inp11 = next_input_event(&mut host_events).await;
+        assert_eq!(
+            inp11,
+            InputEvent::MouseMoveAbs {
+                x_norm: 11_111,
+                y_norm: 22_222
+            },
+            "expected seq 11 directly after discarding stale seq 5 and duplicate seq 10"
+        );
+
+        // 3. Click fence: move mouse via datagram then immediately click on reliable stream;
+        // the reliable stream receives a MouseMoveAbs fence strictly before MouseButton.
+        client.mouse_datagram_seq.store(11, Ordering::Relaxed);
+        client
+            .send_input(InputEvent::MouseMoveAbs {
+                x_norm: 30_000,
+                y_norm: 40_000,
+            })
+            .expect("send move before click");
+        client
+            .send_input(InputEvent::MouseButton {
+                button: crate::protocol::MouseButton::Left,
+                pressed: true,
+            })
+            .expect("send fenced click");
+
+        let mut saw_move = false;
+        let mut saw_click_after_move = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_click_after_move {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Ok(Some(HostEvent::Input(inp))) =
+                tokio::time::timeout(rem, host_events.recv()).await
+            {
+                match inp {
+                    InputEvent::MouseMoveAbs {
+                        x_norm: 30_000,
+                        y_norm: 40_000,
+                    } => saw_move = true,
+                    InputEvent::MouseButton {
+                        button: crate::protocol::MouseButton::Left,
+                        pressed: true,
+                    } => {
+                        assert!(saw_move, "click must never overtake MouseMoveAbs");
+                        saw_click_after_move = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_click_after_move, "expected fenced click after mouse move");
+
+        drop(client);
+        server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn power_action_and_set_host_volume_roundtrip_and_view_only_blocked() {
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind addr"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+        server.set_auth_hook(Some(Arc::new(|req| match req.provided_code.as_str() {
+            "FULL-PASS" => HostAuthDecision::AllowFullControl,
+            "VIEW-PASS" => HostAuthDecision::AllowViewOnly,
+            _ => HostAuthDecision::Deny("bad code".to_owned()),
+        })));
+        let addr = server.local_addr();
+
+        // 1. Full-control client: PowerAction + SetHostVolume roundtrip & validation.
+        let (client, _client_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "Owner-Phone".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("FULL-PASS".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect full client");
+
+        assert!(
+            client.set_host_volume(101, false).is_err(),
+            "level_percent > 100 must fail validation"
+        );
+        client
+            .send_power_action(RemotePowerAction::Lock)
+            .expect("send Lock");
+        client
+            .send_power_action(RemotePowerAction::Sleep)
+            .expect("send Sleep");
+        client.set_host_volume(73, false).expect("send volume 73");
+        client.set_host_volume(0, true).expect("send muted volume");
+
+        let mut got_lock = false;
+        let mut got_sleep = false;
+        let mut got_vol_73 = false;
+        let mut got_vol_muted = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(got_lock && got_sleep && got_vol_73 && got_vol_muted) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, host_events.recv()).await {
+                Ok(Some(HostEvent::PowerAction(RemotePowerAction::Lock))) => got_lock = true,
+                Ok(Some(HostEvent::PowerAction(RemotePowerAction::Sleep))) => got_sleep = true,
+                Ok(Some(HostEvent::SetHostVolume {
+                    level_percent: 73,
+                    muted: false,
+                })) => got_vol_73 = true,
+                Ok(Some(HostEvent::SetHostVolume {
+                    level_percent: 0,
+                    muted: true,
+                })) => got_vol_muted = true,
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got_lock, "host must receive PowerAction::Lock");
+        assert!(got_sleep, "host must receive PowerAction::Sleep");
+        assert!(got_vol_73, "host must receive SetHostVolume(73, false)");
+        assert!(got_vol_muted, "host must receive SetHostVolume(0, true)");
+
+        drop(client);
+
+        // 2. View-only guest MUST NOT trigger PowerAction, SetHostVolume, or mouse datagrams.
+        let (view_client, _view_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "Guest-Viewer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("VIEW-PASS".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect view-only client");
+
+        view_client
+            .send_input(InputEvent::MouseMoveAbs {
+                x_norm: 12_345,
+                y_norm: 23_456,
+            })
+            .expect("send view-only mouse");
+        view_client
+            .send_power_action(RemotePowerAction::Sleep)
+            .expect("send view-only sleep");
+        view_client
+            .set_host_volume(10, true)
+            .expect("send view-only volume");
+        view_client.request_keyframe().expect("send sentinel");
+
+        let mut saw_sentinel = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_sentinel {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, host_events.recv()).await {
+                Ok(Some(HostEvent::PowerAction(_))) => {
+                    panic!("view-only client must never trigger HostEvent::PowerAction");
+                }
+                Ok(Some(HostEvent::SetHostVolume { .. })) => {
+                    panic!("view-only client must never trigger HostEvent::SetHostVolume");
+                }
+                Ok(Some(HostEvent::Input(_))) => {
+                    panic!("view-only client must never inject HostEvent::Input via datagram");
+                }
+                Ok(Some(HostEvent::KeyframeRequested)) => saw_sentinel = true,
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_sentinel, "sentinel RequestKeyframe must arrive");
+
+        drop(view_client);
+        server.shutdown_nonblocking();
     }
 }

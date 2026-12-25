@@ -1,20 +1,27 @@
 package com.velox.remote.update
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import com.velox.remote.bridge.VeloxPrefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -22,17 +29,20 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class AvailableAppUpdate(
     val versionName: String,
@@ -105,6 +115,69 @@ object AppUpdater {
     private const val UPDATES_SUBDIR = "updates"
     private const val APK_PART_NAME = "velox-update.apk.part"
     private const val APK_FINAL_NAME = "velox-update.apk"
+
+    private val pendingInstallLock = Any()
+    private val installCommitInProgress = AtomicBoolean(false)
+    private val installScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var pendingInstallApkPath: String? = null
+
+    @Volatile
+    private var pendingInstallExpectedVersion: String? = null
+
+    fun hasPendingInstall(): Boolean = pendingInstallApkPath != null
+
+    fun getPendingInstallApkPath(): String? = pendingInstallApkPath
+
+    fun clearPendingInstall() {
+        synchronized(pendingInstallLock) {
+            pendingInstallApkPath = null
+            pendingInstallExpectedVersion = null
+        }
+    }
+
+    /**
+     * Automatically resumes a pending APK installation once the user returns from
+     * Android's "Unknown app sources" settings screen (`ON_RESUME`) with permission granted.
+     */
+    fun resumePendingInstallIfPermitted(context: Context): InstallResult? {
+        if (installCommitInProgress.get()) return null
+        val appContext = context.applicationContext ?: context
+        val (apkPath, expectedVer) = synchronized(pendingInstallLock) {
+            val path = pendingInstallApkPath ?: return null
+            val file = File(path)
+            if (!file.isFile || file.length() < 4L) {
+                pendingInstallApkPath = null
+                pendingInstallExpectedVersion = null
+                return null
+            }
+            if (!appContext.packageManager.canRequestPackageInstalls()) {
+                return null
+            }
+            val exp = pendingInstallExpectedVersion
+            pendingInstallApkPath = null
+            pendingInstallExpectedVersion = null
+            path to exp
+        }
+        val result = launchApkInstall(context, File(apkPath), expectedVersionName = expectedVer)
+        if (result is InstallResult.Error) {
+            UpdateInstallBus.publish(UpdateInstallEvent.Failed(result.message))
+        }
+        return result
+    }
+
+    internal fun cleanupUpdateCache(context: Context) {
+        val appContext = context.applicationContext ?: context
+        val updatesDir = File(appContext.cacheDir, UPDATES_SUBDIR)
+        try {
+            File(updatesDir, APK_FINAL_NAME).delete()
+            File(updatesDir, APK_PART_NAME).delete()
+        } catch (_: SecurityException) {
+            // Best-effort cache cleanup.
+        }
+    }
 
     private sealed interface JsonFetchResult {
         data class Ok(val body: String) : JsonFetchResult
@@ -470,8 +543,13 @@ object AppUpdater {
         throw IOException("Troppi redirect durante il download.")
     }
 
-    fun launchApkInstall(context: Context, apkFile: File): InstallResult {
+    fun launchApkInstall(
+        context: Context,
+        apkFile: File,
+        expectedVersionName: String? = null,
+    ): InstallResult {
         if (!apkFile.isFile || apkFile.length() < 4L) {
+            clearPendingInstall()
             return InstallResult.Error("Pacchetto APK non trovato.")
         }
         val appContext = context.applicationContext ?: context
@@ -479,24 +557,58 @@ object AppUpdater {
 
         val archiveInfo = getArchivePackageInfoWithSigners(pm, apkFile.absolutePath)
         if (archiveInfo == null || archiveInfo.packageName != appContext.packageName) {
+            clearPendingInstall()
             return InstallResult.Error("Pacchetto APK non valido per Velox.")
         }
 
         val installedInfo = getInstalledPackageInfoWithSigners(pm, appContext.packageName)
             ?: return InstallResult.Error("Impossibile verificare i dati dell'app installata.")
+        val currentVerName = installedInfo.versionName?.trim().takeUnless { it.isNullOrEmpty() } ?: "0.0.0"
         val currentVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo)
+        val archiveVerName = archiveInfo.versionName?.trim().takeUnless { it.isNullOrEmpty() } ?: "0.0.0"
         val archiveVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
-        if (archiveVersionCode < currentVersionCode) {
-            return InstallResult.Error("Versione APK inferiore a quella installata.")
+
+        if (archiveVersionCode <= currentVersionCode ||
+            !isNewerUpdate(currentVerName, currentVersionCode, archiveVerName, archiveVersionCode)
+        ) {
+            clearPendingInstall()
+            val cleanArchiveVer = archiveVerName.removePrefix("v").removePrefix("V")
+            val cleanCurrentVer = currentVerName.removePrefix("v").removePrefix("V")
+            return InstallResult.Error(
+                "Il file scaricato contiene la v$cleanArchiveVer (versione $archiveVersionCode), " +
+                    "non più recente della v$cleanCurrentVer installata. Riprova tra poco o aggiorna da GitHub.",
+            )
+        }
+
+        val expectedClean = expectedVersionName?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedClean != null) {
+            val archiveSemver = parseSemver(archiveVerName)
+            val expectedSemver = parseSemver(expectedClean)
+            if (archiveSemver != null && expectedSemver != null && archiveSemver < expectedSemver) {
+                clearPendingInstall()
+                val cleanArchiveVer = archiveVerName.removePrefix("v").removePrefix("V")
+                val cleanLabel = expectedClean.removePrefix("v").removePrefix("V")
+                return InstallResult.Error(
+                    "Il file scaricato contiene la v$cleanArchiveVer invece della v$cleanLabel attesa. " +
+                        "Riprova tra poco o aggiorna da GitHub.",
+                )
+            }
         }
 
         val installedSigners = extractSignerSha256Set(installedInfo)
         val archiveSigners = extractSignerSha256Set(archiveInfo)
         if (installedSigners.isEmpty() || archiveSigners.isEmpty() || installedSigners != archiveSigners) {
-            return InstallResult.Error("Firma APK incompatibile (debug/release): installa manualmente.")
+            clearPendingInstall()
+            return InstallResult.Error(
+                "Firma APK diversa da quella installata: disinstalla Velox e installa manualmente l'APK da GitHub.",
+            )
         }
 
         if (!pm.canRequestPackageInstalls()) {
+            synchronized(pendingInstallLock) {
+                pendingInstallApkPath = apkFile.absolutePath
+                pendingInstallExpectedVersion = expectedClean
+            }
             val settingsIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.fromParts("package", appContext.packageName, null),
@@ -509,15 +621,162 @@ object AppUpdater {
                 context.startActivity(settingsIntent)
                 InstallResult.NeedsInstallPermission
             } catch (_: ActivityNotFoundException) {
+                clearPendingInstall()
                 InstallResult.Error("Impossibile aprire le impostazioni origini sconosciute.")
             } catch (_: SecurityException) {
+                clearPendingInstall()
                 InstallResult.Error("Permesso di installazione bloccato dal sistema.")
             }
         }
 
+        clearPendingInstall()
+        if (!installCommitInProgress.compareAndSet(false, true)) {
+            return InstallResult.Launched
+        }
+        UpdateInstallBus.publish(UpdateInstallEvent.Idle)
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            installScope.launch {
+                try {
+                    val outcome = commitPackageInstallerOrFallback(appContext, apkFile)
+                    if (outcome is InstallResult.Error) {
+                        UpdateInstallBus.publish(UpdateInstallEvent.Failed(outcome.message))
+                    }
+                } finally {
+                    installCommitInProgress.set(false)
+                }
+            }
+            return InstallResult.Launched
+        }
+
+        return try {
+            val outcome = commitPackageInstallerOrFallback(appContext, apkFile)
+            if (outcome is InstallResult.Error) {
+                UpdateInstallBus.publish(UpdateInstallEvent.Failed(outcome.message))
+            }
+            outcome
+        } finally {
+            installCommitInProgress.set(false)
+        }
+    }
+
+    private fun commitPackageInstallerOrFallback(
+        appContext: Context,
+        apkFile: File,
+    ): InstallResult {
+        val installer = appContext.packageManager.packageInstaller
+        val apkSize = apkFile.length()
+        if (!apkFile.isFile || apkSize < 4L) {
+            return InstallResult.Error("Pacchetto APK non trovato.")
+        }
+
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+        ).apply {
+            setAppPackageName(appContext.packageName)
+            setSize(apkSize)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+        }
+
+        var sessionId = -1
+        var session: PackageInstaller.Session? = null
+        try {
+            sessionId = installer.createSession(params)
+            session = installer.openSession(sessionId)
+            session.openWrite(APK_FINAL_NAME, 0L, apkSize).use { out ->
+                FileInputStream(apkFile).use { input ->
+                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) {
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                session.fsync(out)
+            }
+
+            val callbackIntent = Intent(appContext, UpdateInstallReceiver::class.java).apply {
+                action = UpdateInstallReceiver.ACTION_INSTALL_RESULT
+            }
+            val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                appContext,
+                sessionId,
+                callbackIntent,
+                pendingFlags,
+            )
+            session.commit(pendingIntent.intentSender)
+            session.close()
+            session = null
+            return InstallResult.Launched
+        } catch (_: IOException) {
+            abandonSessionQuietly(installer, session, sessionId)
+            session = null
+            return launchFallbackActionViewInstall(appContext, apkFile)
+        } catch (_: SecurityException) {
+            abandonSessionQuietly(installer, session, sessionId)
+            session = null
+            return launchFallbackActionViewInstall(appContext, apkFile)
+        } catch (_: IllegalArgumentException) {
+            abandonSessionQuietly(installer, session, sessionId)
+            session = null
+            return launchFallbackActionViewInstall(appContext, apkFile)
+        } catch (_: IllegalStateException) {
+            abandonSessionQuietly(installer, session, sessionId)
+            session = null
+            return launchFallbackActionViewInstall(appContext, apkFile)
+        } catch (_: RuntimeException) {
+            abandonSessionQuietly(installer, session, sessionId)
+            session = null
+            return launchFallbackActionViewInstall(appContext, apkFile)
+        } finally {
+            try {
+                session?.close()
+            } catch (_: RuntimeException) {
+                // Best-effort session cleanup.
+            }
+        }
+    }
+
+    private fun abandonSessionQuietly(
+        installer: PackageInstaller,
+        session: PackageInstaller.Session?,
+        sessionId: Int,
+    ) {
+        try {
+            session?.abandon()
+        } catch (_: RuntimeException) {
+            // Best-effort abandon.
+        }
+        try {
+            session?.close()
+        } catch (_: RuntimeException) {
+            // Best-effort close.
+        }
+        if (sessionId >= 0) {
+            try {
+                installer.abandonSession(sessionId)
+            } catch (_: RuntimeException) {
+                // Already abandoned or unknown.
+            }
+        }
+    }
+
+    private fun launchFallbackActionViewInstall(
+        appContext: Context,
+        apkFile: File,
+    ): InstallResult {
         val apkUri = try {
             FileProvider.getUriForFile(
-                context,
+                appContext,
                 "${appContext.packageName}.fileprovider",
                 apkFile,
             )
@@ -527,18 +786,51 @@ object AppUpdater {
 
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(apkUri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("Velox Update", apkUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
-        return try {
-            context.startActivity(installIntent)
-            InstallResult.Launched
-        } catch (_: ActivityNotFoundException) {
-            InstallResult.Error("Installer di sistema non disponibile.")
-        } catch (_: SecurityException) {
-            InstallResult.Error("Installazione bloccata dal sistema.")
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return startFallbackInstallActivity(appContext, installIntent)
         }
+
+        val outcome = arrayOf<InstallResult?>(null)
+        val started = AtomicBoolean(false)
+        val latch = java.util.concurrent.CountDownLatch(1)
+        mainHandler.post {
+            try {
+                if (started.compareAndSet(false, true)) {
+                    outcome[0] = startFallbackInstallActivity(appContext, installIntent)
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            if (latch.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                outcome[0] ?: InstallResult.Error("Installazione interrotta.")
+            } else if (started.compareAndSet(false, true)) {
+                startFallbackInstallActivity(appContext, installIntent)
+            } else {
+                outcome[0] ?: InstallResult.Launched
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            InstallResult.Error("Installazione interrotta.")
+        }
+    }
+
+    private fun startFallbackInstallActivity(
+        appContext: Context,
+        installIntent: Intent,
+    ): InstallResult = try {
+        appContext.startActivity(installIntent)
+        InstallResult.Launched
+    } catch (_: ActivityNotFoundException) {
+        InstallResult.Error("Installer di sistema non disponibile.")
+    } catch (_: SecurityException) {
+        InstallResult.Error("Installazione bloccata dal sistema.")
     }
 
     private fun getInstalledPackageInfoWithSigners(

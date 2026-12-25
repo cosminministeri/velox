@@ -23,17 +23,21 @@ use velox_core::friends::{
     encode_friend_code, format_user_tag, generate_friend_secret, generate_unique_discriminator,
     parse_user_tag, sanitize_username, validate_username, FriendAccess, FriendEntry,
 };
+use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
 use velox_core::nat::discover_public_endpoint_stun;
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
     AndroidAction, ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, InputEvent,
-    MediaKind, MouseButton, PlatformKind, SystemCommand, TouchPhase,
+    MediaKind, MouseButton, PlatformKind, RemotePowerAction, SystemCommand, TouchPhase,
 };
+use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{constant_time_eq, decode_pairing_uri, HostIdentity};
+use velox_core::settings::sanitize_device_name;
 use velox_core::transport::{
     is_trusted_local_or_tailscale_ip, ClientEvent, FriendRequestDecision, HostAuthDecision,
     HostEvent, HostSessionConfig, OutgoingFriendRequest, QuicClientSession, QuicHostServer,
 };
+use velox_core::wol::{normalize_mac_address, send_wake_on_lan};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::client::{lookup_peer_by_tag, punch_and_lookup_by_tag_on_socket};
 use velox_signaling::protocol::validate_user_tag as validate_signaling_user_tag;
@@ -423,6 +427,21 @@ impl From<AndroidAction> for FfiAndroidAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRemotePowerAction {
+    Lock,
+    Sleep,
+}
+
+impl From<FfiRemotePowerAction> for RemotePowerAction {
+    fn from(value: FfiRemotePowerAction) -> Self {
+        match value {
+            FfiRemotePowerAction::Lock => Self::Lock,
+            FfiRemotePowerAction::Sleep => Self::Sleep,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ProbeReport {
     pub ok: bool,
@@ -437,6 +456,27 @@ pub struct FfiPairingInfo {
     pub port: u16,
     pub cert_sha256: String,
     pub pairing_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQrPairTarget {
+    pub velox_id: String,
+    pub name: String,
+    pub cert_sha256: String,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub port: u16,
+    pub user_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMdnsPeer {
+    pub name: String,
+    pub ipv4: String,
+    pub port: u16,
+    pub velox_id: Option<String>,
+    pub user_tag: Option<String>,
+    pub os: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1718,6 +1758,22 @@ impl VeloxClientHandle {
             })
     }
 
+    pub fn send_power_action(&self, action: FfiRemotePowerAction) -> Result<(), FfiError> {
+        self.session
+            .send_power_action(action.into())
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn set_host_volume(&self, level_percent: u8, muted: bool) -> Result<(), FfiError> {
+        self.session
+            .set_host_volume(level_percent, muted)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
     pub fn get_displays(&self) -> Vec<FfiDisplayInfo> {
         self.displays
             .read()
@@ -2110,7 +2166,9 @@ impl VeloxPhoneHostHandle {
                     }
                     HostEvent::SwitchDisplayRequested(_)
                     | HostEvent::ResolutionModeRequested(_)
-                    | HostEvent::AudioMuteChanged(_) => {}
+                    | HostEvent::AudioMuteChanged(_)
+                    | HostEvent::PowerAction(_)
+                    | HostEvent::SetHostVolume { .. } => {}
                 }
             }
         });
@@ -2511,6 +2569,60 @@ pub fn parse_pairing_uri(uri: String) -> Result<FfiPairingInfo, FfiError> {
 }
 
 #[uniffi::export]
+pub fn parse_velox_qr_uri_ffi(uri: String) -> Result<FfiQrPairTarget, FfiError> {
+    let parsed = parse_velox_qr_uri(&uri).map_err(|e| FfiError::InvalidPairingUri {
+        detail: e.to_string(),
+    })?;
+    Ok(FfiQrPairTarget {
+        velox_id: parsed.velox_id,
+        name: parsed.name,
+        cert_sha256: parsed.cert_sha256,
+        lan_ip: parsed.lan_ip,
+        tailscale_ip: parsed.tailscale_ip,
+        port: parsed.port,
+        user_tag: parsed.user_tag,
+    })
+}
+
+#[uniffi::export]
+pub fn build_mdns_query_ffi() -> Vec<u8> {
+    build_mdns_query_packet()
+}
+
+#[uniffi::export]
+pub fn parse_mdns_announcement_ffi(bytes: Vec<u8>) -> Option<FfiMdnsPeer> {
+    match parse_mdns_packet(&bytes)? {
+        MdnsPacket::Announcement(rec) => Some(FfiMdnsPeer {
+            name: rec.name,
+            ipv4: rec.ipv4,
+            port: rec.port,
+            velox_id: rec.velox_id,
+            user_tag: rec.user_tag,
+            os: rec.os,
+        }),
+        MdnsPacket::Query => None,
+    }
+}
+
+#[uniffi::export]
+pub fn sanitize_device_name_ffi(raw: String) -> String {
+    sanitize_device_name(&raw)
+}
+
+#[uniffi::export]
+pub fn normalize_mac_address_ffi(raw: String) -> Option<String> {
+    normalize_mac_address(&raw)
+}
+
+#[uniffi::export]
+pub fn send_wake_on_lan_ffi(
+    mac: String,
+    lan_ip_hint: Option<String>,
+) -> Result<(), FfiError> {
+    send_wake_on_lan(&mac, lan_ip_hint.as_deref()).map_err(|detail| FfiError::HostError { detail })
+}
+
+#[uniffi::export]
 pub fn derive_velox_id(cert_sha256: String) -> String {
     core_derive_velox_id(&cert_sha256)
 }
@@ -2606,6 +2718,7 @@ pub fn encode_friend_code_ffi(info: FfiFriendInfo) -> Result<String, FfiError> {
         public_endpoint: info.public_endpoint,
         tailscale_ip: info.tailscale_ip,
         signaling_server: info.signaling_server,
+        mac_address: None,
     };
     encode_friend_code(&entry).map_err(|e| FfiError::InvalidPairingUri {
         detail: e.to_string(),
@@ -3979,5 +4092,146 @@ mod tests {
         client.disconnect();
         host.stop();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ffi_qr_uri_mdns_and_device_name_helpers_work() {
+        let cert = "0123456789abcdef".repeat(4);
+        let expected_vid = velox_core::friends::derive_velox_id(&cert);
+        let uri = format!(
+            "velox://qr?id={expected_vid}&name=PC%20Fisso%20Casa&cert={cert}&host=192.168.1.44&ts=100.70.188.79&port=47984&tag=Cosmin%2348291"
+        );
+        let parsed = parse_velox_qr_uri_ffi(uri).expect("parse qr uri ffi");
+        assert_eq!(parsed.velox_id, expected_vid);
+        assert_eq!(parsed.name, "PC Fisso Casa");
+        assert_eq!(parsed.cert_sha256, cert);
+        assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.44"));
+        assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.70.188.79"));
+        assert_eq!(parsed.port, 47984);
+        assert_eq!(parsed.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert!(parse_velox_qr_uri_ffi("https://invalid".to_owned()).is_err());
+        let mismatch_uri = format!(
+            "velox://qr?id=VLX-0000-0000&name=Spoof&cert={cert}&host=192.168.1.44&port=47984"
+        );
+        assert!(parse_velox_qr_uri_ffi(mismatch_uri).is_err());
+
+        let query = build_mdns_query_ffi();
+        assert_eq!(parse_mdns_packet(&query), Some(MdnsPacket::Query));
+        assert!(parse_mdns_announcement_ffi(query).is_none());
+
+        let ann_bytes = velox_core::mdns::build_mdns_response_packet(
+            &velox_core::mdns::MdnsPeerRecord {
+                name: "PC-Fisso-Casa".to_owned(),
+                ipv4: "192.168.1.44".to_owned(),
+                port: 47984,
+                velox_id: Some("VLX-7F3A-9C1B".to_owned()),
+                user_tag: Some("Cosmin#48291".to_owned()),
+                os: "windows".to_owned(),
+            },
+        );
+        let peer = parse_mdns_announcement_ffi(ann_bytes).expect("parse mdns announcement ffi");
+        assert_eq!(peer.name, "PC-Fisso-Casa");
+        assert_eq!(peer.ipv4, "192.168.1.44");
+        assert_eq!(peer.port, 47984);
+        assert_eq!(peer.velox_id.as_deref(), Some("VLX-7F3A-9C1B"));
+        assert_eq!(peer.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(peer.os, "windows");
+
+        assert_eq!(
+            sanitize_device_name_ffi("  PC\u{202E}   Fisso\x00Casa  ".to_owned()),
+            "PC FissoCasa"
+        );
+    }
+
+    #[test]
+    fn ffi_wol_mac_and_remote_power_volume_controls_work() {
+        assert_eq!(
+            normalize_mac_address_ffi("02-1a-2b-3c-4d-5e".to_owned()),
+            Some("02:1A:2B:3C:4D:5E".to_owned())
+        );
+        assert_eq!(normalize_mac_address_ffi("FF:FF:FF:FF:FF:FF".to_owned()), None);
+        assert_eq!(normalize_mac_address_ffi("00:00:00:00:00:00".to_owned()), None);
+        assert_eq!(normalize_mac_address_ffi("01:00:5E:00:00:01".to_owned()), None);
+        assert!(send_wake_on_lan_ffi("invalid-mac".to_owned(), Some("192.168.1.50".to_owned())).is_err());
+
+        let rt = shared_runtime().expect("runtime");
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = rt.block_on(async {
+            QuicHostServer::bind(
+                "127.0.0.1:0".parse().expect("addr"),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host")
+        });
+        let port = server.local_addr().port();
+        let pin = server.pairing_code().to_owned();
+
+        struct NoopClientCb;
+        impl ClientSessionCallback for NoopClientCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            port,
+            Some(fp),
+            Some(pin),
+            "Android-Test".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopClientCb),
+        )
+        .expect("connect ffi client");
+
+        assert!(client.set_host_volume(101, false).is_err());
+        client
+            .send_power_action(FfiRemotePowerAction::Lock)
+            .expect("send Lock via FFI");
+        client
+            .set_host_volume(42, true)
+            .expect("send SetHostVolume via FFI");
+
+        let mut saw_lock = false;
+        let mut saw_vol = false;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !(saw_lock && saw_vol) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::PowerAction(RemotePowerAction::Lock))) => saw_lock = true,
+                    Ok(Some(HostEvent::SetHostVolume {
+                        level_percent: 42,
+                        muted: true,
+                    })) => saw_vol = true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+        assert!(saw_lock, "expected HostEvent::PowerAction(Lock)");
+        assert!(saw_vol, "expected HostEvent::SetHostVolume(42, true)");
+
+        client.disconnect();
+        server.shutdown_nonblocking();
     }
 }

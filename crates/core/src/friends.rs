@@ -250,6 +250,8 @@ pub struct FriendEntry {
     pub public_endpoint: Option<String>,
     pub tailscale_ip: Option<String>,
     pub signaling_server: Option<String>,
+    #[serde(default)]
+    pub mac_address: Option<String>,
 }
 
 fn clean_opt_field(value: Option<String>) -> Option<String> {
@@ -326,6 +328,11 @@ impl FriendEntry {
         if let Some(ref sig) = self.signaling_server {
             validate_endpoint_field(sig, "signaling_server")?;
         }
+        if let Some(ref mac) = self.mac_address {
+            if crate::wol::normalize_mac_address(mac).is_none() {
+                return Err("invalid mac_address".to_owned());
+            }
+        }
         Ok(())
     }
 
@@ -341,6 +348,10 @@ impl FriendEntry {
         self.public_endpoint = clean_opt_field(self.public_endpoint);
         self.tailscale_ip = clean_opt_field(self.tailscale_ip);
         self.signaling_server = clean_opt_field(self.signaling_server);
+        self.mac_address = self
+            .mac_address
+            .as_deref()
+            .and_then(crate::wol::normalize_mac_address);
         self.validate()?;
         Ok(self)
     }
@@ -412,10 +423,20 @@ impl FriendsStore {
     /// superseded duplicate/guest entries for the same device when granting `Unattended` access),
     /// respecting [`MAX_FRIENDS`].
     pub fn upsert(&mut self, entry: FriendEntry) -> Result<(), String> {
-        let clean = entry.normalized()?;
+        let mut clean = entry.normalized()?;
         let incoming_is_invite = is_local_guest_invite(&clean);
 
+        if clean.mac_address.is_none() {
+            clean.mac_address = self
+                .entries
+                .iter()
+                .find(|e| e.velox_id.eq_ignore_ascii_case(&clean.velox_id))
+                .and_then(|e| e.mac_address.as_deref())
+                .and_then(crate::wol::normalize_mac_address);
+        }
+
         if !incoming_is_invite && clean.access == FriendAccess::Unattended {
+            let mut preserved_mac = clean.mac_address.clone();
             // Deduplicate lower-privilege RemoteFriend duplicates for the exact same remote device
             // (preserving `INV-*` LocalInvite auth secrets so incoming peers are never broken).
             self.entries.retain(|existing| {
@@ -435,8 +456,17 @@ impl FriendsStore {
                     .eq_ignore_ascii_case(&clean.cert_sha256)
                     || existing.name.eq_ignore_ascii_case(&clean.name)
                     || same_tag;
-                !(same_device && access_rank(existing.access) <= access_rank(clean.access))
+                let drop_entry =
+                    same_device && access_rank(existing.access) <= access_rank(clean.access);
+                if drop_entry && preserved_mac.is_none() {
+                    preserved_mac = existing
+                        .mac_address
+                        .as_deref()
+                        .and_then(crate::wol::normalize_mac_address);
+                }
+                !drop_entry
             });
+            clean.mac_address = preserved_mac;
         }
 
         if let Some(existing) = self
@@ -532,6 +562,9 @@ pub fn encode_friend_code(entry: &FriendEntry) -> Result<String, SecurityError> 
     if let Some(ref tag) = clean.user_tag {
         let _ = write!(&mut uri, "&tag={}", percent_encode_component(tag));
     }
+    if let Some(ref mac) = clean.mac_address {
+        let _ = write!(&mut uri, "&mac={}", percent_encode_component(mac));
+    }
     if clean.access != FriendAccess::AskApproval {
         let _ = write!(&mut uri, "&access={}", clean.access.as_str());
     }
@@ -572,6 +605,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
     let mut pub_ep: Option<String> = None;
     let mut ts: Option<String> = None;
     let mut sig: Option<String> = None;
+    let mut mac: Option<String> = None;
     let mut access = FriendAccess::AskApproval;
     let mut seen_keys = HashSet::new();
 
@@ -611,6 +645,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
             "ts" => ts = Some(percent_decode_component(v)?),
             "sig" => sig = Some(percent_decode_component(v)?),
             "tag" => tag = Some(percent_decode_component(v)?),
+            "mac" => mac = Some(percent_decode_component(v)?),
             "access" => {
                 let decoded = percent_decode_component(v)?;
                 access = FriendAccess::parse_str(&decoded).ok_or_else(|| {
@@ -637,6 +672,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
         public_endpoint: pub_ep,
         tailscale_ip: ts,
         signaling_server: sig,
+        mac_address: mac,
     };
     entry
         .normalized()
@@ -842,7 +878,8 @@ fn serialize_friends_store_json(store: &FriendsStore) -> String {
             entry.signaling_server.as_deref(),
             true,
         );
-        push_json_opt_str_field(&mut out, "user_tag", entry.user_tag.as_deref(), false);
+        push_json_opt_str_field(&mut out, "user_tag", entry.user_tag.as_deref(), true);
+        push_json_opt_str_field(&mut out, "mac_address", entry.mac_address.as_deref(), false);
         out.push_str("    }");
         if idx + 1 < store.entries.len() {
             out.push(',');
@@ -1114,6 +1151,7 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
     let mut public_endpoint = None;
     let mut tailscale_ip = None;
     let mut signaling_server = None;
+    let mut mac_address = None;
 
     for (k, v) in fields {
         match (k.as_str(), v) {
@@ -1139,6 +1177,8 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
             ("signaling_server", JsonValue::Null) => signaling_server = None,
             ("user_tag", JsonValue::Str(s)) => user_tag = Some(s),
             ("user_tag", JsonValue::Null) => user_tag = None,
+            ("mac_address", JsonValue::Str(s)) => mac_address = Some(s),
+            ("mac_address", JsonValue::Null) => mac_address = None,
             (
                 _,
                 JsonValue::Null
@@ -1164,6 +1204,7 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
         public_endpoint,
         tailscale_ip,
         signaling_server,
+        mac_address,
     };
     entry.normalized()
 }
@@ -1225,6 +1266,7 @@ mod tests {
             public_endpoint: Some("203.0.113.10:51234".to_owned()),
             tailscale_ip: Some("100.64.10.20".to_owned()),
             signaling_server: Some("sig.velox.example:47985".to_owned()),
+            mac_address: Some("02:1A:2B:3C:4D:5E".to_owned()),
         }
     }
 
@@ -1264,6 +1306,7 @@ mod tests {
             public_endpoint: None,
             tailscale_ip: None,
             signaling_server: None,
+            mac_address: None,
             ..entry
         };
         let min_uri = encode_friend_code(&minimal).expect("encode minimal");
@@ -1467,6 +1510,7 @@ mod tests {
         let mut store = parse_friends_store_json(&legacy_json).expect("parse legacy json");
         assert_eq!(store.entries.len(), 1);
         assert_eq!(store.entries[0].user_tag, None);
+        assert_eq!(store.entries[0].mac_address, None);
 
         // Upsert entry with user_tag and verify case-insensitive lookup.
         let mut tagged = sample_entry();
@@ -1500,5 +1544,64 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn mac_address_is_normalized_sanitized_and_preserved_across_upserts() {
+        let mut store = FriendsStore::default();
+        let mut entry = sample_entry();
+        entry.mac_address = Some("02-1a-2b-3c-4d-5e".to_owned());
+        store.upsert(entry.clone()).expect("upsert with dash mac");
+        assert_eq!(
+            store
+                .find_by_id(&entry.velox_id)
+                .and_then(|e| e.mac_address.as_deref()),
+            Some("02:1A:2B:3C:4D:5E")
+        );
+
+        // Subsequent upsert with None preserves existing MAC.
+        let mut without_mac = entry.clone();
+        without_mac.name = "Updated Name".to_owned();
+        without_mac.mac_address = None;
+        store.upsert(without_mac).expect("upsert without mac");
+        assert_eq!(
+            store
+                .find_by_id(&entry.velox_id)
+                .and_then(|e| e.mac_address.as_deref()),
+            Some("02:1A:2B:3C:4D:5E")
+        );
+
+        // Subsequent upsert with invalid/multicast MAC sanitizes to None and preserves existing valid MAC.
+        let mut bad_mac = entry.clone();
+        bad_mac.mac_address = Some("FF:FF:FF:FF:FF:FF".to_owned());
+        store.upsert(bad_mac).expect("upsert with invalid mac sanitized");
+        assert_eq!(
+            store
+                .find_by_id(&entry.velox_id)
+                .and_then(|e| e.mac_address.as_deref()),
+            Some("02:1A:2B:3C:4D:5E")
+        );
+
+        // Subsequent upsert with a new valid unicast MAC updates it cleanly.
+        let mut new_mac = entry.clone();
+        new_mac.mac_address = Some("d8-bb-c1-aa-bb-cc".to_owned());
+        store.upsert(new_mac).expect("upsert with new valid mac");
+        assert_eq!(
+            store
+                .find_by_id(&entry.velox_id)
+                .and_then(|e| e.mac_address.as_deref()),
+            Some("D8:BB:C1:AA:BB:CC")
+        );
+
+        // Direct validate rejects raw unnormalized/invalid MAC.
+        let mut raw_bad = entry;
+        raw_bad.mac_address = Some("01:00:5E:00:00:01".to_owned());
+        assert!(raw_bad.validate().is_err());
+
+        // JSON persistence preserves mac_address cleanly.
+        let json = serialize_friends_store_json(&store);
+        assert!(json.contains("\"mac_address\": \"D8:BB:C1:AA:BB:CC\""));
+        let reparsed = parse_friends_store_json(&json).expect("reparse json");
+        assert_eq!(reparsed, store);
     }
 }

@@ -12,13 +12,17 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,22 +89,20 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.velox.remote.PendingShareBridge
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.CoreDiagnostics
 import com.velox.remote.bridge.DiscoveredPeer
@@ -122,8 +124,10 @@ import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.encodeFriendCodeFfi
 import com.velox.remote.ffi.generateFriendSecretFfi
 import com.velox.remote.ffi.parseUserTagFfi
+import com.velox.remote.ffi.parseVeloxQrUriFfi
 import com.velox.remote.ffi.sendFriendRequestFfi
 import com.velox.remote.ffi.sendFriendRequestViaSignalingFfi
+import com.velox.remote.ffi.sendWakeOnLanFfi
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.NetworkAddressProbe
 import com.velox.remote.host.PendingConnectionApproval
@@ -138,6 +142,8 @@ import com.velox.remote.update.AppUpdater
 import com.velox.remote.update.AvailableAppUpdate
 import com.velox.remote.update.InstallResult
 import com.velox.remote.update.UpdateCheckResult
+import com.velox.remote.update.UpdateInstallBus
+import com.velox.remote.update.UpdateInstallEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -150,25 +156,19 @@ import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private const val DEFAULT_PORT = "47984"
+private const val DEFAULT_PORT_INT = 47_984
 private const val SELF_TEST_BYTES = 65_536
-private const val MODE_CONNECT = 0
-private const val MODE_SHARE = 1
 private const val PAIRING_URI_SCHEME = "velox://"
+private const val QR_URI_PREFIX = "velox://qr?"
 private const val PAIR_URI_PREFIX = "velox://pair"
 private const val FRIEND_URI_PREFIX = "velox://friend?"
 private const val PAIR_LINK_IN_FRIEND_DIALOG_HINT =
-    "Link rapido (velox://pair): sul PC da aggiungere clicca 'Invita Amico' per creare un codice permanente."
-
-private val RoutePubText = Color(0xFF38BDF8)
-private val RoutePubContainer = Color(0xFF0A2438)
-private val RoutePubBorder = Color(0xFF164C73)
-
-private val ActiveCyanGradientStart = Color(0xFF0F3646)
-private val ShareHeroGradientTop = Color(0xFF0A1424)
-private val ShareHeroGradientMid = Color(0xFF0C1D30)
-private val ShareHeroGradientEnd = Color(0xFF111830)
+    "Questo è un link temporaneo (velox://pair). Puoi incollarlo in Connessione manuale oppure scansionare il QR dal PC."
 
 private sealed interface DiagnosticsState {
     data object Loading : DiagnosticsState
@@ -188,7 +188,20 @@ private sealed interface EndpointAttemptResult {
     data class NetworkFailure(val rawMessage: String) : EndpointAttemptResult
 }
 
+private data class PendingPairingUi(
+    val targetName: String,
+    val securityCode: String,
+)
+
+private data class SavedDeviceUiItem(
+    val friend: SavedFriend,
+    val displayName: String,
+    val isOnline: Boolean,
+    val livePeer: DiscoveredPeer?,
+)
+
 private data class LoadedConnectPrefs(
+    val deviceName: String,
     val savedKey: String?,
     val savedHost: SavedHostEndpoint?,
     val savedPreferredCodec: String,
@@ -197,7 +210,6 @@ private data class LoadedConnectPrefs(
     val savedSignalingServer: String,
     val savedPhoneCertSha256: String?,
     val savedUserTag: String?,
-    val usernameSetupDone: Boolean,
     val savedTsKey: String?,
     val savedGitHubToken: String?,
     val statsHudEnabled: Boolean,
@@ -212,7 +224,7 @@ fun ConnectScreen(
     initialLocalIps: List<String>? = null,
     onDiscoverLocalIps: () -> List<String> = { NetworkAddressProbe.discoverLocalIpv4Addresses() },
     initialAccessibilityEnabled: Boolean? = null,
-    initialModeIndex: Int = MODE_CONNECT,
+    initialModeIndex: Int = 0,
     initialPeers: List<DiscoveredPeer>? = null,
     initialFriends: List<SavedFriend>? = null,
     initialUserTag: String? = null,
@@ -220,10 +232,6 @@ fun ConnectScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-
-    var selectedMode by rememberSaveable {
-        mutableIntStateOf(initialModeIndex.coerceIn(MODE_CONNECT, MODE_SHARE))
-    }
 
     // Core native status
     var retryCounter by remember { mutableIntStateOf(0) }
@@ -248,99 +256,148 @@ fun ConnectScreen(
         }
     }
 
-    // Connect form state (minimal: Address/Link + Key/PIN + collapsible Advanced)
+    // Home UI state
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(initialModeIndex == 1) }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showEditDeviceNameDialog by rememberSaveable { mutableStateOf(false) }
+    var showEditUsernameDialog by rememberSaveable { mutableStateOf(false) }
+    var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteFriend by remember { mutableStateOf<SavedFriend?>(null) }
+
+    // Device identity & prefs
+    var prefsLoaded by rememberSaveable { mutableStateOf(false) }
+    var deviceName by rememberSaveable { mutableStateOf(fallbackDeviceModelName()) }
+    var localUserTag by rememberSaveable { mutableStateOf(initialUserTag) }
+    var phoneCertSha256 by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Manual/Advanced form state
     var hostInput by rememberSaveable { mutableStateOf("") }
     var portText by rememberSaveable { mutableStateOf(DEFAULT_PORT) }
     var pinInput by rememberSaveable { mutableStateOf("") }
     var certPin by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedCodecName by rememberSaveable { mutableStateOf(FfiCodec.H264.name) }
     var selectedProfileName by rememberSaveable { mutableStateOf(FfiQualityProfile.AUTO.name) }
-    var statsHudEnabled by rememberSaveable { mutableStateOf(true) }
-    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var statsHudEnabled by rememberSaveable { mutableStateOf(false) }
 
+    // Connection & 1-tap pairing state
     var isConnecting by remember { mutableStateOf(false) }
-    var connectStatus by remember { mutableStateOf<String?>(null) }
+    var connectingDeviceKey by remember { mutableStateOf<String?>(null) }
+    var wakingDeviceKey by remember { mutableStateOf<String?>(null) }
     var connectError by remember { mutableStateOf<String?>(null) }
-    var autoFillNotice by remember { mutableStateOf<String?>(null) }
+    var homeNotice by remember { mutableStateOf<String?>(null) }
+    var pendingPairing by remember { mutableStateOf<PendingPairingUi?>(null) }
+    var pairingJob by remember { mutableStateOf<Job?>(null) }
     var parseJob by remember { mutableStateOf<Job?>(null) }
+    var wolRefreshJob by remember { mutableStateOf<Job?>(null) }
+    var manualNotice by remember { mutableStateOf<String?>(null) }
 
-    // Parsec-style saved Friends, Username#12345 tag & P2P Signaling Server state
-    var friends by remember(initialFriends) { mutableStateOf(initialFriends.orEmpty()) }
-    var selectedFriendId by rememberSaveable { mutableStateOf<String?>(null) }
-    var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
-    var showEditUsernameDialog by rememberSaveable { mutableStateOf(false) }
-    var localUserTag by rememberSaveable { mutableStateOf(initialUserTag) }
-    var usernameSetupDone by rememberSaveable { mutableStateOf(true) }
-    var tagBannerMessage by remember { mutableStateOf<String?>(null) }
-    var signalingServerInput by rememberSaveable { mutableStateOf("") }
-    var signalingServerSaved by rememberSaveable { mutableStateOf("") }
-    var signalingNotice by remember { mutableStateOf<String?>(null) }
-    var signalingError by remember { mutableStateOf<String?>(null) }
-    var phoneCertSha256 by rememberSaveable { mutableStateOf<String?>(null) }
-    var phoneVeloxId by remember { mutableStateOf<String?>(null) }
-    var copyingFriendInvite by remember { mutableStateOf(false) }
-    var copyInviteJob by remember { mutableStateOf<Job?>(null) }
-
-    LaunchedEffect(tagBannerMessage) {
-        if (tagBannerMessage != null) {
+    LaunchedEffect(homeNotice) {
+        if (homeNotice != null) {
             delay(4_500L)
-            tagBannerMessage = null
+            homeNotice = null
         }
     }
 
-    // Advanced self-test state
-    var isTesting by remember { mutableStateOf(false) }
-    var selfTestResult by remember { mutableStateOf<SelfTestResult?>(null) }
-
-    // Persistent Personal Access Key, last host, Tailscale API key & discovered peers
-    var prefsLoaded by rememberSaveable { mutableStateOf(false) }
-    var personalKeyInput by rememberSaveable { mutableStateOf("") }
-    var personalKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
-    var keyNotice by remember { mutableStateOf<String?>(null) }
-    var keyError by remember { mutableStateOf<String?>(null) }
-    var lastSavedHostIp by rememberSaveable { mutableStateOf<String?>(null) }
-
+    // Friends & discovered peers
+    var friends by remember(initialFriends) { mutableStateOf(initialFriends.orEmpty()) }
     var peers by remember(initialPeers) { mutableStateOf(initialPeers.orEmpty()) }
     var peersLoading by remember { mutableStateOf(false) }
     var peerScanJob by remember { mutableStateOf<Job?>(null) }
     var peerScanSeq by remember { mutableIntStateOf(0) }
+    var lastSavedHostIp by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Advanced keys & signaling
+    var personalKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
+    var keyNotice by remember { mutableStateOf<String?>(null) }
+    var keyError by remember { mutableStateOf<String?>(null) }
+    var signalingServerInput by rememberSaveable { mutableStateOf("") }
+    var signalingServerSaved by rememberSaveable { mutableStateOf("") }
+    var signalingNotice by remember { mutableStateOf<String?>(null) }
+    var signalingError by remember { mutableStateOf<String?>(null) }
     var tailscaleApiKeyInput by rememberSaveable { mutableStateOf("") }
     var tailscaleApiKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
     var tailscaleKeyNotice by remember { mutableStateOf<String?>(null) }
     var tailscaleKeyError by remember { mutableStateOf<String?>(null) }
-
-    // In-app self-updater state (Tailscale/LAN PC + GitHub Releases)
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    DisposableEffect(mainHandler) {
-        onDispose { mainHandler.removeCallbacksAndMessages(null) }
-    }
-    val installedVersion = remember(context) { AppUpdater.getInstalledVersion(context).first }
     var githubTokenInput by rememberSaveable { mutableStateOf("") }
     var githubTokenSaved by rememberSaveable { mutableStateOf<String?>(null) }
     var githubTokenNotice by remember { mutableStateOf<String?>(null) }
     var githubTokenError by remember { mutableStateOf<String?>(null) }
 
+    // Diagnostics self-test
+    var isTesting by remember { mutableStateOf(false) }
+    var selfTestResult by remember { mutableStateOf<SelfTestResult?>(null) }
+
+    // In-app updater state (errors shown in Settings and visibly in Home on install failure)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    DisposableEffect(mainHandler) {
+        onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
+            pairingJob?.cancel()
+            parseJob?.cancel()
+            peerScanJob?.cancel()
+            wolRefreshJob?.cancel()
+        }
+    }
+    val installedVersion = remember(context) { AppUpdater.getInstalledVersion(context).first }
     var availableUpdate by remember { mutableStateOf<AvailableAppUpdate?>(null) }
     var updateChecking by remember { mutableStateOf(false) }
     var updateCheckNotice by remember { mutableStateOf<String?>(null) }
     var updateCheckIsError by remember { mutableStateOf(false) }
     var updateDownloading by remember { mutableStateOf(false) }
     var updateDownloadProgress by remember { mutableIntStateOf(0) }
-    var updateBannerStatus by remember { mutableStateOf<String?>(null) }
-    var updateBannerError by remember { mutableStateOf<String?>(null) }
+    var updateStatusText by remember { mutableStateOf<String?>(null) }
+    var updateErrorText by remember { mutableStateOf<String?>(null) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
     var downloadedApkKey by remember { mutableStateOf<String?>(null) }
     var updateCheckJob by remember { mutableStateOf<Job?>(null) }
     var updateCheckSeq by remember { mutableIntStateOf(0) }
     var autoUpdateChecked by rememberSaveable { mutableStateOf(false) }
 
+    val installEvent by UpdateInstallBus.events.collectAsState()
+    LaunchedEffect(installEvent) {
+        when (val event = installEvent) {
+            UpdateInstallEvent.PendingConfirmation -> {
+                updateErrorText = null
+                updateStatusText = "Conferma l'installazione su Android..."
+            }
+
+            UpdateInstallEvent.Succeeded -> {
+                updateErrorText = null
+                updateStatusText = "Aggiornamento installato!"
+                availableUpdate = null
+                downloadedApkFile = null
+                downloadedApkKey = null
+                UpdateInstallBus.clear()
+            }
+
+            is UpdateInstallEvent.Failed -> {
+                updateStatusText = null
+                updateErrorText = event.message
+                downloadedApkFile = null
+                downloadedApkKey = null
+                UpdateInstallBus.clear()
+            }
+
+            UpdateInstallEvent.Idle, null -> Unit
+        }
+    }
+
+    val pendingShareUris by PendingShareBridge.pendingUris.collectAsState()
+    val pendingShareText by PendingShareBridge.pendingText.collectAsState()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            updateCheckJob?.cancel()
+        }
+    }
+
     fun collectUpdatePeerIps(
         peerList: List<DiscoveredPeer>,
         extraHostIp: String? = null,
     ): List<String> {
         val ips = LinkedHashSet<String>()
-        // Prioritize explicitly selected/known hosts and trusted friends before general scan results
-        // so MAX_PEER_PROBES never drops the user's primary PC.
         extraHostIp?.trim()?.takeIf { it.isNotEmpty() }?.let { ips.add(it) }
         extractHostAndPort(hostInput, portText)?.first?.trim()?.takeIf { it.isNotEmpty() }?.let {
             ips.add(it)
@@ -376,8 +433,8 @@ fun ConnectScreen(
         if (manual) {
             updateCheckNotice = null
             updateCheckIsError = false
-            updateBannerError = null
-            updateBannerStatus = null
+            updateErrorText = null
+            updateStatusText = null
         }
         val candidateIps = collectUpdatePeerIps(peerList, extraHostIp)
         updateCheckJob = scope.launch {
@@ -395,8 +452,8 @@ fun ConnectScreen(
                                 availableUpdate?.versionName == found.versionName
                             availableUpdate = found
                             if (!sameUpdate) {
-                                updateBannerError = null
-                                updateBannerStatus = null
+                                updateErrorText = null
+                                updateStatusText = null
                             }
                             if (manual) {
                                 updateCheckIsError = false
@@ -440,22 +497,28 @@ fun ConnectScreen(
             downloadedApkKey == cacheKey && it.isFile && it.length() >= 4L
         }
         if (cachedFile != null) {
-            when (val res = AppUpdater.launchApkInstall(context, cachedFile)) {
+            when (
+                val res = AppUpdater.launchApkInstall(
+                    context = context,
+                    apkFile = cachedFile,
+                    expectedVersionName = update.versionName,
+                )
+            ) {
                 InstallResult.Launched -> {
-                    updateBannerError = null
-                    updateBannerStatus = "Installer aperto"
+                    updateErrorText = null
+                    updateStatusText = "Installer aperto"
                 }
 
                 InstallResult.NeedsInstallPermission -> {
-                    updateBannerError = null
-                    updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca ⬆ v${update.versionName}"
+                    updateErrorText = null
+                    updateStatusText = "Abilita 'Origini sconosciute' e ritocca Installa v${update.versionName}"
                 }
 
                 is InstallResult.Error -> {
                     downloadedApkFile = null
                     downloadedApkKey = null
-                    updateBannerStatus = null
-                    updateBannerError = res.message
+                    updateStatusText = null
+                    updateErrorText = res.message
                 }
             }
             return
@@ -463,8 +526,8 @@ fun ConnectScreen(
 
         updateDownloading = true
         updateDownloadProgress = 0
-        updateBannerError = null
-        updateBannerStatus = null
+        updateErrorText = null
+        updateStatusText = null
         val tokenSnapshot = githubTokenSaved
 
         scope.launch {
@@ -481,37 +544,43 @@ fun ConnectScreen(
                         }
                     },
                 )
-                when (val res = AppUpdater.launchApkInstall(context, apkFile)) {
+                when (
+                    val res = AppUpdater.launchApkInstall(
+                        context = context,
+                        apkFile = apkFile,
+                        expectedVersionName = update.versionName,
+                    )
+                ) {
                     InstallResult.Launched -> {
                         downloadedApkFile = apkFile
                         downloadedApkKey = cacheKey
-                        updateBannerError = null
-                        updateBannerStatus = "Installer aperto"
+                        updateErrorText = null
+                        updateStatusText = "Installer aperto"
                     }
 
                     InstallResult.NeedsInstallPermission -> {
                         downloadedApkFile = apkFile
                         downloadedApkKey = cacheKey
-                        updateBannerError = null
-                        updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca ⬆ v${update.versionName}"
+                        updateErrorText = null
+                        updateStatusText = "Abilita 'Origini sconosciute' e ritocca Installa v${update.versionName}"
                     }
 
                     is InstallResult.Error -> {
                         downloadedApkFile = null
                         downloadedApkKey = null
-                        updateBannerStatus = null
-                        updateBannerError = res.message
+                        updateStatusText = null
+                        updateErrorText = res.message
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                updateBannerStatus = null
-                updateBannerError = e.message?.takeIf { it.isNotBlank() }
+                updateStatusText = null
+                updateErrorText = e.message?.takeIf { it.isNotBlank() }
                     ?: "Download aggiornamento fallito."
             } catch (e: RuntimeException) {
-                updateBannerStatus = null
-                updateBannerError = e.message?.takeIf { it.isNotBlank() }
+                updateStatusText = null
+                updateErrorText = e.message?.takeIf { it.isNotBlank() }
                     ?: "Errore durante l'aggiornamento."
             } finally {
                 updateDownloading = false
@@ -580,6 +649,7 @@ fun ConnectScreen(
     LaunchedEffect(context) {
         val loaded = withContext(Dispatchers.IO) {
             LoadedConnectPrefs(
+                deviceName = VeloxPrefs.getDeviceName(context),
                 savedKey = VeloxPrefs.getPersonalAccessKey(context),
                 savedHost = VeloxPrefs.getLastHost(context),
                 savedPreferredCodec = VeloxPrefs.getPreferredCodec(context),
@@ -588,82 +658,68 @@ fun ConnectScreen(
                 savedSignalingServer = VeloxPrefs.getSignalingServer(context),
                 savedPhoneCertSha256 = VeloxPrefs.getPhoneHostCertSha256(context),
                 savedUserTag = VeloxPrefs.getSavedUserTag(context),
-                usernameSetupDone = VeloxPrefs.hasCompletedUsernameSetup(context),
                 savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
                 savedGitHubToken = VeloxPrefs.getGitHubToken(context),
                 statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
             )
         }
-        val savedKey = loaded.savedKey
-        val savedHost = loaded.savedHost
-        val savedPreferredCodec = loaded.savedPreferredCodec
-        val savedPeers = loaded.savedPeers
-        val savedFriends = loaded.savedFriends
-        val savedSignaling = loaded.savedSignalingServer
-        val savedPhoneCert = loaded.savedPhoneCertSha256
-        val savedTsKey = loaded.savedTsKey
-        val savedGhToken = loaded.savedGitHubToken
 
-        personalKeySaved = savedKey
-        lastSavedHostIp = savedHost?.host
-        signalingServerSaved = savedSignaling
-        tailscaleApiKeySaved = savedTsKey
-        githubTokenSaved = savedGhToken
+        deviceName = loaded.deviceName
+        personalKeySaved = loaded.savedKey
+        lastSavedHostIp = loaded.savedHost?.host
+        signalingServerSaved = loaded.savedSignalingServer
+        tailscaleApiKeySaved = loaded.savedTsKey
+        githubTokenSaved = loaded.savedGitHubToken
         statsHudEnabled = loaded.statsHudEnabled
+
         if (initialUserTag == null && loaded.savedUserTag != null) {
             localUserTag = loaded.savedUserTag
         }
-        if (initialDiagnostics == null) {
-            usernameSetupDone = loaded.usernameSetupDone
-        }
-        if (savedPhoneCert != null && phoneCertSha256 == null) {
-            phoneCertSha256 = savedPhoneCert
+        if (loaded.savedPhoneCertSha256 != null && phoneCertSha256 == null) {
+            phoneCertSha256 = loaded.savedPhoneCertSha256
         }
         if (initialFriends == null) {
-            friends = savedFriends
+            friends = loaded.savedFriends
         }
 
         if (!prefsLoaded) {
             prefsLoaded = true
-            selectedCodecName = if (savedPreferredCodec == VeloxPrefs.CODEC_HEVC) {
+            selectedCodecName = if (loaded.savedPreferredCodec == VeloxPrefs.CODEC_HEVC) {
                 FfiCodec.HEVC.name
             } else {
                 FfiCodec.H264.name
             }
-            if (savedKey != null && personalKeyInput.isEmpty()) {
-                personalKeyInput = savedKey
+            if (loaded.savedSignalingServer.isNotEmpty() && signalingServerInput.isEmpty()) {
+                signalingServerInput = loaded.savedSignalingServer
             }
-            if (savedSignaling.isNotEmpty() && signalingServerInput.isEmpty()) {
-                signalingServerInput = savedSignaling
+            if (loaded.savedTsKey != null && tailscaleApiKeyInput.isEmpty()) {
+                tailscaleApiKeyInput = loaded.savedTsKey
             }
-            if (savedTsKey != null && tailscaleApiKeyInput.isEmpty()) {
-                tailscaleApiKeyInput = savedTsKey
+            if (loaded.savedGitHubToken != null && githubTokenInput.isEmpty()) {
+                githubTokenInput = loaded.savedGitHubToken
             }
-            if (savedGhToken != null && githubTokenInput.isEmpty()) {
-                githubTokenInput = savedGhToken
-            }
-            if (savedHost != null && hostInput.isEmpty()) {
-                hostInput = savedHost.host
-                portText = savedHost.port.toString()
-                if (certPin == null) certPin = savedHost.certSha256
-                savedHost.profileName?.let { p ->
+            if (loaded.savedHost != null && hostInput.isEmpty()) {
+                hostInput = loaded.savedHost.host
+                portText = loaded.savedHost.port.toString()
+                if (certPin == null) certPin = loaded.savedHost.certSha256
+                loaded.savedHost.profileName?.let { p ->
                     if (FfiQualityProfile.entries.any { it.name == p }) selectedProfileName = p
                 }
             }
-            if (savedKey != null && pinInput.isEmpty()) {
-                pinInput = savedKey
+            if (loaded.savedKey != null && pinInput.isEmpty()) {
+                pinInput = loaded.savedKey
             }
         }
 
         if (initialPeers == null) {
-            if (peers.isEmpty() && savedPeers.isNotEmpty()) {
-                peers = savedPeers
+            if (peers.isEmpty() && loaded.savedPeers.isNotEmpty()) {
+                peers = loaded.savedPeers
             }
             refreshPeers(
-                extraSeeds = setOfNotNull(savedHost?.host),
-                cachedOverride = savedPeers,
-                apiKeyOverride = savedTsKey,
-                githubTokenOverride = savedGhToken,
+                extraSeeds = setOfNotNull(loaded.savedHost?.host),
+                cachedOverride = loaded.savedPeers,
+                apiKeyOverride = loaded.savedTsKey,
+                githubTokenOverride = loaded.savedGitHubToken,
             )
         }
     }
@@ -676,12 +732,7 @@ fun ConnectScreen(
             ?: FfiQualityProfile.AUTO
     }
 
-    val selectedFriend = remember(friends, selectedFriendId) {
-        val targetId = selectedFriendId ?: return@remember null
-        friends.firstOrNull { it.veloxId.equals(targetId, ignoreCase = true) }
-    }
-
-    // Share Phone (Phone-Host) state (hoisted so effectivePhoneCert is available for signaling & Share tab)
+    // Phone-Host & Inbox reactive flows
     val phoneHostState by VeloxScreenHostService.uiState.collectAsState()
     val isHostRunning by VeloxScreenHostService.isRunning.collectAsState()
     val serviceFriendsVersion by AndroidFriendInbox.friendsUpdatedVersion.collectAsState()
@@ -691,7 +742,7 @@ fun ConnectScreen(
     LaunchedEffect(acceptedFriendBanner) {
         val msg = acceptedFriendBanner
         if (msg != null) {
-            tagBannerMessage = msg
+            homeNotice = msg
             AndroidFriendInbox.consumeAcceptedFriendBanner()
         }
     }
@@ -732,39 +783,104 @@ fun ConnectScreen(
                 VeloxPrefs.getOrCreateUserTag(
                     context = context,
                     certSha256 = resolvedCert.orEmpty(),
-                    fallbackName = defaultDeviceUsername(),
+                    fallbackName = deviceName,
                 )
             }
             localUserTag = generated
         }
-        if (resolvedCert == null) {
-            phoneVeloxId = null
-            return@LaunchedEffect
+    }
+
+    // Silently persist newly discovered/updated MAC addresses onto matching saved devices for Wake-on-LAN
+    LaunchedEffect(peers, friends) {
+        if (initialFriends != null || initialPeers != null) return@LaunchedEffect
+        if (peers.isEmpty() || friends.isEmpty()) return@LaunchedEffect
+
+        val updatesByVeloxId = LinkedHashMap<String, String>()
+        for (friend in friends) {
+            val matchedPeer = peers
+                .asSequence()
+                .filter { peer ->
+                    val hasValidMac = VeloxPrefs.normalizeMacAddress(peer.macAddress) != null
+                    if (!hasValidMac || !peerMatchesFriend(peer, friend)) {
+                        false
+                    } else {
+                        val sameVeloxId = !peer.veloxId.isNullOrBlank() &&
+                            peer.veloxId.equals(friend.veloxId, ignoreCase = true)
+                        sameVeloxId || peer.veloxActive || peer.online
+                    }
+                }
+                .sortedWith(
+                    compareByDescending<DiscoveredPeer> { it.veloxActive }
+                        .thenByDescending { it.online }
+                        .thenBy { it.ip.lowercase(Locale.US) },
+                )
+                .firstOrNull()
+            val discoveredMac = VeloxPrefs.normalizeMacAddress(matchedPeer?.macAddress)
+            val savedMac = VeloxPrefs.normalizeMacAddress(friend.macAddress)
+            if (discoveredMac != null && !discoveredMac.equals(savedMac, ignoreCase = true)) {
+                updatesByVeloxId[friend.veloxId] = discoveredMac
+            }
         }
-        phoneVeloxId = withContext(Dispatchers.Default) {
-            try {
-                deriveVeloxId(resolvedCert)
-            } catch (_: LinkageError) {
-                null
-            } catch (_: RuntimeException) {
-                null
+        if (updatesByVeloxId.isEmpty()) return@LaunchedEffect
+
+        val updatedList = withContext(Dispatchers.IO) {
+            var latestUpdated: List<SavedFriend>? = null
+            for ((veloxId, newMac) in updatesByVeloxId) {
+                val res = VeloxPrefs.updateSavedFriendMacAddress(context, veloxId, newMac)
+                if (res != null) {
+                    latestUpdated = res
+                }
+            }
+            latestUpdated
+        }
+        if (updatedList != null) {
+            // Reconcile against live Compose state so an item removed right before IO resumed
+            // is never resurrected in UI.
+            val currentIds = friends.map { it.veloxId.lowercase(Locale.US) }.toSet()
+            val reconciled = updatedList.filter { it.veloxId.lowercase(Locale.US) in currentIds }
+            if (reconciled != friends) {
+                friends = reconciled
             }
         }
     }
 
-    fun selectFriend(friend: SavedFriend, noticePrefix: String = "Amico selezionato") {
-        parseJob?.cancel()
-        selectedFriendId = friend.veloxId
-        hostInput = friend.lanIp
-            ?: friend.publicEndpoint
-            ?: friend.tailscaleIp
-            ?: friend.veloxId
-        portText = friend.port.toString()
-        certPin = friend.certSha256
-        pinInput = friend.friendSecret
+    fun triggerWakeOnLan(friend: SavedFriend) {
+        val mac = VeloxPrefs.normalizeMacAddress(friend.macAddress) ?: return
+        val itemKey = "friend:${friend.veloxId}"
+        if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null || wakingDeviceKey != null) {
+            return
+        }
+
+        wakingDeviceKey = itemKey
         connectError = null
-        val displayId = friend.userTag ?: friend.veloxId
-        autoFillNotice = "$noticePrefix: ${friend.name} ($displayId)"
+        val lanHint = friend.lanIp?.trim()?.takeIf { it.isNotEmpty() }
+        val targetName = friend.name.ifBlank { "PC" }
+
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    sendWakeOnLanFfi(mac, lanHint)
+                }
+                homeNotice = "Segnale di accensione inviato a $targetName..."
+                wolRefreshJob?.cancel()
+                wolRefreshJob = scope.launch {
+                    delay(4_000L)
+                    refreshPeers(extraSeeds = setOfNotNull(lanHint, friend.tailscaleIp))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: LinkageError) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: RuntimeException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } finally {
+                if (wakingDeviceKey == itemKey) {
+                    wakingDeviceKey = null
+                }
+            }
+        }
     }
 
     fun removeFriend(friend: SavedFriend) {
@@ -776,121 +892,29 @@ fun ConnectScreen(
                 remaining
             }
             friends = updated
-            if (selectedFriendId?.equals(friend.veloxId, ignoreCase = true) == true) {
-                selectedFriendId = null
-                if (certPin?.equals(friend.certSha256, ignoreCase = true) == true) {
-                    certPin = null
-                }
-                if (pinInput == friend.friendSecret) {
-                    pinInput = personalKeySaved.orEmpty()
-                }
-                autoFillNotice = null
+            if (certPin?.equals(friend.certSha256, ignoreCase = true) == true) {
+                certPin = null
             }
         }
     }
-
-    // Parse velox://friend?... OR velox://pair?... pasted into EITHER Address or Key/PIN field!
-    fun tryAutoParseUri(raw: String) {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) return
-        parseJob?.cancel()
-        parseJob = scope.launch {
-            if (trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true)) {
-                when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
-                    is FriendCodeDecodeResult.Success -> {
-                        val updated = withContext(Dispatchers.IO) {
-                            VeloxPrefs.upsertSavedFriend(context, res.friend)
-                        }
-                        friends = updated
-                        val persisted = updated.firstOrNull {
-                            it.veloxId.equals(res.friend.veloxId, ignoreCase = true)
-                        } ?: res.friend
-                        selectFriend(persisted, "Amico salvato")
-                    }
-
-                    is FriendCodeDecodeResult.Error -> {
-                        connectError = res.message
-                        autoFillNotice = null
-                    }
-                }
-            } else {
-                when (val res = withContext(Dispatchers.Default) { VeloxBridge.parsePairingUriSafe(trimmed) }) {
-                    is PairingParseResult.Success -> {
-                        val info = res.info
-                        selectedFriendId = null
-                        hostInput = info.host
-                        portText = info.port.toInt().toString()
-                        certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
-                        pinInput = info.pairingCode
-                        connectError = null
-                        autoFillNotice = "Link riconosciuto: ${info.host}:${info.port}"
-                    }
-
-                    is PairingParseResult.Error -> {
-                        connectError = res.message
-                        autoFillNotice = null
-                    }
-                }
-            }
-        }
-    }
-
-    fun selectPeer(peer: DiscoveredPeer): Pair<String?, String> {
-        parseJob?.cancel()
-        val prevFriend = selectedFriend
-        selectedFriendId = null
-        val nextPin = if (prevFriend != null && pinInput == prevFriend.friendSecret) {
-            personalKeySaved.orEmpty()
-        } else {
-            pinInput
-        }
-        pinInput = nextPin
-        val previous = extractHostAndPort(hostInput, portText)
-        val previousHost = previous?.first ?: hostInput.trim()
-        val previousPort = previous?.second
-        val nextCertPin = if (prevFriend != null ||
-            !peer.ip.equals(previousHost, ignoreCase = true) ||
-            previousPort != peer.port
-        ) {
-            null
-        } else {
-            certPin
-        }
-        certPin = nextCertPin
-        hostInput = peer.ip
-        portText = peer.port.toString()
-        autoFillNotice = "Selezionato: ${peer.name} (${peer.ip})"
-        connectError = null
-        return nextCertPin to nextPin
-    }
-
-    val parsedEndpoint = remember(hostInput, portText) {
-        extractHostAndPort(hostInput, portText)
-    }
-
-    val selectedFriendHasEndpoint = remember(selectedFriend, signalingServerSaved) {
-        selectedFriend != null && hasAnyFriendEndpoint(selectedFriend, signalingServerSaved)
-    }
-
-    val canQuickConnect = diagState is DiagnosticsState.Ready && !isConnecting
-
-    val canConnect = canQuickConnect &&
-        if (selectedFriend != null) selectedFriendHasEndpoint else parsedEndpoint != null
 
     fun launchConnection(
         activeFriend: SavedFriend?,
         manualEndpoint: Pair<String, Int>?,
         targetCertPin: String?,
         explicitPin: String,
+        deviceKey: String? = null,
+        extraLivePeer: DiscoveredPeer? = null,
+        preferredHost: String? = null,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting) return
         if (activeFriend == null && manualEndpoint == null) return
 
         isConnecting = true
-        connectStatus = null
+        connectingDeviceKey = deviceKey
         connectError = null
 
-        val clientName = Build.MODEL?.trim().takeUnless { it.isNullOrEmpty() } ?: "Velox Android"
+        val clientName = deviceName.ifBlank { fallbackDeviceModelName() }
         val codecSnapshot = selectedCodec
         val profileSnapshot = selectedProfile
         val globalSignalingSnapshot = signalingServerSaved
@@ -900,7 +924,6 @@ fun ConnectScreen(
             val pendingSession = AtomicReference<ActiveClientSession?>(null)
 
             suspend fun attemptEndpoint(
-                statusLabel: String,
                 host: String,
                 port: Int,
                 code: String?,
@@ -908,7 +931,6 @@ fun ConnectScreen(
             ): EndpointAttemptResult {
                 val key = "${host.lowercase(Locale.US)}:$port"
                 if (!triedEndpoints.add(key)) return EndpointAttemptResult.Skipped
-                connectStatus = statusLabel
                 return withContext(Dispatchers.IO) {
                     try {
                         val connected = ActiveClientSession.connect(
@@ -973,10 +995,11 @@ fun ConnectScreen(
                     val triedEndpoints = HashSet<String>()
                     var lastNetworkError: String? = null
 
-                    // 1. LAN direct endpoint (instant local network connection, zero Tailscale)
-                    val lanEp = activeFriend.lanIp?.let { parseEndpointHostPort(it, activeFriend.port) }
-                    if (lanEp != null) {
-                        when (val res = attemptEndpoint("LAN...", lanEp.first, lanEp.second, friendCode, triedEndpoints)) {
+                    // 0. If we JUST completed pairing/QR on a specific reachable IP (e.g. Tailscale on 4G),
+                    // try that proven-reachable IP immediately before trying stored LAN IPs.
+                    val provenEp = preferredHost?.let { parseEndpointHostPort(it, activeFriend.port) }
+                    if (provenEp != null) {
+                        when (val res = attemptEndpoint(provenEp.first, provenEp.second, friendCode, triedEndpoints)) {
                             is EndpointAttemptResult.Connected -> {
                                 pendingSession.set(null)
                                 lastSavedHostIp = res.connectedHost
@@ -994,11 +1017,37 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 2. P2P Signaling + UDP hole-punching + QUIC on the SAME UDP socket (direct over 4G/CGNAT)
+                    // 1. Freshly discovered live LAN IP (handles DHCP IP changes transparently)
+                    val liveLanCandidates = listOfNotNull(
+                        extraLivePeer?.lanIp?.takeUnless { isTailscaleCgnatIp(it) },
+                        extraLivePeer?.ip?.takeUnless { isTailscaleCgnatIp(it) },
+                        activeFriend.lanIp,
+                    )
+                    for (lanRaw in liveLanCandidates) {
+                        val lanEp = parseEndpointHostPort(lanRaw, extraLivePeer?.port ?: activeFriend.port)
+                            ?: continue
+                        when (val res = attemptEndpoint(lanEp.first, lanEp.second, friendCode, triedEndpoints)) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                lastSavedHostIp = res.connectedHost
+                                onSessionConnected(res.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = res.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = res.rawMessage
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+
+                    // 2. P2P Signaling + UDP hole-punching
                     val effectiveSignaling = activeFriend.signalingServer?.takeIf { it.isNotBlank() }
                         ?: globalSignalingSnapshot.takeIf { it.isNotBlank() }
                     if (effectiveSignaling != null) {
-                        connectStatus = "P2P Signaling..."
                         val signalingResult = withContext(Dispatchers.IO) {
                             try {
                                 val selfId = phoneCertSnapshot?.let { cert ->
@@ -1069,10 +1118,10 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 3. Direct public IP endpoint (STUN / UPnP, zero Tailscale & zero VPS)
+                    // 3. Direct public IP endpoint
                     val pubEp = activeFriend.publicEndpoint?.let { parseEndpointHostPort(it, activeFriend.port) }
                     if (pubEp != null) {
-                        when (val res = attemptEndpoint("IP pubblico...", pubEp.first, pubEp.second, friendCode, triedEndpoints)) {
+                        when (val res = attemptEndpoint(pubEp.first, pubEp.second, friendCode, triedEndpoints)) {
                             is EndpointAttemptResult.Connected -> {
                                 pendingSession.set(null)
                                 lastSavedHostIp = res.connectedHost
@@ -1090,10 +1139,16 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 4. Optional automatic Tailscale fallback if configured
-                    val tsEp = activeFriend.tailscaleIp?.let { parseEndpointHostPort(it, activeFriend.port) }
-                    if (tsEp != null) {
-                        when (val res = attemptEndpoint("Tailscale...", tsEp.first, tsEp.second, friendCode, triedEndpoints)) {
+                    // 4. Tailscale fallback (fresh live TS IP or stored TS IP)
+                    val tsCandidates = listOfNotNull(
+                        extraLivePeer?.ip?.takeIf { isTailscaleCgnatIp(it) },
+                        extraLivePeer?.lanIp?.takeIf { isTailscaleCgnatIp(it) },
+                        activeFriend.tailscaleIp,
+                    )
+                    for (tsRaw in tsCandidates) {
+                        val tsEp = parseEndpointHostPort(tsRaw, extraLivePeer?.port ?: activeFriend.port)
+                            ?: continue
+                        when (val res = attemptEndpoint(tsEp.first, tsEp.second, friendCode, triedEndpoints)) {
                             is EndpointAttemptResult.Connected -> {
                                 pendingSession.set(null)
                                 lastSavedHostIp = res.connectedHost
@@ -1112,13 +1167,13 @@ fun ConnectScreen(
                     }
 
                     connectError = lastNetworkError?.let { friendlyConnectError(it) }
-                        ?: "Nessun endpoint raggiungibile per ${activeFriend.name}."
+                        ?: "${activeFriend.name} non è raggiungibile al momento."
                 } else {
                     val (targetHost, targetPort) = manualEndpoint ?: return@launch
                     val targetCode = explicitPin.trim()
                         .takeIf { it.isNotEmpty() && !it.startsWith(PAIRING_URI_SCHEME, ignoreCase = true) }
                         ?: personalKeySaved
-                    when (val res = attemptEndpoint("Connessione...", targetHost, targetPort, targetCode, HashSet())) {
+                    when (val res = attemptEndpoint(targetHost, targetPort, targetCode, HashSet())) {
                         is EndpointAttemptResult.Connected -> {
                             pendingSession.set(null)
                             lastSavedHostIp = res.connectedHost
@@ -1144,62 +1199,376 @@ fun ConnectScreen(
                 throw e
             } finally {
                 isConnecting = false
-                connectStatus = null
+                connectingDeviceKey = null
             }
         }
     }
 
-    val startConnection: () -> Unit = {
-        if (canConnect) {
-            launchConnection(
-                activeFriend = selectedFriend,
-                manualEndpoint = parsedEndpoint,
-                targetCertPin = certPin,
-                explicitPin = pinInput,
-            )
+    /**
+     * Unified 1-tap pairing & instant connect flow used by BOTH:
+     * - Tapping "Connetti" on an unsaved PC found in the network
+     * - Scanning a `velox://qr?...` QR code (with pinned `expectedCertSha256`)
+     */
+    fun startZeroFrictionPairAndConnect(
+        targetDisplayName: String,
+        endpoints: List<Pair<String, Int>>,
+        expectedCertSha256: String?,
+        fallbackLanIp: String?,
+        fallbackTailscaleIp: String?,
+        fallbackUserTag: String?,
+        fallbackMacAddress: String? = null,
+    ) {
+        if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
+        val distinctEndpoints = endpoints
+            .mapNotNull { (h, p) ->
+                val cleanHost = h.trim()
+                val cleanPort = p.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                if (cleanHost.isEmpty()) null else cleanHost to cleanPort
+            }
+            .distinctBy { "${it.first.lowercase(Locale.US)}:${it.second}" }
+        if (distinctEndpoints.isEmpty()) {
+            connectError = "Nessun indirizzo raggiungibile per $targetDisplayName."
+            return
+        }
+
+        pairingJob?.cancel()
+        connectError = null
+        val cleanTargetName = VeloxPrefs.sanitizeDisplayText(targetDisplayName, 64) ?: "PC"
+        val phonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+        val globalSignalingSnapshot = signalingServerSaved
+
+        pairingJob = scope.launch {
+            try {
+                val appCtx = context.applicationContext ?: context
+                val senderCert = withContext(Dispatchers.IO) {
+                    effectivePhoneCert?.trim()?.takeIf { it.length == 64 }
+                        ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
+                }
+                if (senderCert == null) {
+                    connectError = "Identità del dispositivo non ancora pronta. Riprova tra un attimo."
+                    return@launch
+                }
+                val requesterName = withContext(Dispatchers.IO) { VeloxPrefs.getDeviceName(appCtx) }
+                deviceName = requesterName
+                val senderTag = localUserTag ?: withContext(Dispatchers.IO) {
+                    VeloxPrefs.getOrCreateUserTag(appCtx, senderCert, requesterName)
+                }.also { localUserTag = it }
+
+                val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
+                val secCode = withContext(Dispatchers.Default) {
+                    try {
+                        deriveSecurityCodeFfi(senderCert)
+                    } catch (_: LinkageError) {
+                        ""
+                    } catch (_: RuntimeException) {
+                        ""
+                    }
+                }
+                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+                val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+
+                pendingPairing = PendingPairingUi(
+                    targetName = cleanTargetName,
+                    securityCode = secCode,
+                )
+
+                var outcome: FfiFriendRequestOutcome? = null
+                var connectedIp: String? = null
+                for ((host, port) in distinctEndpoints) {
+                    val res = withContext(Dispatchers.IO) {
+                        sendFriendRequestFfi(
+                            host = host,
+                            port = port.toUShort(),
+                            expectedCertSha256 = expectedCertSha256,
+                            fromTag = senderTag,
+                            fromVeloxId = senderVeloxId,
+                            fromName = requesterName,
+                            fromOs = "android",
+                            fromPort = phonePort.toUShort(),
+                            fromLanIp = senderLanIp,
+                            fromTailscaleIp = senderTsIp,
+                            fromCertSha256 = senderCert,
+                            proposedSecret = proposedSecret,
+                        )
+                    }
+                    outcome = res
+                    if (res.accepted) {
+                        connectedIp = host
+                        break
+                    }
+                    if (isDeliberateFriendRejection(res.error) || isCertificatePinMismatch(res.error)) {
+                        break
+                    }
+                }
+
+                val finalOutcome = outcome
+                val returnedFriend = finalOutcome?.friend
+                if (finalOutcome != null && finalOutcome.accepted && returnedFriend != null) {
+                    val base = returnedFriend.toSavedFriend()
+                    val effectiveName = base.name.takeIf { it.isNotBlank() && !isRawIpv4String(it) }
+                        ?: cleanTargetName
+                    val resolvedLan = base.lanIp
+                        ?: connectedIp?.takeIf { isPrivateLanIp(it) }
+                        ?: fallbackLanIp?.takeIf { isPrivateLanIp(it) }
+                    val resolvedTs = base.tailscaleIp
+                        ?: connectedIp?.takeIf { isTailscaleCgnatIp(it) }
+                        ?: fallbackTailscaleIp?.takeIf { isTailscaleCgnatIp(it) }
+                    val resolvedMac = VeloxPrefs.normalizeMacAddress(base.macAddress)
+                        ?: VeloxPrefs.normalizeMacAddress(fallbackMacAddress)
+                        ?: peers.firstOrNull { peer ->
+                            peerMatchesFriend(peer, base) &&
+                                VeloxPrefs.normalizeMacAddress(peer.macAddress) != null
+                        }?.macAddress?.let { VeloxPrefs.normalizeMacAddress(it) }
+                    val enrichedFriend = base.copy(
+                        name = effectiveName,
+                        userTag = base.userTag ?: fallbackUserTag,
+                        lanIp = resolvedLan,
+                        tailscaleIp = resolvedTs,
+                        signalingServer = base.signalingServer
+                            ?: globalSignalingSnapshot.takeIf { it.isNotBlank() },
+                        macAddress = resolvedMac,
+                    )
+                    val inboundGrant = InboundFriendSecret(
+                        veloxId = enrichedFriend.veloxId,
+                        userTag = enrichedFriend.userTag,
+                        name = enrichedFriend.name,
+                        secret = proposedSecret,
+                        access = "ask_approval",
+                    )
+                    val updatedList = withContext(Dispatchers.IO) {
+                        val saved = VeloxPrefs.saveFriend(appCtx, enrichedFriend)
+                        VeloxPrefs.saveInboundFriendSecret(appCtx, inboundGrant)
+                        VeloxScreenHostService.syncInboundFriendGrants(appCtx)
+                        saved
+                    }
+                    friends = updatedList
+                    val persisted = updatedList.firstOrNull {
+                        it.veloxId.equals(enrichedFriend.veloxId, ignoreCase = true)
+                    } ?: enrichedFriend
+
+                    pendingPairing = null
+                    homeNotice = "✓ ${persisted.name} salvato nei tuoi dispositivi"
+                    launchConnection(
+                        activeFriend = persisted,
+                        manualEndpoint = null,
+                        targetCertPin = persisted.certSha256,
+                        explicitPin = persisted.friendSecret,
+                        deviceKey = "friend:${persisted.veloxId}",
+                        preferredHost = connectedIp,
+                    )
+                } else {
+                    pendingPairing = null
+                    connectError = friendlyFriendRequestError(finalOutcome?.error, cleanTargetName)
+                }
+            } catch (e: CancellationException) {
+                pendingPairing = null
+                throw e
+            } catch (e: FfiException) {
+                pendingPairing = null
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: LinkageError) {
+                pendingPairing = null
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: RuntimeException) {
+                pendingPairing = null
+                connectError = VeloxBridge.formatFfiError(e)
+            }
         }
     }
 
-    val quickConnectFriend: (SavedFriend) -> Unit = quick@{ friend ->
-        if (diagState !is DiagnosticsState.Ready || isConnecting) return@quick
-        selectFriend(friend)
-        if (!hasAnyFriendEndpoint(friend, signalingServerSaved)) return@quick
-        launchConnection(
-            activeFriend = friend,
-            manualEndpoint = null,
-            targetCertPin = friend.certSha256,
-            explicitPin = friend.friendSecret,
+    fun handlePeerConnectTap(peer: DiscoveredPeer) {
+        if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
+        val endpoints = buildList {
+            if (peer.ip.isNotBlank()) add(peer.ip.trim() to peer.port)
+            peer.lanIp?.trim()?.takeIf { it.isNotEmpty() && !it.equals(peer.ip, ignoreCase = true) }?.let {
+                add(it to peer.port)
+            }
+        }
+        val lanIp = listOfNotNull(peer.lanIp, peer.ip).firstOrNull { isPrivateLanIp(it) }
+        val tsIp = listOfNotNull(peer.ip, peer.lanIp).firstOrNull { isTailscaleCgnatIp(it) }
+        startZeroFrictionPairAndConnect(
+            targetDisplayName = peer.name,
+            endpoints = endpoints,
+            expectedCertSha256 = null,
+            fallbackLanIp = lanIp,
+            fallbackTailscaleIp = tsIp,
+            fallbackUserTag = peer.userTag,
+            fallbackMacAddress = peer.macAddress,
         )
     }
 
-    val quickConnectPeer: (DiscoveredPeer) -> Unit = quick@{ peer ->
-        if (diagState !is DiagnosticsState.Ready || isConnecting) return@quick
-        val peerHost = peer.ip.trim()
-        if (peerHost.isEmpty()) return@quick
-        val peerPort = peer.port.takeIf { it in 1..65_535 } ?: 47_984
-        val (nextCertPin, nextPin) = selectPeer(peer)
-        launchConnection(
-            activeFriend = null,
-            manualEndpoint = peerHost to peerPort,
-            targetCertPin = nextCertPin,
-            explicitPin = nextPin,
-        )
+    fun handleScannedQrUri(rawUri: String) {
+        val trimmed = rawUri.trim()
+        if (trimmed.isEmpty()) return
+        if (diagState !is DiagnosticsState.Ready) {
+            connectError = "Velox si sta ancora avviando, riprova tra un attimo."
+            return
+        }
+        connectError = null
+
+        when {
+            trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
+                scope.launch {
+                    val target = try {
+                        withContext(Dispatchers.Default) { parseVeloxQrUriFfi(trimmed) }
+                    } catch (e: FfiException) {
+                        connectError = "QR Code non valido: ${VeloxBridge.formatFfiError(e)}"
+                        return@launch
+                    } catch (e: LinkageError) {
+                        connectError = VeloxBridge.formatFfiError(e)
+                        return@launch
+                    } catch (e: RuntimeException) {
+                        connectError = "QR Code non valido."
+                        return@launch
+                    }
+
+                    val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                    val phoneHasLan = localIps.any { isPrivateLanIp(it) }
+                    val phoneHasTs = localIps.any { isTailscaleCgnatIp(it) }
+                    val port = target.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                    val lan = target.lanIp?.trim()?.takeIf { it.isNotEmpty() }
+                    val ts = target.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }
+
+                    val orderedEndpoints = if (phoneHasLan || !phoneHasTs) {
+                        listOfNotNull(lan?.let { it to port }, ts?.let { it to port })
+                    } else {
+                        listOfNotNull(ts?.let { it to port }, lan?.let { it to port })
+                    }
+
+                    if (orderedEndpoints.isEmpty()) {
+                        connectError = "Il QR Code di ${target.name} non contiene un indirizzo di rete valido."
+                        return@launch
+                    }
+
+                    startZeroFrictionPairAndConnect(
+                        targetDisplayName = target.name,
+                        endpoints = orderedEndpoints,
+                        expectedCertSha256 = target.certSha256.trim().takeIf { it.length == 64 },
+                        fallbackLanIp = lan,
+                        fallbackTailscaleIp = ts,
+                        fallbackUserTag = target.userTag,
+                    )
+                }
+            }
+
+            trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> {
+                scope.launch {
+                    when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
+                        is FriendCodeDecodeResult.Success -> {
+                            val updated = withContext(Dispatchers.IO) {
+                                VeloxPrefs.saveFriend(context, res.friend)
+                            }
+                            friends = updated
+                            val persisted = updated.firstOrNull {
+                                it.veloxId.equals(res.friend.veloxId, ignoreCase = true)
+                            } ?: res.friend
+                            homeNotice = "✓ ${persisted.name} salvato nei tuoi dispositivi"
+                            launchConnection(
+                                activeFriend = persisted,
+                                manualEndpoint = null,
+                                targetCertPin = persisted.certSha256,
+                                explicitPin = persisted.friendSecret,
+                                deviceKey = "friend:${persisted.veloxId}",
+                            )
+                        }
+
+                        is FriendCodeDecodeResult.Error -> {
+                            connectError = res.message
+                        }
+                    }
+                }
+            }
+
+            trimmed.startsWith(PAIR_URI_PREFIX, ignoreCase = true) -> {
+                scope.launch {
+                    when (val res = withContext(Dispatchers.Default) { VeloxBridge.parsePairingUriSafe(trimmed) }) {
+                        is PairingParseResult.Success -> {
+                            val info = res.info
+                            hostInput = info.host
+                            portText = info.port.toInt().toString()
+                            certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                            pinInput = info.pairingCode
+                            launchConnection(
+                                activeFriend = null,
+                                manualEndpoint = info.host to info.port.toInt(),
+                                targetCertPin = info.certSha256.trim().takeIf { it.isNotEmpty() },
+                                explicitPin = info.pairingCode,
+                            )
+                        }
+
+                        is PairingParseResult.Error -> {
+                            connectError = res.message
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                connectError = "Codice QR non riconosciuto. Inquadra il QR Code mostrato in Velox sul PC."
+            }
+        }
     }
 
+    // Parse manual URI pasted in Advanced -> Connessione manuale
+    fun tryAutoParseManualUri(raw: String) {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) return
+        parseJob?.cancel()
+        parseJob = scope.launch {
+            when {
+                trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
+                    showSettings = false
+                    handleScannedQrUri(trimmed)
+                }
+
+                trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> {
+                    when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
+                        is FriendCodeDecodeResult.Success -> {
+                            val updated = withContext(Dispatchers.IO) {
+                                VeloxPrefs.saveFriend(context, res.friend)
+                            }
+                            friends = updated
+                            manualNotice = "Dispositivo salvato: ${res.friend.name}"
+                        }
+
+                        is FriendCodeDecodeResult.Error -> {
+                            connectError = res.message
+                            manualNotice = null
+                        }
+                    }
+                }
+
+                else -> {
+                    when (val res = withContext(Dispatchers.Default) { VeloxBridge.parsePairingUriSafe(trimmed) }) {
+                        is PairingParseResult.Success -> {
+                            val info = res.info
+                            hostInput = info.host
+                            portText = info.port.toInt().toString()
+                            certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                            pinInput = info.pairingCode
+                            connectError = null
+                            manualNotice = "Link riconosciuto: ${info.host}:${info.port}"
+                        }
+
+                        is PairingParseResult.Error -> {
+                            connectError = res.message
+                            manualNotice = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Share Phone state (managed inside Impostazioni -> Generale)
     var localIps by remember(initialLocalIps) { mutableStateOf(initialLocalIps.orEmpty()) }
     var ipProbed by remember(initialLocalIps) { mutableStateOf(initialLocalIps != null) }
-    var ipRefreshing by remember { mutableStateOf(false) }
-    var ipRefreshTick by remember(initialLocalIps) { mutableIntStateOf(0) }
-
-    LaunchedEffect(selectedMode, ipRefreshTick) {
-        if (selectedMode != MODE_SHARE) return@LaunchedEffect
-        if (ipProbed && ipRefreshTick == 0) return@LaunchedEffect
-        ipRefreshing = true
-        try {
+    LaunchedEffect(showSettings, hostActive) {
+        if ((showSettings || hostActive) && !ipProbed) {
             localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
             ipProbed = true
-        } finally {
-            ipRefreshing = false
         }
     }
 
@@ -1211,6 +1580,12 @@ fun ConnectScreen(
     var shareNotice by remember { mutableStateOf<String?>(null) }
     var shareError by remember { mutableStateOf<String?>(null) }
     var askedNotifPerm by rememberSaveable { mutableStateOf(false) }
+    var copyingFriendInvite by remember { mutableStateOf(false) }
+    var copyInviteJob by remember { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose { copyInviteJob?.cancel() }
+    }
 
     DisposableEffect(lifecycleOwner, initialAccessibilityEnabled) {
         val observer = LifecycleEventObserver { _, event ->
@@ -1247,7 +1622,7 @@ fun ConnectScreen(
     val launchMediaProjectionConsent: () -> Unit = {
         val mgr = context.getSystemService(MediaProjectionManager::class.java)
         if (mgr == null) {
-            shareError = "MediaProjection non disponibile su questo dispositivo."
+            shareError = "Condivisione schermo non disponibile su questo dispositivo."
         } else {
             try {
                 shareError = null
@@ -1297,12 +1672,12 @@ fun ConnectScreen(
         val primaryIp = localIps.firstOrNull()
         val uri = primaryIp?.let { VeloxScreenHostService.buildPairingUri(it) }
         if (uri == null) {
-            shareNotice = "Nessun IP attivo trovato."
+            shareNotice = "Nessun indirizzo di rete attivo trovato."
         } else {
             val cb = context.getSystemService(ClipboardManager::class.java)
             try {
                 cb?.setPrimaryClip(ClipData.newPlainText("Velox Link", uri))
-                shareNotice = "Link copiato ($primaryIp)"
+                shareNotice = "Link copiato negli appunti"
             } catch (_: RuntimeException) {
                 shareNotice = "Copia negli appunti bloccata."
             }
@@ -1315,14 +1690,9 @@ fun ConnectScreen(
             val cb = context.getSystemService(ClipboardManager::class.java)
             try {
                 cb?.setPrimaryClip(ClipData.newPlainText("Velox Tag", tag))
-                tagBannerMessage = "Tag copiato: $tag"
-                if (selectedMode == MODE_SHARE) {
-                    shareNotice = "Tag copiato: $tag"
-                }
+                homeNotice = "Tag copiato: $tag"
             } catch (_: RuntimeException) {
-                if (selectedMode == MODE_SHARE) {
-                    shareError = "Copia negli appunti bloccata."
-                }
+                connectError = "Copia negli appunti bloccata."
             }
         }
     }
@@ -1331,8 +1701,7 @@ fun ConnectScreen(
         if (copyingFriendInvite) return@invite
         val cert = effectivePhoneCert
         if (cert == null) {
-            shareNotice = null
-            shareError = "Avvia prima la condivisione almeno una volta per generare il Velox ID."
+            shareError = "Identità del dispositivo non ancora pronta."
             return@invite
         }
         val keyCandidate = personalKeySaved?.takeIf {
@@ -1343,15 +1712,14 @@ fun ConnectScreen(
         }
         val secret = keyCandidate ?: pinCandidate
         if (secret == null) {
-            shareNotice = null
-            shareError = "Imposta una Chiave Personale (senza spazi) o avvia la condivisione."
+            shareError = "Avvia prima la condivisione schermo o imposta una Chiave Personale in Avanzate."
             return@invite
         }
         val accessMode = if (keyCandidate != null) "unattended" else "ask_approval"
-        val port = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: 47_984
+        val port = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
         val ipsSnapshot = localIps
         val signalingSnapshot = signalingServerSaved.takeIf { it.isNotBlank() }
-        val deviceName = defaultDeviceUsername()
+        val nameSnapshot = deviceName
         val tagSnapshot = localUserTag
 
         copyInviteJob?.cancel()
@@ -1361,17 +1729,17 @@ fun ConnectScreen(
 
         copyInviteJob = scope.launch {
             try {
-                val (derivedId, encodedUri) = withContext(Dispatchers.IO) {
+                val encodedUri = withContext(Dispatchers.IO) {
                     val refreshedIps = ipsSnapshot.ifEmpty { onDiscoverLocalIps() }
                     val tailscaleIp = refreshedIps.firstOrNull { isTailscaleCgnatIp(it) }
-                    val lanIp = refreshedIps.firstOrNull { !isTailscaleCgnatIp(it) }
+                    val lanIp = refreshedIps.firstOrNull { isPrivateLanIp(it) }
                     val veloxId = deriveVeloxId(cert)
-                    val resolvedTag = tagSnapshot ?: VeloxPrefs.getOrCreateUserTag(context, cert, deviceName)
-                    val encoded = encodeFriendCodeFfi(
+                    val resolvedTag = tagSnapshot ?: VeloxPrefs.getOrCreateUserTag(context, cert, nameSnapshot)
+                    encodeFriendCodeFfi(
                         FfiFriendInfo(
                             veloxId = veloxId,
                             userTag = resolvedTag,
-                            name = deviceName,
+                            name = nameSnapshot,
                             certSha256 = cert,
                             friendSecret = secret,
                             access = accessMode,
@@ -1383,12 +1751,11 @@ fun ConnectScreen(
                             signalingServer = signalingSnapshot,
                         ),
                     )
-                    veloxId to encoded
                 }
                 val cb = context.getSystemService(ClipboardManager::class.java)
                 try {
-                    cb?.setPrimaryClip(ClipData.newPlainText("Velox Friend Invite", encodedUri))
-                    shareNotice = "Invito Amico copiato ($derivedId)"
+                    cb?.setPrimaryClip(ClipData.newPlainText("Velox Invite", encodedUri))
+                    shareNotice = "Invito copiato negli appunti"
                 } catch (_: RuntimeException) {
                     shareError = "Copia negli appunti bloccata."
                 }
@@ -1403,6 +1770,23 @@ fun ConnectScreen(
             } finally {
                 copyingFriendInvite = false
             }
+        }
+    }
+
+    val savePersonalKeyFromPin: () -> Unit = {
+        val trimmed = pinInput.trim()
+        if (trimmed.isNotEmpty() && trimmed.length < 4) {
+            keyError = "Usa almeno 4 caratteri (o lascia vuoto per rimuovere)."
+            keyNotice = null
+        } else if (trimmed.length > 64 || trimmed.any { it.isISOControl() }) {
+            keyError = "Massimo 64 caratteri."
+            keyNotice = null
+        } else {
+            keyError = null
+            val saved = VeloxPrefs.savePersonalAccessKey(context, trimmed.ifEmpty { null })
+            personalKeySaved = saved
+            VeloxScreenHostService.applyLiveAccessKey(saved)
+            keyNotice = if (saved != null) "Chiave Personale salvata." else "Chiave Personale rimossa."
         }
     }
 
@@ -1429,25 +1813,6 @@ fun ConnectScreen(
         }
     }
 
-    val savePersonalKey: () -> Unit = {
-        val trimmed = personalKeyInput.trim()
-        if (trimmed.isNotEmpty() && trimmed.length < 4) {
-            keyError = "Usa almeno 4 caratteri (o lascia vuoto)."
-            keyNotice = null
-        } else if (trimmed.length > 64 || trimmed.any { it.isISOControl() }) {
-            keyError = "Massimo 64 caratteri."
-            keyNotice = null
-        } else {
-            keyError = null
-            val saved = VeloxPrefs.savePersonalAccessKey(context, trimmed.ifEmpty { null })
-            personalKeySaved = saved
-            personalKeyInput = saved.orEmpty()
-            VeloxScreenHostService.applyLiveAccessKey(saved)
-            if (saved != null && pinInput.isBlank()) pinInput = saved
-            keyNotice = if (saved != null) "Chiave salvata!" else "Chiave rimossa."
-        }
-    }
-
     val saveTailscaleApiKey: () -> Unit = {
         val trimmed = tailscaleApiKeyInput.trim()
         if (trimmed.isNotEmpty() && trimmed.length < 8) {
@@ -1461,11 +1826,7 @@ fun ConnectScreen(
             val saved = VeloxPrefs.saveTailscaleApiKey(context, trimmed.ifEmpty { null })
             tailscaleApiKeySaved = saved
             tailscaleApiKeyInput = saved.orEmpty()
-            tailscaleKeyNotice = if (saved != null) {
-                "API Key salvata · scansione avviata"
-            } else {
-                "API Key rimossa."
-            }
+            tailscaleKeyNotice = if (saved != null) "API Key salvata · ricerca avviata" else "API Key rimossa."
             refreshPeers(apiKeyOverride = saved)
         }
     }
@@ -1483,13 +1844,95 @@ fun ConnectScreen(
             val saved = VeloxPrefs.saveGitHubToken(context, trimmed.ifEmpty { null })
             githubTokenSaved = saved
             githubTokenInput = saved.orEmpty()
-            githubTokenNotice = if (saved != null) {
-                "Token salvato"
-            } else {
-                "Token rimosso."
-            }
+            githubTokenNotice = if (saved != null) "Token salvato." else "Token rimosso."
             checkForAppUpdates(manual = false, tokenOverride = saved)
         }
+    }
+
+    // Deduplicated & sorted "I miei dispositivi" (Online first!)
+    val savedDevices = remember(friends, peers) {
+        val deduped = ArrayList<SavedFriend>(friends.size)
+        val seenKeys = HashSet<String>()
+        for (friend in friends) {
+            val idKey = friend.veloxId.lowercase(Locale.US)
+            val certKey = friend.certSha256.lowercase(Locale.US)
+            if (seenKeys.add("id:$idKey") && seenKeys.add("cert:$certKey")) {
+                deduped.add(friend)
+            }
+        }
+        deduped
+            .map { friend ->
+                val matched = findLivePeerForFriend(friend, peers)
+                val liveOnline = matched != null && (matched.veloxActive || matched.online)
+                val cleanDisplayName = matched?.name?.takeIf { !isRawIpv4String(it) }
+                    ?: friend.name.takeIf { it.isNotBlank() }
+                    ?: "Dispositivo"
+                SavedDeviceUiItem(
+                    friend = friend,
+                    displayName = cleanDisplayName,
+                    isOnline = liveOnline,
+                    livePeer = matched,
+                )
+            }
+            .sortedWith(
+                compareByDescending<SavedDeviceUiItem> { it.isOnline }
+                    .thenBy { it.displayName.lowercase(Locale.ROOT) },
+            )
+    }
+
+    val filteredSavedDevices = remember(savedDevices, searchQuery) {
+        if (searchQuery.isBlank()) {
+            savedDevices
+        } else {
+            savedDevices.filter { item ->
+                TailscalePeerDiscovery.matchesDeviceSearch(
+                    query = searchQuery,
+                    name = item.displayName,
+                    userTag = item.friend.userTag,
+                )
+            }
+        }
+    }
+
+    // "Trovati in rete": ONLY active Velox devices not already in "I miei dispositivi"
+    // (when user actively searches, also searches discovered/cached peers by name/tag)
+    val visibleNetworkPeers = remember(peers, friends, searchQuery) {
+        val isSearching = searchQuery.isNotBlank()
+        val seenKeys = HashSet<String>()
+        peers
+            .asSequence()
+            .filterNot { peer -> matchesAnySavedFriend(peer, friends) }
+            .filter { peer ->
+                if (!isSearching) {
+                    peer.veloxActive
+                } else {
+                    TailscalePeerDiscovery.matchesDeviceSearch(
+                        query = searchQuery,
+                        name = peer.name,
+                        userTag = peer.userTag,
+                    )
+                }
+            }
+            .filter { peer ->
+                val dedupKey = peer.veloxId?.lowercase(Locale.US)
+                    ?: peer.userTag?.lowercase(Locale.US)
+                    ?: peer.ip.lowercase(Locale.US)
+                seenKeys.add(dedupKey)
+            }
+            .sortedWith(
+                compareByDescending<DiscoveredPeer> { it.veloxActive }
+                    .thenByDescending { it.online }
+                    .thenBy { it.name.lowercase(Locale.ROOT) },
+            )
+            .toList()
+    }
+
+    val canInitiateAction = diagState is DiagnosticsState.Ready && !isConnecting && pendingPairing == null
+    val parsedManualEndpoint = remember(hostInput, portText) { extractHostAndPort(hostInput, portText) }
+    val homeScrollState = rememberScrollState()
+
+    BackHandler(enabled = showSettings) {
+        showSettings = false
     }
 
     Box(
@@ -1497,292 +1940,420 @@ fun ConnectScreen(
             .fillMaxSize()
             .veloxAuroraBackground(),
     ) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.safeDrawing,
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .consumeWindowInsets(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
-                contentAlignment = Alignment.TopCenter,
-            ) {
+        if (!showSettings) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets.safeDrawing,
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
+                        .verticalScroll(homeScrollState)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    // Flagship brand header with Canvas emblem, version tag and SINGLE Update CTA
-                    val activeUpdate = availableUpdate
-                    val activeIsMajor = activeUpdate?.let {
-                        AppUpdater.isMajorUpdate(installedVersion, it.versionName)
-                    } == true
-                    MinimalHeader(
+                    // 1. Minimal compact header: Velox + optional update pill + Settings gear
+                    ZeroFrictionHeader(
                         diagState = diagState,
-                        installedVersion = installedVersion,
-                        availableUpdateVersion = activeUpdate?.versionName,
-                        isMajorUpdate = activeIsMajor,
-                        updateChecking = updateChecking,
+                        availableUpdateVersion = availableUpdate?.versionName,
                         updateDownloading = updateDownloading,
                         updateDownloadProgress = updateDownloadProgress,
-                        onRetry = { retryCounter += 1 },
-                        onUpdatePillClick = {
-                            if (activeUpdate != null) {
-                                triggerUpdateInstall()
-                            } else {
-                                checkForAppUpdates(manual = true)
-                            }
-                        },
+                        onRetryCore = { retryCounter += 1 },
+                        onUpdateClick = { triggerUpdateInstall() },
+                        onOpenSettings = { showSettings = true },
                     )
 
-                    val bannerMessage = updateBannerError ?: updateBannerStatus ?: updateCheckNotice
-                    val bannerIsError = updateBannerError != null ||
-                        (updateBannerStatus == null && updateCheckIsError)
-                    if (bannerMessage != null && !updateDownloading) {
-                        UpdateNoticePill(
-                            message = bannerMessage,
-                            isError = bannerIsError,
-                            onDismiss = {
-                                updateBannerError = null
-                                updateBannerStatus = null
-                                updateCheckNotice = null
-                            },
+                    // 2. Prominent Search bar + QR button on the same row
+                    SearchAndQrRow(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        onClearQuery = { searchQuery = "" },
+                        onQrClick = { showQrScanner = true },
+                    )
+
+                    // Discreet transient feedback (never a permanent red config banner)
+                    val activeError = connectError
+                    val activeNotice = homeNotice
+                    if (activeError != null) {
+                        FeedbackBanner(
+                            message = activeError,
+                            isError = true,
+                            onDismiss = { connectError = null },
                         )
-                    }
-
-                    // Modern segmented 2-tab switch
-                    ModePillSwitch(
-                        selectedMode = selectedMode,
-                        onSelect = { selectedMode = it },
-                    )
-
-                    val activeTagBanner = tagBannerMessage
-                    if (activeTagBanner != null) {
-                        UpdateNoticePill(
-                            message = activeTagBanner,
+                    } else if (activeNotice != null) {
+                        FeedbackBanner(
+                            message = activeNotice,
                             isError = false,
-                            onDismiss = { tagBannerMessage = null },
+                            onDismiss = { homeNotice = null },
                         )
                     }
 
-                    if (selectedMode == MODE_CONNECT) {
-                        if (localUserTag != null) {
-                            UserTagProfileBar(
-                                userTag = localUserTag.orEmpty(),
-                                showSetupHint = !usernameSetupDone && initialDiagnostics == null,
-                                onCopyTag = copyLocalUserTag,
-                                onEditTag = { showEditUsernameDialog = true },
-                                onDismissSetupHint = {
-                                    usernameSetupDone = true
-                                    scope.launch(Dispatchers.IO) {
-                                        VeloxPrefs.markUsernameSetupDone(context)
-                                    }
-                                },
-                            )
-                        }
+                    // Surface real updater errors / install status on Home so failures never disappear silently
+                    val activeUpdateError = updateErrorText
+                    val activeUpdateStatus = updateStatusText
+                    if (activeUpdateError != null) {
+                        FeedbackBanner(
+                            message = activeUpdateError,
+                            isError = true,
+                            onDismiss = { updateErrorText = null },
+                        )
+                    } else if (activeUpdateStatus != null) {
+                        FeedbackBanner(
+                            message = activeUpdateStatus,
+                            isError = false,
+                            onDismiss = { updateStatusText = null },
+                        )
+                    }
 
-                        val currentSelectedHost = parsedEndpoint?.first ?: hostInput.trim().takeIf { it.isNotEmpty() }
-                        ConnectCard(
-                            friends = friends,
-                            selectedFriendId = selectedFriend?.veloxId,
-                            globalSignalingServer = signalingServerSaved,
-                            canQuickConnect = canQuickConnect,
-                            onAddFriendClick = { showAddFriendDialog = true },
-                            onSelectFriend = { friend -> selectFriend(friend) },
-                            onQuickConnectFriend = quickConnectFriend,
-                            onRemoveFriend = { friend -> removeFriend(friend) },
-                            peers = peers,
-                            peersLoading = peersLoading,
-                            selectedPeerIp = if (selectedFriend == null) currentSelectedHost else null,
-                            onRefreshPeers = { refreshPeers() },
-                            onSelectPeer = { peer -> selectPeer(peer) },
-                            onQuickConnectPeer = quickConnectPeer,
-                            hostInput = hostInput,
-                            onHostChange = { raw ->
-                                val clean = raw.replace("\r", "").replace("\n", "")
-                                if (clean != hostInput &&
-                                    !clean.trim().startsWith(PAIRING_URI_SCHEME, ignoreCase = true)
-                                ) {
-                                    selectedFriendId = null
-                                    certPin = null
-                                }
-                                hostInput = clean
-                                connectError = null
-                                autoFillNotice = null
-                                tryAutoParseUri(clean)
-                            },
-                            pinInput = pinInput,
-                            onPinChange = { raw ->
-                                val clean = raw.replace("\r", "").replace("\n", "")
-                                pinInput = clean
-                                connectError = null
-                                autoFillNotice = null
-                                tryAutoParseUri(clean)
-                            },
-                            certPin = certPin,
-                            onClearCertPin = { certPin = null },
-                            autoFillNotice = autoFillNotice,
-                            friendMissingEndpointNotice = if (selectedFriend != null && !selectedFriendHasEndpoint) {
-                                "Aggiungi un Server Signaling P2P in Opzioni avanzate per raggiungere ${selectedFriend.name}."
-                            } else {
-                                null
-                            },
-                            connectError = connectError,
-                            canConnect = canConnect,
-                            isConnecting = isConnecting,
-                            connectStatus = connectStatus,
-                            onConnect = startConnection,
-                            showAdvanced = showAdvanced,
-                            onToggleAdvanced = { showAdvanced = !showAdvanced },
-                            portText = portText,
-                            onPortChange = { portText = it.filter { ch -> ch in '0'..'9' }.take(5) },
-                            selectedCodec = selectedCodec,
-                            onSelectCodec = { codec ->
-                                selectedCodecName = codec.name
-                                val prefValue = if (codec == FfiCodec.HEVC) {
-                                    VeloxPrefs.CODEC_HEVC
-                                } else {
-                                    VeloxPrefs.CODEC_H264
-                                }
-                                scope.launch(Dispatchers.IO) {
-                                    VeloxPrefs.savePreferredCodec(context, prefValue)
-                                }
-                            },
-                            selectedProfile = selectedProfile,
-                            onSelectProfile = { selectedProfileName = it.name },
-                            showStatsHud = statsHudEnabled,
-                            onToggleStatsHud = { enabled ->
-                                statsHudEnabled = enabled
-                                VeloxPrefs.setStatsHudEnabled(context, enabled)
-                            },
-                            signalingServerInput = signalingServerInput,
-                            signalingServerSaved = signalingServerSaved.isNotEmpty(),
-                            signalingNotice = signalingNotice,
-                            signalingError = signalingError,
-                            onSignalingServerChange = {
-                                signalingServerInput = it.replace("\r", "").replace("\n", "").take(256)
-                                signalingError = null
-                                signalingNotice = null
-                            },
-                            onSaveSignalingServer = saveSignalingServer,
-                            tailscaleApiKeyInput = tailscaleApiKeyInput,
-                            tailscaleApiKeySaved = tailscaleApiKeySaved != null,
-                            tailscaleKeyNotice = tailscaleKeyNotice,
-                            tailscaleKeyError = tailscaleKeyError,
-                            onTailscaleApiKeyChange = {
-                                tailscaleApiKeyInput = it.replace("\r", "").replace("\n", "").take(160)
-                                tailscaleKeyError = null
-                                tailscaleKeyNotice = null
-                            },
-                            onSaveTailscaleApiKey = saveTailscaleApiKey,
-                            githubTokenInput = githubTokenInput,
-                            githubTokenSaved = githubTokenSaved != null,
-                            githubTokenNotice = githubTokenNotice,
-                            githubTokenError = githubTokenError,
-                            onGitHubTokenChange = {
-                                githubTokenInput = it.replace("\r", "").replace("\n", "").take(200)
-                                githubTokenError = null
-                                githubTokenNotice = null
-                            },
-                            onSaveGitHubToken = saveGitHubToken,
-                            isTesting = isTesting,
-                            selfTestResult = selfTestResult,
-                            canSelfTest = diagState is DiagnosticsState.Ready,
-                            onRunSelfTest = {
-                                if (!isTesting) {
-                                    isTesting = true
-                                    scope.launch {
-                                        try {
-                                            selfTestResult = withContext(Dispatchers.Default) {
-                                                onRunSelfTest(SELF_TEST_BYTES)
-                                            }
-                                        } finally {
-                                            isTesting = false
-                                        }
-                                    }
-                                }
-                            },
+                    // Android Share Sheet pending payload banner
+                    if (pendingShareUris.isNotEmpty() || !pendingShareText.isNullOrBlank()) {
+                        PendingShareBanner(
+                            pendingFileCount = pendingShareUris.size,
+                            onDismiss = { PendingShareBridge.clearAll() },
+                        )
+                    }
+
+                    // 3. Clean device lists OR friendly empty state
+                    val hasAnySaved = savedDevices.isNotEmpty()
+                    val hasAnyFilteredSaved = filteredSavedDevices.isNotEmpty()
+                    val hasAnyNetwork = visibleNetworkPeers.isNotEmpty()
+
+                    if (!hasAnySaved && !hasAnyNetwork && searchQuery.isBlank()) {
+                        EmptyDevicesState(
+                            isScanning = peersLoading,
+                            onScanQrClick = { showQrScanner = true },
+                            onRefreshClick = { refreshPeers() },
+                        )
+                    } else if (searchQuery.isNotBlank() && !hasAnyFilteredSaved && !hasAnyNetwork) {
+                        EmptySearchState(
+                            query = searchQuery,
+                            onClearSearch = { searchQuery = "" },
                         )
                     } else {
-                        ShareCard(
-                            localIps = localIps,
-                            ipRefreshing = ipRefreshing || !ipProbed,
-                            onRefreshIp = { if (!ipRefreshing) ipRefreshTick += 1 },
-                            hostState = phoneHostState.copy(isRunning = hostActive),
-                            localUserTag = localUserTag,
-                            onCopyUserTag = copyLocalUserTag,
-                            onEditUserTag = { showEditUsernameDialog = true },
-                            phoneVeloxId = phoneVeloxId,
-                            copyingFriendInvite = copyingFriendInvite,
-                            canStart = diagState is DiagnosticsState.Ready,
-                            shareError = shareError ?: phoneHostState.errorMessage,
-                            shareNotice = shareNotice,
-                            onStart = startShareFlow,
-                            onStop = {
-                                shareNotice = null
-                                shareError = null
-                                VeloxScreenHostService.stopHost(context)
-                            },
-                            onCopyLink = copyShareUri,
-                            onCopyFriendInvite = copyFriendInvite,
-                            a11yActive = isA11yConnected,
-                            a11yEnabledInSettings = isA11yEnabled,
-                            onOpenAccessibility = openAccessibility,
-                            personalKeyInput = personalKeyInput,
-                            personalKeySaved = personalKeySaved != null,
-                            keyNotice = keyNotice,
-                            keyError = keyError,
-                            onPersonalKeyChange = {
-                                personalKeyInput = it.replace("\r", "").replace("\n", "").take(64)
-                                keyError = null
-                                keyNotice = null
-                            },
-                            onSavePersonalKey = savePersonalKey,
-                        )
+                        if (hasAnyFilteredSaved) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionHeaderRow(title = "I miei dispositivi")
+                                for (item in filteredSavedDevices) {
+                                    key("saved_${item.friend.veloxId}") {
+                                        val itemKey = "friend:${item.friend.veloxId}"
+                                        val canWakeOffline = !item.isOnline &&
+                                            VeloxPrefs.normalizeMacAddress(item.friend.macAddress) != null
+                                        DeviceHomeCard(
+                                            name = item.displayName,
+                                            isMobile = isMobileOs(item.friend.os),
+                                            isOnline = item.isOnline,
+                                            isConnectingThis = isConnecting && connectingDeviceKey == itemKey,
+                                            isWakingThis = wakingDeviceKey == itemKey,
+                                            connectEnabled = canInitiateAction,
+                                            onConnectClick = {
+                                                launchConnection(
+                                                    activeFriend = item.friend,
+                                                    manualEndpoint = null,
+                                                    targetCertPin = item.friend.certSha256,
+                                                    explicitPin = item.friend.friendSecret,
+                                                    deviceKey = itemKey,
+                                                    extraLivePeer = item.livePeer,
+                                                )
+                                            },
+                                            onWakeClick = if (canWakeOffline) {
+                                                { triggerWakeOnLan(item.friend) }
+                                            } else {
+                                                null
+                                            },
+                                            onRemoveClick = { pendingDeleteFriend = item.friend },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hasAnyNetwork || searchQuery.isBlank()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionHeaderRow(
+                                    title = "Trovati in rete",
+                                    showRefresh = true,
+                                    isRefreshing = peersLoading,
+                                    onRefreshClick = { refreshPeers() },
+                                )
+                                if (hasAnyNetwork) {
+                                    for (peer in visibleNetworkPeers) {
+                                        key("peer_${peer.veloxId ?: peer.ip}") {
+                                            val peerKey = "peer:${peer.ip}"
+                                            DeviceHomeCard(
+                                                name = peer.name,
+                                                isMobile = isMobileOs(peer.os),
+                                                isOnline = peer.veloxActive || peer.online,
+                                                isConnectingThis = isConnecting && connectingDeviceKey == peerKey,
+                                                connectEnabled = canInitiateAction,
+                                                onConnectClick = { handlePeerConnectTap(peer) },
+                                                onRemoveClick = null,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = VeloxColors.SlateSurface.copy(alpha = 0.65f),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                    ) {
+                                        Text(
+                                            text = if (peersLoading) {
+                                                "Ricerca di PC Velox sulla rete..."
+                                            } else {
+                                                "Nessun altro PC attivo trovato. Apri Velox sul PC o inquadra il QR."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = VeloxColors.TextMuted,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
         }
+        } else {
+            SettingsOverlayScreen(
+                settingsNotice = homeNotice,
+                onDismissSettingsNotice = { homeNotice = null },
+                deviceName = deviceName,
+                onEditDeviceNameClick = { showEditDeviceNameDialog = true },
+                hostActive = hostActive,
+                phoneHostState = phoneHostState,
+                isA11yEnabled = isA11yEnabled,
+                shareNotice = shareNotice,
+                shareError = shareError,
+                copyingFriendInvite = copyingFriendInvite,
+                onStartShare = startShareFlow,
+                onStopShare = {
+                    shareNotice = null
+                    shareError = null
+                    VeloxScreenHostService.stopHost(context)
+                },
+                onOpenAccessibility = openAccessibility,
+                onCopyShareUri = copyShareUri,
+                onCopyFriendInvite = copyFriendInvite,
+                installedVersion = installedVersion,
+                availableUpdate = availableUpdate,
+                updateChecking = updateChecking,
+                updateDownloading = updateDownloading,
+                updateDownloadProgress = updateDownloadProgress,
+                updateStatusText = updateStatusText ?: updateCheckNotice?.takeUnless { updateCheckIsError },
+                updateErrorText = updateErrorText ?: updateCheckNotice?.takeIf { updateCheckIsError },
+                onCheckUpdates = { checkForAppUpdates(manual = true) },
+                onInstallUpdate = { triggerUpdateInstall() },
+                showAdvanced = showAdvanced,
+                onToggleAdvanced = { showAdvanced = !showAdvanced },
+                selectedProfile = selectedProfile,
+                onSelectProfile = { selectedProfileName = it.name },
+                selectedCodec = selectedCodec,
+                onSelectCodec = { codec ->
+                    selectedCodecName = codec.name
+                    val prefVal = if (codec == FfiCodec.HEVC) VeloxPrefs.CODEC_HEVC else VeloxPrefs.CODEC_H264
+                    scope.launch(Dispatchers.IO) { VeloxPrefs.savePreferredCodec(context, prefVal) }
+                },
+                statsHudEnabled = statsHudEnabled,
+                onToggleStatsHud = { enabled ->
+                    statsHudEnabled = enabled
+                    scope.launch(Dispatchers.IO) { VeloxPrefs.setStatsHudEnabled(context, enabled) }
+                },
+                hostInput = hostInput,
+                onHostInputChange = { next ->
+                    val cleaned = next.replace("\r", "").replace("\n", "")
+                    hostInput = cleaned
+                    manualNotice = null
+                    if (cleaned.trim().startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) {
+                        tryAutoParseManualUri(cleaned)
+                    }
+                },
+                pinInput = pinInput,
+                onPinInputChange = { next ->
+                    val cleaned = next.replace("\r", "").replace("\n", "")
+                    pinInput = cleaned
+                    keyError = null
+                    keyNotice = null
+                    if (cleaned.trim().startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) {
+                        tryAutoParseManualUri(cleaned)
+                    }
+                },
+                portText = portText,
+                onPortTextChange = { raw ->
+                    portText = raw.filter { it.isDigit() }.take(5)
+                },
+                manualNotice = manualNotice,
+                keyNotice = keyNotice,
+                keyError = keyError,
+                canManualConnect = canInitiateAction && parsedManualEndpoint != null,
+                onSavePersonalKey = savePersonalKeyFromPin,
+                onManualConnect = {
+                    val endpoint = parsedManualEndpoint ?: return@SettingsOverlayScreen
+                    showSettings = false
+                    launchConnection(
+                        activeFriend = null,
+                        manualEndpoint = endpoint,
+                        targetCertPin = certPin,
+                        explicitPin = pinInput,
+                    )
+                },
+                localUserTag = localUserTag,
+                onCopyUserTag = copyLocalUserTag,
+                onEditUserTag = { showEditUsernameDialog = true },
+                onAddByTagClick = { showAddFriendDialog = true },
+                signalingServerInput = signalingServerInput,
+                onSignalingInputChange = {
+                    signalingServerInput = it.replace("\r", "").replace("\n", "")
+                    signalingError = null
+                    signalingNotice = null
+                },
+                signalingNotice = signalingNotice,
+                signalingError = signalingError,
+                onSaveSignalingServer = saveSignalingServer,
+                tailscaleApiKeyInput = tailscaleApiKeyInput,
+                onTailscaleKeyChange = {
+                    tailscaleApiKeyInput = it.replace("\r", "").replace("\n", "")
+                    tailscaleKeyError = null
+                    tailscaleKeyNotice = null
+                },
+                tailscaleKeyNotice = tailscaleKeyNotice,
+                tailscaleKeyError = tailscaleKeyError,
+                onSaveTailscaleKey = saveTailscaleApiKey,
+                githubTokenInput = githubTokenInput,
+                onGitHubTokenChange = {
+                    githubTokenInput = it.replace("\r", "").replace("\n", "")
+                    githubTokenError = null
+                    githubTokenNotice = null
+                },
+                githubTokenNotice = githubTokenNotice,
+                githubTokenError = githubTokenError,
+                onSaveGitHubToken = saveGitHubToken,
+                certPin = certPin,
+                onClearCertPin = { certPin = null },
+                diagState = diagState,
+                isTesting = isTesting,
+                selfTestResult = selfTestResult,
+                onRunSelfTest = {
+                    if (isTesting || diagState !is DiagnosticsState.Ready) return@SettingsOverlayScreen
+                    isTesting = true
+                    scope.launch {
+                        try {
+                            selfTestResult = withContext(Dispatchers.IO) {
+                                onRunSelfTest(SELF_TEST_BYTES)
+                            }
+                        } finally {
+                            isTesting = false
+                        }
+                    }
+                },
+                onClose = { showSettings = false },
+            )
+        }
     }
 
-    if (showAddFriendDialog) {
-        AddFriendDialog(
-            localUserTag = localUserTag,
-            effectiveCertSha256 = effectivePhoneCert,
-            localPhonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: 47_984,
-            cachedPeers = peers,
-            globalSignalingServer = signalingServerSaved,
-            onDiscoverLocalIps = onDiscoverLocalIps,
-            onDismiss = { showAddFriendDialog = false },
-            onSaveFriend = { friend, inboundSecret, bannerText ->
-                showAddFriendDialog = false
-                scope.launch {
-                    val updated = withContext(Dispatchers.IO) {
-                        val list = VeloxPrefs.upsertSavedFriend(context, friend)
-                        if (inboundSecret != null) {
-                            VeloxPrefs.saveInboundFriendSecret(context, inboundSecret)
-                            VeloxScreenHostService.syncInboundFriendGrants(context)
-                        }
-                        list
-                    }
-                    friends = updated
-                    val persisted = updated.firstOrNull {
-                        it.veloxId.equals(friend.veloxId, ignoreCase = true)
-                    } ?: friend
-                    selectFriend(persisted, "Amico aggiunto")
-                    if (!bannerText.isNullOrBlank()) {
-                        tagBannerMessage = bannerText
-                    }
+    // QR Code Scanner Modal
+    if (showQrScanner) {
+        QrScannerDialog(
+            onQrScanned = { scanned ->
+                showQrScanner = false
+                handleScannedQrUri(scanned)
+            },
+            onDismiss = { showQrScanner = false },
+        )
+    }
+
+    // Waiting for PC confirmation dialog (1-tap network pair & QR pair)
+    val activePairing = pendingPairing
+    if (activePairing != null) {
+        WaitingForPcApprovalDialog(
+            pairing = activePairing,
+            onCancel = {
+                pairingJob?.cancel()
+                pendingPairing = null
+            },
+        )
+    }
+
+    // Confirm remove saved device dialog
+    val toDelete = pendingDeleteFriend
+    if (toDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteFriend = null },
+            containerColor = VeloxColors.SlateSurface,
+            titleContentColor = VeloxColors.TextPrimary,
+            textContentColor = VeloxColors.TextSecondary,
+            shape = RoundedCornerShape(18.dp),
+            title = {
+                Text(
+                    text = "Rimuovere dispositivo?",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                )
+            },
+            text = {
+                Text(
+                    text = "Vuoi rimuovere «${toDelete.name}» dai tuoi dispositivi salvati?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VeloxColors.TextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteFriend = null
+                        removeFriend(toDelete)
+                    },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VeloxColors.Rose,
+                        contentColor = Color(0xFF2A090D),
+                    ),
+                ) {
+                    Text("Rimuovi", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteFriend = null },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text("Annulla", color = VeloxColors.TextSecondary)
                 }
             },
         )
     }
 
+    // Edit Device Name Dialog (Impostazioni -> Generale)
+    if (showEditDeviceNameDialog) {
+        EditDeviceNameDialog(
+            currentName = deviceName,
+            onDismiss = { showEditDeviceNameDialog = false },
+            onSave = { rawName ->
+                showEditDeviceNameDialog = false
+                scope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        VeloxPrefs.setDeviceName(context, rawName)
+                    }
+                    deviceName = saved
+                    homeNotice = "Nome dispositivo aggiornato: $saved"
+                }
+            },
+        )
+    }
+
+    // Edit Username#12345 Tag Dialog (Impostazioni -> Avanzate)
     if (showEditUsernameDialog) {
         EditUsernameDialog(
             currentTag = localUserTag.orEmpty(),
@@ -1790,183 +2361,555 @@ fun ConnectScreen(
             onDismiss = { showEditUsernameDialog = false },
             onTagUpdated = { newTag ->
                 localUserTag = newTag
-                usernameSetupDone = true
                 showEditUsernameDialog = false
-                tagBannerMessage = "Tag aggiornato: $newTag"
+                homeNotice = "Tag aggiornato: $newTag"
+            },
+        )
+    }
+
+    // Add Friend by Tag or legacy link Dialog (Impostazioni -> Avanzate)
+    if (showAddFriendDialog) {
+        AddFriendDialog(
+            localUserTag = localUserTag,
+            localDeviceName = deviceName,
+            effectiveCertSha256 = effectivePhoneCert,
+            localPhonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT,
+            cachedPeers = peers,
+            globalSignalingServer = signalingServerSaved,
+            onDiscoverLocalIps = onDiscoverLocalIps,
+            onDismiss = { showAddFriendDialog = false },
+            onSaveFriend = { friend, inboundGrant, banner ->
+                showAddFriendDialog = false
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        val saved = VeloxPrefs.saveFriend(context, friend)
+                        if (inboundGrant != null) {
+                            VeloxPrefs.saveInboundFriendSecret(context, inboundGrant)
+                            VeloxScreenHostService.syncInboundFriendGrants(context)
+                        }
+                        saved
+                    }
+                    friends = updated
+                    if (banner != null) {
+                        homeNotice = banner
+                    }
+                }
             },
         )
     }
 }
 
 @Composable
-private fun MinimalHeader(
+private fun ZeroFrictionHeader(
     diagState: DiagnosticsState,
-    installedVersion: String,
     availableUpdateVersion: String?,
-    isMajorUpdate: Boolean,
-    updateChecking: Boolean,
     updateDownloading: Boolean,
     updateDownloadProgress: Int,
-    onRetry: () -> Unit,
-    onUpdatePillClick: () -> Unit,
+    onRetryCore: () -> Unit,
+    onUpdateClick: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
-    val coreDotColor = when (diagState) {
-        is DiagnosticsState.Ready -> VeloxColors.Emerald
-        DiagnosticsState.Loading -> VeloxColors.Cyan
-        is DiagnosticsState.Error -> VeloxColors.Rose
-    }
-
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
-            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f),
         ) {
-            VeloxBrandMark(modifier = Modifier.size(36.dp))
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+            VeloxBrandMark(modifier = Modifier.size(34.dp))
+            Text(
+                text = "Velox",
+                style = MaterialTheme.typography.headlineMedium.copy(
+                    fontSize = 24.sp,
+                    lineHeight = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = VeloxColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (diagState is DiagnosticsState.Error) {
+                Surface(
+                    onClick = onRetryCore,
+                    shape = RoundedCornerShape(999.dp),
+                    color = VeloxColors.AmberContainer,
+                    border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                 ) {
                     Text(
-                        text = "Velox",
-                        modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = 24.sp,
-                            lineHeight = 28.sp,
+                        text = "Riprova",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.Amber,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Update pill ONLY when an update is available or actively downloading
+            if (updateDownloading || availableUpdateVersion != null) {
+                Surface(
+                    onClick = onUpdateClick,
+                    enabled = !updateDownloading,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    color = VeloxColors.CyanContainer,
+                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (updateDownloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = VeloxColors.Cyan,
+                            )
+                            Text(
+                                text = "$updateDownloadProgress%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.Cyan,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        } else {
+                            Text(
+                                text = "⬆ v$availableUpdateVersion",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = VeloxColors.Cyan,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 48x48dp Gear button
+            Surface(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Impostazioni" },
+                shape = RoundedCornerShape(14.dp),
+                color = VeloxColors.SlateSurface,
+                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    GearGlyphIcon(
+                        tint = VeloxColors.TextPrimary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchAndQrRow(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClearQuery: () -> Unit,
+    onQrClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { onQueryChange(it.replace("\r", "").replace("\n", "")) },
+            singleLine = true,
+            placeholder = {
+                Text(
+                    text = "Cerca un PC per nome...",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            leadingIcon = {
+                SearchGlyphIcon(
+                    tint = VeloxColors.TextSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            trailingIcon = if (query.isNotEmpty()) {
+                {
+                    Surface(
+                        onClick = onClearQuery,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .semantics { contentDescription = "Cancella ricerca" },
+                        shape = CircleShape,
+                        color = Color.Transparent,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "×",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = VeloxColors.TextSecondary,
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            },
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Text,
+                imeAction = ImeAction.Search,
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 52.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = VeloxColors.Cyan,
+                unfocusedBorderColor = VeloxColors.SlateBorder,
+                focusedContainerColor = VeloxColors.SlateSurface,
+                unfocusedContainerColor = VeloxColors.SlateSurface,
+                focusedTextColor = VeloxColors.TextPrimary,
+                unfocusedTextColor = VeloxColors.TextPrimary,
+                focusedPlaceholderColor = VeloxColors.TextMuted,
+                unfocusedPlaceholderColor = VeloxColors.TextMuted,
+            ),
+        )
+
+        Surface(
+            onClick = onQrClick,
+            modifier = Modifier
+                .size(52.dp)
+                .semantics { contentDescription = "Scansiona QR Code" },
+            shape = RoundedCornerShape(16.dp),
+            color = VeloxColors.CyanContainer,
+            border = BorderStroke(1.2.dp, VeloxColors.CyanBorder),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                QrViewfinderIcon(
+                    tint = VeloxColors.Cyan,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeaderRow(
+    title: String,
+    showRefresh: Boolean = false,
+    isRefreshing: Boolean = false,
+    onRefreshClick: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.2.sp,
+            ),
+            color = VeloxColors.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        if (showRefresh && onRefreshClick != null) {
+            Surface(
+                onClick = onRefreshClick,
+                enabled = !isRefreshing,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics { contentDescription = "Aggiorna dispositivi in rete" },
+                shape = CircleShape,
+                color = Color.Transparent,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = VeloxColors.Cyan,
+                        )
+                    } else {
+                        Text(
+                            text = "↻",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = VeloxColors.Cyan,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceHomeCard(
+    name: String,
+    isMobile: Boolean,
+    isOnline: Boolean,
+    isConnectingThis: Boolean,
+    connectEnabled: Boolean,
+    onConnectClick: () -> Unit,
+    onRemoveClick: (() -> Unit)?,
+    isWakingThis: Boolean = false,
+    onWakeClick: (() -> Unit)? = null,
+) {
+    val cardBorder = if (isOnline) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle
+    val avatarBg = if (isOnline) VeloxColors.CyanContainer else VeloxColors.SlateElevated
+    val avatarTint = if (isOnline) VeloxColors.Cyan else VeloxColors.TextMuted
+    val showWakeAction = !isOnline && onWakeClick != null
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.dp, cardBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(avatarBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DeviceOsIcon(
+                        isMobile = isMobile,
+                        tint = avatarTint,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 18.sp,
+                            lineHeight = 22.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.6).sp,
                         ),
                         color = VeloxColors.TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = VeloxColors.SlateContainer,
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(coreDotColor),
-                            )
+                        StatusDot(isOnline = isOnline)
+                        Text(
+                            text = if (isOnline) "Online" else "Offline",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = if (isOnline) VeloxColors.Emerald else VeloxColors.TextMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                if (onRemoveClick != null) {
+                    Surface(
+                        onClick = onRemoveClick,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .semantics { contentDescription = "Rimuovi $name" },
+                        shape = CircleShape,
+                        color = Color.Transparent,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = "v$installedVersion",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.TextSecondary,
-                                maxLines = 1,
-                                softWrap = false,
+                                text = "×",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = VeloxColors.TextMuted,
                             )
                         }
                     }
                 }
-                Text(
-                    text = "Desktop remoto a bassa latenza",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        if (diagState is DiagnosticsState.Error) {
-            Surface(
-                onClick = onRetry,
-                modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.RoseContainer,
-                border = BorderStroke(1.dp, VeloxColors.RoseBorder),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = "Riprova",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.Rose,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            }
-        } else {
-            val hasUpdate = availableUpdateVersion != null && !updateDownloading
-            val pillEnabled = !updateChecking && !updateDownloading
-            val pillBg = when {
-                hasUpdate -> VeloxColors.Emerald
-                else -> VeloxColors.CyanContainer
-            }
-            val pillBorder = when {
-                hasUpdate -> VeloxColors.Emerald
-                else -> VeloxColors.CyanBorder
-            }
-            val pillTextColor = when {
-                hasUpdate -> VeloxColors.Obsidian
-                else -> VeloxColors.Cyan
-            }
-            val pillLabel = when {
-                updateDownloading -> "$updateDownloadProgress%"
-                updateChecking -> "Controllo..."
-                availableUpdateVersion != null -> "⬆ v$availableUpdateVersion"
-                else -> "↻ Aggiorna"
-            }
-            val pillDesc = when {
-                availableUpdateVersion != null && isMajorUpdate ->
-                    "Installa major update Velox $availableUpdateVersion"
-                availableUpdateVersion != null ->
-                    "Installa aggiornamento Velox $availableUpdateVersion"
-                else -> "Controlla aggiornamenti app Velox"
             }
 
-            Surface(
-                onClick = onUpdatePillClick,
-                enabled = pillEnabled,
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .semantics { contentDescription = pillDesc },
-                shape = RoundedCornerShape(999.dp),
-                color = pillBg,
-                border = BorderStroke(1.dp, pillBorder),
-            ) {
+            if (showWakeAction) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    if (updateChecking || updateDownloading) {
+                    Button(
+                        onClick = { onWakeClick?.invoke() },
+                        enabled = connectEnabled && !isWakingThis && !isConnectingThis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.AmberContainer,
+                            contentColor = VeloxColors.Amber,
+                            disabledContainerColor = VeloxColors.AmberContainer.copy(alpha = 0.55f),
+                            disabledContentColor = VeloxColors.Amber.copy(alpha = 0.65f),
+                        ),
+                    ) {
+                        if (isWakingThis) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = VeloxColors.Amber,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Avvio...",
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        } else {
+                            Text(
+                                text = "Accendi",
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onConnectClick,
+                        enabled = connectEnabled && !isConnectingThis && !isWakingThis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.SlateElevated,
+                            contentColor = VeloxColors.TextPrimary,
+                            disabledContainerColor = VeloxColors.SlateContainer,
+                            disabledContentColor = VeloxColors.TextMuted,
+                        ),
+                    ) {
+                        if (isConnectingThis) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = VeloxColors.Cyan,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Connessione...",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        } else {
+                            Text(
+                                text = "Connetti",
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onConnectClick,
+                    enabled = connectEnabled && !isConnectingThis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    colors = if (isOnline) {
+                        ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.Cyan,
+                            contentColor = VeloxColors.CyanDeep,
+                            disabledContainerColor = VeloxColors.Cyan.copy(alpha = 0.45f),
+                            disabledContentColor = VeloxColors.CyanDeep,
+                        )
+                    } else {
+                        ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.SlateElevated,
+                            contentColor = VeloxColors.TextPrimary,
+                            disabledContainerColor = VeloxColors.SlateContainer,
+                            disabledContentColor = VeloxColors.TextMuted,
+                        )
+                    },
+                ) {
+                    if (isConnectingThis) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,
-                            color = VeloxColors.Cyan,
+                            color = if (isOnline) VeloxColors.CyanDeep else VeloxColors.Cyan,
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Connessione...",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = "Connetti",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
                         )
                     }
-                    Text(
-                        text = pillLabel,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = if (hasUpdate) FontWeight.Bold else FontWeight.SemiBold,
-                        ),
-                        color = pillTextColor,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
                 }
             }
         }
@@ -1974,233 +2917,125 @@ private fun MinimalHeader(
 }
 
 @Composable
-private fun UpdateNoticePill(
-    message: String,
-    isError: Boolean,
-    onDismiss: () -> Unit,
-) {
-    val bg = if (isError) VeloxColors.RoseContainer else VeloxColors.EmeraldContainer
-    val border = if (isError) VeloxColors.RoseBorder else VeloxColors.EmeraldBorder
-    val textColor = if (isError) VeloxColors.RoseOnContainer else VeloxColors.EmeraldOnContainer
-    val accentColor = if (isError) VeloxColors.Rose else VeloxColors.Emerald
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = bg,
-        border = BorderStroke(1.dp, border),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(accentColor),
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = textColor,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .widthIn(min = 44.dp)
-                    .semantics { contentDescription = "Chiudi notifica aggiornamento" },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = "×",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = accentColor,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SmallPill(
-    text: String,
-    dotColor: Color,
-    bg: Color,
-    border: Color,
-    textColor: Color,
-) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = bg,
-        border = BorderStroke(1.dp, border),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .background(dotColor, CircleShape),
-            )
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelMedium,
-                color = textColor,
-                maxLines = 1,
-                softWrap = false,
+private fun StatusDot(isOnline: Boolean) {
+    Canvas(modifier = Modifier.size(9.dp)) {
+        val radius = size.minDimension / 2f
+        if (isOnline) {
+            drawCircle(color = VeloxColors.Emerald, radius = radius)
+        } else {
+            val stroke = 1.6.dp.toPx()
+            drawCircle(
+                color = VeloxColors.TextMuted,
+                radius = (radius - stroke / 2f).coerceAtLeast(1f),
+                style = Stroke(width = stroke),
             )
         }
     }
 }
 
 @Composable
-private fun ModePillSwitch(
-    selectedMode: Int,
-    onSelect: (Int) -> Unit,
+private fun EmptyDevicesState(
+    isScanning: Boolean,
+    onScanQrClick: () -> Unit,
+    onRefreshClick: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(20.dp),
         color = VeloxColors.SlateSurface,
         border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = 22.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            listOf(MODE_CONNECT to "Connetti", MODE_SHARE to "Condividi").forEach { (idx, label) ->
-                val active = selectedMode == idx
-                val pillShape = RoundedCornerShape(10.dp)
-                val bgModifier = if (active) {
-                    Modifier.background(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(ActiveCyanGradientStart, VeloxColors.CyanContainer),
-                        ),
-                    )
-                } else {
-                    Modifier
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(pillShape)
-                        .then(bgModifier),
-                ) {
-                    Surface(
-                        onClick = { onSelect(idx) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp),
-                        shape = pillShape,
-                        color = Color.Transparent,
-                        border = if (active) BorderStroke(1.dp, VeloxColors.CyanBorder) else null,
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                ),
-                                color = if (active) VeloxColors.Cyan else VeloxColors.TextSecondary,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(VeloxColors.CyanContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                DeviceOsIcon(
+                    isMobile = false,
+                    tint = VeloxColors.Cyan,
+                    modifier = Modifier.size(30.dp),
+                )
             }
-        }
-    }
-}
 
-@Composable
-private fun VeloxGradientButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    loading: Boolean = false,
-    loadingText: String? = null,
-    minHeight: Dp = 52.dp,
-) {
-    val shape = RoundedCornerShape(14.dp)
-    val isInteractive = enabled && !loading
-    val bgModifier = when {
-        isInteractive -> Modifier.background(
-            brush = Brush.horizontalGradient(
-                colors = listOf(VeloxColors.Cyan, VeloxColors.Sky),
-            ),
-        )
+            Text(
+                text = if (isScanning) "Ricerca PC in corso..." else "Nessun PC trovato",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = VeloxColors.TextPrimary,
+                textAlign = TextAlign.Center,
+            )
 
-        loading -> Modifier.background(VeloxColors.CyanContainer)
-        else -> Modifier.background(VeloxColors.SlateElevated)
-    }
-    val border = when {
-        isInteractive -> BorderStroke(1.dp, VeloxColors.CyanGlow)
-        loading -> BorderStroke(1.dp, VeloxColors.CyanBorder)
-        else -> BorderStroke(1.dp, VeloxColors.SlateBorderSubtle)
-    }
+            Text(
+                text = "Apri Velox sul tuo PC per trovarlo automaticamente, oppure inquadra il suo QR Code.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = VeloxColors.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .then(bgModifier),
-    ) {
-        Surface(
-            onClick = onClick,
-            enabled = isInteractive,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = minHeight),
-            shape = shape,
-            color = Color.Transparent,
-            border = border,
-        ) {
-            Row(
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Button(
+                onClick = onScanQrClick,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = minHeight)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                ),
             ) {
-                if (loading) {
+                QrViewfinderIcon(
+                    tint = VeloxColors.CyanDeep,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Scansiona QR Code",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                )
+            }
+
+            OutlinedButton(
+                onClick = onRefreshClick,
+                enabled = !isScanning,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            ) {
+                if (isScanning) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.2.dp,
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
                         color = VeloxColors.Cyan,
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = loadingText ?: text,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = VeloxColors.CyanOnContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Ricerca in corso...",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextSecondary,
                     )
                 } else {
                     Text(
-                        text = text,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = if (isInteractive) VeloxColors.CyanDeep else VeloxColors.TextMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Cerca di nuovo",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextPrimary,
                     )
                 }
             }
@@ -2209,182 +3044,10 @@ private fun VeloxGradientButton(
 }
 
 @Composable
-private fun ConnectCard(
-    friends: List<SavedFriend>,
-    selectedFriendId: String?,
-    globalSignalingServer: String,
-    canQuickConnect: Boolean,
-    onAddFriendClick: () -> Unit,
-    onSelectFriend: (SavedFriend) -> Unit,
-    onQuickConnectFriend: (SavedFriend) -> Unit,
-    onRemoveFriend: (SavedFriend) -> Unit,
-    peers: List<DiscoveredPeer>,
-    peersLoading: Boolean,
-    selectedPeerIp: String?,
-    onRefreshPeers: () -> Unit,
-    onSelectPeer: (DiscoveredPeer) -> Unit,
-    onQuickConnectPeer: (DiscoveredPeer) -> Unit,
-    hostInput: String,
-    onHostChange: (String) -> Unit,
-    pinInput: String,
-    onPinChange: (String) -> Unit,
-    certPin: String?,
-    onClearCertPin: () -> Unit,
-    autoFillNotice: String?,
-    friendMissingEndpointNotice: String?,
-    connectError: String?,
-    canConnect: Boolean,
-    isConnecting: Boolean,
-    connectStatus: String?,
-    onConnect: () -> Unit,
-    showAdvanced: Boolean,
-    onToggleAdvanced: () -> Unit,
-    portText: String,
-    onPortChange: (String) -> Unit,
-    selectedCodec: FfiCodec,
-    onSelectCodec: (FfiCodec) -> Unit,
-    selectedProfile: FfiQualityProfile,
-    onSelectProfile: (FfiQualityProfile) -> Unit,
-    showStatsHud: Boolean,
-    onToggleStatsHud: (Boolean) -> Unit,
-    signalingServerInput: String,
-    signalingServerSaved: Boolean,
-    signalingNotice: String?,
-    signalingError: String?,
-    onSignalingServerChange: (String) -> Unit,
-    onSaveSignalingServer: () -> Unit,
-    tailscaleApiKeyInput: String,
-    tailscaleApiKeySaved: Boolean,
-    tailscaleKeyNotice: String?,
-    tailscaleKeyError: String?,
-    onTailscaleApiKeyChange: (String) -> Unit,
-    onSaveTailscaleApiKey: () -> Unit,
-    githubTokenInput: String,
-    githubTokenSaved: Boolean,
-    githubTokenNotice: String?,
-    githubTokenError: String?,
-    onGitHubTokenChange: (String) -> Unit,
-    onSaveGitHubToken: () -> Unit,
-    isTesting: Boolean,
-    selfTestResult: SelfTestResult?,
-    canSelfTest: Boolean,
-    onRunSelfTest: () -> Unit,
+private fun EmptySearchState(
+    query: String,
+    onClearSearch: () -> Unit,
 ) {
-    var showAllFriends by remember { mutableStateOf(false) }
-    var showAllPeers by remember { mutableStateOf(false) }
-
-    // Deduplicate saved friends (1 card per physical device; Libero supersedes Conferma/Vista/Ospite)
-    // and suppress redundant Tailscale/LAN peers that already appear as a saved Friend card.
-    val dedupedFriends = remember(friends) {
-        fun rank(access: String): Int = when (access.trim().lowercase(Locale.US)) {
-            "unattended" -> 3
-            "ask_approval", "ask" -> 2
-            else -> 1
-        }
-        fun isGuest(f: SavedFriend): Boolean =
-            f.veloxId.startsWith("INV-", ignoreCase = true) || f.os.equals("invite", ignoreCase = true)
-
-        val remote = ArrayList<SavedFriend>(friends.size)
-        val guests = ArrayList<SavedFriend>()
-        for (f in friends) {
-            if (isGuest(f)) {
-                guests.add(f)
-                continue
-            }
-            val normName = f.name.trim().lowercase(Locale.US)
-            val normTag = f.userTag?.trim()?.lowercase(Locale.US).orEmpty()
-            val idx = remote.indexOfFirst { ex ->
-                ex.veloxId.equals(f.veloxId, ignoreCase = true) ||
-                    ex.certSha256.equals(f.certSha256, ignoreCase = true) ||
-                    (normTag.isNotEmpty() && ex.userTag?.trim()?.lowercase(Locale.US) == normTag) ||
-                    (!ex.tailscaleIp.isNullOrBlank() && ex.tailscaleIp.equals(f.tailscaleIp, ignoreCase = true)) ||
-                    (normName.isNotEmpty() && ex.name.trim().lowercase(Locale.US) == normName)
-            }
-            if (idx >= 0) {
-                val ex = remote[idx]
-                if (rank(f.access) > rank(ex.access)) {
-                    remote[idx] = f.copy(
-                        userTag = f.userTag ?: ex.userTag,
-                        lanIp = f.lanIp ?: ex.lanIp,
-                        tailscaleIp = f.tailscaleIp ?: ex.tailscaleIp,
-                        publicEndpoint = f.publicEndpoint ?: ex.publicEndpoint,
-                        signalingServer = f.signalingServer ?: ex.signalingServer,
-                    )
-                } else {
-                    remote[idx] = ex.copy(
-                        userTag = ex.userTag ?: f.userTag,
-                        lanIp = ex.lanIp ?: f.lanIp,
-                        tailscaleIp = ex.tailscaleIp ?: f.tailscaleIp,
-                        publicEndpoint = ex.publicEndpoint ?: f.publicEndpoint,
-                        signalingServer = ex.signalingServer ?: f.signalingServer,
-                    )
-                }
-            } else {
-                remote.add(f)
-            }
-        }
-        val unattendedNames = remote
-            .filter { it.access.equals("unattended", ignoreCase = true) }
-            .mapTo(HashSet()) { it.name.trim().lowercase(Locale.US) }
-        val keptGuests = guests.filterNot { g ->
-            val n = g.name.trim().lowercase(Locale.US)
-            n.isNotEmpty() && n in unattendedNames
-        }
-        remote + keptGuests
-    }
-
-    val onlineFriendIds = remember(dedupedFriends, peers) {
-        if (dedupedFriends.isEmpty() || peers.isEmpty()) {
-            emptySet()
-        } else {
-            val activeIps = HashSet<String>(peers.size * 2)
-            val activeNames = HashSet<String>(peers.size)
-            val activeTags = HashSet<String>(peers.size)
-            for (peer in peers) {
-                if (peer.veloxActive || peer.online) {
-                    activeIps.add(peer.ip.lowercase(Locale.US))
-                    peer.lanIp?.let { activeIps.add(it.lowercase(Locale.US)) }
-                    peer.name.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { activeNames.add(it) }
-                    peer.userTag?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { activeTags.add(it) }
-                }
-            }
-            if (activeIps.isEmpty() && activeNames.isEmpty() && activeTags.isEmpty()) {
-                emptySet()
-            } else {
-                dedupedFriends.mapNotNullTo(HashSet()) { friend ->
-                    val lanMatch = friend.lanIp?.lowercase(Locale.US)?.let { it in activeIps } == true
-                    val tsMatch = friend.tailscaleIp?.lowercase(Locale.US)?.let { it in activeIps } == true
-                    val tagMatch = friend.userTag?.trim()?.lowercase(Locale.US)?.let { it.isNotEmpty() && it in activeTags } == true
-                    val nameMatch = friend.name.trim().lowercase(Locale.US).let { it.isNotEmpty() && it in activeNames }
-                    if (lanMatch || tsMatch || tagMatch || nameMatch) friend.veloxId.lowercase(Locale.US) else null
-                }
-            }
-        }
-    }
-
-    val dedupedPeers = remember(dedupedFriends, peers) {
-        if (dedupedFriends.isEmpty()) {
-            peers
-        } else {
-            val friendIps = HashSet<String>(dedupedFriends.size * 2)
-            val friendNames = HashSet<String>(dedupedFriends.size)
-            val friendTags = HashSet<String>(dedupedFriends.size)
-            for (f in dedupedFriends) {
-                f.lanIp?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { friendIps.add(it) }
-                f.tailscaleIp?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { friendIps.add(it) }
-                f.name.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { friendNames.add(it) }
-                f.userTag?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { friendTags.add(it) }
-            }
-            peers.filterNot { peer ->
-                val ipMatch = peer.ip.trim().lowercase(Locale.US) in friendIps ||
-                    peer.lanIp?.trim()?.lowercase(Locale.US)?.let { it in friendIps } == true
-                val tagMatch = peer.userTag?.trim()?.lowercase(Locale.US)?.let { it.isNotEmpty() && it in friendTags } == true
-                val nameMatch = peer.name.trim().lowercase(Locale.US).let { it.isNotEmpty() && it in friendNames }
-                ipMatch || tagMatch || nameMatch
-            }
-        }
-    }
-
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -2394,623 +3057,81 @@ private fun ConnectCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Parsec-style Friends & Own PCs section (zero-Tailscale multi-endpoint)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "Amici e Miei PC",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = VeloxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (dedupedFriends.isNotEmpty()) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = VeloxColors.SlateElevated,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                            ) {
-                                Text(
-                                    text = dedupedFriends.size.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = VeloxColors.TextSecondary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = onAddFriendClick,
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = "+ Amico",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = VeloxColors.Cyan,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-
-                if (dedupedFriends.isNotEmpty()) {
-                    val visibleFriends = if (showAllFriends || dedupedFriends.size <= 4) {
-                        dedupedFriends
-                    } else {
-                        dedupedFriends.take(4)
-                    }
-                    visibleFriends.forEach { friend ->
-                        key(friend.veloxId.lowercase(Locale.US)) {
-                            val isSelected = selectedFriendId != null &&
-                                friend.veloxId.equals(selectedFriendId, ignoreCase = true)
-                            val isFriendOnline = friend.veloxId.lowercase(Locale.US) in onlineFriendIds
-                            FriendRow(
-                                friend = friend,
-                                globalSignalingServer = globalSignalingServer,
-                                isOnline = isFriendOnline,
-                                selected = isSelected,
-                                canQuickConnect = canQuickConnect,
-                                isConnecting = isConnecting && isSelected,
-                                onSelect = { onSelectFriend(friend) },
-                                onQuickConnect = { onQuickConnectFriend(friend) },
-                                onRemove = { onRemoveFriend(friend) },
-                            )
-                        }
-                    }
-                    if (dedupedFriends.size > 4) {
-                        TextButton(
-                            onClick = { showAllFriends = !showAllFriends },
-                            modifier = Modifier
-                                .align(Alignment.CenterHorizontally)
-                                .heightIn(min = 44.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = if (showAllFriends) {
-                                    "Mostra meno"
-                                } else {
-                                    "Mostra tutti (${dedupedFriends.size})"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextSecondary,
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = "Nessun amico salvato · tocca + Amico e inserisci un tag (es. Cosmin#48291)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Dispositivi Tailscale / LAN",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = VeloxColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = onRefreshPeers,
-                        enabled = !peersLoading,
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = if (peersLoading) "Scansione..." else "↻ Aggiorna",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (peersLoading) VeloxColors.TextMuted else VeloxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (dedupedPeers.isNotEmpty()) {
-                    val visiblePeers = if (showAllPeers || dedupedPeers.size <= 4) dedupedPeers else dedupedPeers.take(4)
-                    visiblePeers.forEach { peer ->
-                        key("${peer.ip.lowercase(Locale.US)}:${peer.port}") {
-                            val isSelected = selectedPeerIp != null &&
-                                peer.ip.equals(selectedPeerIp, ignoreCase = true)
-                            PeerRow(
-                                peer = peer,
-                                selected = isSelected,
-                                canQuickConnect = canQuickConnect,
-                                isConnecting = isConnecting && isSelected,
-                                onSelect = { onSelectPeer(peer) },
-                                onQuickConnect = { onQuickConnectPeer(peer) },
-                            )
-                        }
-                    }
-                    if (dedupedPeers.size > 4) {
-                        TextButton(
-                            onClick = { showAllPeers = !showAllPeers },
-                            modifier = Modifier
-                                .align(Alignment.CenterHorizontally)
-                                .heightIn(min = 44.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = if (showAllPeers) {
-                                    "Mostra meno"
-                                } else {
-                                    "Mostra tutti (${dedupedPeers.size})"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextSecondary,
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = if (peersLoading) {
-                            "Ricerca dispositivi su Tailscale e LAN..."
-                        } else if (dedupedFriends.isNotEmpty() && peers.isNotEmpty()) {
-                            "Tutti i dispositivi rilevati sono già in Amici e Miei PC."
-                        } else {
-                            "Nessun dispositivo trovato · tocca Aggiorna o inserisci l'IP"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
-
-            OutlinedTextField(
-                value = hostInput,
-                onValueChange = onHostChange,
-                singleLine = true,
-                label = { Text("IP PC o Link velox://") },
-                placeholder = { Text("es. 100.70.188.79") },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Next,
-                ),
-                modifier = Modifier.fillMaxWidth(),
+            Text(
+                text = "Nessun dispositivo trovato per «$query»",
+                style = MaterialTheme.typography.bodyMedium,
+                color = VeloxColors.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+            OutlinedButton(
+                onClick = onClearSearch,
+                modifier = Modifier.heightIn(min = 44.dp),
                 shape = RoundedCornerShape(12.dp),
-                colors = veloxFieldColors(),
-            )
-
-            OutlinedTextField(
-                value = pinInput,
-                onValueChange = onPinChange,
-                singleLine = true,
-                label = { Text("Chiave Personale o PIN") },
-                placeholder = { Text("Imposta la chiave fissa o incolla il PIN") },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Text,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(onDone = { if (canConnect) onConnect() }),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = veloxFieldColors(),
-            )
-
-            // 1-tap Quality Profile + H.264 / HEVC Codec selector
-            QualityAndCodecPanel(
-                selectedProfile = selectedProfile,
-                onSelectProfile = onSelectProfile,
-                selectedCodec = selectedCodec,
-                onSelectCodec = onSelectCodec,
-                showStatsHud = showStatsHud,
-                onToggleStatsHud = onToggleStatsHud,
-            )
-
-            if (certPin != null) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = VeloxColors.EmeraldContainer,
-                    border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            KeyLockIcon(
-                                tint = VeloxColors.Emerald,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(
-                                text = "TLS verificato (${certPin.take(8)}…)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VeloxColors.Emerald,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        TextButton(
-                            onClick = onClearCertPin,
-                            modifier = Modifier.heightIn(min = 44.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text("Rimuovi", color = VeloxColors.TextPrimary)
-                        }
-                    }
-                }
-            }
-
-            if (autoFillNotice != null) {
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+            ) {
                 Text(
-                    text = autoFillNotice,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.Emerald,
+                    text = "Cancella ricerca",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = VeloxColors.Cyan,
                 )
             }
+        }
+    }
+}
 
-            if (friendMissingEndpointNotice != null) {
-                Text(
-                    text = friendMissingEndpointNotice,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.Amber,
-                )
-            }
+@Composable
+private fun PendingShareBanner(
+    pendingFileCount: Int,
+    onDismiss: () -> Unit,
+) {
+    val message = when {
+        pendingFileCount == 1 -> "1 file pronto da inviare al PC — tocca Connetti su un dispositivo"
+        pendingFileCount > 1 -> "$pendingFileCount file pronti da inviare al PC — tocca Connetti su un dispositivo"
+        else -> "Testo/link pronto da inviare al PC — tocca Connetti su un dispositivo"
+    }
 
-            if (connectError != null) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = VeloxColors.RoseContainer,
-                    border = BorderStroke(1.dp, VeloxColors.RoseBorder),
-                ) {
-                    Text(
-                        text = connectError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.RoseOnContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    )
-                }
-            }
-
-            VeloxGradientButton(
-                text = "Connetti",
-                onClick = onConnect,
-                enabled = canConnect,
-                loading = isConnecting,
-                loadingText = connectStatus ?: "Connessione...",
-                minHeight = 54.dp,
-            )
-
-            // Collapsible Advanced Settings (hidden by default for zero visual clutter)
-            TextButton(
-                onClick = onToggleAdvanced,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = VeloxColors.CyanContainer,
+        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .heightIn(min = 44.dp),
+                    .size(8.dp)
+                    .background(VeloxColors.Cyan, CircleShape),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = VeloxColors.CyanOnContainer,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(40.dp)
+                    .semantics { contentDescription = "Annulla condivisione in attesa" },
+                shape = CircleShape,
+                color = Color.Transparent,
             ) {
-                Text(
-                    text = if (showAdvanced) "Nascondi opzioni avanzate ▲" else "Opzioni avanzate ▾",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                )
-            }
-
-            AnimatedVisibility(visible = showAdvanced) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = onPortChange,
-                        singleLine = true,
-                        label = { Text("Porta UDP") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = veloxFieldColors(),
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Server Signaling P2P (opzionale)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (signalingServerSaved) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Attivo",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.Emerald,
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = signalingServerInput,
-                            onValueChange = onSignalingServerChange,
-                            singleLine = true,
-                            placeholder = { Text("es. sig.velox.example:47985") },
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Uri,
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done,
-                            ),
-                            keyboardActions = KeyboardActions(onDone = { onSaveSignalingServer() }),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = veloxFieldColors(),
-                        )
-                        Button(
-                            onClick = onSaveSignalingServer,
-                            modifier = Modifier.heightIn(min = 54.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.SlateElevated,
-                                contentColor = VeloxColors.TextPrimary,
-                            ),
-                        ) {
-                            Text("Salva", maxLines = 1, softWrap = false)
-                        }
-                    }
-
+                Box(contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Facoltativo: connette i tuoi Amici P2P su 4G/CGNAT senza Tailscale",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextMuted,
+                        text = "×",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = VeloxColors.CyanOnContainer,
                     )
-
-                    if (signalingError != null) {
-                        Text(
-                            text = signalingError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Rose,
-                        )
-                    } else if (signalingNotice != null) {
-                        Text(
-                            text = signalingNotice,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Emerald,
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Tailscale API Key (opzionale)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (tailscaleApiKeySaved) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Attiva",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.Emerald,
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = tailscaleApiKeyInput,
-                            onValueChange = onTailscaleApiKeyChange,
-                            singleLine = true,
-                            placeholder = { Text("tskey-api-...") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done,
-                            ),
-                            keyboardActions = KeyboardActions(onDone = { onSaveTailscaleApiKey() }),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = veloxFieldColors(),
-                        )
-                        Button(
-                            onClick = onSaveTailscaleApiKey,
-                            modifier = Modifier.heightIn(min = 54.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.SlateElevated,
-                                contentColor = VeloxColors.TextPrimary,
-                            ),
-                        ) {
-                            Text("Salva", maxLines = 1, softWrap = false)
-                        }
-                    }
-
-                    Text(
-                        text = "Facoltativa: mostra tutti i dispositivi Tailscale anche a PC spenti",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextMuted,
-                    )
-
-                    if (tailscaleKeyError != null) {
-                        Text(
-                            text = tailscaleKeyError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Rose,
-                        )
-                    } else if (tailscaleKeyNotice != null) {
-                        Text(
-                            text = tailscaleKeyNotice,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Emerald,
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "GitHub Token (opzionale)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (githubTokenSaved) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Attivo",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.Emerald,
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = githubTokenInput,
-                            onValueChange = onGitHubTokenChange,
-                            singleLine = true,
-                            placeholder = { Text("github_pat_... / ghp_...") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done,
-                            ),
-                            keyboardActions = KeyboardActions(onDone = { onSaveGitHubToken() }),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = veloxFieldColors(),
-                        )
-                        Button(
-                            onClick = onSaveGitHubToken,
-                            modifier = Modifier.heightIn(min = 54.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.SlateElevated,
-                                contentColor = VeloxColors.TextPrimary,
-                            ),
-                        ) {
-                            Text("Salva", maxLines = 1, softWrap = false)
-                        }
-                    }
-
-                    Text(
-                        text = "Solo per aggiornamenti da GitHub a PC spenti",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextMuted,
-                    )
-
-                    if (githubTokenError != null) {
-                        Text(
-                            text = githubTokenError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Rose,
-                        )
-                    } else if (githubTokenNotice != null) {
-                        Text(
-                            text = githubTokenNotice,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Emerald,
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onRunSelfTest,
-                        enabled = canSelfTest && !isTesting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                    ) {
-                        Text(
-                            text = if (isTesting) "Test in corso..." else "Test Diagnostica Nativa (64 KB)",
-                            color = VeloxColors.TextSecondary,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-
-                    if (selfTestResult != null) {
-                        Text(
-                            text = if (selfTestResult.ok) {
-                                "OK · ${selfTestResult.fragmentCount} frammenti in ${"%.1f".format(selfTestResult.elapsedMs)} ms"
-                            } else {
-                                selfTestResult.errorMessage ?: selfTestResult.summary
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selfTestResult.ok) VeloxColors.Emerald else VeloxColors.Rose,
-                        )
-                    }
                 }
             }
         }
@@ -3018,513 +3139,967 @@ private fun ConnectCard(
 }
 
 @Composable
-private fun ShareCard(
-    localIps: List<String>,
-    ipRefreshing: Boolean,
-    onRefreshIp: () -> Unit,
-    hostState: PhoneHostUiState,
-    localUserTag: String?,
-    onCopyUserTag: () -> Unit,
-    onEditUserTag: () -> Unit,
-    phoneVeloxId: String?,
-    copyingFriendInvite: Boolean,
-    canStart: Boolean,
-    shareError: String?,
-    shareNotice: String?,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    onCopyLink: () -> Unit,
-    onCopyFriendInvite: () -> Unit,
-    a11yActive: Boolean,
-    a11yEnabledInSettings: Boolean,
-    onOpenAccessibility: () -> Unit,
-    personalKeyInput: String,
-    personalKeySaved: Boolean,
-    keyNotice: String?,
-    keyError: String?,
-    onPersonalKeyChange: (String) -> Unit,
-    onSavePersonalKey: () -> Unit,
+private fun FeedbackBanner(
+    message: String,
+    isError: Boolean,
+    onDismiss: () -> Unit,
 ) {
-    Column(
+    val bg = if (isError) VeloxColors.RoseContainer else VeloxColors.EmeraldContainer
+    val border = if (isError) VeloxColors.RoseBorder else VeloxColors.EmeraldBorder
+    val fg = if (isError) VeloxColors.RoseOnContainer else VeloxColors.EmeraldOnContainer
+
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = BorderStroke(1.dp, border),
     ) {
-        // 1. Primary Share Hero Card
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = VeloxColors.SlateSurface,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = fg,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                onClick = onDismiss,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .size(40.dp)
+                    .semantics { contentDescription = "Chiudi avviso" },
+                shape = CircleShape,
+                color = Color.Transparent,
             ) {
-                // Dark Hero Box with subtle gradient for Username#12345 Tag + Velox ID + IP badge + Invite CTA
-                val heroShape = RoundedCornerShape(14.dp)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(heroShape)
-                        .background(
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    ShareHeroGradientTop,
-                                    ShareHeroGradientMid,
-                                    ShareHeroGradientEnd,
-                                ),
-                            ),
-                        ),
-                ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "×",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = fg,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WaitingForPcApprovalDialog(
+    pairing: PendingPairingUi,
+    onCancel: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = VeloxColors.SlateSurface,
+        titleContentColor = VeloxColors.TextPrimary,
+        textContentColor = VeloxColors.TextSecondary,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.5.dp,
+                    color = VeloxColors.Cyan,
+                )
+                Text(
+                    text = "Conferma sul PC",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = VeloxColors.TextPrimary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Conferma sul PC ${pairing.targetName} — tocca Consenti sul PC per collegarti e salvarlo nei tuoi dispositivi.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VeloxColors.TextSecondary,
+                )
+                if (pairing.securityCode.isNotBlank()) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = heroShape,
-                        color = Color.Transparent,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (localUserTag != null || phoneVeloxId != null) {
-                                VeloxColors.CyanBorder
-                            } else {
-                                VeloxColors.SlateBorder
-                            },
-                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        color = VeloxColors.Obsidian,
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Text(
+                                text = "CODICE DI SICUREZZA",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextMuted,
+                            )
+                            Text(
+                                text = pairing.securityCode,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.Emerald,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onCancel,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("Annulla", color = VeloxColors.TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun SettingsOverlayScreen(
+    settingsNotice: String?,
+    onDismissSettingsNotice: () -> Unit,
+    deviceName: String,
+    onEditDeviceNameClick: () -> Unit,
+    hostActive: Boolean,
+    phoneHostState: PhoneHostUiState,
+    isA11yEnabled: Boolean,
+    shareNotice: String?,
+    shareError: String?,
+    copyingFriendInvite: Boolean,
+    onStartShare: () -> Unit,
+    onStopShare: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onCopyShareUri: () -> Unit,
+    onCopyFriendInvite: () -> Unit,
+    installedVersion: String,
+    availableUpdate: AvailableAppUpdate?,
+    updateChecking: Boolean,
+    updateDownloading: Boolean,
+    updateDownloadProgress: Int,
+    updateStatusText: String?,
+    updateErrorText: String?,
+    onCheckUpdates: () -> Unit,
+    onInstallUpdate: () -> Unit,
+    showAdvanced: Boolean,
+    onToggleAdvanced: () -> Unit,
+    selectedProfile: FfiQualityProfile,
+    onSelectProfile: (FfiQualityProfile) -> Unit,
+    selectedCodec: FfiCodec,
+    onSelectCodec: (FfiCodec) -> Unit,
+    statsHudEnabled: Boolean,
+    onToggleStatsHud: (Boolean) -> Unit,
+    hostInput: String,
+    onHostInputChange: (String) -> Unit,
+    pinInput: String,
+    onPinInputChange: (String) -> Unit,
+    portText: String,
+    onPortTextChange: (String) -> Unit,
+    manualNotice: String?,
+    keyNotice: String?,
+    keyError: String?,
+    canManualConnect: Boolean,
+    onSavePersonalKey: () -> Unit,
+    onManualConnect: () -> Unit,
+    localUserTag: String?,
+    onCopyUserTag: () -> Unit,
+    onEditUserTag: () -> Unit,
+    onAddByTagClick: () -> Unit,
+    signalingServerInput: String,
+    onSignalingInputChange: (String) -> Unit,
+    signalingNotice: String?,
+    signalingError: String?,
+    onSaveSignalingServer: () -> Unit,
+    tailscaleApiKeyInput: String,
+    onTailscaleKeyChange: (String) -> Unit,
+    tailscaleKeyNotice: String?,
+    tailscaleKeyError: String?,
+    onSaveTailscaleKey: () -> Unit,
+    githubTokenInput: String,
+    onGitHubTokenChange: (String) -> Unit,
+    githubTokenNotice: String?,
+    githubTokenError: String?,
+    onSaveGitHubToken: () -> Unit,
+    certPin: String?,
+    onClearCertPin: () -> Unit,
+    diagState: DiagnosticsState,
+    isTesting: Boolean,
+    selfTestResult: SelfTestResult?,
+    onRunSelfTest: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = VeloxColors.Obsidian,
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = VeloxColors.Obsidian,
+            contentWindowInsets = WindowInsets.safeDrawing,
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // Settings Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Surface(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .semantics { contentDescription = "Torna alla Home" },
+                            shape = RoundedCornerShape(14.dp),
+                            color = VeloxColors.SlateSurface,
+                            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "←",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Impostazioni",
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = 22.sp,
+                                lineHeight = 28.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = VeloxColors.TextPrimary,
+                        )
+                    }
+
+                    if (settingsNotice != null) {
+                        FeedbackBanner(
+                            message = settingsNotice,
+                            isError = false,
+                            onDismiss = onDismissSettingsNotice,
+                        )
+                    }
+
+                    // PART 1: GENERALE
+                    SectionHeaderRow(title = "Generale")
+
+                    // 1. Nome di questo dispositivo
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    text = "IL TUO TAG VELOX",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = "Nome di questo dispositivo",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = VeloxColors.TextSecondary,
+                                )
+                                Text(
+                                    text = deviceName,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
                                 )
-                                if (hostState.isRunning) {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    SmallPill(
-                                        text = "LIVE",
-                                        dotColor = VeloxColors.Emerald,
-                                        bg = VeloxColors.EmeraldContainer,
-                                        border = VeloxColors.EmeraldBorder,
-                                        textColor = VeloxColors.Emerald,
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onEditDeviceNameClick,
+                                modifier = Modifier.heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            ) {
+                                Text("Modifica", style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
+                            }
+                        }
+                    }
+
+                    // 2. Condividi questo telefono (Share Phone)
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Condividi questo telefono",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StatusDot(isOnline = hostActive)
+                                    Text(
+                                        text = if (hostActive) "Condivisione attiva" else "Disattiva",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (hostActive) VeloxColors.Emerald else VeloxColors.TextMuted,
                                     )
                                 }
                             }
+                        }
 
+                        Button(
+                            onClick = { if (hostActive) onStopShare() else onStartShare() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = if (hostActive) {
+                                ButtonDefaults.buttonColors(
+                                    containerColor = VeloxColors.Rose,
+                                    contentColor = Color(0xFF2A090D),
+                                )
+                            } else {
+                                ButtonDefaults.buttonColors(
+                                    containerColor = VeloxColors.Cyan,
+                                    contentColor = VeloxColors.CyanDeep,
+                                )
+                            },
+                        ) {
+                            Text(
+                                text = if (hostActive) "Ferma condivisione" else "Avvia condivisione",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            )
+                        }
+
+                        if (hostActive) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Surface(
-                                    onClick = onCopyUserTag,
-                                    enabled = !localUserTag.isNullOrBlank(),
+                                OutlinedButton(
+                                    onClick = onCopyShareUri,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .semantics {
-                                            contentDescription = localUserTag?.let {
-                                                "Copia il tuo tag Velox $it"
-                                            } ?: "Tag Velox in caricamento"
-                                        },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = Color.Transparent,
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.padding(vertical = 2.dp),
-                                    ) {
-                                        Surface(
-                                            modifier = Modifier.size(38.dp),
-                                            shape = RoundedCornerShape(11.dp),
-                                            color = VeloxColors.CyanContainer,
-                                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                DeviceOsIcon(
-                                                    isMobile = true,
-                                                    tint = VeloxColors.Cyan,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                            }
-                                        }
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        ) {
-                                            Text(
-                                                text = localUserTag ?: "Generazione...",
-                                                style = MaterialTheme.typography.titleMedium.copy(
-                                                    fontWeight = FontWeight.Bold,
-                                                ),
-                                                color = if (localUserTag != null) VeloxColors.Cyan else VeloxColors.TextMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = phoneVeloxId?.let { "ID: $it · Tocca per copiare" }
-                                                    ?: "Tocca per copiare · Avvia per ID",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = VeloxColors.TextMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                                    Text("Copia link", style = MaterialTheme.typography.labelMedium, color = VeloxColors.Cyan)
                                 }
-                                if (localUserTag != null) {
+                                OutlinedButton(
+                                    onClick = onCopyFriendInvite,
+                                    enabled = !copyingFriendInvite,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                ) {
+                                    Text(
+                                        text = if (copyingFriendInvite) "..." else "Invito amico",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = VeloxColors.TextPrimary,
+                                    )
+                                }
+                            }
+                            if (phoneHostState.pairingCode.isNotBlank()) {
+                                Text(
+                                    text = "PIN sessione: ${phoneHostState.pairingCode}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VeloxColors.Cyan,
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Controllo touch da PC",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Text(
+                                    text = if (isA11yEnabled) {
+                                        "Accessibilità attiva"
+                                    } else {
+                                        "Necessaria per toccare il telefono dal PC"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isA11yEnabled) VeloxColors.Emerald else VeloxColors.TextMuted,
+                                )
+                            }
+                            if (!isA11yEnabled) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = onOpenAccessibility,
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                                ) {
+                                    Text("Abilita", style = MaterialTheme.typography.labelLarge, color = VeloxColors.Amber)
+                                }
+                            }
+                        }
+
+                        if (shareNotice != null) {
+                            Text(text = shareNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                        }
+                        if (shareError != null) {
+                            Text(text = shareError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                        }
+                    }
+
+                    // 3. Aggiornamenti app (all update errors stay strictly here)
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Aggiornamenti app",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Versione installata: v$installedVersion",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextSecondary,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onCheckUpdates,
+                                enabled = !updateChecking && !updateDownloading,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 46.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                if (updateChecking) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = VeloxColors.Cyan,
+                                    )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    OutlinedButton(
-                                        onClick = onEditUserTag,
-                                        modifier = Modifier.heightIn(min = 44.dp),
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    ) {
-                                        Text(
-                                            text = "Modifica",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = VeloxColors.Cyan,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    }
+                                    Text("Controllo...", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextSecondary)
+                                } else {
+                                    Text("Controlla aggiornamenti", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val hasIp = !ipRefreshing && localIps.isNotEmpty()
-                                val ipLabel = when {
-                                    ipRefreshing -> "Rilevamento IP..."
-                                    localIps.isEmpty() -> "Nessun IP LAN/TS"
-                                    else -> localIps.first()
-                                }
-                                Surface(
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = VeloxColors.Obsidian,
-                                    border = BorderStroke(
-                                        width = 1.dp,
-                                        color = if (hasIp) VeloxColors.EmeraldBorder else VeloxColors.AmberBorder,
+                            if (availableUpdate != null) {
+                                Button(
+                                    onClick = onInstallUpdate,
+                                    enabled = !updateDownloading,
+                                    modifier = Modifier.heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = VeloxColors.Cyan,
+                                        contentColor = VeloxColors.CyanDeep,
                                     ),
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    Text(
+                                        text = if (updateDownloading) "$updateDownloadProgress%" else "Installa v${availableUpdate.versionName}",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (updateStatusText != null) {
+                            Text(
+                                text = updateStatusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.Emerald,
+                            )
+                        }
+                        if (updateErrorText != null) {
+                            Text(
+                                text = updateErrorText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.Rose,
+                            )
+                        }
+                    }
+
+                    // PART 2: AVANZATE (COLLAPSED BY DEFAULT)
+                    Surface(
+                        onClick = onToggleAdvanced,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = VeloxColors.SlateSurface,
+                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (showAdvanced) "▾ Avanzate" else "▸ Avanzate",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.TextPrimary,
+                            )
+                            Text(
+                                text = if (showAdvanced) "Nascondi" else "Video, IP manuale, rete",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextMuted,
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = showAdvanced,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            // Quality, Codec & Stats HUD (default OFF)
+                            QualityAndCodecPanel(
+                                selectedProfile = selectedProfile,
+                                onSelectProfile = onSelectProfile,
+                                selectedCodec = selectedCodec,
+                                onSelectCodec = onSelectCodec,
+                                showStatsHud = statsHudEnabled,
+                                onToggleStatsHud = onToggleStatsHud,
+                            )
+
+                            // Connessione manuale
+                            SettingsCard {
+                                Text(
+                                    text = "Connessione manuale",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+
+                                OutlinedTextField(
+                                    value = hostInput,
+                                    onValueChange = onHostInputChange,
+                                    singleLine = true,
+                                    label = { Text("IP PC o Link velox://") },
+                                    placeholder = { Text("es. 192.168.1.10 oppure velox://pair?...") },
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Ascii,
+                                        autoCorrectEnabled = false,
+                                        imeAction = ImeAction.Next,
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = veloxFieldColors(),
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = pinInput,
+                                        onValueChange = onPinInputChange,
+                                        singleLine = true,
+                                        label = { Text("Chiave Personale o PIN") },
+                                        placeholder = { Text("Opzionale") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Password,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Next,
+                                        ),
+                                        modifier = Modifier.weight(1.7f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+
+                                    OutlinedTextField(
+                                        value = portText,
+                                        onValueChange = onPortTextChange,
+                                        singleLine = true,
+                                        label = { Text("Porta UDP") },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Number,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+                                }
+
+                                if (manualNotice != null) {
+                                    Text(text = manualNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (keyNotice != null) {
+                                    Text(text = keyNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (keyError != null) {
+                                    Text(text = keyError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onSavePersonalKey,
+                                        modifier = Modifier.heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .background(
-                                                    color = if (hasIp) VeloxColors.Emerald else VeloxColors.Amber,
-                                                    shape = CircleShape,
-                                                ),
-                                        )
+                                        Text("Salva chiave", style = MaterialTheme.typography.labelMedium, color = VeloxColors.TextPrimary)
+                                    }
+                                    Button(
+                                        onClick = onManualConnect,
+                                        enabled = canManualConnect,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = VeloxColors.Cyan,
+                                            contentColor = VeloxColors.CyanDeep,
+                                            disabledContainerColor = VeloxColors.SlateElevated,
+                                            disabledContentColor = VeloxColors.TextMuted,
+                                        ),
+                                    ) {
                                         Text(
-                                            text = ipLabel,
-                                            style = MaterialTheme.typography.labelMedium.copy(
-                                                fontWeight = FontWeight.SemiBold,
-                                            ),
-                                            color = if (hasIp) VeloxColors.Emerald else VeloxColors.Amber,
+                                            text = "Connetti manualmente",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(
-                                    onClick = onRefreshIp,
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            }
+
+                            // Il tuo Tag + Aggiungi per Tag o link
+                            SettingsCard {
+                                Text(
+                                    text = "Il tuo Tag",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        text = "↻ IP",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = VeloxColors.TextPrimary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
-                            }
-
-                            if (phoneVeloxId != null) {
-                                VeloxGradientButton(
-                                    text = "Invita Amico",
-                                    onClick = onCopyFriendInvite,
-                                    enabled = !copyingFriendInvite,
-                                    loading = copyingFriendInvite,
-                                    loadingText = "Preparazione invito...",
-                                    minHeight = 50.dp,
-                                )
-                            } else {
-                                Text(
-                                    text = "Avvia la condivisione una volta per generare il Velox ID permanente e invitare amici.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = VeloxColors.TextMuted,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (hostState.isRunning) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = VeloxColors.Obsidian,
-                        border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = hostState.connectedClient?.let { "Connesso: $it" }
-                                        ?: "In attesa del PC",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = VeloxColors.Emerald,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (hostState.pairingCode.isNotEmpty()) {
-                                    Text(
-                                        text = "PIN: ${hostState.pairingCode}",
-                                        style = MaterialTheme.typography.titleMedium,
+                                        text = localUserTag ?: "Generazione...",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                         color = VeloxColors.Cyan,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            onClick = onCopyUserTag,
+                                            enabled = !localUserTag.isNullOrBlank(),
+                                            modifier = Modifier.heightIn(min = 40.dp),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            Text("Copia", style = MaterialTheme.typography.labelMedium, color = VeloxColors.Cyan)
+                                        }
+                                        OutlinedButton(
+                                            onClick = onEditUserTag,
+                                            modifier = Modifier.heightIn(min = 40.dp),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            Text("Modifica", style = MaterialTheme.typography.labelMedium, color = VeloxColors.TextPrimary)
+                                        }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onAddByTagClick,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                ) {
+                                    Text(
+                                        text = "+ Aggiungi per Tag o link",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = VeloxColors.Cyan,
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            OutlinedButton(
-                                onClick = onCopyLink,
-                                modifier = Modifier.heightIn(min = 44.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
+
+                            // Signaling, Tailscale API Key, GitHub Token, TLS Pin, Diagnostics
+                            SettingsCard {
                                 Text(
-                                    text = "Copia Link",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = VeloxColors.Cyan,
-                                    maxLines = 1,
-                                    softWrap = false,
+                                    text = "Rete, Sicurezza e Diagnostica",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
                                 )
+
+                                // Signaling P2P
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = signalingServerInput,
+                                        onValueChange = onSignalingInputChange,
+                                        singleLine = true,
+                                        label = { Text("Server Signaling P2P") },
+                                        placeholder = { Text("host:47985") },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Ascii,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+                                    OutlinedButton(
+                                        onClick = onSaveSignalingServer,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                    ) {
+                                        Text("Salva", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                    }
+                                }
+                                if (signalingNotice != null) {
+                                    Text(text = signalingNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (signalingError != null) {
+                                    Text(text = signalingError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                                }
+
+                                // Tailscale API Key
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = tailscaleApiKeyInput,
+                                        onValueChange = onTailscaleKeyChange,
+                                        singleLine = true,
+                                        label = { Text("Tailscale API Key") },
+                                        placeholder = { Text("tskey-api-...") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Password,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+                                    OutlinedButton(
+                                        onClick = onSaveTailscaleKey,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                    ) {
+                                        Text("Salva", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                    }
+                                }
+                                if (tailscaleKeyNotice != null) {
+                                    Text(text = tailscaleKeyNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (tailscaleKeyError != null) {
+                                    Text(text = tailscaleKeyError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                                }
+
+                                // GitHub Token
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = githubTokenInput,
+                                        onValueChange = onGitHubTokenChange,
+                                        singleLine = true,
+                                        label = { Text("GitHub Token") },
+                                        placeholder = { Text("ghp_...") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Password,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+                                    OutlinedButton(
+                                        onClick = onSaveGitHubToken,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                    ) {
+                                        Text("Salva", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                    }
+                                }
+                                if (githubTokenNotice != null) {
+                                    Text(text = githubTokenNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (githubTokenError != null) {
+                                    Text(text = githubTokenError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                                }
+
+                                HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                                // Certificato TLS salvato
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Certificato TLS salvato",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                            color = VeloxColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = if (!certPin.isNullOrBlank()) {
+                                                "${certPin.take(16)}..."
+                                            } else {
+                                                "Nessuno"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = VeloxColors.TextMuted,
+                                        )
+                                    }
+                                    if (!certPin.isNullOrBlank()) {
+                                        TextButton(
+                                            onClick = onClearCertPin,
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                        ) {
+                                            Text("Rimuovi", color = VeloxColors.Rose)
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                                // Test Diagnostica Nativa (64 KB)
+                                OutlinedButton(
+                                    onClick = onRunSelfTest,
+                                    enabled = !isTesting && diagState is DiagnosticsState.Ready,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                ) {
+                                    if (isTesting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = VeloxColors.Cyan,
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Test in corso...", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextSecondary)
+                                    } else {
+                                        Text("Test Diagnostica Nativa (64 KB)", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                    }
+                                }
+
+                                if (selfTestResult != null) {
+                                    Text(
+                                        text = if (selfTestResult.ok) {
+                                            selfTestResult.summary.ifBlank {
+                                                "✓ OK · ${selfTestResult.bytesVerified} B · ${selfTestResult.fragmentCount} frammenti · ${String.format(Locale.US, "%.1f", selfTestResult.elapsedMs)} ms"
+                                            }
+                                        } else {
+                                            "✗ Fallito: ${selfTestResult.errorMessage ?: "errore sconosciuto"}"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (selfTestResult.ok) VeloxColors.Emerald else VeloxColors.Rose,
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                if (shareError != null) {
-                    Text(
-                        text = shareError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.Rose,
-                    )
-                } else if (shareNotice != null) {
-                    Text(
-                        text = shareNotice,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.Emerald,
-                    )
-                }
-
-                if (hostState.isRunning) {
-                    Button(
-                        onClick = onStop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, VeloxColors.RoseBorder),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VeloxColors.RoseContainer,
-                            contentColor = VeloxColors.Rose,
-                        ),
-                    ) {
-                        Text(
-                            text = "Ferma Condivisione",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        )
-                    }
-                } else {
-                    VeloxGradientButton(
-                        text = "Avvia Condivisione",
-                        onClick = onStart,
-                        enabled = canStart,
-                        minHeight = 54.dp,
-                    )
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
             }
         }
+    }
+}
 
-        // 2. Compact Touch Control (Accessibility) Card
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = VeloxColors.SlateSurface,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+@Composable
+private fun SettingsCard(
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Controllo Touch da PC",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = VeloxColors.TextPrimary,
-                    )
-                    Text(
-                        text = when {
-                            a11yActive -> "Attivo"
-                            a11yEnabledInSettings -> "Abilitato (riavvia se non risponde)"
-                            else -> "Necessario per cliccare dal PC"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (a11yActive) VeloxColors.Emerald else VeloxColors.TextSecondary,
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                if (a11yActive) {
-                    SmallPill(
-                        text = "ON",
-                        dotColor = VeloxColors.Emerald,
-                        bg = VeloxColors.EmeraldContainer,
-                        border = VeloxColors.EmeraldBorder,
-                        textColor = VeloxColors.Emerald,
-                    )
-                } else {
-                    OutlinedButton(
-                        onClick = onOpenAccessibility,
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = "Attiva",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = VeloxColors.Cyan,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3. Compact Permanent Personal Access Key Card
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = VeloxColors.SlateSurface,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        KeyLockIcon(
-                            tint = if (personalKeySaved) VeloxColors.Emerald else VeloxColors.Cyan,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "Chiave Personale",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = VeloxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    SmallPill(
-                        text = if (personalKeySaved) "Attiva" else "Non impostata",
-                        dotColor = if (personalKeySaved) VeloxColors.Emerald else VeloxColors.Amber,
-                        bg = if (personalKeySaved) VeloxColors.EmeraldContainer else VeloxColors.AmberContainer,
-                        border = if (personalKeySaved) VeloxColors.EmeraldBorder else VeloxColors.AmberBorder,
-                        textColor = if (personalKeySaved) VeloxColors.Emerald else VeloxColors.Amber,
-                    )
-                }
-                Text(
-                    text = "Imposta la stessa chiave di Velox sul PC per collegarti sempre senza PIN.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = personalKeyInput,
-                        onValueChange = onPersonalKeyChange,
-                        singleLine = true,
-                        placeholder = { Text("Min. 4 caratteri") },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { onSavePersonalKey() }),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = veloxFieldColors(),
-                    )
-                    Button(
-                        onClick = onSavePersonalKey,
-                        modifier = Modifier.height(54.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VeloxColors.SlateElevated,
-                            contentColor = VeloxColors.TextPrimary,
-                        ),
-                    ) {
-                        Text("Salva")
-                    }
-                }
-                if (keyError != null) {
-                    Text(keyError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
-                } else if (keyNotice != null) {
-                    Text(keyNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
-                }
-            }
+            content()
         }
     }
 }
@@ -3541,497 +4116,256 @@ private fun QualityAndCodecPanel(
     val target = remember(selectedProfile) { negotiatedProfileTarget(selectedProfile) }
     val codecLabel = if (selectedCodec == FfiCodec.HEVC) "HEVC" else "H.264"
     val summaryLabel = "${target.maxHeight}p · ${target.maxFps}fps · $codecLabel"
-    val summaryHighlighted = selectedCodec == FfiCodec.HEVC || selectedProfile == FfiQualityProfile.LAN_ULTRA
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = VeloxColors.SlateContainer,
-        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    SettingsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            Text(
+                text = "Qualità video",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = VeloxColors.TextPrimary,
+            )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = VeloxColors.CyanContainer,
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
             ) {
                 Text(
-                    text = "Qualità",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = VeloxColors.TextPrimary,
+                    text = summaryLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.Cyan,
                     maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                 )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (summaryHighlighted) VeloxColors.CyanContainer else VeloxColors.Obsidian,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (summaryHighlighted) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
-                    ),
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = VeloxColors.Obsidian,
+            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = summaryLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (summaryHighlighted) VeloxColors.Cyan else VeloxColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    SegmentedOptionPill(
+                        label = "Auto",
+                        selected = selectedProfile == FfiQualityProfile.AUTO,
+                        onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SegmentedOptionPill(
+                        label = "4G",
+                        selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
+                        onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SegmentedOptionPill(
+                        label = "1080p",
+                        selected = selectedProfile == FfiQualityProfile.BALANCED,
+                        onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SegmentedOptionPill(
+                        label = "Ultra",
+                        selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
+                        onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
+        }
 
-            // Compact 2x2 segmented pill tray (zero overflow at 360dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Codec",
+                style = MaterialTheme.typography.labelMedium,
+                color = VeloxColors.TextSecondary,
+                modifier = Modifier.widthIn(min = 50.dp),
+            )
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
                 color = VeloxColors.Obsidian,
                 border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
             ) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        SegmentedOptionPill(
-                            label = "Auto",
-                            selected = selectedProfile == FfiQualityProfile.AUTO,
-                            onClick = { onSelectProfile(FfiQualityProfile.AUTO) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SegmentedOptionPill(
-                            label = "4G",
-                            selected = selectedProfile == FfiQualityProfile.CELLULAR_LOW,
-                            onClick = { onSelectProfile(FfiQualityProfile.CELLULAR_LOW) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        SegmentedOptionPill(
-                            label = "Bilanciata",
-                            selected = selectedProfile == FfiQualityProfile.BALANCED,
-                            onClick = { onSelectProfile(FfiQualityProfile.BALANCED) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SegmentedOptionPill(
-                            label = "Ultra 1440p",
-                            selected = selectedProfile == FfiQualityProfile.LAN_ULTRA,
-                            onClick = { onSelectProfile(FfiQualityProfile.LAN_ULTRA) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.widthIn(min = 50.dp)) {
-                    Text(
-                        text = "Codec",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
-                        maxLines = 1,
-                        softWrap = false,
+                    SegmentedOptionPill(
+                        label = "H.264",
+                        selected = selectedCodec == FfiCodec.H264,
+                        onClick = { onSelectCodec(FfiCodec.H264) },
+                        modifier = Modifier.weight(1f),
                     )
-                    if (selectedCodec == FfiCodec.HEVC) {
-                        Text(
-                            text = "H.265",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.Cyan,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
+                    SegmentedOptionPill(
+                        label = "HEVC",
+                        selected = selectedCodec == FfiCodec.HEVC,
+                        onClick = { onSelectCodec(FfiCodec.HEVC) },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-
-                Surface(
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    color = VeloxColors.Obsidian,
-                    border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        listOf(
-                            FfiCodec.H264 to "H.264",
-                            FfiCodec.HEVC to "HEVC",
-                        ).forEach { (codec, label) ->
-                            SegmentedOptionPill(
-                                label = label,
-                                selected = selectedCodec == codec,
-                                onClick = { onSelectCodec(codec) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (selectedCodec == FfiCodec.HEVC) {
-                Text(
-                    text = "HEVC (H.265) attivo · 35–45% più nitido a parità di banda 4G/Tailscale",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.CyanOnContainer,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Mostra Stats HUD (Enc/Dec/Net)",
-                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                    color = VeloxColors.TextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Switch(
-                    checked = showStatsHud,
-                    onCheckedChange = onToggleStatsHud,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = VeloxColors.CyanDeep,
-                        checkedTrackColor = VeloxColors.Cyan,
-                        checkedBorderColor = VeloxColors.Cyan,
-                        uncheckedThumbColor = VeloxColors.TextSecondary,
-                        uncheckedTrackColor = VeloxColors.Obsidian,
-                        uncheckedBorderColor = VeloxColors.SlateBorder,
-                    ),
-                )
             }
         }
-    }
-}
 
-@Composable
-private fun FriendRow(
-    friend: SavedFriend,
-    globalSignalingServer: String,
-    isOnline: Boolean,
-    selected: Boolean,
-    canQuickConnect: Boolean,
-    isConnecting: Boolean,
-    onSelect: () -> Unit,
-    onQuickConnect: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    val accessVisuals = friendAccessVisuals(friend.access)
-    val routeBadges = remember(friend, globalSignalingServer) {
-        friendRouteBadges(friend, globalSignalingServer)
-    }
-    val statusDotColor = when {
-        routeBadges.isEmpty() -> VeloxColors.Amber
-        isOnline -> VeloxColors.Emerald
-        else -> VeloxColors.Cyan
-    }
+        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
-    Surface(
-        onClick = onSelect,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 64.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.72f) else VeloxColors.SlateContainer,
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) VeloxColors.Cyan else VeloxColors.SlateBorderSubtle,
-        ),
-    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                .heightIn(min = 44.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            DeviceAvatarBadge(
-                isMobile = isMobileOs(friend.os),
-                statusDotColor = statusDotColor,
-                showHalo = isOnline,
-                selected = selected,
-            )
-
-            Column(
+            Text(
+                text = "Mostra statistiche a schermo",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = VeloxColors.TextPrimary,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = friend.name,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = VeloxColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val friendTag = friend.userTag?.trim()?.takeIf { it.isNotEmpty() }
-                if (friendTag != null) {
-                    Text(
-                        text = buildAnnotatedString {
-                            withStyle(SpanStyle(color = VeloxColors.Cyan, fontWeight = FontWeight.SemiBold)) {
-                                append(friendTag)
-                            }
-                            withStyle(SpanStyle(color = VeloxColors.TextMuted)) {
-                                append(" · ")
-                                append(friend.veloxId)
-                            }
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = friend.veloxId,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VeloxColors.TextMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                RouteBadgeStrip(
-                    badges = routeBadges,
-                    trailingAccess = accessVisuals,
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                QuickConnectPlayButton(
-                    enabled = canQuickConnect && routeBadges.isNotEmpty(),
-                    connecting = isConnecting,
-                    contentDesc = "Connetti a ${friend.name}",
-                    onClick = onQuickConnect,
-                )
-                Surface(
-                    onClick = onRemove,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .semantics { contentDescription = "Rimuovi ${friend.name}" },
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color.Transparent,
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "✕",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = VeloxColors.TextMuted,
-                        )
-                    }
-                }
-            }
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(
+                checked = showStatsHud,
+                onCheckedChange = onToggleStatsHud,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VeloxColors.CyanDeep,
+                    checkedTrackColor = VeloxColors.Cyan,
+                    checkedBorderColor = VeloxColors.Cyan,
+                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                    uncheckedTrackColor = VeloxColors.Obsidian,
+                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                ),
+            )
         }
     }
 }
 
 @Composable
-private fun RouteBadgeStrip(
-    badges: List<FriendRouteBadge>,
-    trailingAccess: FriendAccessVisuals? = null,
-) {
-    Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (badges.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = VeloxColors.SlateElevated,
-                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-            ) {
-                Text(
-                    text = "Solo ID",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = VeloxColors.TextMuted,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
-        } else {
-            badges.forEach { badge ->
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = badge.bgColor,
-                    border = BorderStroke(1.dp, badge.borderColor),
-                ) {
-                    Text(
-                        text = badge.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badge.textColor,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-        }
-        if (trailingAccess != null) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = trailingAccess.bgColor,
-                border = BorderStroke(1.dp, trailingAccess.borderColor),
-            ) {
-                Text(
-                    text = trailingAccess.label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = trailingAccess.textColor,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun UserTagProfileBar(
-    userTag: String,
-    showSetupHint: Boolean,
-    onCopyTag: () -> Unit,
-    onEditTag: () -> Unit,
-    onDismissSetupHint: () -> Unit,
+private fun SegmentedOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.SlateSurface,
-        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 40.dp),
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) VeloxColors.CyanContainer else Color.Transparent,
+        border = if (selected) BorderStroke(1.dp, VeloxColors.CyanBorder) else null,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    onClick = onCopyTag,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 44.dp)
-                        .semantics { contentDescription = "Copia il tuo tag Velox $userTag" },
-                    shape = RoundedCornerShape(10.dp),
-                    color = VeloxColors.CyanContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(1.dp),
-                    ) {
-                        Text(
-                            text = "IL TUO TAG · TOCCA PER COPIARE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = userTag,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = VeloxColors.Cyan,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                OutlinedButton(
-                    onClick = onEditTag,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "Modifica",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.Cyan,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            }
-
-            if (showSetupHint) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = VeloxColors.Obsidian,
-                    border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "Personalizza il tuo nome Velox per farti aggiungere dagli amici.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.TextSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Surface(
-                            onClick = onDismissSetupHint,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .semantics { contentDescription = "Chiudi suggerimento username" },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.Transparent,
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "✕",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = VeloxColors.TextMuted,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                ),
+                color = if (selected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
+}
+
+@Composable
+private fun EditDeviceNameDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var input by remember { mutableStateOf(currentName.take(VeloxPrefs.MAX_DEVICE_NAME_CHARS)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VeloxColors.SlateSurface,
+        titleContentColor = VeloxColors.TextPrimary,
+        textContentColor = VeloxColors.TextSecondary,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            Text(
+                text = "Nome di questo dispositivo",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Questo nome verrà mostrato sul PC quando ti colleghi.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VeloxColors.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = {
+                        input = it.replace("\r", "").replace("\n", "").take(VeloxPrefs.MAX_DEVICE_NAME_CHARS)
+                    },
+                    singleLine = true,
+                    label = { Text("Nome dispositivo") },
+                    placeholder = { Text("es. Pixel 8") },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { onSave(input) }),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = veloxFieldColors(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(input) },
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                ),
+            ) {
+                Text("Salva", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("Annulla", color = VeloxColors.TextSecondary)
+            }
+        },
+    )
 }
 
 @Composable
@@ -4043,12 +4377,8 @@ private fun EditUsernameDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val initialName = remember(currentTag) {
-        currentTag.substringBefore('#', "").trim()
-    }
-    val currentCode = remember(currentTag) {
-        currentTag.substringAfter('#', "").takeIf { it.length == 5 }
-    }
+    val initialName = remember(currentTag) { currentTag.substringBefore('#', "").trim() }
+    val currentCode = remember(currentTag) { currentTag.substringAfter('#', "").takeIf { it.length == 5 } }
 
     var usernameInput by remember { mutableStateOf(initialName) }
     var saving by remember { mutableStateOf(false) }
@@ -4075,8 +4405,7 @@ private fun EditUsernameDialog(
                 result.fold(
                     onSuccess = { newTag -> onTagUpdated(newTag) },
                     onFailure = { err ->
-                        errorMessage = err.message?.takeIf { it.isNotBlank() }
-                            ?: "Username non valido."
+                        errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Username non valido."
                     },
                 )
             } finally {
@@ -4095,7 +4424,6 @@ private fun EditUsernameDialog(
             Text(
                 text = "Personalizza il tuo Tag",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = VeloxColors.TextPrimary,
             )
         },
         text = {
@@ -4105,7 +4433,7 @@ private fun EditUsernameDialog(
             ) {
                 Text(
                     text = if (currentCode != null) {
-                        "Scegli il tuo Username. Il codice #$currentCode viene mantenuto se libero o rigenerato senza ripetizioni."
+                        "Scegli il tuo Username. Il codice #$currentCode viene mantenuto se disponibile."
                     } else {
                         "Scegli il tuo Username Velox (lettere, numeri, '_' o '-', 3–24 caratteri)."
                     },
@@ -4194,22 +4522,20 @@ internal fun IncomingFriendRequestDialog(
     onAccept: (access: String) -> Unit,
     onReject: () -> Unit,
 ) {
-    val safeTag = VeloxPrefs.sanitizeDisplayText(request.fromTag, 32) ?: request.fromVeloxId
-    val safeName = VeloxPrefs.sanitizeDisplayText(request.fromName, 64) ?: safeTag
-    val safeOs = VeloxPrefs.sanitizeDisplayText(request.fromOs, 24) ?: "windows"
-    val safeRemote = VeloxPrefs.sanitizeDisplayText(request.remoteAddr, 64) ?: ""
-    val safeCode = VeloxPrefs.sanitizeDisplayText(request.securityCode, 32) ?: ""
-    var selectedAccess by remember(request.requestId) { mutableStateOf("ask_approval") }
+    val safeName = VeloxPrefs.sanitizeDisplayText(request.fromName, 64)
+        ?: VeloxPrefs.sanitizeDisplayText(request.fromTag, 32)
+        ?: request.fromVeloxId
+    val safeCode = VeloxPrefs.sanitizeDisplayText(request.securityCode, 32).orEmpty()
 
     AlertDialog(
         onDismissRequest = onReject,
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         title = {
             Text(
-                text = "Richiesta di amicizia",
+                text = "Richiesta di collegamento",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = VeloxColors.TextPrimary,
             )
@@ -4219,119 +4545,80 @@ internal fun IncomingFriendRequestDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = safeTag,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = VeloxColors.Cyan,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = "«$safeName» vuole connettersi a questo dispositivo.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VeloxColors.TextPrimary,
                 )
-                Text(
-                    text = "$safeName ($safeOs) · $safeRemote",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.TextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Surface(
+
+                if (safeCode.isNotBlank()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = VeloxColors.Obsidian,
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "CODICE DI SICUREZZA",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextMuted,
+                            )
+                            Text(
+                                text = safeCode,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.Emerald,
+                            )
+                        }
+                    }
+                }
+
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = VeloxColors.Obsidian,
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(
+                    Button(
+                        onClick = { onAccept("unattended") },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = "CODICE DI SICUREZZA",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.TextMuted,
-                        )
-                        Text(
-                            text = safeCode,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = VeloxColors.Emerald,
-                        )
-                    }
-                }
-                Text(
-                    text = "Accesso consentito al tuo telefono (quando Condividi è attivo):",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = VeloxColors.TextSecondary,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val askSelected = selectedAccess == "ask_approval"
-                    Surface(
-                        onClick = { selectedAccess = "ask_approval" },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (askSelected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
-                        border = BorderStroke(
-                            1.dp,
-                            if (askSelected) VeloxColors.Cyan else VeloxColors.SlateBorder,
+                            .heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.Emerald,
+                            contentColor = VeloxColors.Obsidian,
                         ),
                     ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                            Text(
-                                text = "Conferma",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (askSelected) VeloxColors.Cyan else VeloxColors.TextSecondary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = "Consenti sempre",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        )
                     }
-                    val freeSelected = selectedAccess == "unattended"
-                    Surface(
-                        onClick = { selectedAccess = "unattended" },
+
+                    OutlinedButton(
+                        onClick = { onAccept("ask_approval") },
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (freeSelected) VeloxColors.EmeraldContainer else VeloxColors.Obsidian,
-                        border = BorderStroke(
-                            1.dp,
-                            if (freeSelected) VeloxColors.Emerald else VeloxColors.SlateBorder,
-                        ),
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                     ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                            Text(
-                                text = "Libero",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (freeSelected) VeloxColors.Emerald else VeloxColors.TextSecondary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = "Chiedi ogni volta",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = VeloxColors.Cyan,
+                        )
                     }
                 }
             }
         },
-        confirmButton = {
-            Button(
-                onClick = { onAccept(selectedAccess) },
-                modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VeloxColors.Emerald,
-                    contentColor = VeloxColors.Obsidian,
-                ),
-            ) {
-                Text("Accetta", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
-            }
-        },
+        confirmButton = {},
         dismissButton = {
             TextButton(
                 onClick = onReject,
@@ -4349,15 +4636,14 @@ internal fun IncomingConnectionApprovalDialog(
     onDecision: (String) -> Unit,
 ) {
     val safeName = VeloxPrefs.sanitizeDisplayText(approval.clientName, 64) ?: "Dispositivo"
-    val safeRemote = VeloxPrefs.sanitizeDisplayText(approval.remoteAddr, 64) ?: ""
-    val safeHint = VeloxPrefs.sanitizeDisplayText(approval.securityHint, 128) ?: ""
+    val safeHint = VeloxPrefs.sanitizeDisplayText(approval.securityHint, 128).orEmpty()
 
     AlertDialog(
         onDismissRequest = { onDecision("deny") },
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         title = {
             Text(
                 text = "Richiesta di connessione",
@@ -4370,22 +4656,13 @@ internal fun IncomingConnectionApprovalDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = safeName,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = VeloxColors.Cyan,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = "«$safeName» vuole connettersi a questo dispositivo.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VeloxColors.TextPrimary,
                 )
-                if (safeRemote.isNotBlank()) {
-                    Text(
-                        text = safeRemote,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.TextSecondary,
-                    )
-                }
                 if (safeHint.isNotBlank()) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -4405,11 +4682,15 @@ internal fun IncomingConnectionApprovalDialog(
                     onClick = { onDecision("view_only") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                        .heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                 ) {
-                    Text("Solo vista (senza touch)", style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
+                    Text(
+                        text = "Solo vista (senza tocco)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.Cyan,
+                    )
                 }
             }
         },
@@ -4423,7 +4704,7 @@ internal fun IncomingConnectionApprovalDialog(
                     contentColor = VeloxColors.Obsidian,
                 ),
             ) {
-                Text("Accetta", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                Text("Consenti", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
             }
         },
         dismissButton = {
@@ -4440,6 +4721,7 @@ internal fun IncomingConnectionApprovalDialog(
 @Composable
 private fun AddFriendDialog(
     localUserTag: String?,
+    localDeviceName: String,
     effectiveCertSha256: String?,
     localPhonePort: Int,
     cachedPeers: List<DiscoveredPeer>,
@@ -4550,7 +4832,7 @@ private fun AddFriendDialog(
                     requestError = "Certificato dispositivo non ancora pronto. Riprova tra un istante."
                     return@launch
                 }
-                val senderName = defaultDeviceUsername()
+                val senderName = localDeviceName.ifBlank { fallbackDeviceModelName() }
                 val senderTag = localUserTag ?: withContext(Dispatchers.IO) {
                     VeloxPrefs.getOrCreateUserTag(appCtx, senderCert, senderName)
                 }
@@ -4569,23 +4851,23 @@ private fun AddFriendDialog(
                     }
                 }
                 val waitingText = if (mySecCode.isNotBlank()) {
-                    "In attesa di accettazione da $targetTag...\nCodice sicurezza: $mySecCode"
+                    "In attesa di conferma da $targetTag...\nCodice sicurezza: $mySecCode"
                 } else {
-                    "In attesa di accettazione da $targetTag..."
+                    "In attesa di conferma da $targetTag..."
                 }
 
                 val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
-                val senderPort = (localPhonePort.takeIf { it in 1..65_535 } ?: 47_984).toUShort()
+                val senderPort = (localPhonePort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT).toUShort()
                 val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
                 val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
-                val senderLanIp = localIps.firstOrNull { !isTailscaleCgnatIp(it) }
+                val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
                 val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
 
                 suspend fun sendDirect(host: String, port: Int): FfiFriendRequestOutcome =
                     withContext(Dispatchers.IO) {
                         sendFriendRequestFfi(
                             host = host,
-                            port = port.takeIf { it in 1..65_535 }?.toUShort() ?: 47_984.toUShort(),
+                            port = port.takeIf { it in 1..65_535 }?.toUShort() ?: DEFAULT_PORT_INT.toUShort(),
                             expectedCertSha256 = null,
                             fromTag = senderTag,
                             fromVeloxId = senderVeloxId,
@@ -4657,7 +4939,7 @@ private fun AddFriendDialog(
                 }
 
                 if (outcome == null) {
-                    requestError = "$targetTag non trovato su LAN o Tailscale. Verifica che Velox sia aperto sull'altro dispositivo (oppure configura un server Signaling P2P)."
+                    requestError = "$targetTag non trovato sulla rete. Verifica che Velox sia aperto sull'altro dispositivo."
                     return@launch
                 }
 
@@ -4665,8 +4947,8 @@ private fun AddFriendDialog(
                 if (outcome.accepted && returnedFriend != null) {
                     val baseFriend = returnedFriend.toSavedFriend()
                     val peerSnapshot = matchedPeer
-                    val peerLan = peerSnapshot?.lanIp?.takeUnless { isTailscaleCgnatIp(it) }
-                        ?: peerSnapshot?.ip?.takeUnless { isTailscaleCgnatIp(it) }
+                    val peerLan = peerSnapshot?.lanIp?.takeIf { isPrivateLanIp(it) }
+                        ?: peerSnapshot?.ip?.takeIf { isPrivateLanIp(it) }
                     val peerTs = peerSnapshot?.ip?.takeIf { isTailscaleCgnatIp(it) }
                         ?: peerSnapshot?.lanIp?.takeIf { isTailscaleCgnatIp(it) }
                     val enrichedFriend = baseFriend.copy(
@@ -4675,13 +4957,11 @@ private fun AddFriendDialog(
                         tailscaleIp = baseFriend.tailscaleIp ?: peerTs,
                         signalingServer = baseFriend.signalingServer
                             ?: globalSignalingServer.takeIf { it.isNotBlank() },
+                        macAddress = baseFriend.macAddress ?: peerSnapshot?.macAddress,
                     )
-                    val displayTag = enrichedFriend.userTag ?: targetTag
-                    // Security [B3]: NEVER copy remote peer's `outcome.access` into Android's own inbound grant.
-                    // Always enforce `ask_approval` for inbound PC -> Phone control.
                     val inboundGrant = InboundFriendSecret(
                         veloxId = enrichedFriend.veloxId,
-                        userTag = displayTag,
+                        userTag = enrichedFriend.userTag ?: targetTag,
                         name = enrichedFriend.name,
                         secret = proposedSecret,
                         access = "ask_approval",
@@ -4689,7 +4969,7 @@ private fun AddFriendDialog(
                     onSaveFriend(
                         enrichedFriend,
                         inboundGrant,
-                        "✓ $displayTag aggiunto agli amici!",
+                        "✓ ${enrichedFriend.name} aggiunto ai tuoi dispositivi",
                     )
                 } else {
                     requestError = friendlyFriendRequestError(outcome.error, targetTag)
@@ -4720,9 +5000,8 @@ private fun AddFriendDialog(
         shape = RoundedCornerShape(18.dp),
         title = {
             Text(
-                text = "Aggiungi Amico",
+                text = "Aggiungi per Tag o link",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = VeloxColors.TextPrimary,
             )
         },
         text = {
@@ -4731,7 +5010,7 @@ private fun AddFriendDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Inserisci il tag del tuo amico (es. Cosmin#48291) oppure incolla un codice velox://friend?...",
+                    text = "Inserisci il Tag del PC (es. Cosmin#48291) oppure incolla un link velox://friend?...",
                     style = MaterialTheme.typography.bodySmall,
                     color = VeloxColors.TextSecondary,
                 )
@@ -4744,7 +5023,7 @@ private fun AddFriendDialog(
                     },
                     enabled = !isSendingRequest,
                     maxLines = 3,
-                    label = { Text("Tag amico (es. Cosmin#48291)") },
+                    label = { Text("Tag o link") },
                     placeholder = { Text("Cosmin#48291") },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Ascii,
@@ -4758,7 +5037,7 @@ private fun AddFriendDialog(
                                 onSaveFriend(
                                     legacy,
                                     null,
-                                    "✓ ${legacy.userTag ?: legacy.name} aggiunto agli amici!",
+                                    "✓ ${legacy.name} aggiunto ai tuoi dispositivi",
                                 )
                             } else if (!isLegacyUriInput && pairUriNotice == null) {
                                 submitTagFriendRequest()
@@ -4797,19 +5076,11 @@ private fun AddFriendDialog(
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                 ) {
-                    Text(
-                        text = "Incolla dagli appunti",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.Cyan,
-                    )
+                    Text("Incolla dagli appunti", style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
                 }
 
                 if (clipboardHint != null) {
-                    Text(
-                        text = clipboardHint.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.Amber,
-                    )
+                    Text(text = clipboardHint.orEmpty(), style = MaterialTheme.typography.bodySmall, color = VeloxColors.Amber)
                 }
 
                 if (isSendingRequest && requestStatusText != null) {
@@ -4842,27 +5113,11 @@ private fun AddFriendDialog(
                 }
 
                 if (pairUriNotice != null) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = VeloxColors.AmberContainer,
-                        border = BorderStroke(1.dp, VeloxColors.AmberBorder),
-                    ) {
-                        Text(
-                            text = pairUriNotice.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.Amber,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        )
-                    }
+                    Text(text = pairUriNotice.orEmpty(), style = MaterialTheme.typography.bodySmall, color = VeloxColors.Amber)
                 }
 
                 val preview = decodedFriend
                 if (preview != null) {
-                    val (badgeLabel, badgeTextColor, badgeBg, badgeBorder) = friendAccessVisuals(preview.access)
-                    val previewRoutes = remember(preview, globalSignalingServer) {
-                        friendRouteBadges(preview, globalSignalingServer)
-                    }
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -4873,60 +5128,24 @@ private fun AddFriendDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = preview.name,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = VeloxColors.EmeraldOnContainer,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = badgeBg,
-                                    border = BorderStroke(1.dp, badgeBorder),
-                                ) {
-                                    Text(
-                                        text = badgeLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = badgeTextColor,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
                             Text(
-                                text = listOfNotNull(preview.userTag, preview.veloxId, preview.os)
-                                    .joinToString(" · "),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VeloxColors.Emerald,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = preview.name,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.EmeraldOnContainer,
                             )
-                            RouteBadgeStrip(badges = previewRoutes)
+                            Text(
+                                text = "Pronto da salvare nei tuoi dispositivi",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.Emerald,
+                            )
                         }
                     }
                 } else if (requestError != null && !isSendingRequest) {
-                    Text(
-                        text = requestError.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.Rose,
-                    )
+                    Text(text = requestError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
                 } else if (decodeError != null && !isDecoding) {
-                    Text(
-                        text = decodeError.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.Rose,
-                    )
+                    Text(text = decodeError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
                 }
             }
         },
@@ -4938,7 +5157,7 @@ private fun AddFriendDialog(
                             onSaveFriend(
                                 friend,
                                 null,
-                                "✓ ${friend.userTag ?: friend.name} aggiunto agli amici!",
+                                "✓ ${friend.name} aggiunto ai tuoi dispositivi",
                             )
                         }
                     },
@@ -4968,7 +5187,7 @@ private fun AddFriendDialog(
                     ),
                 ) {
                     Text(
-                        text = if (isSendingRequest) "Attesa..." else "Invia Richiesta",
+                        text = if (isSendingRequest) "Attesa..." else "Invia richiesta",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
@@ -4988,291 +5207,21 @@ private fun AddFriendDialog(
     )
 }
 
-private data class FriendRouteBadge(
-    val label: String,
-    val textColor: Color,
-    val bgColor: Color,
-    val borderColor: Color,
-)
-
-private data class FriendAccessVisuals(
-    val label: String,
-    val textColor: Color,
-    val bgColor: Color,
-    val borderColor: Color,
-)
-
-private fun friendAccessVisuals(access: String): FriendAccessVisuals =
-    when (access.trim().lowercase(Locale.US)) {
-        "unattended" -> FriendAccessVisuals(
-            label = "Libero",
-            textColor = VeloxColors.Emerald,
-            bgColor = VeloxColors.EmeraldContainer,
-            borderColor = VeloxColors.EmeraldBorder,
-        )
-
-        "view_only", "viewonly" -> FriendAccessVisuals(
-            label = "Vista",
-            textColor = VeloxColors.CyanOnContainer,
-            bgColor = VeloxColors.CyanContainer,
-            borderColor = VeloxColors.CyanBorder,
-        )
-
-        else -> FriendAccessVisuals(
-            label = "Conferma",
-            textColor = VeloxColors.Amber,
-            bgColor = VeloxColors.AmberContainer,
-            borderColor = VeloxColors.AmberBorder,
-        )
-    }
-
-@Composable
-private fun PeerRow(
-    peer: DiscoveredPeer,
-    selected: Boolean,
-    canQuickConnect: Boolean,
-    isConnecting: Boolean,
-    onSelect: () -> Unit,
-    onQuickConnect: () -> Unit,
-) {
-    val isLive = peer.veloxActive || peer.online
-    val dotColor = if (isLive) VeloxColors.Emerald else VeloxColors.TextMuted
-    val peerBadges = remember(peer) { peerRouteBadges(peer) }
-
-    Surface(
-        onClick = onSelect,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 64.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.72f) else VeloxColors.SlateContainer,
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) VeloxColors.Cyan else VeloxColors.SlateBorderSubtle,
-        ),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            DeviceAvatarBadge(
-                isMobile = isMobileOs(peer.os),
-                statusDotColor = dotColor,
-                showHalo = isLive,
-                selected = selected,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = peer.name,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = VeloxColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val peerTag = peer.userTag?.trim()?.takeIf { it.isNotEmpty() }
-                if (peerTag != null) {
-                    Text(
-                        text = buildAnnotatedString {
-                            withStyle(SpanStyle(color = VeloxColors.Cyan, fontWeight = FontWeight.SemiBold)) {
-                                append(peerTag)
-                            }
-                            withStyle(SpanStyle(color = VeloxColors.TextSecondary)) {
-                                append(" · ")
-                                append(peer.ip)
-                            }
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = peer.ip,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VeloxColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                RouteBadgeStrip(badges = peerBadges)
-            }
-            QuickConnectPlayButton(
-                enabled = canQuickConnect && peer.ip.isNotBlank(),
-                connecting = isConnecting,
-                contentDesc = "Connetti a ${peer.name}",
-                onClick = onQuickConnect,
-            )
-        }
-    }
-}
-
-@Composable
-private fun DeviceAvatarBadge(
-    isMobile: Boolean,
-    statusDotColor: Color,
-    showHalo: Boolean,
-    selected: Boolean,
-) {
-    Box(
-        modifier = Modifier.size(38.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            modifier = Modifier.size(38.dp),
-            shape = RoundedCornerShape(11.dp),
-            color = if (selected) VeloxColors.CyanContainer else VeloxColors.SlateElevated,
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (selected) VeloxColors.CyanBorder else VeloxColors.SlateBorder,
-            ),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                DeviceOsIcon(
-                    isMobile = isMobile,
-                    tint = if (selected) VeloxColors.Cyan else VeloxColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .size(13.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (showHalo) {
-                Box(
-                    modifier = Modifier
-                        .size(13.dp)
-                        .background(statusDotColor.copy(alpha = 0.28f), CircleShape),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .background(VeloxColors.Obsidian, CircleShape)
-                    .padding(1.2.dp)
-                    .background(statusDotColor, CircleShape),
-            )
-        }
-    }
-}
-
-@Composable
-private fun QuickConnectPlayButton(
-    enabled: Boolean,
-    connecting: Boolean,
-    contentDesc: String,
-    onClick: () -> Unit,
-) {
-    val activeStyle = enabled || connecting
-    Surface(
-        onClick = onClick,
-        enabled = enabled && !connecting,
-        modifier = Modifier
-            .size(44.dp)
-            .semantics { contentDescription = contentDesc },
-        shape = RoundedCornerShape(12.dp),
-        color = if (activeStyle) VeloxColors.CyanContainer else VeloxColors.SlateElevated,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (activeStyle) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
-        ),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            if (connecting) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = VeloxColors.Cyan,
-                )
-            } else {
-                PlayGlyphIcon(
-                    tint = if (enabled) VeloxColors.Cyan else VeloxColors.TextMuted,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SegmentedOptionPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val pillShape = RoundedCornerShape(9.dp)
-    val bgModifier = if (selected) {
-        Modifier.background(
-            brush = Brush.horizontalGradient(
-                colors = listOf(ActiveCyanGradientStart, VeloxColors.CyanContainer),
-            ),
-        )
-    } else {
-        Modifier
-    }
-    Box(
-        modifier = modifier
-            .clip(pillShape)
-            .then(bgModifier),
-    ) {
-        Surface(
-            onClick = onClick,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 44.dp),
-            shape = pillShape,
-            color = Color.Transparent,
-            border = if (selected) BorderStroke(1.25.dp, VeloxColors.Cyan) else null,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (selected) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .background(VeloxColors.Cyan, CircleShape),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    ),
-                    color = if (selected) VeloxColors.Cyan else VeloxColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
+// ============================================================================
+// Vector / Canvas Icons & Aurora Background
+// ============================================================================
 
 private fun Modifier.veloxAuroraBackground(): Modifier = this
     .background(VeloxColors.Obsidian)
     .drawBehind {
         if (size.width <= 0f || size.height <= 0f) return@drawBehind
-        val cyanCenter = Offset(x = size.width * 0.12f, y = size.height * 0.04f)
-        val cyanRadius = (size.width * 0.92f).coerceAtLeast(1f)
+        val cyanCenter = Offset(x = size.width * 0.14f, y = size.height * 0.04f)
+        val cyanRadius = (size.width * 0.90f).coerceAtLeast(1f)
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    VeloxColors.Cyan.copy(alpha = 0.11f),
-                    VeloxColors.Cyan.copy(alpha = 0.03f),
+                    VeloxColors.Cyan.copy(alpha = 0.10f),
+                    VeloxColors.Cyan.copy(alpha = 0.025f),
                     Color.Transparent,
                 ),
                 center = cyanCenter,
@@ -5280,12 +5229,11 @@ private fun Modifier.veloxAuroraBackground(): Modifier = this
             ),
         )
         val indigoCenter = Offset(x = size.width * 0.90f, y = size.height * 0.08f)
-        val indigoRadius = (size.width * 0.85f).coerceAtLeast(1f)
+        val indigoRadius = (size.width * 0.80f).coerceAtLeast(1f)
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    VeloxColors.Indigo.copy(alpha = 0.07f),
-                    VeloxColors.Indigo.copy(alpha = 0.02f),
+                    VeloxColors.Indigo.copy(alpha = 0.06f),
                     Color.Transparent,
                 ),
                 center = indigoCenter,
@@ -5333,6 +5281,131 @@ private fun VeloxBrandMark(modifier: Modifier = Modifier) {
             close()
         }
         drawPath(path = boltPath, color = VeloxColors.CyanDeep)
+    }
+}
+
+@Composable
+private fun GearGlyphIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val cx = w / 2f
+        val cy = h / 2f
+        val outerR = minOf(w, h) * 0.44f
+        val innerR = minOf(w, h) * 0.30f
+        val stroke = (minOf(w, h) * 0.10f).coerceAtLeast(1.6.dp.toPx())
+
+        drawCircle(
+            color = tint,
+            radius = innerR,
+            center = Offset(cx, cy),
+            style = Stroke(width = stroke),
+        )
+        drawCircle(
+            color = tint,
+            radius = minOf(w, h) * 0.10f,
+            center = Offset(cx, cy),
+        )
+        val teeth = 8
+        for (i in 0 until teeth) {
+            val angle = (i * (2.0 * PI / teeth))
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            drawLine(
+                color = tint,
+                start = Offset(cx + cosA * (innerR + stroke * 0.15f), cy + sinA * (innerR + stroke * 0.15f)),
+                end = Offset(cx + cosA * outerR, cy + sinA * outerR),
+                strokeWidth = stroke * 1.05f,
+                cap = StrokeCap.Round,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchGlyphIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val stroke = (minOf(w, h) * 0.11f).coerceAtLeast(1.6.dp.toPx())
+        val radius = minOf(w, h) * 0.31f
+        val center = Offset(w * 0.44f, h * 0.44f)
+        drawCircle(
+            color = tint,
+            radius = radius,
+            center = center,
+            style = Stroke(width = stroke),
+        )
+        drawLine(
+            color = tint,
+            start = Offset(center.x + radius * 0.72f, center.y + radius * 0.72f),
+            end = Offset(w * 0.86f, h * 0.86f),
+            strokeWidth = stroke * 1.1f,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+private fun QrViewfinderIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val stroke = (minOf(w, h) * 0.095f).coerceAtLeast(1.7.dp.toPx())
+        val m = minOf(w, h) * 0.12f
+        val arm = minOf(w, h) * 0.24f
+
+        // 4 corner viewfinder brackets
+        // Top-left
+        drawLine(tint, Offset(m, m + arm), Offset(m, m), stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(m, m), Offset(m + arm, m), stroke, cap = StrokeCap.Round)
+        // Top-right
+        drawLine(tint, Offset(w - m - arm, m), Offset(w - m, m), stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(w - m, m), Offset(w - m, m + arm), stroke, cap = StrokeCap.Round)
+        // Bottom-left
+        drawLine(tint, Offset(m, h - m - arm), Offset(m, h - m), stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(m, h - m), Offset(m + arm, h - m), stroke, cap = StrokeCap.Round)
+        // Bottom-right
+        drawLine(tint, Offset(w - m - arm, h - m), Offset(w - m, h - m), stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(w - m, h - m), Offset(w - m, h - m - arm), stroke, cap = StrokeCap.Round)
+
+        // Inner QR blocks
+        val cell = minOf(w, h) * 0.16f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.30f, h * 0.30f),
+            size = Size(cell, cell),
+            cornerRadius = CornerRadius(cell * 0.22f, cell * 0.22f),
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.54f, h * 0.30f),
+            size = Size(cell, cell),
+            cornerRadius = CornerRadius(cell * 0.22f, cell * 0.22f),
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.30f, h * 0.54f),
+            size = Size(cell, cell),
+            cornerRadius = CornerRadius(cell * 0.22f, cell * 0.22f),
+        )
+        drawCircle(
+            color = tint,
+            radius = cell * 0.34f,
+            center = Offset(w * 0.62f, h * 0.62f),
+        )
     }
 }
 
@@ -5396,132 +5469,6 @@ private fun DeviceOsIcon(
 }
 
 @Composable
-private fun PlayGlyphIcon(
-    tint: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-        val path = Path().apply {
-            moveTo(w * 0.27f, h * 0.15f)
-            lineTo(w * 0.87f, h * 0.50f)
-            lineTo(w * 0.27f, h * 0.85f)
-            close()
-        }
-        drawPath(path = path, color = tint)
-    }
-}
-
-@Composable
-private fun KeyLockIcon(
-    tint: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-        val stroke = (w * 0.11f).coerceAtLeast(1.4.dp.toPx())
-        drawArc(
-            color = tint,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(w * 0.28f, h * 0.12f),
-            size = Size(w * 0.44f, h * 0.44f),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.28f, h * 0.34f),
-            end = Offset(w * 0.28f, h * 0.46f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = tint,
-            start = Offset(w * 0.72f, h * 0.34f),
-            end = Offset(w * 0.72f, h * 0.46f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(w * 0.18f, h * 0.45f),
-            size = Size(w * 0.64f, h * 0.43f),
-            cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
-            style = Stroke(width = stroke, join = StrokeJoin.Round),
-        )
-        drawCircle(
-            color = tint,
-            radius = w * 0.08f,
-            center = Offset(w * 0.50f, h * 0.66f),
-        )
-    }
-}
-
-private fun isMobileOs(os: String): Boolean {
-    val lower = os.trim().lowercase(Locale.US)
-    return "android" in lower || "ios" in lower || "phone" in lower || "mobile" in lower
-}
-
-private fun peerRouteBadges(peer: DiscoveredPeer): List<FriendRouteBadge> {
-    val badges = ArrayList<FriendRouteBadge>(3)
-    when {
-        peer.veloxActive -> badges.add(
-            FriendRouteBadge(
-                label = "Velox",
-                textColor = VeloxColors.Cyan,
-                bgColor = VeloxColors.CyanContainer,
-                borderColor = VeloxColors.CyanBorder,
-            ),
-        )
-
-        peer.online -> badges.add(
-            FriendRouteBadge(
-                label = "Online",
-                textColor = VeloxColors.Emerald,
-                bgColor = VeloxColors.EmeraldContainer,
-                borderColor = VeloxColors.EmeraldBorder,
-            ),
-        )
-
-        else -> badges.add(
-            FriendRouteBadge(
-                label = "Offline",
-                textColor = VeloxColors.TextMuted,
-                bgColor = VeloxColors.SlateElevated,
-                borderColor = VeloxColors.SlateBorderSubtle,
-            ),
-        )
-    }
-    val ipIsTailscale = isTailscaleCgnatIp(peer.ip)
-    if (!peer.lanIp.isNullOrBlank() || (!ipIsTailscale && peer.ip.isNotBlank())) {
-        badges.add(
-            FriendRouteBadge(
-                label = "LAN",
-                textColor = VeloxColors.Emerald,
-                bgColor = VeloxColors.EmeraldContainer,
-                borderColor = VeloxColors.EmeraldBorder,
-            ),
-        )
-    }
-    if (ipIsTailscale) {
-        badges.add(
-            FriendRouteBadge(
-                label = "TS",
-                textColor = VeloxColors.Indigo,
-                bgColor = VeloxColors.IndigoContainer,
-                borderColor = VeloxColors.IndigoBorder,
-            ),
-        )
-    }
-    return badges
-}
-
-@Composable
 private fun veloxFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = VeloxColors.Cyan,
     unfocusedBorderColor = VeloxColors.SlateBorder,
@@ -5535,10 +5482,101 @@ private fun veloxFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedPlaceholderColor = VeloxColors.TextMuted,
 )
 
+// ============================================================================
+// Pure helpers
+// ============================================================================
+
+private fun fallbackDeviceModelName(): String =
+    VeloxPrefs.sanitizeDisplayText(Build.MODEL, 48) ?: "Velox Android"
+
+private fun isMobileOs(os: String): Boolean {
+    val lower = os.trim().lowercase(Locale.US)
+    return "android" in lower || "ios" in lower || "phone" in lower || "mobile" in lower
+}
+
+private fun isRawIpv4String(text: String): Boolean {
+    val parts = text.trim().split('.')
+    if (parts.size != 4) return false
+    return parts.all { p ->
+        p.isNotEmpty() && p.length <= 3 && p.all { it in '0'..'9' } && (p.toIntOrNull() ?: -1) in 0..255
+    }
+}
+
+private fun isPrivateLanIp(ip: String): Boolean {
+    val parts = ip.trim().split('.')
+    if (parts.size != 4) return false
+    val b0 = parts[0].toIntOrNull() ?: return false
+    val b1 = parts[1].toIntOrNull() ?: return false
+    val b2 = parts[2].toIntOrNull() ?: return false
+    val b3 = parts[3].toIntOrNull() ?: return false
+    if (b2 !in 0..255 || b3 !in 0..255) return false
+    return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+}
+
+private fun isTailscaleCgnatIp(ip: String): Boolean {
+    val parts = ip.trim().split('.')
+    if (parts.size != 4) return false
+    val b0 = parts[0].toIntOrNull() ?: return false
+    val b1 = parts[1].toIntOrNull() ?: return false
+    val b2 = parts[2].toIntOrNull() ?: return false
+    val b3 = parts[3].toIntOrNull() ?: return false
+    if (b2 !in 0..255 || b3 !in 0..255) return false
+    return b0 == 100 && b1 in 64..127
+}
+
+private fun peerMatchesFriend(peer: DiscoveredPeer, friend: SavedFriend): Boolean {
+    val peerId = peer.veloxId?.trim().orEmpty()
+    val friendId = friend.veloxId.trim()
+    if (peerId.isNotEmpty() && friendId.isNotEmpty()) {
+        return peerId.equals(friendId, ignoreCase = true)
+    }
+    if (!peer.userTag.isNullOrBlank() && !friend.userTag.isNullOrBlank() &&
+        peer.userTag.equals(friend.userTag, ignoreCase = true)
+    ) {
+        return true
+    }
+    if (!friend.tailscaleIp.isNullOrBlank() &&
+        (peer.ip.equals(friend.tailscaleIp, ignoreCase = true) ||
+            peer.lanIp?.equals(friend.tailscaleIp, ignoreCase = true) == true)
+    ) {
+        return true
+    }
+    if (!friend.lanIp.isNullOrBlank() &&
+        (peer.ip.equals(friend.lanIp, ignoreCase = true) ||
+            peer.lanIp?.equals(friend.lanIp, ignoreCase = true) == true)
+    ) {
+        return true
+    }
+    if (peer.veloxActive && !isRawIpv4String(peer.name) &&
+        peer.name.trim().equals(friend.name.trim(), ignoreCase = true)
+    ) {
+        return true
+    }
+    return false
+}
+
+private fun findLivePeerForFriend(
+    friend: SavedFriend,
+    peers: List<DiscoveredPeer>,
+): DiscoveredPeer? =
+    peers
+        .asSequence()
+        .filter { peerMatchesFriend(it, friend) }
+        .sortedWith(
+            compareByDescending<DiscoveredPeer> { it.veloxActive }
+                .thenByDescending { it.online },
+        )
+        .firstOrNull()
+
+private fun matchesAnySavedFriend(
+    peer: DiscoveredPeer,
+    friends: List<SavedFriend>,
+): Boolean = friends.any { friend -> peerMatchesFriend(peer, friend) }
+
 private fun decodeFriendCodeSafe(uri: String): FriendCodeDecodeResult {
     val trimmed = uri.trim()
     if (trimmed.isEmpty()) {
-        return FriendCodeDecodeResult.Error("Codice amico vuoto.")
+        return FriendCodeDecodeResult.Error("Codice vuoto.")
     }
     return try {
         val info = decodeFriendCodeFfi(trimmed)
@@ -5554,12 +5592,10 @@ private fun decodeFriendCodeSafe(uri: String): FriendCodeDecodeResult {
     }
 }
 
-private fun defaultDeviceUsername(): String =
-    VeloxPrefs.sanitizeDisplayText(Build.MODEL, 64) ?: "VeloxAndroid"
-
 private fun isDeliberateFriendRejection(error: String?): Boolean {
     val lower = error?.lowercase(Locale.US).orEmpty()
-    return "rifiutat" in lower ||
+    return "host paused" in lower ||
+        "rifiutat" in lower ||
         "rejected" in lower ||
         "denied" in lower ||
         "altra richiesta" in lower ||
@@ -5567,17 +5603,26 @@ private fun isDeliberateFriendRejection(error: String?): Boolean {
         "tropp" in lower
 }
 
-private fun friendlyFriendRequestError(raw: String?, targetTag: String): String {
+private fun isCertificatePinMismatch(error: String?): Boolean {
+    val lower = error?.lowercase(Locale.US).orEmpty()
+    return "certificate" in lower || "fingerprint" in lower || "tls" in lower
+}
+
+private fun friendlyFriendRequestError(raw: String?, targetName: String): String {
     val trimmed = raw?.trim().orEmpty()
     val lower = trimmed.lowercase(Locale.US)
     return when {
-        trimmed.isEmpty() -> "Richiesta rifiutata da $targetTag."
+        trimmed.isEmpty() -> "Collegamento rifiutato da $targetName."
+        "host paused" in lower ->
+            "$targetName è in pausa (non accetta connessioni)."
         "scadut" in lower || "approval timed out" in lower ->
-            "Richiesta scaduta: nessuna risposta da $targetTag."
+            "Tempo scaduto: nessuna conferma su $targetName."
         "timed out" in lower || "timeout" in lower ->
-            "$targetTag non raggiungibile (verifica che Velox sia attivo)."
+            "$targetName non raggiungibile. Verifica che Velox sia aperto sul PC."
+        "certificate" in lower || "fingerprint" in lower ->
+            "Certificato di sicurezza diverso: scansiona di nuovo il QR Code dal PC."
         "not found" in lower || "non trovato" in lower ->
-            "$targetTag non trovato sul server di signaling."
+            "$targetName non trovato sulla rete."
         "rate limit" in lower ->
             "Troppi tentativi: attendi qualche minuto prima di riprovare."
         else -> trimmed
@@ -5591,7 +5636,7 @@ private fun FfiFriendInfo.toSavedFriend(): SavedFriend = SavedFriend(
     friendSecret = friendSecret,
     access = access,
     os = os,
-    port = port.toInt().takeIf { it in 1..65_535 } ?: 47_984,
+    port = port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT,
     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() },
     publicEndpoint = publicEndpoint?.trim()?.takeIf { it.isNotEmpty() },
     tailscaleIp = tailscaleIp?.trim()?.takeIf { it.isNotEmpty() },
@@ -5599,28 +5644,9 @@ private fun FfiFriendInfo.toSavedFriend(): SavedFriend = SavedFriend(
     userTag = userTag?.trim()?.takeIf { it.isNotEmpty() },
 )
 
-private fun isTailscaleCgnatIp(ip: String): Boolean {
-    val parts = ip.trim().split('.')
-    if (parts.size != 4) return false
-    val b0 = parts[0].toIntOrNull() ?: return false
-    val b1 = parts[1].toIntOrNull() ?: return false
-    val b2 = parts[2].toIntOrNull() ?: return false
-    val b3 = parts[3].toIntOrNull() ?: return false
-    if (b2 !in 0..255 || b3 !in 0..255) return false
-    return b0 == 100 && b1 in 64..127
-}
-
 private fun parseEndpointHostPort(rawEndpoint: String, fallbackPort: Int): Pair<String, Int>? {
-    val safePort = fallbackPort.takeIf { it in 1..65_535 } ?: 47_984
+    val safePort = fallbackPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
     return extractHostAndPort(rawEndpoint, safePort.toString())
-}
-
-private fun hasAnyFriendEndpoint(friend: SavedFriend, globalSignalingServer: String): Boolean {
-    if (friend.lanIp?.let { parseEndpointHostPort(it, friend.port) } != null) return true
-    if (!friend.signalingServer.isNullOrBlank() || globalSignalingServer.isNotBlank()) return true
-    if (friend.publicEndpoint?.let { parseEndpointHostPort(it, friend.port) } != null) return true
-    if (friend.tailscaleIp?.let { parseEndpointHostPort(it, friend.port) } != null) return true
-    return false
 }
 
 private fun negotiatedProfileTarget(profile: FfiQualityProfile): ActiveClientSession.VideoProfileTarget =
@@ -5634,57 +5660,10 @@ private fun negotiatedProfileTarget(profile: FfiQualityProfile): ActiveClientSes
         else -> ActiveClientSession.profileTarget(profile)
     }
 
-private fun friendRouteBadges(
-    friend: SavedFriend,
-    globalSignalingServer: String,
-): List<FriendRouteBadge> {
-    val badges = ArrayList<FriendRouteBadge>(4)
-    if (!friend.lanIp.isNullOrBlank()) {
-        badges.add(
-            FriendRouteBadge(
-                label = "LAN",
-                textColor = VeloxColors.Emerald,
-                bgColor = VeloxColors.EmeraldContainer,
-                borderColor = VeloxColors.EmeraldBorder,
-            ),
-        )
-    }
-    if (!friend.signalingServer.isNullOrBlank() || globalSignalingServer.isNotBlank()) {
-        badges.add(
-            FriendRouteBadge(
-                label = "P2P",
-                textColor = VeloxColors.Cyan,
-                bgColor = VeloxColors.CyanContainer,
-                borderColor = VeloxColors.CyanBorder,
-            ),
-        )
-    }
-    if (!friend.publicEndpoint.isNullOrBlank()) {
-        badges.add(
-            FriendRouteBadge(
-                label = "Pub",
-                textColor = RoutePubText,
-                bgColor = RoutePubContainer,
-                borderColor = RoutePubBorder,
-            ),
-        )
-    }
-    if (!friend.tailscaleIp.isNullOrBlank()) {
-        badges.add(
-            FriendRouteBadge(
-                label = "TS",
-                textColor = VeloxColors.Indigo,
-                bgColor = VeloxColors.IndigoContainer,
-                borderColor = VeloxColors.IndigoBorder,
-            ),
-        )
-    }
-    return badges
-}
-
 private fun isTerminalAuthOrRejectionError(raw: String): Boolean {
     val lower = raw.lowercase(Locale.US)
-    return "invalid pairing" in lower ||
+    return "host paused" in lower ||
+        "invalid pairing" in lower ||
         "rejected" in lower ||
         "rate limit" in lower ||
         "too many failed" in lower ||
@@ -5699,7 +5678,7 @@ private fun isTerminalAuthOrRejectionError(raw: String): Boolean {
 private fun extractHostAndPort(rawHost: String, fallbackPortText: String): Pair<String, Int>? {
     val trimmed = rawHost.trim()
     if (trimmed.isEmpty() || trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) return null
-    val fallbackPort = fallbackPortText.trim().toIntOrNull()?.takeIf { it in 1..65_535 } ?: 47984
+    val fallbackPort = fallbackPortText.trim().toIntOrNull()?.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
 
     if (trimmed.startsWith("[")) {
         val close = trimmed.indexOf(']')
@@ -5727,53 +5706,61 @@ private fun extractHostAndPort(rawHost: String, fallbackPortText: String): Pair<
 private fun friendlyConnectError(raw: String): String {
     val lower = raw.lowercase(Locale.US)
     return when {
-        "invalid pairing" in lower -> "Chiave Personale o PIN errati."
+        "host paused" in lower -> "Il PC è in pausa (non accetta connessioni)."
+        "invalid pairing" in lower -> "Chiave o PIN errati."
         "rate limit" in lower || "too many failed" in lower -> "Troppi tentativi: attendi 30 secondi."
-        "approval timed out" in lower -> "Richiesta di approvazione scaduta sull'host."
-        "another approval prompt" in lower -> "Un'altra richiesta di approvazione è già attiva sull'host."
+        "approval timed out" in lower -> "Tempo scaduto: nessuna conferma sul PC."
+        "another approval prompt" in lower -> "Un'altra richiesta è già aperta sul PC."
         "access denied" in lower || "rejected" in lower || "denied" in lower ->
-            "Connessione rifiutata dall'host."
-        "timed out" in lower || "timeout" in lower -> "Dispositivo non raggiungibile (controlla IP e Velox attivo)."
-        "certificate" in lower || "fingerprint" in lower -> "Certificato TLS diverso: rimuovi TLS Pin o copia il link nuovo."
+            "Connessione rifiutata dal PC."
+        "timed out" in lower || "timeout" in lower -> "PC non raggiungibile. Verifica che Velox sia aperto."
+        "certificate" in lower || "fingerprint" in lower -> "Certificato TLS cambiato: ricollega il PC con il QR Code."
         else -> raw
     }
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 820)
 @Composable
-private fun ConnectMinimalPreview() {
+private fun ConnectZeroFrictionPreview() {
     VeloxTheme {
         ConnectScreen(
-            initialDiagnostics = CoreDiagnostics(true, "0.15.0", 1, 1120, 47984, null),
-            initialLocalIps = listOf("100.123.217.67"),
+            initialDiagnostics = CoreDiagnostics(true, "0.17.0", 1, 1120, 47984, null),
+            initialLocalIps = listOf("192.168.1.44"),
             initialAccessibilityEnabled = true,
             initialUserTag = "Cosmin#48291",
             initialFriends = listOf(
                 SavedFriend(
                     veloxId = "VLX-4F9A-82C1",
-                    name = "DESKTOP-RTX3090",
+                    name = "PC-Fisso-Casa",
                     certSha256 = "a".repeat(64),
                     friendSecret = "preview-secret",
                     access = "unattended",
                     os = "windows",
                     port = 47984,
                     lanIp = "192.168.1.10",
-                    publicEndpoint = "203.0.113.10:47984",
                     tailscaleIp = "100.70.188.79",
-                    signalingServer = "sig.velox.example:47985",
                     userTag = "StudioPC#90123",
                 ),
             ),
             initialPeers = listOf(
                 DiscoveredPeer(
-                    name = "DESKTOP-RTX3090",
-                    ip = "100.70.188.79",
-                    lanIp = "192.168.1.10",
+                    name = "PC-Fisso-Casa",
+                    ip = "192.168.1.10",
                     os = "windows",
                     port = 47984,
                     online = true,
                     veloxActive = true,
                     userTag = "StudioPC#90123",
+                    veloxId = "VLX-4F9A-82C1",
+                ),
+                DiscoveredPeer(
+                    name = "Portatile-Ufficio",
+                    ip = "192.168.1.25",
+                    os = "windows",
+                    port = 47984,
+                    online = true,
+                    veloxActive = true,
+                    veloxId = "VLX-99AA-11BB",
                 ),
             ),
         )

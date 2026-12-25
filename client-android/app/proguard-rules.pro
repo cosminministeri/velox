@@ -21,3 +21,5 @@
 -keep class com.velox.remote.ffi.** { *; }
 -keep class * implements com.velox.remote.ffi.ClientSessionCallback { *; }
 -keep class * implements com.velox.remote.ffi.PhoneHostCallback { *; }
+-keep class * implements com.velox.remote.ffi.PhoneFriendRequestCallback { *; }
+-keep class * implements com.velox.remote.ffi.PhoneConnectionApprovalCallback { *; }

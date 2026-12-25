@@ -1,11 +1,13 @@
 package com.velox.remote.bridge
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.FileProvider
@@ -334,6 +336,7 @@ class ClipboardSync(
         } ?: return false
 
         if (clip.itemCount <= 0) return false
+        if (isSensitiveClip(clip)) return false
         val item = clip.getItemAt(0) ?: return false
 
         val uri = item.uri
@@ -397,6 +400,16 @@ class ClipboardSync(
             }
         }
         return false
+    }
+
+    private fun isSensitiveClip(clip: ClipData): Boolean {
+        val extras = clip.description?.extras ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
+        ) {
+            return true
+        }
+        return extras.getBoolean(LEGACY_EXTRA_IS_SENSITIVE, false)
     }
 
     private fun isImageClip(clip: ClipData, uri: Uri): Boolean {
@@ -571,6 +584,7 @@ class ClipboardSync(
         private const val CLIP_LABEL = "Velox Clipboard"
         private const val CLIP_IMAGE_LABEL = "Velox Image"
         private const val CLIPBOARD_CACHE_SUBDIR = "clipboard"
+        private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private const val MAX_CLIPBOARD_CHARS = 2_097_152
         private const val MAX_CLIPBOARD_UTF8_BYTES = 2_097_152
         private const val MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024
