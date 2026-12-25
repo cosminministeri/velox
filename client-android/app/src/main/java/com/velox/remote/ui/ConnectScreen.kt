@@ -89,12 +89,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -288,6 +291,7 @@ fun ConnectScreen(
     var connectError by remember { mutableStateOf<String?>(null) }
     var homeNotice by remember { mutableStateOf<String?>(null) }
     var pendingPairing by remember { mutableStateOf<PendingPairingUi?>(null) }
+    var searchingTagInFlight by remember { mutableStateOf<String?>(null) }
     var pairingJob by remember { mutableStateOf<Job?>(null) }
     var parseJob by remember { mutableStateOf<Job?>(null) }
     var wolRefreshJob by remember { mutableStateOf<Job?>(null) }
@@ -1394,6 +1398,255 @@ fun ConnectScreen(
         }
     }
 
+    fun startTagFriendRequestFromHome(rawTag: String) {
+        if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null || searchingTagInFlight != null) {
+            return
+        }
+        val trimmed = rawTag.trim()
+        if (trimmed.isEmpty()) return
+
+        val parsed = try {
+            parseUserTagFfi(trimmed)
+        } catch (_: LinkageError) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        val targetTag = parsed?.normalized ?: VeloxPrefs.sanitizeUserTag(trimmed) ?: return
+        if (!localUserTag.isNullOrBlank() && targetTag.equals(localUserTag, ignoreCase = true)) {
+            connectError = "Non puoi aggiungere te stesso."
+            return
+        }
+
+        pairingJob?.cancel()
+        connectError = null
+        searchingTagInFlight = targetTag
+        val phonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+        val globalSignalingSnapshot = signalingServerSaved
+        val cachedPeersSnapshot = peers
+
+        pairingJob = scope.launch {
+            try {
+                val appCtx = context.applicationContext ?: context
+                val senderCert = withContext(Dispatchers.IO) {
+                    effectivePhoneCert?.trim()?.takeIf { it.length == 64 }
+                        ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
+                }
+                if (senderCert == null) {
+                    connectError = "Identità del dispositivo non ancora pronta. Riprova tra un attimo."
+                    return@launch
+                }
+                val requesterName = withContext(Dispatchers.IO) { VeloxPrefs.getDeviceName(appCtx) }
+                deviceName = requesterName
+                val senderTag = localUserTag ?: withContext(Dispatchers.IO) {
+                    VeloxPrefs.getOrCreateUserTag(appCtx, senderCert, requesterName)
+                }.also { localUserTag = it }
+                if (targetTag.equals(senderTag, ignoreCase = true)) {
+                    connectError = "Non puoi aggiungere te stesso."
+                    return@launch
+                }
+
+                val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
+                val secCode = withContext(Dispatchers.Default) {
+                    try {
+                        deriveSecurityCodeFfi(senderCert)
+                    } catch (_: LinkageError) {
+                        ""
+                    } catch (_: RuntimeException) {
+                        ""
+                    }
+                }
+                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+                val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+
+                suspend fun sendDirect(host: String, port: Int): FfiFriendRequestOutcome =
+                    withContext(Dispatchers.IO) {
+                        sendFriendRequestFfi(
+                            host = host,
+                            port = port.takeIf { it in 1..65_535 }?.toUShort() ?: DEFAULT_PORT_INT.toUShort(),
+                            expectedCertSha256 = null,
+                            fromTag = senderTag,
+                            fromVeloxId = senderVeloxId,
+                            fromName = requesterName,
+                            fromOs = "android",
+                            fromPort = phonePort.toUShort(),
+                            fromLanIp = senderLanIp,
+                            fromTailscaleIp = senderTsIp,
+                            fromCertSha256 = senderCert,
+                            proposedSecret = proposedSecret,
+                        )
+                    }
+
+                val hadCachedMatch = cachedPeersSnapshot.any {
+                    it.userTag?.equals(targetTag, ignoreCase = true) == true
+                }
+                var matchedPeer = TailscalePeerDiscovery.findPeerByUserTag(
+                    context = appCtx,
+                    targetTag = targetTag,
+                    cachedPeers = cachedPeersSnapshot,
+                )
+
+                var outcome: FfiFriendRequestOutcome? = null
+
+                if (matchedPeer != null) {
+                    val targetLabel = matchedPeer.name.takeIf { it.isNotBlank() && !isRawIpv4String(it) } ?: targetTag
+                    pendingPairing = PendingPairingUi(
+                        targetName = targetLabel,
+                        securityCode = secCode,
+                    )
+                    outcome = sendDirect(matchedPeer.ip, matchedPeer.port)
+
+                    if (!outcome.accepted && !isDeliberateFriendRejection(outcome.error)) {
+                        val altLan = matchedPeer.lanIp?.takeIf {
+                            it.isNotBlank() && !it.equals(matchedPeer.ip, ignoreCase = true)
+                        }
+                        if (altLan != null) {
+                            outcome = sendDirect(altLan, matchedPeer.port)
+                        }
+                    }
+
+                    if (!outcome.accepted &&
+                        (hadCachedMatch || !matchedPeer.veloxActive) &&
+                        !isDeliberateFriendRejection(outcome.error)
+                    ) {
+                        pendingPairing = null
+                        val freshPeer = TailscalePeerDiscovery.findPeerByUserTag(
+                            context = appCtx,
+                            targetTag = targetTag,
+                            cachedPeers = emptyList(),
+                            includeSavedCache = false,
+                        )
+                        if (freshPeer != null && freshPeer.veloxActive) {
+                            val previousIp = matchedPeer.ip
+                            val previousPort = matchedPeer.port
+                            val previousLanIp = matchedPeer.lanIp
+                            val retryPrimary = !freshPeer.ip.equals(previousIp, ignoreCase = true) ||
+                                freshPeer.port != previousPort
+                            val retryAltLan = freshPeer.lanIp
+                                ?.takeIf { it.isNotBlank() && !it.equals(freshPeer.ip, ignoreCase = true) }
+                                ?.takeUnless { candidate ->
+                                    freshPeer.port == previousPort && (
+                                        candidate.equals(previousIp, ignoreCase = true) ||
+                                            (previousLanIp != null && candidate.equals(previousLanIp, ignoreCase = true))
+                                        )
+                                }
+                            if (retryPrimary || retryAltLan != null) {
+                                matchedPeer = freshPeer
+                                val freshLabel = freshPeer.name.takeIf { it.isNotBlank() && !isRawIpv4String(it) } ?: targetTag
+                                pendingPairing = PendingPairingUi(
+                                    targetName = freshLabel,
+                                    securityCode = secCode,
+                                )
+                                if (retryPrimary) {
+                                    outcome = sendDirect(freshPeer.ip, freshPeer.port)
+                                }
+                                if (retryAltLan != null &&
+                                    !outcome.accepted &&
+                                    !isDeliberateFriendRejection(outcome.error)
+                                ) {
+                                    outcome = sendDirect(retryAltLan, freshPeer.port)
+                                }
+                            }
+                        } else {
+                            // Stale cached entry is not reachable on this network; treat as not found on LAN/Tailscale.
+                            outcome = null
+                        }
+                    }
+                }
+
+                if ((outcome == null || (!outcome.accepted && !isDeliberateFriendRejection(outcome.error))) &&
+                    globalSignalingSnapshot.isNotBlank()
+                ) {
+                    pendingPairing = PendingPairingUi(
+                        targetName = targetTag,
+                        securityCode = secCode,
+                    )
+                    outcome = withContext(Dispatchers.IO) {
+                        sendFriendRequestViaSignalingFfi(
+                            signalingServer = globalSignalingSnapshot,
+                            targetTag = targetTag,
+                            fromTag = senderTag,
+                            fromVeloxId = senderVeloxId,
+                            fromName = requesterName,
+                            fromOs = "android",
+                            fromPort = phonePort.toUShort(),
+                            fromLanIp = senderLanIp,
+                            fromTailscaleIp = senderTsIp,
+                            fromCertSha256 = senderCert,
+                            proposedSecret = proposedSecret,
+                        )
+                    }
+                }
+
+                pendingPairing = null
+                if (outcome == null) {
+                    connectError = formatTagNotFoundError(targetTag, globalSignalingSnapshot)
+                    return@launch
+                }
+
+                val returnedFriend = outcome.friend
+                if (outcome.accepted && returnedFriend != null) {
+                    val baseFriend = returnedFriend.toSavedFriend()
+                    val peerSnapshot = matchedPeer
+                    val effectiveName = baseFriend.name.takeIf { it.isNotBlank() && !isRawIpv4String(it) }
+                        ?: peerSnapshot?.name?.takeIf { it.isNotBlank() && !isRawIpv4String(it) }
+                        ?: targetTag
+                    val peerLan = peerSnapshot?.lanIp?.takeIf { isPrivateLanIp(it) }
+                        ?: peerSnapshot?.ip?.takeIf { isPrivateLanIp(it) }
+                    val peerTs = peerSnapshot?.ip?.takeIf { isTailscaleCgnatIp(it) }
+                        ?: peerSnapshot?.lanIp?.takeIf { isTailscaleCgnatIp(it) }
+                    val resolvedMac = VeloxPrefs.normalizeMacAddress(baseFriend.macAddress)
+                        ?: VeloxPrefs.normalizeMacAddress(peerSnapshot?.macAddress)
+                        ?: peers.firstOrNull { peer ->
+                            peerMatchesFriend(peer, baseFriend) &&
+                                VeloxPrefs.normalizeMacAddress(peer.macAddress) != null
+                        }?.macAddress?.let { VeloxPrefs.normalizeMacAddress(it) }
+                    val enrichedFriend = baseFriend.copy(
+                        name = effectiveName,
+                        userTag = baseFriend.userTag ?: targetTag,
+                        lanIp = baseFriend.lanIp ?: peerLan,
+                        tailscaleIp = baseFriend.tailscaleIp ?: peerTs,
+                        signalingServer = baseFriend.signalingServer
+                            ?: globalSignalingSnapshot.takeIf { it.isNotBlank() },
+                        macAddress = resolvedMac,
+                    )
+                    val inboundGrant = InboundFriendSecret(
+                        veloxId = enrichedFriend.veloxId,
+                        userTag = enrichedFriend.userTag ?: targetTag,
+                        name = enrichedFriend.name,
+                        secret = proposedSecret,
+                        access = "ask_approval",
+                    )
+                    val updatedList = withContext(Dispatchers.IO) {
+                        val saved = VeloxPrefs.saveFriend(appCtx, enrichedFriend)
+                        VeloxPrefs.saveInboundFriendSecret(appCtx, inboundGrant)
+                        VeloxScreenHostService.syncInboundFriendGrants(appCtx)
+                        saved
+                    }
+                    friends = updatedList
+                    searchQuery = ""
+                    homeNotice = "✓ ${enrichedFriend.name} aggiunto ai tuoi dispositivi"
+                    refreshPeers(extraSeeds = setOfNotNull(enrichedFriend.tailscaleIp, enrichedFriend.lanIp))
+                } else {
+                    connectError = friendlyFriendRequestError(outcome.error, targetTag)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: LinkageError) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: RuntimeException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } finally {
+                pendingPairing = null
+                searchingTagInFlight = null
+            }
+        }
+    }
+
     fun handlePeerConnectTap(peer: DiscoveredPeer) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
         val endpoints = buildList {
@@ -1978,7 +2231,22 @@ fun ConnectScreen(
             .toList()
     }
 
-    val canInitiateAction = diagState is DiagnosticsState.Ready && !isConnecting && pendingPairing == null
+    val quickAddUserTag = remember(searchQuery, savedDevices, visibleNetworkPeers, localUserTag) {
+        val validTag = VeloxPrefs.sanitizeUserTag(searchQuery) ?: return@remember null
+        if (localUserTag?.equals(validTag, ignoreCase = true) == true) return@remember null
+        val existsInSaved = savedDevices.any {
+            it.friend.userTag?.equals(validTag, ignoreCase = true) == true
+        }
+        val existsInNetwork = visibleNetworkPeers.any {
+            it.userTag?.equals(validTag, ignoreCase = true) == true
+        }
+        if (existsInSaved || existsInNetwork) null else validTag
+    }
+
+    val canInitiateAction = diagState is DiagnosticsState.Ready &&
+        !isConnecting &&
+        pendingPairing == null &&
+        searchingTagInFlight == null
     val parsedManualEndpoint = remember(hostInput, portText) { extractHostAndPort(hostInput, portText) }
     val homeScrollState = rememberScrollState()
 
@@ -2029,6 +2297,9 @@ fun ConnectScreen(
                         onQueryChange = { searchQuery = it },
                         onClearQuery = { searchQuery = "" },
                         onQrClick = { showQrScanner = true },
+                        onSearchAction = quickAddUserTag?.takeIf { canInitiateAction }?.let { tag ->
+                            { startTagFriendRequestFromHome(tag) }
+                        },
                     )
 
                     // Discreet transient feedback (never a permanent red config banner)
@@ -2085,12 +2356,25 @@ fun ConnectScreen(
                             onScanQrClick = { showQrScanner = true },
                             onRefreshClick = { refreshPeers() },
                         )
-                    } else if (searchQuery.isNotBlank() && !hasAnyFilteredSaved && !hasAnyNetwork) {
+                    } else if (searchQuery.isNotBlank() &&
+                        !hasAnyFilteredSaved &&
+                        !hasAnyNetwork &&
+                        quickAddUserTag == null
+                    ) {
                         EmptySearchState(
                             query = searchQuery,
                             onClearSearch = { searchQuery = "" },
                         )
                     } else {
+                        if (quickAddUserTag != null) {
+                            SearchTagRequestCard(
+                                tag = quickAddUserTag,
+                                isSearching = searchingTagInFlight?.equals(quickAddUserTag, ignoreCase = true) == true,
+                                enabled = canInitiateAction,
+                                onSendRequest = { startTagFriendRequestFromHome(quickAddUserTag) },
+                            )
+                        }
+
                         if (hasAnyFilteredSaved) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 SectionHeaderRow(title = "I miei dispositivi")
@@ -2326,7 +2610,7 @@ fun ConnectScreen(
         )
     }
 
-    // Waiting for PC confirmation dialog (1-tap network pair & QR pair)
+    // Waiting for PC confirmation dialog (1-tap network pair, tag request & QR pair)
     val activePairing = pendingPairing
     if (activePairing != null) {
         WaitingForPcApprovalDialog(
@@ -2334,6 +2618,7 @@ fun ConnectScreen(
             onCancel = {
                 pairingJob?.cancel()
                 pendingPairing = null
+                searchingTagInFlight = null
             },
         )
     }
@@ -2572,6 +2857,7 @@ private fun SearchAndQrRow(
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
     onQrClick: () -> Unit,
+    onSearchAction: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2584,7 +2870,7 @@ private fun SearchAndQrRow(
             singleLine = true,
             placeholder = {
                 Text(
-                    text = "Cerca un PC per nome...",
+                    text = "Cerca PC per nome o Tag...",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -2623,6 +2909,9 @@ private fun SearchAndQrRow(
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Text,
                 imeAction = ImeAction.Search,
+            ),
+            keyboardActions = KeyboardActions(
+                onSearch = { onSearchAction?.invoke() },
             ),
             modifier = Modifier
                 .weight(1f)
@@ -2986,6 +3275,117 @@ private fun StatusDot(isOnline: Boolean) {
 }
 
 @Composable
+private fun SearchTagRequestCard(
+    tag: String,
+    isSearching: Boolean,
+    enabled: Boolean,
+    onSendRequest: () -> Unit,
+) {
+    Surface(
+        onClick = onSendRequest,
+        enabled = enabled && !isSearching,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.2.dp, VeloxColors.CyanBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(VeloxColors.CyanContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SearchGlyphIcon(
+                        tint = VeloxColors.Cyan,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = "Cerca e aggiungi \"$tag\"",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 17.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Invia richiesta di connessione su Wi-Fi/LAN, Tailscale o Signaling",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Button(
+                onClick = onSendRequest,
+                enabled = enabled && !isSearching,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                    disabledContainerColor = VeloxColors.Cyan.copy(alpha = 0.45f),
+                    disabledContentColor = VeloxColors.CyanDeep,
+                ),
+            ) {
+                if (isSearching) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = VeloxColors.CyanDeep,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Ricerca in corso...",
+                        maxLines = 1,
+                        softWrap = false,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                } else {
+                    Text(
+                        text = "Invia richiesta",
+                        maxLines = 1,
+                        softWrap = false,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyDevicesState(
     isScanning: Boolean,
     onScanQrClick: () -> Unit,
@@ -3274,8 +3674,29 @@ private fun WaitingForPcApprovalDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val boldPrimary = SpanStyle(
+                    fontWeight = FontWeight.Bold,
+                    color = VeloxColors.TextPrimary,
+                )
+                val boldCode = SpanStyle(
+                    fontWeight = FontWeight.Bold,
+                    color = VeloxColors.Emerald,
+                )
                 Text(
-                    text = "Conferma sul PC ${pairing.targetName} — tocca Consenti sul PC per collegarti e salvarlo nei tuoi dispositivi.",
+                    text = buildAnnotatedString {
+                        append("Sul PC ")
+                        withStyle(boldPrimary) { append(pairing.targetName) }
+                        append(" è apparsa una finestra di conferma in Velox. ")
+                        if (pairing.securityCode.isNotBlank()) {
+                            append("Verifica che il codice ")
+                            withStyle(boldCode) { append(pairing.securityCode) }
+                            append(" sia uguale e premi ")
+                        } else {
+                            append("Premi ")
+                        }
+                        withStyle(boldPrimary) { append("Consenti") }
+                        append(" sul PC.")
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = VeloxColors.TextSecondary,
                 )
@@ -4905,9 +5326,9 @@ private fun AddFriendDialog(
                     }
                 }
                 val waitingText = if (mySecCode.isNotBlank()) {
-                    "In attesa di conferma da $targetTag...\nCodice sicurezza: $mySecCode"
+                    "Sul PC $targetTag è apparsa una finestra di conferma in Velox. Verifica che il codice $mySecCode sia uguale e premi Consenti sul PC."
                 } else {
-                    "In attesa di conferma da $targetTag..."
+                    "Sul PC $targetTag è apparsa una finestra di conferma in Velox. Premi Consenti sul PC."
                 }
 
                 val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
@@ -4935,6 +5356,9 @@ private fun AddFriendDialog(
                         )
                     }
 
+                val hadCachedMatch = cachedPeers.any {
+                    it.userTag?.equals(targetTag, ignoreCase = true) == true
+                }
                 var matchedPeer = TailscalePeerDiscovery.findPeerByUserTag(
                     context = appCtx,
                     targetTag = targetTag,
@@ -4956,17 +5380,47 @@ private fun AddFriendDialog(
                         }
                     }
 
-                    if (!outcome.accepted && !matchedPeer.veloxActive && !isDeliberateFriendRejection(outcome.error)) {
+                    if (!outcome.accepted &&
+                        (hadCachedMatch || !matchedPeer.veloxActive) &&
+                        !isDeliberateFriendRejection(outcome.error)
+                    ) {
                         requestStatusText = "Ricerca aggiornata per $targetTag..."
                         val freshPeer = TailscalePeerDiscovery.findPeerByUserTag(
                             context = appCtx,
                             targetTag = targetTag,
                             cachedPeers = emptyList(),
+                            includeSavedCache = false,
                         )
-                        if (freshPeer != null && !freshPeer.ip.equals(matchedPeer.ip, ignoreCase = true)) {
-                            matchedPeer = freshPeer
-                            requestStatusText = waitingText
-                            outcome = sendDirect(freshPeer.ip, freshPeer.port)
+                        if (freshPeer != null && freshPeer.veloxActive) {
+                            val previousIp = matchedPeer.ip
+                            val previousPort = matchedPeer.port
+                            val previousLanIp = matchedPeer.lanIp
+                            val retryPrimary = !freshPeer.ip.equals(previousIp, ignoreCase = true) ||
+                                freshPeer.port != previousPort
+                            val retryAltLan = freshPeer.lanIp
+                                ?.takeIf { it.isNotBlank() && !it.equals(freshPeer.ip, ignoreCase = true) }
+                                ?.takeUnless { candidate ->
+                                    freshPeer.port == previousPort && (
+                                        candidate.equals(previousIp, ignoreCase = true) ||
+                                            (previousLanIp != null && candidate.equals(previousLanIp, ignoreCase = true))
+                                        )
+                                }
+                            if (retryPrimary || retryAltLan != null) {
+                                matchedPeer = freshPeer
+                                requestStatusText = waitingText
+                                if (retryPrimary) {
+                                    outcome = sendDirect(freshPeer.ip, freshPeer.port)
+                                }
+                                if (retryAltLan != null &&
+                                    !outcome.accepted &&
+                                    !isDeliberateFriendRejection(outcome.error)
+                                ) {
+                                    outcome = sendDirect(retryAltLan, freshPeer.port)
+                                }
+                            }
+                        } else {
+                            // Stale cached entry is not reachable on this network; treat as not found on LAN/Tailscale.
+                            outcome = null
                         }
                     }
                 }
@@ -4993,7 +5447,7 @@ private fun AddFriendDialog(
                 }
 
                 if (outcome == null) {
-                    requestError = "$targetTag non trovato sulla rete. Verifica che Velox sia aperto sull'altro dispositivo."
+                    requestError = formatTagNotFoundError(targetTag, globalSignalingServer)
                     return@launch
                 }
 
@@ -5661,6 +6115,13 @@ private fun isCertificatePinMismatch(error: String?): Boolean {
     val lower = error?.lowercase(Locale.US).orEmpty()
     return "certificate" in lower || "fingerprint" in lower || "tls" in lower
 }
+
+private fun formatTagNotFoundError(tag: String, signalingServer: String): String =
+    if (signalingServer.isBlank()) {
+        "$tag non trovato su questa rete Wi-Fi/LAN. Se l'altro PC è su un'altra rete Internet senza Tailscale, usate Tailscale oppure configurate un server Signaling in Impostazioni → Avanzate."
+    } else {
+        "$tag non trovato sulla rete. Verifica che Velox sia aperto sull'altro dispositivo."
+    }
 
 private fun friendlyFriendRequestError(raw: String?, targetName: String): String {
     val trimmed = raw?.trim().orEmpty()

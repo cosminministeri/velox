@@ -42,6 +42,7 @@ import java.util.Locale
  */
 object TailscalePeerDiscovery {
     private const val DISCOVERY_PORT = 47986
+    private const val LIMITED_BROADCAST_IP = "255.255.255.255"
     private const val DEFAULT_VELOX_PORT = 47984
     private const val MDNS_MULTICAST_IP = "224.0.0.251"
     private const val MDNS_PORT = 5353
@@ -56,6 +57,7 @@ object TailscalePeerDiscovery {
     private const val ROUND2_WINDOW_MS = 400L
     private const val MAX_ROUND1_UNICAST_TARGETS = 48
     private const val MAX_ROUND2_UNICAST_TARGETS = 16
+    private const val MAX_LAN_BROADCAST_SOCKETS = 8
     private const val MAX_PARSED_PEERS_PER_PACKET = 128
     private const val MAX_API_DEVICES = 256
     private const val MAX_API_RESPONSE_BYTES = 512 * 1024
@@ -92,6 +94,14 @@ object TailscalePeerDiscovery {
         val maskInt: Int,
     )
 
+    private data class LanBroadcastInterface(
+        val localAddress: Inet4Address,
+        val localIp: String,
+        val broadcastTargets: Set<String>,
+        val networkInt: Int,
+        val maskInt: Int,
+    )
+
     private val SEARCH_WHITESPACE_REGEX = Regex("\\s+")
 
     /**
@@ -122,6 +132,7 @@ object TailscalePeerDiscovery {
         context: Context,
         targetTag: String,
         cachedPeers: List<DiscoveredPeer>,
+        includeSavedCache: Boolean = true,
     ): DiscoveredPeer? {
         val cleanTarget = VeloxPrefs.sanitizeUserTag(targetTag)
             ?: targetTag.trim().takeIf { it.isNotEmpty() }
@@ -136,12 +147,14 @@ object TailscalePeerDiscovery {
                 )
                 .firstOrNull()
 
-        pickBestMatch(cachedPeers)?.let { return it }
+        if (includeSavedCache) {
+            pickBestMatch(cachedPeers)?.let { return it }
+        }
 
         val appCtx = context.applicationContext ?: context
         val discovered = withContext(Dispatchers.IO) {
             val selfIps = NetworkAddressProbe.discoverLocalIpv4Addresses().toSet()
-            val savedPeers = VeloxPrefs.getSavedPeers(appCtx)
+            val savedPeers = if (includeSavedCache) VeloxPrefs.getSavedPeers(appCtx) else emptyList()
             val savedFriends = VeloxPrefs.getSavedFriends(appCtx)
             val lastHost = VeloxPrefs.getLastHost(appCtx)?.host
             val tsKey = VeloxPrefs.getTailscaleApiKey(appCtx)
@@ -157,14 +170,20 @@ object TailscalePeerDiscovery {
                     peer.lanIp?.let { add(it) }
                 }
             }
+            val effectiveCachedPeers = if (includeSavedCache) {
+                (cachedPeers + savedPeers).distinctBy { it.ip.lowercase(Locale.US) }
+            } else {
+                emptyList()
+            }
             discoverPeers(
                 selfIps = selfIps,
                 seedIps = seeds,
-                cachedPeers = (cachedPeers + savedPeers).distinctBy { it.ip.lowercase(Locale.US) },
+                cachedPeers = effectiveCachedPeers,
                 tailscaleApiKey = tsKey,
+                includeSavedCache = includeSavedCache,
             )
         }
-        if (discovered.isNotEmpty()) {
+        if (includeSavedCache && discovered.isNotEmpty()) {
             withContext(Dispatchers.IO) {
                 VeloxPrefs.savePeers(appCtx, discovered)
             }
@@ -177,11 +196,13 @@ object TailscalePeerDiscovery {
         seedIps: Set<String>,
         cachedPeers: List<DiscoveredPeer>,
         tailscaleApiKey: String?,
+        includeSavedCache: Boolean = true,
     ): List<DiscoveredPeer> = withContext(Dispatchers.IO) {
         val usbSubnets = collectUsbTetheringSubnets()
         val cleanSelfIps = (selfIps.mapNotNull { normalizeIpv4(it) } + usbSubnets.map { it.localIp }).toSet()
         val phoneHasTailscale = cleanSelfIps.any { isTailscaleCgnatIpv4(it) }
         val normalizedApiKey = VeloxPrefs.normalizeTailscaleApiKey(tailscaleApiKey)
+        val effectiveCachedPeers = if (includeSavedCache) cachedPeers else emptyList()
 
         val round1UnicastTargets = LinkedHashSet<String>()
         fun addUnicastCandidate(raw: String?, allowTailscale: Boolean) {
@@ -195,7 +216,7 @@ object TailscalePeerDiscovery {
         // Seed IPs explicitly entered/used by the user may still be probed on Tailscale even if
         // an OEM hides tun0 from NetworkInterface; cached peer lists skip CGNAT when Tailscale is off.
         seedIps.forEach { addUnicastCandidate(it, allowTailscale = true) }
-        cachedPeers.forEach { peer ->
+        effectiveCachedPeers.forEach { peer ->
             addUnicastCandidate(peer.ip, allowTailscale = phoneHasTailscale)
             addUnicastCandidate(peer.lanIp, allowTailscale = phoneHasTailscale)
         }
@@ -265,7 +286,7 @@ object TailscalePeerDiscovery {
         mergePeers(
             confirmedHosts = round1Result.confirmedHosts + mdnsPeers + round2Result.confirmedHosts,
             announcedPeers = round1Result.announcedPeers + round2Result.announcedPeers + apiPeers,
-            cachedPeers = cachedPeers,
+            cachedPeers = effectiveCachedPeers,
             selfIps = cleanSelfIps,
         )
     }
@@ -528,25 +549,123 @@ object TailscalePeerDiscovery {
         windowMs: Long,
     ): UdpRoundResult {
         val broadcastTargets = if (includeBroadcast) collectBroadcastTargets(selfIps) else emptySet()
-        if (broadcastTargets.isEmpty() && unicastTargets.isEmpty()) {
+        val lanInterfaces = if (includeBroadcast) collectLanBroadcastInterfaces(selfIps) else emptyList()
+        if (broadcastTargets.isEmpty() && unicastTargets.isEmpty() && lanInterfaces.isEmpty()) {
             return UdpRoundResult(emptyList(), emptyList())
+        }
+
+        val effectiveSelfIps = if (lanInterfaces.isEmpty()) {
+            selfIps
+        } else {
+            selfIps + lanInterfaces.map { it.localIp }
+        }
+
+        if (lanInterfaces.isEmpty()) {
+            return runSingleSocketProbe(
+                localBindAddress = null,
+                enableBroadcast = includeBroadcast,
+                broadcastTargets = broadcastTargets,
+                unicastTargets = unicastTargets,
+                selfIps = effectiveSelfIps,
+                phoneHasTailscale = phoneHasTailscale,
+                usbSubnets = usbSubnets,
+                soTimeoutMs = soTimeoutMs,
+                windowMs = windowMs,
+            )
+        }
+
+        val results = coroutineScope {
+            val tasks = ArrayList<kotlinx.coroutines.Deferred<UdpRoundResult>>(lanInterfaces.size + 1)
+
+            // Generic socket: sends 255.255.255.255 + subnet broadcasts + all unicast targets (incl. Tailscale).
+            if (broadcastTargets.isNotEmpty() || unicastTargets.isNotEmpty()) {
+                tasks.add(
+                    async {
+                        runSingleSocketProbe(
+                            localBindAddress = null,
+                            enableBroadcast = includeBroadcast,
+                            broadcastTargets = broadcastTargets,
+                            unicastTargets = unicastTargets,
+                            selfIps = effectiveSelfIps,
+                            phoneHasTailscale = phoneHasTailscale,
+                            usbSubnets = usbSubnets,
+                            soTimeoutMs = soTimeoutMs,
+                            windowMs = windowMs,
+                        )
+                    },
+                )
+            }
+
+            // Per-NIC sockets bound explicitly to each local LAN/Wi-Fi IPv4 address so Android VPN /
+            // Tailscale default routes cannot swallow LAN directed subnet or limited broadcast probes/replies.
+            for (lanIface in lanInterfaces) {
+                val matchingLanUnicasts = unicastTargets.filter { targetIp ->
+                    isOnSubnet(targetIp, lanIface.networkInt, lanIface.maskInt)
+                }
+                tasks.add(
+                    async {
+                        runSingleSocketProbe(
+                            localBindAddress = lanIface.localAddress,
+                            enableBroadcast = true,
+                            broadcastTargets = lanIface.broadcastTargets,
+                            unicastTargets = matchingLanUnicasts,
+                            selfIps = effectiveSelfIps,
+                            phoneHasTailscale = phoneHasTailscale,
+                            usbSubnets = usbSubnets,
+                            soTimeoutMs = soTimeoutMs,
+                            windowMs = windowMs,
+                        )
+                    },
+                )
+            }
+
+            tasks.map { it.await() }
         }
 
         val confirmedHosts = ArrayList<DiscoveredPeer>()
         val announcedPeers = ArrayList<DiscoveredPeer>()
+        for (res in results) {
+            confirmedHosts.addAll(res.confirmedHosts)
+            announcedPeers.addAll(res.announcedPeers)
+        }
+        return UdpRoundResult(
+            confirmedHosts = confirmedHosts,
+            announcedPeers = announcedPeers,
+        )
+    }
 
-        val socket = try {
-            DatagramSocket().apply {
-                soTimeout = soTimeoutMs
-                broadcast = includeBroadcast
-            }
-        } catch (_: SocketException) {
-            return UdpRoundResult(emptyList(), emptyList())
-        } catch (_: SecurityException) {
+    private suspend fun runSingleSocketProbe(
+        localBindAddress: Inet4Address?,
+        enableBroadcast: Boolean,
+        broadcastTargets: Collection<String>,
+        unicastTargets: Collection<String>,
+        selfIps: Set<String>,
+        phoneHasTailscale: Boolean,
+        usbSubnets: List<UsbTetherSubnet>,
+        soTimeoutMs: Int,
+        windowMs: Long,
+    ): UdpRoundResult {
+        if (broadcastTargets.isEmpty() && unicastTargets.isEmpty()) {
             return UdpRoundResult(emptyList(), emptyList())
         }
 
+        val socket = openUdpSocket(
+            localAddr = localBindAddress,
+            soTimeoutMs = soTimeoutMs,
+            enableBroadcast = enableBroadcast,
+        ) ?: return UdpRoundResult(emptyList(), emptyList())
+
+        val confirmedHosts = ArrayList<DiscoveredPeer>()
+        val announcedPeers = ArrayList<DiscoveredPeer>()
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+
         try {
+            cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    closeSocketQuietly(socket)
+                }
+            }
+
             var anyBroadcastSent = false
             for (bcastIp in broadcastTargets) {
                 if (sendProbePacket(socket, bcastIp)) {
@@ -562,6 +681,7 @@ object TailscalePeerDiscovery {
             }
 
             if (!anyBroadcastSent && sentUnicastTargets.isEmpty()) {
+                currentCoroutineContext().ensureActive()
                 return UdpRoundResult(emptyList(), emptyList())
             }
 
@@ -590,6 +710,7 @@ object TailscalePeerDiscovery {
                 } catch (_: SocketTimeoutException) {
                     continue
                 } catch (_: IOException) {
+                    currentCoroutineContext().ensureActive()
                     break
                 } catch (_: SecurityException) {
                     break
@@ -619,17 +740,48 @@ object TailscalePeerDiscovery {
                 )
             }
         } finally {
-            try {
-                socket.close()
-            } catch (_: RuntimeException) {
-                // Ignore close failures.
-            }
+            cancelHandle?.dispose()
+            closeSocketQuietly(socket)
         }
 
+        currentCoroutineContext().ensureActive()
         return UdpRoundResult(
             confirmedHosts = confirmedHosts,
             announcedPeers = announcedPeers,
         )
+    }
+
+    private fun openUdpSocket(
+        localAddr: Inet4Address?,
+        soTimeoutMs: Int,
+        enableBroadcast: Boolean,
+    ): DatagramSocket? {
+        val socket = try {
+            if (localAddr != null) DatagramSocket(0, localAddr) else DatagramSocket()
+        } catch (_: SocketException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
+        return try {
+            socket.soTimeout = soTimeoutMs
+            socket.broadcast = enableBroadcast
+            socket
+        } catch (_: SocketException) {
+            closeSocketQuietly(socket)
+            null
+        } catch (_: SecurityException) {
+            closeSocketQuietly(socket)
+            null
+        }
+    }
+
+    private fun closeSocketQuietly(socket: DatagramSocket) {
+        try {
+            socket.close()
+        } catch (_: RuntimeException) {
+            // Ignore close failures.
+        }
     }
 
     private fun parseDiscoveryReply(
@@ -1043,16 +1195,140 @@ object TailscalePeerDiscovery {
         }
     }
 
-    private fun collectBroadcastTargets(selfIps: Set<String>): Set<String> {
-        val targets = LinkedHashSet<String>()
-        targets.add("255.255.255.255")
+    private fun isExcludedLanInterfaceName(ifNameLower: String): Boolean =
+        ifNameLower.startsWith("tailscale") ||
+            ifNameLower.startsWith("wg") ||
+            ifNameLower.startsWith("tun") ||
+            ifNameLower.startsWith("tap") ||
+            ifNameLower.startsWith("ppp") ||
+            ifNameLower.startsWith("vpn") ||
+            ifNameLower.startsWith("rmnet") ||
+            ifNameLower.startsWith("ccmni") ||
+            ifNameLower.startsWith("lo") ||
+            ifNameLower.startsWith("dummy") ||
+            ifNameLower.startsWith("ipsec") ||
+            ifNameLower.startsWith("v4-")
+
+    private fun isValidLanBroadcastTarget(ip: String?): Boolean =
+        ip != null &&
+            ip != "0.0.0.0" &&
+            !ip.startsWith("127.") &&
+            !isTailscaleCgnatIpv4(ip)
+
+    private fun isPrivateLanIpv4(ip: String): Boolean =
+        isAllowedDiscoveryIpv4(ip) && !isTailscaleCgnatIpv4(ip)
+
+    private fun isOnSubnet(ipv4: String, networkInt: Int, maskInt: Int): Boolean {
+        val ipInt = ipv4ToInt(ipv4) ?: return false
+        return (ipInt and maskInt) == networkInt
+    }
+
+    private fun collectLanBroadcastInterfaces(selfIps: Set<String>): List<LanBroadcastInterface> {
+        val usbResult = ArrayList<LanBroadcastInterface>()
+        val lanResult = ArrayList<LanBroadcastInterface>()
+        val seenLocalIps = HashSet<String>()
 
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces()
             while (ifaces != null && ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement() ?: continue
                 val ifName = iface.name.orEmpty().lowercase(Locale.US)
-                if (ifName.startsWith("tailscale") || ifName.startsWith("wg") || ifName.startsWith("tun")) {
+                if (isExcludedLanInterfaceName(ifName)) continue
+
+                val isUsbTether = isUsbTetheringInterface(ifName)
+                val usable = try {
+                    iface.isUp && !iface.isLoopback && (isUsbTether || !iface.isPointToPoint)
+                } catch (_: SocketException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (!usable) continue
+
+                for (ifAddr in iface.interfaceAddresses.orEmpty()) {
+                    val inet4 = ifAddr?.address as? Inet4Address ?: continue
+                    val localIp = extractIpv4FromInetAddress(inet4)?.let(::normalizeIpv4) ?: continue
+                    if (!isPrivateLanIpv4(localIp)) continue
+                    if (!seenLocalIps.add(localIp)) continue
+
+                    val ipInt = ipv4ToInt(localIp) ?: continue
+                    val prefix = ifAddr.networkPrefixLength.toInt().takeIf { it in 8..30 } ?: 24
+                    val maskInt = (-1) shl (32 - prefix)
+                    val networkInt = ipInt and maskInt
+
+                    val bcastTargets = LinkedHashSet<String>()
+                    (ifAddr.broadcast as? Inet4Address)?.hostAddress
+                        ?.let(::normalizeIpv4)
+                        ?.takeIf(::isValidLanBroadcastTarget)
+                        ?.let { bcastTargets.add(it) }
+                    computeSubnetBroadcast(localIp, prefix.toShort())
+                        ?.takeIf(::isValidLanBroadcastTarget)
+                        ?.let { bcastTargets.add(it) }
+                    if (bcastTargets.isEmpty()) continue
+                    bcastTargets.add(LIMITED_BROADCAST_IP)
+
+                    val entry = LanBroadcastInterface(
+                        localAddress = inet4,
+                        localIp = localIp,
+                        broadcastTargets = bcastTargets,
+                        networkInt = networkInt,
+                        maskInt = maskInt,
+                    )
+                    if (isUsbTether) {
+                        usbResult.add(entry)
+                    } else {
+                        lanResult.add(entry)
+                    }
+                }
+            }
+        } catch (_: SocketException) {
+            // Best-effort LAN interface enumeration.
+        } catch (_: SecurityException) {
+            // Best-effort LAN interface enumeration.
+        } catch (_: NullPointerException) {
+            // Best-effort LAN interface enumeration.
+        }
+
+        // Fallback for OEMs where NetworkInterface hides Wi-Fi but ConnectivityManager provided selfIps.
+        for (rawSelfIp in selfIps) {
+            val localIp = normalizeIpv4(rawSelfIp) ?: continue
+            if (!isPrivateLanIpv4(localIp) || !seenLocalIps.add(localIp)) continue
+            val bytes = parseIpv4Bytes(localIp) ?: continue
+            val inet4 = try {
+                InetAddress.getByAddress(bytes) as? Inet4Address
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: continue
+            val ipInt = ipv4ToInt(localIp) ?: continue
+            val maskInt = (-1) shl 8 // /24 fallback
+            val networkInt = ipInt and maskInt
+            val bcast = computeSubnetBroadcast(localIp, 24)
+                ?.takeIf(::isValidLanBroadcastTarget) ?: continue
+            lanResult.add(
+                LanBroadcastInterface(
+                    localAddress = inet4,
+                    localIp = localIp,
+                    broadcastTargets = linkedSetOf(bcast, LIMITED_BROADCAST_IP),
+                    networkInt = networkInt,
+                    maskInt = maskInt,
+                ),
+            )
+        }
+
+        return (usbResult + lanResult).take(MAX_LAN_BROADCAST_SOCKETS)
+    }
+
+    private fun collectBroadcastTargets(selfIps: Set<String>): Set<String> {
+        val targets = LinkedHashSet<String>()
+        val coveredSelfIps = HashSet<String>()
+        targets.add(LIMITED_BROADCAST_IP)
+
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement() ?: continue
+                val ifName = iface.name.orEmpty().lowercase(Locale.US)
+                if (isExcludedLanInterfaceName(ifName)) {
                     continue
                 }
                 val isUsbTether = isUsbTetheringInterface(ifName)
@@ -1065,24 +1341,24 @@ object TailscalePeerDiscovery {
                 }
                 if (!usable) continue
                 for (ifAddr in iface.interfaceAddresses.orEmpty()) {
-                    val bcast = ifAddr?.broadcast as? Inet4Address
-                    val bcastIp = bcast?.hostAddress?.let(::normalizeIpv4)
-                    if (bcastIp != null &&
-                        bcastIp != "0.0.0.0" &&
-                        !bcastIp.startsWith("127.") &&
-                        !isTailscaleCgnatIpv4(bcastIp)
-                    ) {
-                        targets.add(bcastIp)
-                    } else if (isUsbTether) {
-                        val localIpv4 = (ifAddr?.address as? Inet4Address)?.hostAddress?.let(::normalizeIpv4)
-                        if (localIpv4 != null &&
-                            isAllowedDiscoveryIpv4(localIpv4) &&
-                            !isTailscaleCgnatIpv4(localIpv4)
-                        ) {
-                            computeSubnetBroadcast(localIpv4, ifAddr.networkPrefixLength)?.let {
-                                targets.add(it)
-                            }
+                    val localIpv4 = (ifAddr?.address as? Inet4Address)?.hostAddress?.let(::normalizeIpv4)
+                    if (localIpv4 == null || !isPrivateLanIpv4(localIpv4)) continue
+                    var addedForAddr = false
+                    (ifAddr.broadcast as? Inet4Address)?.hostAddress
+                        ?.let(::normalizeIpv4)
+                        ?.takeIf(::isValidLanBroadcastTarget)
+                        ?.let {
+                            targets.add(it)
+                            addedForAddr = true
                         }
+                    computeSubnetBroadcast(localIpv4, ifAddr.networkPrefixLength)
+                        ?.takeIf(::isValidLanBroadcastTarget)
+                        ?.let {
+                            targets.add(it)
+                            addedForAddr = true
+                        }
+                    if (addedForAddr) {
+                        coveredSelfIps.add(localIpv4)
                     }
                 }
             }
@@ -1094,18 +1370,13 @@ object TailscalePeerDiscovery {
             // Best-effort subnet broadcast enumeration.
         }
 
-        // Fallback /24 subnet broadcast for RFC1918 LAN self IPs.
-        for (selfIp in selfIps) {
-            val octets = parseIpv4Bytes(selfIp) ?: continue
-            val b0 = octets[0].toInt() and 0xFF
-            val b1 = octets[1].toInt() and 0xFF
-            val b2 = octets[2].toInt() and 0xFF
-            val isPrivateLan = b0 == 10 ||
-                (b0 == 172 && b1 in 16..31) ||
-                (b0 == 192 && b1 == 168)
-            if (isPrivateLan) {
-                targets.add("$b0.$b1.$b2.255")
-            }
+        // Fallback /24 subnet broadcast for RFC1918 LAN self IPs not already enumerated via NetworkInterface.
+        for (rawSelfIp in selfIps) {
+            val selfIp = normalizeIpv4(rawSelfIp) ?: continue
+            if (selfIp in coveredSelfIps || !isPrivateLanIpv4(selfIp)) continue
+            computeSubnetBroadcast(selfIp, 24)
+                ?.takeIf(::isValidLanBroadcastTarget)
+                ?.let { targets.add(it) }
         }
 
         return targets

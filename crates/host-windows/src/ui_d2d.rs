@@ -79,6 +79,92 @@ pub const GRID_BOTTOM_Y: f32 = 524.0;
 pub const QR_MODAL_RECT: DipRect = DipRect::new(242.0, 56.0, 376.0, 448.0);
 pub const QR_CLOSE_BTN_RECT: DipRect = DipRect::new(362.0, 452.0, 136.0, 36.0);
 
+/// Centered In-App Approval overlay modal (`480 × 360` DIP) inside the `860 × 560` canvas.
+pub const APPROVAL_MODAL_RECT: DipRect = DipRect::new(190.0, 100.0, 480.0, 360.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalLocationTone {
+    LocalLan,
+    Tailscale,
+    ExternalWan,
+}
+
+fn classify_approval_location_tone(location: &str) -> ApprovalLocationTone {
+    let lower = location.trim().to_ascii_lowercase();
+    if lower.contains("tailscale") {
+        ApprovalLocationTone::Tailscale
+    } else if lower.contains("lan")
+        || lower.contains("locale")
+        || lower.contains("localhost")
+        || lower.contains("questo pc")
+    {
+        ApprovalLocationTone::LocalLan
+    } else {
+        ApprovalLocationTone::ExternalWan
+    }
+}
+
+struct ApprovalModalLayout {
+    title: DipRect,
+    timer: DipRect,
+    device_name: DipRect,
+    location_pill: DipRect,
+    tag_pill: Option<DipRect>,
+    action_line: DipRect,
+    center_box: DipRect,
+    btn_accept_always: DipRect,
+    btn_accept_once: DipRect,
+    btn_deny: DipRect,
+}
+
+fn compute_approval_modal_layout(
+    card: DipRect,
+    location_label: &str,
+    from_tag: Option<&str>,
+) -> ApprovalModalLayout {
+    let inner_w = card.w - 44.0;
+    let loc_chars = location_label.chars().count() as f32;
+    let tag_clean = from_tag.map(str::trim).filter(|s| !s.is_empty());
+
+    let (location_pill, tag_pill) = if let Some(tag) = tag_clean {
+        // Reserve guaranteed generous width for `location_pill` first so network provenance
+        // (LAN / Tailscale / WAN) is NEVER truncated behind `from_name` or squeezed by a long tag.
+        let gap = 8.0;
+        let loc_w = (loc_chars * 7.4 + 34.0).clamp(150.0, 260.0);
+        let max_tag_w = (inner_w - loc_w - gap).max(76.0);
+        let tag_w = (tag.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, max_tag_w.min(176.0));
+        let total_w = loc_w + gap + tag_w;
+        let start_x = card.x + (card.w - total_w) * 0.5;
+        (
+            DipRect::new(start_x, card.y + 78.0, loc_w, 24.0),
+            Some(DipRect::new(start_x + loc_w + gap, card.y + 78.0, tag_w, 24.0)),
+        )
+    } else {
+        let loc_w = (loc_chars * 7.4 + 34.0).clamp(156.0, inner_w);
+        let start_x = card.x + (card.w - loc_w) * 0.5;
+        (DipRect::new(start_x, card.y + 78.0, loc_w, 24.0), None)
+    };
+
+    let btn_y = card.y + 300.0;
+    let btn_h = 42.0;
+    ApprovalModalLayout {
+        title: DipRect::new(card.x + 68.0, card.y + 16.0, card.w - 136.0, 26.0),
+        timer: DipRect::new(card.x + card.w - 64.0, card.y + 18.0, 44.0, 22.0),
+        device_name: DipRect::new(card.x + 22.0, card.y + 48.0, card.w - 44.0, 24.0),
+        location_pill,
+        tag_pill,
+        action_line: DipRect::new(card.x + 24.0, card.y + 108.0, card.w - 48.0, 32.0),
+        center_box: DipRect::new(card.x + 28.0, card.y + 146.0, card.w - 56.0, 140.0),
+        btn_accept_always: DipRect::new(card.x + 24.0, btn_y, 160.0, btn_h),
+        btn_accept_once: DipRect::new(card.x + 194.0, btn_y, 150.0, btn_h),
+        btn_deny: DipRect::new(card.x + 354.0, btn_y, 102.0, btn_h),
+    }
+}
+
+/// Direct Tag Search action banner shown above the Home grid when typing a `Username#12345` tag.
+const TAG_CTA_BANNER_H: f32 = 64.0;
+const TAG_CTA_BANNER_GAP: f32 = 12.0;
+
 /// Scrollable Settings viewport (`y: 68..544`).
 pub const SETTINGS_VIEWPORT: DipRect = DipRect::new(PAD_X, 68.0, CONTENT_W, 476.0);
 const SETTINGS_GENERAL_CARD_H: f32 = 294.0;
@@ -159,11 +245,27 @@ pub const fn grid_viewport(has_active_client: bool) -> DipRect {
 }
 
 /// Computes maximum vertical scroll offset in DIPs for `card_count` items in the 2-column grid.
+#[cfg(test)]
 pub fn compute_grid_max_scroll(card_count: usize, has_active_client: bool) -> f32 {
+    compute_grid_max_scroll_with_banner(card_count, has_active_client, false)
+}
+
+/// Computes maximum vertical scroll offset in DIPs when an optional direct tag-search CTA banner
+/// sits above the 2-column device grid.
+pub fn compute_grid_max_scroll_with_banner(
+    card_count: usize,
+    has_active_client: bool,
+    has_tag_banner: bool,
+) -> f32 {
     if card_count == 0 {
         return 0.0;
     }
-    let viewport_h = grid_viewport(has_active_client).h;
+    let banner_offset = if has_tag_banner {
+        TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP
+    } else {
+        0.0
+    };
+    let viewport_h = (grid_viewport(has_active_client).h - banner_offset).max(1.0);
     let rows = card_count.div_ceil(2) as f32;
     let total_h = rows * CARD_H + (rows - 1.0).max(0.0) * CARD_GAP_Y;
     (total_h - viewport_h).max(0.0)
@@ -271,7 +373,11 @@ pub enum DashboardHit {
     KickActiveClient,
     FocusSearch,
     ClearSearch,
+    SearchAddByTag,
     RefreshPeers,
+    ApprovalAcceptAlways,
+    ApprovalAcceptOnce,
+    ApprovalDeny,
     CardConnect(usize),
     CardWake(usize),
     CardRemove(usize),
@@ -399,6 +505,18 @@ pub struct GuestInviteVm {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingApprovalVm {
+    pub request_id: String,
+    pub is_friend_request: bool,
+    pub from_name: String,
+    pub from_tag: String,
+    pub security_code: String,
+    pub location: String,
+    pub already_known: bool,
+    pub seconds_left: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct DashboardRenderVm {
     pub active_view: NavView,
     pub version_tag: String,
@@ -407,9 +525,11 @@ pub struct DashboardRenderVm {
     pub active_client_name: Option<String>,
     pub search_query: String,
     pub search_focused: bool,
+    pub search_tag_cta: Option<String>,
     pub show_qr_modal: bool,
     pub qr_code: Option<QrCode>,
     pub qr_error: Option<String>,
+    pub pending_approval: Option<PendingApprovalVm>,
     /// Shown in the Home header ONLY when an update is available or actively downloading.
     pub header_update_label: Option<String>,
     pub header_update_clickable: bool,
@@ -822,6 +942,8 @@ struct TextFormats {
     brand: IDWriteTextFormat,
     h1: IDWriteTextFormat,
     h2_center: IDWriteTextFormat,
+    title_center: IDWriteTextFormat,
+    security_code_big: IDWriteTextFormat,
     section: IDWriteTextFormat,
     device_name: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
@@ -830,6 +952,7 @@ struct TextFormats {
     pill_small: IDWriteTextFormat,
     small: IDWriteTextFormat,
     small_center: IDWriteTextFormat,
+    small_center_wrap: IDWriteTextFormat,
     small_right: IDWriteTextFormat,
     small_wrap: IDWriteTextFormat,
     mono_small: IDWriteTextFormat,
@@ -1065,13 +1188,17 @@ impl D2dUiRenderer {
         match vm.active_view {
             NavView::Home => {
                 self.draw_home_scene(vm, hits);
-                if vm.show_qr_modal {
+                if vm.show_qr_modal && vm.pending_approval.is_none() {
                     self.draw_qr_overlay_modal(vm, hits);
                 }
             }
             NavView::Settings => {
                 self.draw_settings_scene(vm, hits);
             }
+        }
+
+        if let Some(ref approval) = vm.pending_approval {
+            self.draw_pending_approval_modal(approval, vm, hits);
         }
     }
 
@@ -1390,7 +1517,7 @@ impl D2dUiRenderer {
         );
         if vm.search_query.is_empty() && !vm.search_focused {
             self.draw_text(
-                "Cerca un dispositivo per nome...",
+                "Cerca un dispositivo o digita Nome#12345...",
                 &self.formats.small,
                 DipRect::new(
                     search_rc.x + 40.0,
@@ -1462,27 +1589,60 @@ impl D2dUiRenderer {
             hit: DashboardHit::RefreshPeers,
         });
 
-        // 4. Clean 2-Column Device Grid
-        let grid_rc = grid_viewport(has_active_client);
-        if vm.cards.is_empty() {
-            self.draw_empty_devices_state(grid_rc, vm, hits);
+        // 4. Clean 2-Column Device Grid (+ optional Direct Tag Search CTA banner at top)
+        let full_grid_rc = grid_viewport(has_active_client);
+        let has_tag_cta = vm.search_tag_cta.is_some();
+        let cards_rc = if let Some(ref target_tag) = vm.search_tag_cta {
+            let banner_rc = DipRect::new(
+                full_grid_rc.x,
+                full_grid_rc.y,
+                full_grid_rc.w,
+                TAG_CTA_BANNER_H,
+            );
+            self.draw_search_tag_cta_banner(banner_rc, target_tag, vm, hits);
+            let y_shift = TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
+            DipRect::new(
+                full_grid_rc.x,
+                full_grid_rc.y + y_shift,
+                full_grid_rc.w,
+                (full_grid_rc.h - y_shift).max(1.0),
+            )
         } else {
-            rt.PushAxisAlignedClip(&grid_rc.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            full_grid_rc
+        };
+
+        if vm.cards.is_empty() {
+            if !has_tag_cta {
+                self.draw_empty_devices_state(cards_rc, vm, hits);
+            } else {
+                self.draw_text(
+                    "Premi Invio nella barra di ricerca o clicca sopra per inviare subito una richiesta di connessione",
+                    &self.formats.small_center,
+                    DipRect::new(cards_rc.x + 20.0, cards_rc.y + 16.0, cards_rc.w - 40.0, 24.0),
+                    C_TEXT_MUTED,
+                );
+            }
+        } else {
+            rt.PushAxisAlignedClip(&cards_rc.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             for (pos, card) in vm.cards.iter().enumerate() {
                 let col = (pos % 2) as f32;
                 let row = (pos / 2) as f32;
-                let cx = grid_rc.x + col * (CARD_W + CARD_GAP_X);
-                let cy = grid_rc.y + row * (CARD_H + CARD_GAP_Y) - vm.grid_scroll_y;
-                if cy + CARD_H < grid_rc.y - 2.0 || cy > grid_rc.y + grid_rc.h + 2.0 {
+                let cx = cards_rc.x + col * (CARD_W + CARD_GAP_X);
+                let cy = cards_rc.y + row * (CARD_H + CARD_GAP_Y) - vm.grid_scroll_y;
+                if cy + CARD_H < cards_rc.y - 2.0 || cy > cards_rc.y + cards_rc.h + 2.0 {
                     continue;
                 }
                 let card_rc = DipRect::new(cx, cy, CARD_W, CARD_H);
-                self.draw_device_card(card_rc, card, vm, hits, grid_rc);
+                self.draw_device_card(card_rc, card, vm, hits, cards_rc);
             }
             rt.PopAxisAlignedClip();
 
-            let max_scroll = compute_grid_max_scroll(vm.cards.len(), has_active_client);
-            self.draw_scrollbar(grid_rc, vm.grid_scroll_y, max_scroll);
+            let max_scroll = compute_grid_max_scroll_with_banner(
+                vm.cards.len(),
+                has_active_client,
+                has_tag_cta,
+            );
+            self.draw_scrollbar(cards_rc, vm.grid_scroll_y, max_scroll);
         }
 
         // 5. Subtle single-line feedback strip at bottom ONLY when present
@@ -1922,6 +2082,284 @@ impl D2dUiRenderer {
         hits.push(HitRegion {
             rect: QR_CLOSE_BTN_RECT,
             hit: DashboardHit::CloseQrModal,
+        });
+    }
+
+    // ── Direct Tag Search CTA Banner (`Cerca e aggiungi "Nome#12345"`) ────────────────────────
+
+    unsafe fn draw_search_tag_cta_banner(
+        &self,
+        rc: DipRect,
+        target_tag: &str,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        let hovered = vm.hovered == Some(DashboardHit::SearchAddByTag);
+        let pressed = vm.pressed == Some(DashboardHit::SearchAddByTag);
+        self.fill_and_stroke_rrect(
+            rc,
+            14.0,
+            if hovered { C_CYAN_BG_HOVER } else { C_CYAN_BG },
+            if hovered { C_CYAN } else { C_CYAN_BORDER },
+            1.25,
+        );
+
+        let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
+        self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
+        self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, C_CYAN_BRIGHT);
+
+        let title = format!("Cerca e aggiungi \"{target_tag}\"");
+        self.draw_text(
+            &title,
+            &self.formats.card_title,
+            DipRect::new(rc.x + 66.0, rc.y + 10.0, rc.w - 252.0, 22.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            "Invia richiesta diretta su Wi-Fi/LAN, Tailscale o Signaling",
+            &self.formats.small,
+            DipRect::new(rc.x + 66.0, rc.y + 34.0, rc.w - 252.0, 18.0),
+            C_TEXT_SECONDARY,
+        );
+
+        let btn_rc = DipRect::new(rc.x + rc.w - 174.0, rc.y + 14.0, 160.0, 36.0);
+        self.draw_primary_gradient_button(btn_rc, "Cerca e aggiungi", hovered, pressed, false);
+
+        hits.push(HitRegion {
+            rect: rc,
+            hit: DashboardHit::SearchAddByTag,
+        });
+    }
+
+    // ── Unmissable Centered In-App Approval Modal (`480 × 360` DIP) ───────────────────────────
+
+    unsafe fn draw_pending_approval_modal(
+        &self,
+        ap: &PendingApprovalVm,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        if ap.request_id.trim().is_empty() {
+            return;
+        }
+        let rt = &self.rt;
+        let full = DipRect::new(0.0, 0.0, DASHBOARD_W as f32, DASHBOARD_H as f32);
+
+        // Dark translucent backdrop across the entire window: consumes all background clicks
+        // so the user cannot accidentally dismiss without making an explicit decision.
+        if let Ok(dim) = solid(rt, rgba(0x04, 0x08, 0x10, 0.78)) {
+            rt.FillRectangle(&full.to_d2d(), &dim);
+        }
+        hits.push(HitRegion {
+            rect: full,
+            hit: DashboardHit::ModalBackdropConsume,
+        });
+
+        // Subtle cyan radial halo behind the modal card
+        let card = APPROVAL_MODAL_RECT;
+        self.fill_radial_glow(
+            card.x + card.w * 0.5,
+            card.y + 30.0,
+            260.0,
+            110.0,
+            rgba(0x22, 0xD3, 0xEE, 0.14),
+            rgba(0x22, 0xD3, 0xEE, 0.0),
+        );
+
+        self.fill_and_stroke_rrect(card, 18.0, rgb(0x11, 0x1A, 0x2B), C_CYAN, 1.5);
+        hits.push(HitRegion {
+            rect: card,
+            hit: DashboardHit::ModalBackdropConsume,
+        });
+
+        let loc_label = if ap.location.trim().is_empty() {
+            "Rete esterna (WAN)"
+        } else {
+            ap.location.trim()
+        };
+        let distinct_tag = (!ap.from_tag.trim().is_empty()
+            && !ap.from_tag.trim().eq_ignore_ascii_case(ap.from_name.trim()))
+        .then_some(ap.from_tag.trim());
+        let layout = compute_approval_modal_layout(card, loc_label, distinct_tag);
+
+        // Row 1: Header title + countdown pill (strictly disjoint rects)
+        self.draw_text(
+            "Richiesta di connessione",
+            &self.formats.h2_center,
+            layout.title,
+            C_TEXT_PRIMARY,
+        );
+        let low_time = ap.seconds_left <= 10;
+        self.fill_and_stroke_rrect(
+            layout.timer,
+            11.0,
+            if low_time { C_AMBER_BG } else { C_CYAN_BG },
+            if low_time { C_AMBER_BORDER } else { C_CYAN_BORDER },
+            1.0,
+        );
+        let timer_label = format!("{}s", ap.seconds_left);
+        self.draw_text(
+            &timer_label,
+            &self.formats.pill_small,
+            layout.timer,
+            if low_time { C_AMBER } else { C_CYAN_BRIGHT },
+        );
+
+        // Row 2: Device name alone (centered, safe ellipsis if very long; never hides network provenance)
+        self.draw_text(
+            &ap.from_name,
+            &self.formats.title_center,
+            layout.device_name,
+            C_TEXT_PRIMARY,
+        );
+
+        // Row 3: Dedicated semantic network provenance pill (always 100% visible) + optional user tag
+        let (loc_bg, loc_border, loc_fg, loc_dot) = match classify_approval_location_tone(loc_label)
+        {
+            ApprovalLocationTone::LocalLan => (C_EMERALD_BG, C_EMERALD_BORDER, C_EMERALD, C_EMERALD),
+            ApprovalLocationTone::Tailscale => (C_CYAN_BG, C_CYAN_BORDER, C_CYAN_BRIGHT, C_CYAN),
+            ApprovalLocationTone::ExternalWan => (C_AMBER_BG, C_AMBER_BORDER, C_AMBER, C_AMBER),
+        };
+        self.fill_and_stroke_rrect(layout.location_pill, 12.0, loc_bg, loc_border, 1.0);
+        self.draw_glow_dot(
+            layout.location_pill.x + 12.0,
+            layout.location_pill.y + layout.location_pill.h * 0.5,
+            3.2,
+            loc_dot,
+        );
+        self.draw_text(
+            loc_label,
+            &self.formats.pill_small,
+            DipRect::new(
+                layout.location_pill.x + 18.0,
+                layout.location_pill.y,
+                (layout.location_pill.w - 24.0).max(16.0),
+                layout.location_pill.h,
+            ),
+            loc_fg,
+        );
+        if let (Some(tag_rc), Some(tag_str)) = (layout.tag_pill, distinct_tag) {
+            self.fill_and_stroke_rrect(tag_rc, 12.0, C_BTN_SEC, C_CARD_BORDER, 1.0);
+            self.draw_text(
+                tag_str,
+                &self.formats.pill_small,
+                DipRect::new(tag_rc.x + 8.0, tag_rc.y, (tag_rc.w - 16.0).max(16.0), tag_rc.h),
+                C_TEXT_SECONDARY,
+            );
+        }
+
+        // Row 4: Concise wrapped action line (never clipped at 100% or 150% DPI)
+        let action_line = if ap.is_friend_request {
+            if ap.already_known {
+                "Vuole collegarsi · aggiornerà il permesso"
+            } else {
+                "Vuole aggiungerti agli amici"
+            }
+        } else {
+            "Vuole connettersi a questo PC"
+        };
+        self.draw_text(
+            action_line,
+            &self.formats.small_center_wrap,
+            layout.action_line,
+            C_TEXT_SECONDARY,
+        );
+
+        // Row 5: Prominent Security Code box (shown whenever `!security_code.is_empty()`)
+        let center_box = layout.center_box;
+        if !ap.security_code.trim().is_empty() {
+            self.fill_and_stroke_rrect(
+                center_box,
+                14.0,
+                rgb(0x09, 0x1D, 0x2A),
+                C_CYAN_BORDER,
+                1.35,
+            );
+            self.draw_text(
+                "CODICE DI SICUREZZA",
+                &self.formats.micro_center,
+                DipRect::new(center_box.x + 12.0, center_box.y + 14.0, center_box.w - 24.0, 16.0),
+                C_CYAN,
+            );
+            self.draw_text(
+                &ap.security_code,
+                &self.formats.security_code_big,
+                DipRect::new(center_box.x + 12.0, center_box.y + 38.0, center_box.w - 24.0, 46.0),
+                C_CYAN_BRIGHT,
+            );
+            self.draw_text(
+                "Controlla che questo codice sia uguale sull'altro dispositivo",
+                &self.formats.small_center_wrap,
+                DipRect::new(center_box.x + 14.0, center_box.y + 92.0, center_box.w - 28.0, 36.0),
+                C_TEXT_SECONDARY,
+            );
+        } else {
+            self.fill_and_stroke_rrect(
+                center_box,
+                14.0,
+                rgb(0x0D, 0x19, 0x29),
+                C_CARD_BORDER,
+                1.1,
+            );
+            self.draw_glow_dot(
+                center_box.x + center_box.w * 0.5,
+                center_box.y + 32.0,
+                5.5,
+                C_EMERALD,
+            );
+            self.draw_text(
+                "Dispositivo già riconosciuto",
+                &self.formats.body_center_bold,
+                DipRect::new(center_box.x + 16.0, center_box.y + 50.0, center_box.w - 32.0, 22.0),
+                C_EMERALD,
+            );
+            self.draw_text(
+                "Scegli se consentire controllo completo, solo vista o rifiutare.",
+                &self.formats.small_center_wrap,
+                DipRect::new(center_box.x + 16.0, center_box.y + 80.0, center_box.w - 32.0, 40.0),
+                C_TEXT_SECONDARY,
+            );
+        }
+
+        // Row 6: 3 large, non-overlapping action buttons at bottom (`24 + 160 + 10 + 150 + 10 + 102 + 24 = 480`)
+        let (lbl_primary, lbl_secondary) = if ap.is_friend_request {
+            ("Consenti sempre", "Chiedi ogni volta")
+        } else {
+            ("Controllo completo", "Solo vista")
+        };
+
+        self.draw_primary_gradient_button(
+            layout.btn_accept_always,
+            lbl_primary,
+            vm.hovered == Some(DashboardHit::ApprovalAcceptAlways),
+            vm.pressed == Some(DashboardHit::ApprovalAcceptAlways),
+            false,
+        );
+        self.draw_secondary_button(
+            layout.btn_accept_once,
+            lbl_secondary,
+            vm.hovered == Some(DashboardHit::ApprovalAcceptOnce),
+            vm.pressed == Some(DashboardHit::ApprovalAcceptOnce),
+            false,
+        );
+        self.draw_danger_button(
+            layout.btn_deny,
+            "Rifiuta",
+            vm.hovered == Some(DashboardHit::ApprovalDeny),
+            vm.pressed == Some(DashboardHit::ApprovalDeny),
+        );
+
+        hits.push(HitRegion {
+            rect: layout.btn_accept_always,
+            hit: DashboardHit::ApprovalAcceptAlways,
+        });
+        hits.push(HitRegion {
+            rect: layout.btn_accept_once,
+            hit: DashboardHit::ApprovalAcceptOnce,
+        });
+        hits.push(HitRegion {
+            rect: layout.btn_deny,
+            hit: DashboardHit::ApprovalDeny,
         });
     }
 
@@ -3956,6 +4394,24 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?,
+        title_center: make_text_format(
+            dw,
+            ui,
+            14.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
+        security_code_big: make_text_format(
+            dw,
+            mono,
+            28.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
         section: make_text_format(
             dw,
             ui,
@@ -4027,6 +4483,15 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
+        )?,
+        small_center_wrap: make_text_format(
+            dw,
+            ui,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
         )?,
         small_right: make_text_format(
             dw,
@@ -4268,5 +4733,79 @@ mod tests {
                 assert!(intersect_rects(pkey[i], pkey[j]).is_none());
             }
         }
+
+        // In-app approval modal (480x360 centered inside 860x560) has zero overlap across
+        // title, countdown pill, device name, dedicated network provenance pill, optional user tag
+        // chip, wrapped action line, security code box, and all 3 bottom action buttons.
+        let card = APPROVAL_MODAL_RECT;
+        assert!(card.x >= 0.0 && card.y >= 0.0);
+        assert!(card.x + card.w <= DASHBOARD_W as f32);
+        assert!(card.y + card.h <= DASHBOARD_H as f32);
+
+        for (loc, tag) in [
+            ("Rete locale (LAN)", None),
+            ("Rete privata Tailscale", Some("CosminWorkstation#48291")),
+            (
+                "Rete esterna (WAN)",
+                Some("VeryLongRemoteUsernameXX#99999"),
+            ),
+            ("Questo PC (Localhost)", Some("Local#12345")),
+        ] {
+            let layout = compute_approval_modal_layout(card, loc, tag);
+            let mut parts = vec![
+                layout.title,
+                layout.timer,
+                layout.device_name,
+                layout.location_pill,
+                layout.action_line,
+                layout.center_box,
+                layout.btn_accept_always,
+                layout.btn_accept_once,
+                layout.btn_deny,
+            ];
+            if let Some(tag_rc) = layout.tag_pill {
+                parts.push(tag_rc);
+            }
+            for i in 0..parts.len() {
+                assert!(parts[i].x >= card.x, "part {i} left overflow for {loc:?}");
+                assert!(parts[i].y >= card.y, "part {i} top overflow for {loc:?}");
+                assert!(
+                    parts[i].x + parts[i].w <= card.x + card.w,
+                    "part {i} right overflow for {loc:?}"
+                );
+                assert!(
+                    parts[i].y + parts[i].h <= card.y + card.h,
+                    "part {i} bottom overflow for {loc:?}"
+                );
+                for j in (i + 1)..parts.len() {
+                    assert!(
+                        intersect_rects(parts[i], parts[j]).is_none(),
+                        "approval modal parts {i} and {j} overlap for loc={loc:?} tag={tag:?}"
+                    );
+                }
+            }
+        }
+
+        // Semantic provenance tone classification (LAN=LocalLan, Tailscale=Tailscale, WAN/empty=ExternalWan).
+        assert_eq!(
+            classify_approval_location_tone("Rete locale (LAN)"),
+            ApprovalLocationTone::LocalLan
+        );
+        assert_eq!(
+            classify_approval_location_tone("Questo PC (Localhost)"),
+            ApprovalLocationTone::LocalLan
+        );
+        assert_eq!(
+            classify_approval_location_tone("Rete privata Tailscale"),
+            ApprovalLocationTone::Tailscale
+        );
+        assert_eq!(
+            classify_approval_location_tone("Rete esterna (WAN)"),
+            ApprovalLocationTone::ExternalWan
+        );
+        assert_eq!(
+            classify_approval_location_tone(""),
+            ApprovalLocationTone::ExternalWan
+        );
     }
 }

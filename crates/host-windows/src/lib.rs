@@ -28,8 +28,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 use velox_core::friends::{
-    derive_velox_id, format_user_tag, generate_friend_secret, generate_unique_discriminator,
-    sanitize_username, FriendAccess, FriendEntry, FriendsStore,
+    derive_security_check_code, derive_velox_id, format_user_tag, generate_friend_secret,
+    generate_unique_discriminator, sanitize_username, FriendAccess, FriendEntry, FriendsStore,
 };
 use velox_core::nat::{
     discover_public_endpoint_stun, try_upnp_map_udp_port, try_upnp_unmap_udp_port, UpnpMapping,
@@ -900,9 +900,262 @@ pub(crate) fn discover_tailscale_ipv4() -> Option<String> {
         .map(|v4| v4.to_string())
 }
 
+fn is_excluded_virtual_or_vpn_adapter(friendly: &str, desc: &str) -> bool {
+    const EXCLUDED_TOKENS: &[&str] = &[
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "tap-",
+        "openvpn",
+        "nordlynx",
+        "zerotier",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "vmware",
+        "virtualbox",
+        "radmin",
+        "hamachi",
+    ];
+    let friendly_lower = friendly.to_ascii_lowercase();
+    let desc_lower = desc.to_ascii_lowercase();
+    EXCLUDED_TOKENS
+        .iter()
+        .any(|tok| friendly_lower.contains(tok) || desc_lower.contains(tok))
+}
+
+/// Enumerates active physical Windows LAN IPv4 interfaces along with their real `OnLinkPrefixLength`
+/// (`1..=30`, fallback `24`) via `iphlpapi.dll!GetAdaptersAddresses`, excluding loopback, tunnels,
+/// VPN/virtual NICs, link-local, public WAN, and Tailscale CGNAT (`100.64.0.0/10`) addresses.
+///
+/// Deduplicated by IPv4 address and capped at 8 entries, with the primary outbound LAN interface
+/// ordered first when present.
+pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
+    const MAX_LAN_IFACES: usize = 8;
+
+    #[cfg(windows)]
+    let mut ifaces: Vec<(Ipv4Addr, u8)> = {
+        const AF_INET: u32 = 2;
+        const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+        const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+        const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_BUFFER_OVERFLOW: u32 = 111;
+        const IF_OPER_STATUS_UP: u32 = 1;
+        const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+        const IF_TYPE_TUNNEL: u32 = 131;
+        const MAX_ADAPTERS_WALK: usize = 256;
+        const MAX_UNICAST_WALK: usize = 64;
+        const MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+        #[repr(C)]
+        struct SockaddrIn {
+            sin_family: u16,
+            sin_port: u16,
+            sin_addr: [u8; 4],
+            sin_zero: [u8; 8],
+        }
+
+        #[repr(C)]
+        struct SocketAddress {
+            lp_sockaddr: *const SockaddrIn,
+            i_sockaddr_length: i32,
+        }
+
+        #[repr(C)]
+        struct IpAdapterUnicastAddressLh {
+            length: u32,
+            flags: u32,
+            next: *const IpAdapterUnicastAddressLh,
+            address: SocketAddress,
+            prefix_origin: i32,
+            suffix_origin: i32,
+            dad_state: i32,
+            valid_lifetime: u32,
+            preferred_lifetime: u32,
+            lease_lifetime: u32,
+            on_link_prefix_length: u8,
+        }
+
+        #[repr(C)]
+        struct IpAdapterAddressesLhPrefix {
+            length: u32,
+            if_index: u32,
+            next: *const IpAdapterAddressesLhPrefix,
+            adapter_name: *const u8,
+            first_unicast_address: *const IpAdapterUnicastAddressLh,
+            first_anycast_address: *const core::ffi::c_void,
+            first_multicast_address: *const core::ffi::c_void,
+            first_dns_server_address: *const core::ffi::c_void,
+            dns_suffix: *const u16,
+            description: *const u16,
+            friendly_name: *const u16,
+            physical_address: [u8; 8],
+            physical_address_length: u32,
+            flags: u32,
+            mtu: u32,
+            if_type: u32,
+            oper_status: u32,
+        }
+
+        #[link(name = "iphlpapi")]
+        extern "system" {
+            fn GetAdaptersAddresses(
+                family: u32,
+                flags: u32,
+                reserved: *mut core::ffi::c_void,
+                adapter_addresses: *mut core::ffi::c_void,
+                size_pointer: *mut u32,
+            ) -> u32;
+        }
+
+        unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+
+        let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut buf_bytes: u32 = 16_384;
+        let mut buf: Vec<u64> = vec![0u64; (buf_bytes as usize).div_ceil(8)];
+        let mut status = ERROR_BUFFER_OVERFLOW;
+
+        for _ in 0..4 {
+            let mut size_param = buf_bytes;
+            // SAFETY: `buf` is 8-byte aligned with at least `size_param` writable bytes.
+            status = unsafe {
+                GetAdaptersAddresses(
+                    AF_INET,
+                    flags,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size_param,
+                )
+            };
+            if status == ERROR_SUCCESS {
+                break;
+            }
+            if status != ERROR_BUFFER_OVERFLOW
+                || size_param == 0
+                || (size_param as usize) > MAX_BUF_BYTES
+            {
+                break;
+            }
+            buf_bytes = size_param.saturating_add(1024);
+            buf.resize((buf_bytes as usize).div_ceil(8), 0u64);
+        }
+
+        if status == ERROR_SUCCESS && !buf.is_empty() {
+            let min_adapter_len = std::mem::size_of::<IpAdapterAddressesLhPrefix>();
+            let min_unicast_prefix_len =
+                std::mem::offset_of!(IpAdapterUnicastAddressLh, on_link_prefix_length) + 1;
+            let mut cur = buf.as_ptr().cast::<IpAdapterAddressesLhPrefix>();
+            let mut adapters_walked = 0usize;
+
+            while !cur.is_null() && adapters_walked < MAX_ADAPTERS_WALK && out.len() < MAX_LAN_IFACES
+            {
+                adapters_walked += 1;
+                // SAFETY: `cur` points within the OS-populated `IP_ADAPTER_ADDRESSES_LH` buffer.
+                let adapter = unsafe { &*cur };
+                if (adapter.length as usize) < min_adapter_len {
+                    break;
+                }
+                let next_adapter = adapter.next;
+
+                let is_up = adapter.oper_status == IF_OPER_STATUS_UP;
+                let is_excluded_type = adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+                    || adapter.if_type == IF_TYPE_TUNNEL;
+                if is_up && !is_excluded_type {
+                    // SAFETY: Windows initializes `friendly_name` and `description` as NUL-terminated UTF-16 or NULL.
+                    let friendly = unsafe { wide_ptr_to_string(adapter.friendly_name) };
+                    let desc = unsafe { wide_ptr_to_string(adapter.description) };
+                    if !is_excluded_virtual_or_vpn_adapter(&friendly, &desc) {
+                        let mut ucur = adapter.first_unicast_address;
+                        let mut unicast_walked = 0usize;
+                        while !ucur.is_null()
+                            && unicast_walked < MAX_UNICAST_WALK
+                            && out.len() < MAX_LAN_IFACES
+                        {
+                            unicast_walked += 1;
+                            // SAFETY: `ucur` points to a valid `IP_ADAPTER_UNICAST_ADDRESS` node.
+                            let uni = unsafe { &*ucur };
+                            let next_uni = uni.next;
+                            if !uni.address.lp_sockaddr.is_null()
+                                && uni.address.i_sockaddr_length
+                                    >= std::mem::size_of::<SockaddrIn>() as i32
+                            {
+                                // SAFETY: `lp_sockaddr` has at least `size_of::<SockaddrIn>()` readable bytes.
+                                let sin = unsafe { &*uni.address.lp_sockaddr };
+                                if u32::from(sin.sin_family) == AF_INET {
+                                    let ip = Ipv4Addr::from(sin.sin_addr);
+                                    if ip.is_private()
+                                        && !ip.is_loopback()
+                                        && !ip.is_link_local()
+                                        && !is_tailscale_cgnat(ip)
+                                        && !out.iter().any(|(existing, _)| *existing == ip)
+                                    {
+                                        let prefix = if (uni.length as usize)
+                                            >= min_unicast_prefix_len
+                                            && (1..=30).contains(&uni.on_link_prefix_length)
+                                        {
+                                            uni.on_link_prefix_length
+                                        } else {
+                                            24
+                                        };
+                                        out.push((ip, prefix));
+                                    }
+                                }
+                            }
+                            ucur = next_uni;
+                        }
+                    }
+                }
+                cur = next_adapter;
+            }
+        }
+        out
+    };
+
+    #[cfg(not(windows))]
+    let mut ifaces: Vec<(Ipv4Addr, u8)> = Vec::new();
+
+    // Keep the primary default-route outbound LAN interface at index 0 when enumerated.
+    if ifaces.len() > 1 {
+        for probe_target in ["192.0.2.1:80", "8.8.8.8:80"] {
+            if let Some(primary_v4) = probe_outbound_ipv4(probe_target) {
+                if let Some(pos) = ifaces.iter().position(|(ip, _)| *ip == primary_v4) {
+                    if pos > 0 {
+                        let entry = ifaces.remove(pos);
+                        ifaces.insert(0, entry);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    ifaces.truncate(MAX_LAN_IFACES);
+    ifaces
+}
+
 /// Discovers local outbound LAN IPv4 address(es) without transmitting any packets.
+///
+/// Prefers real active LAN adapters enumerated via [`discover_local_lan_ifaces`], falling back to
+/// outbound UDP route probes only when adapter enumeration returns empty.
 pub(crate) fn discover_local_lan_ips() -> Vec<String> {
-    let mut ips = Vec::new();
+    let mut ips: Vec<String> = discover_local_lan_ifaces()
+        .into_iter()
+        .map(|(ip, _)| ip.to_string())
+        .collect();
+    if !ips.is_empty() {
+        return ips;
+    }
     for probe_target in ["192.0.2.1:80", "8.8.8.8:80", "10.255.255.255:1"] {
         if let Some(v4) = probe_outbound_ipv4(probe_target) {
             if is_tailscale_cgnat(v4) {
@@ -1230,13 +1483,42 @@ enum YesNoCancelChoice {
 }
 
 #[cfg(windows)]
-fn show_yes_no_cancel_prompt(
+static APPROVAL_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn generate_approval_request_id() -> String {
+    use std::fmt::Write as _;
+    use std::sync::atomic::AtomicU64;
+
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let bytes = if let Ok(tok) = generate_auth_token() {
+        [
+            tok[0], tok[1], tok[2], tok[3], tok[4], tok[5], tok[6], tok[7],
+        ]
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mix = nanos
+            ^ ((std::process::id() as u64).rotate_left(17))
+            ^ FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mix.to_le_bytes()
+    };
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn show_yes_no_cancel_prompt_locked(
     title: &str,
     body: &str,
     use_wts: bool,
     timeout_secs: u32,
 ) -> YesNoCancelChoice {
-    use std::sync::OnceLock;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, HWND};
     use windows::Win32::System::LibraryLoader::{
@@ -1261,12 +1543,6 @@ fn show_yes_no_cancel_prompt(
             }
         }
     }
-
-    static APPROVAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let lock = APPROVAL_LOCK.get_or_init(|| Mutex::new(()));
-    let Ok(_guard) = lock.try_lock() else {
-        return YesNoCancelChoice::Busy;
-    };
 
     let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1358,14 +1634,204 @@ fn show_yes_no_cancel_prompt(
 }
 
 #[cfg(windows)]
-fn prompt_friend_approval(
-    friend_name: &str,
-    client_name: &str,
+fn prompt_via_in_app_dashboard_or_wts(
+    config_dir: &Path,
+    mut req: service::PendingApprovalRequest,
+    fallback_title: &str,
+    fallback_body: &str,
     use_wts: bool,
+    timeout_secs: u32,
+    notify_ui: &(dyn Fn() + Send + Sync),
+) -> YesNoCancelChoice {
+    struct PendingApprovalCleanupGuard<'a>(&'a Path);
+    impl Drop for PendingApprovalCleanupGuard<'_> {
+        fn drop(&mut self) {
+            service::clear_pending_approval_files(self.0);
+        }
+    }
+
+    let lock = APPROVAL_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
+        return YesNoCancelChoice::Busy;
+    };
+
+    let now_unix = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    req.request_id = generate_approval_request_id();
+    req.expires_unix = now_unix.saturating_add(u64::from(timeout_secs));
+
+    service::clear_pending_approval_files(config_dir);
+    let _cleanup_guard = PendingApprovalCleanupGuard(config_dir);
+
+    let ev_req = service::create_or_open_admin_event(service::EVENT_APPROVAL_REQUEST);
+    let ev_ack = service::create_or_open_admin_event(service::EVENT_APPROVAL_ACK);
+    let ev_dec = service::create_or_open_admin_event(service::EVENT_APPROVAL_DECISION);
+    if let Some(ref h) = ev_ack {
+        let _ = service::reset_admin_event(h);
+    }
+    if let Some(ref h) = ev_dec {
+        let _ = service::reset_admin_event(h);
+    }
+    service::reset_in_process_approval_ack();
+
+    if let Err(err) = service::write_pending_approval(config_dir, &req) {
+        tracing::warn!(
+            error = %err,
+            "failed to write pending_approval.json; falling back to native WTS/MessageBox prompt"
+        );
+        return show_yes_no_cancel_prompt_locked(
+            fallback_title,
+            fallback_body,
+            use_wts,
+            timeout_secs,
+        );
+    }
+
+    if let Some(ref h) = ev_req {
+        let _ = service::signal_event_handle(h);
+    } else {
+        let _ = service::signal_admin_event(service::EVENT_APPROVAL_REQUEST);
+    }
+    notify_ui();
+
+    let map_choice = |choice: service::ApprovalDecisionKind| match choice {
+        service::ApprovalDecisionKind::Yes => YesNoCancelChoice::Yes,
+        service::ApprovalDecisionKind::No => YesNoCancelChoice::No,
+        service::ApprovalDecisionKind::Cancel => YesNoCancelChoice::Cancel,
+    };
+
+    // Wait up to 1500ms for the live Velox Dashboard to ACK that it is showing the Direct2D modal.
+    let start = Instant::now();
+    let ack_deadline = Duration::from_millis(1_500);
+    let mut acked = false;
+    while start.elapsed() < ack_deadline {
+        if let Some(dec) = service::read_pending_decision(config_dir) {
+            if dec.request_id == req.request_id {
+                return map_choice(dec.choice);
+            }
+        }
+        if service::take_in_process_approval_ack() {
+            acked = true;
+            break;
+        }
+        let rem_ms = ack_deadline
+            .saturating_sub(start.elapsed())
+            .as_millis()
+            .min(100) as u32;
+        if rem_ms == 0 {
+            break;
+        }
+        if let Some(ref h) = ev_ack {
+            if service::wait_admin_event(h, rem_ms) {
+                acked = true;
+                break;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(u64::from(rem_ms.min(50))));
+        }
+    }
+
+    if !acked {
+        if let Some(dec) = service::read_pending_decision(config_dir) {
+            if dec.request_id == req.request_id {
+                return map_choice(dec.choice);
+            }
+        }
+        if service::take_in_process_approval_ack() {
+            acked = true;
+        }
+    }
+
+    if acked {
+        tracing::info!(
+            request_id = %req.request_id,
+            "Velox Dashboard ACKed in-app approval modal; waiting for user decision"
+        );
+        let total_timeout = Duration::from_secs(u64::from(timeout_secs));
+        while start.elapsed() < total_timeout {
+            if let Some(dec) = service::read_pending_decision(config_dir) {
+                if dec.request_id == req.request_id {
+                    return map_choice(dec.choice);
+                }
+            }
+            let rem_ms = total_timeout
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .min(150) as u32;
+            if rem_ms == 0 {
+                break;
+            }
+            if let Some(ref h) = ev_dec {
+                let _ = service::wait_admin_event(h, rem_ms);
+            } else {
+                std::thread::sleep(Duration::from_millis(u64::from(rem_ms)));
+            }
+        }
+        if let Some(dec) = service::read_pending_decision(config_dir) {
+            if dec.request_id == req.request_id {
+                return map_choice(dec.choice);
+            }
+        }
+        return YesNoCancelChoice::Cancel;
+    }
+
+    // No live Dashboard ACKed within 1.5s (closed / locked screen / headless): clear pending file
+    // first so a newly opened Dashboard will not show a duplicate prompt, then fall back to WTS.
+    service::clear_pending_approval_files(config_dir);
+    tracing::info!(
+        request_id = %req.request_id,
+        "no live Dashboard ACK within 1.5s; falling back to native WTS/MessageBox approval prompt"
+    );
+    show_yes_no_cancel_prompt_locked(fallback_title, fallback_body, use_wts, timeout_secs)
+}
+
+#[cfg(windows)]
+fn prompt_friend_approval(
+    config_dir: &Path,
+    friend_name: &str,
+    friend_tag: Option<&str>,
+    client_name: &str,
+    location: &str,
+    use_wts: bool,
+    notify_ui: &(dyn Fn() + Send + Sync),
 ) -> HostAuthDecision {
     let title = "Richiesta di connessione Velox";
-    let body = build_approval_prompt_body(friend_name, client_name);
-    match show_yes_no_cancel_prompt(title, &body, use_wts, APPROVAL_TIMEOUT_SECS) {
+    let clean_location = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
+    let body = format!(
+        "{}\n\nProvenienza: {clean_location}",
+        build_approval_prompt_body(friend_name, client_name)
+    );
+    let clean_friend = sanitize_prompt_label(friend_name, "Amico", 48);
+    let clean_client = sanitize_prompt_label(client_name, "", 32);
+    let display_from = if clean_client.is_empty() || clean_client.eq_ignore_ascii_case(&clean_friend)
+    {
+        clean_friend
+    } else {
+        format!("{clean_friend} ({clean_client})")
+    };
+    let req = service::PendingApprovalRequest {
+        request_id: String::new(),
+        is_friend_request: false,
+        from_name: display_from,
+        from_tag: friend_tag
+            .map(|t| sanitize_prompt_label(t, "", 48))
+            .unwrap_or_default(),
+        security_code: String::new(),
+        location: clean_location,
+        already_known: true,
+        expires_unix: 0,
+    };
+    match prompt_via_in_app_dashboard_or_wts(
+        config_dir,
+        req,
+        title,
+        &body,
+        use_wts,
+        APPROVAL_TIMEOUT_SECS,
+        notify_ui,
+    ) {
         YesNoCancelChoice::Yes => HostAuthDecision::AllowFullControl,
         YesNoCancelChoice::No => HostAuthDecision::AllowViewOnly,
         YesNoCancelChoice::Busy => {
@@ -1382,22 +1848,57 @@ fn prompt_friend_approval(
 
 #[cfg(not(windows))]
 fn prompt_friend_approval(
+    _config_dir: &Path,
     _friend_name: &str,
+    _friend_tag: Option<&str>,
     _client_name: &str,
+    _location: &str,
     _use_wts: bool,
+    _notify_ui: &(dyn Fn() + Send + Sync),
 ) -> HostAuthDecision {
     HostAuthDecision::Deny("connection rejected by host".to_owned())
 }
 
 #[cfg(windows)]
 fn prompt_incoming_friend_request(
+    config_dir: &Path,
     req: &IncomingFriendRequest,
+    location: &str,
     already_known: bool,
     use_wts: bool,
+    notify_ui: &(dyn Fn() + Send + Sync),
 ) -> Result<FriendAccess, String> {
     let title = "Velox — Richiesta di connessione";
-    let body = build_friend_request_prompt_body(req, already_known);
-    match show_yes_no_cancel_prompt(title, &body, use_wts, FRIEND_REQUEST_PROMPT_TIMEOUT_SECS) {
+    let clean_location = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
+    let body = format!(
+        "{}\n\nProvenienza: {clean_location}",
+        build_friend_request_prompt_body(req, already_known)
+    );
+    let raw_name = sanitize_prompt_label(&req.from_name, "", 48);
+    let from_name = if raw_name.is_empty() {
+        sanitize_prompt_label(&req.from_tag, "Un dispositivo", 48)
+    } else {
+        raw_name
+    };
+    let pending = service::PendingApprovalRequest {
+        request_id: String::new(),
+        is_friend_request: true,
+        from_name,
+        from_tag: sanitize_prompt_label(&req.from_tag, "", 48),
+        security_code: derive_security_check_code(&req.from_cert_sha256),
+        location: clean_location,
+        already_known,
+        expires_unix: 0,
+    };
+    match prompt_via_in_app_dashboard_or_wts(
+        config_dir,
+        pending,
+        title,
+        &body,
+        use_wts,
+        FRIEND_REQUEST_PROMPT_TIMEOUT_SECS,
+        notify_ui,
+    ) {
         YesNoCancelChoice::Yes => Ok(FriendAccess::Unattended),
         YesNoCancelChoice::No => Ok(FriendAccess::AskApproval),
         YesNoCancelChoice::Busy => Err("Altra richiesta già attiva sull'host".to_owned()),
@@ -1408,9 +1909,12 @@ fn prompt_incoming_friend_request(
 
 #[cfg(not(windows))]
 fn prompt_incoming_friend_request(
+    _config_dir: &Path,
     _req: &IncomingFriendRequest,
+    _location: &str,
     _already_known: bool,
     _use_wts: bool,
+    _notify_ui: &(dyn Fn() + Send + Sync),
 ) -> Result<FriendAccess, String> {
     Err("Richiesta rifiutata dall'utente".to_owned())
 }
@@ -3868,7 +4372,20 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         }
         let active_user_tag: Arc<RwLock<Option<String>>> =
             Arc::new(RwLock::new(current_settings.current_user_tag()));
+        let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
+            Arc::new(Mutex::new(None));
+        let tray_notifier_slot_for_cb = Arc::clone(&tray_notifier_slot);
+        let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Ok(guard) = tray_notifier_slot_for_cb.lock() {
+                if let Some(ref notifier) = *guard {
+                    notifier.notify_status_changed();
+                }
+            }
+        });
+
         let friends_for_auth = Arc::clone(&friends_store);
+        let id_dir_for_auth = id_dir.clone();
+        let notify_ui_for_auth = Arc::clone(&notify_ui);
         let use_wts_for_auth = opts.system_host_mode || running_as_system;
         let auth_hook: HostAuthHook = Arc::new(move |req: IncomingAuthRequest| {
             let matched = friends_for_auth
@@ -3900,14 +4417,25 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     HostAuthDecision::AllowViewOnly
                 }
                 FriendAccess::AskApproval => {
+                    let location = updater::resolve_client_location_local(req.remote_addr.ip())
+                        .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
                     tracing::info!(
                         friend_name = %friend.name,
                         velox_id = %friend.velox_id,
                         client_name = %req.client_name,
                         remote = %req.remote_addr,
+                        location = %location,
                         "prompting host user for friend connection approval"
                     );
-                    prompt_friend_approval(&friend.name, &req.client_name, use_wts_for_auth)
+                    prompt_friend_approval(
+                        &id_dir_for_auth,
+                        &friend.name,
+                        friend.user_tag.as_deref(),
+                        &req.client_name,
+                        &location,
+                        use_wts_for_auth,
+                        notify_ui_for_auth.as_ref(),
+                    )
                 }
             }
         });
@@ -4035,18 +4563,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let host_accepting_connections: Arc<AtomicBool> =
             Arc::new(AtomicBool::new(current_settings.host_accepting_connections));
 
-        let tray_notifier_slot: Arc<Mutex<Option<crate::tray::TrayStatusNotifier>>> =
-            Arc::new(Mutex::new(None));
-        let tray_notifier_slot_for_cb = Arc::clone(&tray_notifier_slot);
-        let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Ok(guard) = tray_notifier_slot_for_cb.lock() {
-                if let Some(ref notifier) = *guard {
-                    notifier.notify_status_changed();
-                }
-            }
-        });
-
         let friends_for_req = Arc::clone(&friends_store);
+        let id_dir_for_req = id_dir.clone();
         let friends_path_for_req = friends_path.clone();
         let active_tag_for_req = Arc::clone(&active_user_tag);
         let sig_cfg_for_req = Arc::clone(&signaling_server_cfg);
@@ -4078,9 +4596,12 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 "incoming encrypted connection request; prompting host user"
             );
             let chosen_access = match prompt_incoming_friend_request(
+                &id_dir_for_req,
                 &req,
+                &location,
                 already_known,
                 use_wts_for_auth,
+                notify_ui_for_req.as_ref(),
             ) {
                 Ok(access) => access,
                 Err(reason) => return FriendRequestDecision::Reject(reason),
@@ -5796,7 +6317,7 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         port,
         pairing_code,
         fps: effective_settings.host_fps.max(1),
-        elevated: true,
+        elevated: service::is_running_as_admin(),
         running_as_system: live.as_ref().is_none_or(|s| s.running_as_system),
         companion_service_mode: true,
         live_status_dir: Some(live_status_dir),
@@ -6490,5 +7011,51 @@ mod tests {
         assert!(lines[0].contains("url=\"https://example.com/ok\""));
         assert!(lines[0].contains("detail=\"opened_via_console_user\""));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lan_adapter_filter_excludes_vpn_and_virtual_nics_and_allows_physical() {
+        assert!(is_excluded_virtual_or_vpn_adapter("Tailscale", "Tailscale Tunnel"));
+        assert!(is_excluded_virtual_or_vpn_adapter("wg0", "WireGuard Tunnel"));
+        assert!(is_excluded_virtual_or_vpn_adapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"));
+        assert!(is_excluded_virtual_or_vpn_adapter("VMware Network Adapter VMnet8", ""));
+        assert!(is_excluded_virtual_or_vpn_adapter("Ethernet 2", "VirtualBox Host-Only Ethernet Adapter"));
+        assert!(is_excluded_virtual_or_vpn_adapter("ZeroTier One", "ZeroTier Virtual Port"));
+        assert!(is_excluded_virtual_or_vpn_adapter("NordLynx", "Wintun Userspace Tunnel"));
+        assert!(is_excluded_virtual_or_vpn_adapter("OpenVPN", "TAP-Windows Adapter V9"));
+        assert!(is_excluded_virtual_or_vpn_adapter("Radmin VPN", "LogMeIn Hamachi"));
+
+        assert!(!is_excluded_virtual_or_vpn_adapter(
+            "Ethernet",
+            "Realtek PCIe 2.5GbE Family Controller"
+        ));
+        assert!(!is_excluded_virtual_or_vpn_adapter(
+            "Wi-Fi",
+            "Intel(R) Wi-Fi 6E AX211 160MHz"
+        ));
+
+        let ifaces = discover_local_lan_ifaces();
+        assert!(ifaces.len() <= 8);
+        for &(ip, prefix) in &ifaces {
+            assert!(ip.is_private() && !ip.is_loopback() && !ip.is_link_local());
+            assert!(!is_tailscale_cgnat(ip));
+            assert!((1..=30).contains(&prefix));
+        }
+
+        // On Windows hosts with an active non-CGNAT private outbound LAN route, verify
+        // `GetAdaptersAddresses` actually returns at least one interface (not an empty fallback).
+        #[cfg(windows)]
+        {
+            if let Some(out_v4) = probe_outbound_ipv4("192.0.2.1:80")
+                .or_else(|| probe_outbound_ipv4("8.8.8.8:80"))
+            {
+                if out_v4.is_private() && !is_tailscale_cgnat(out_v4) {
+                    assert!(
+                        !ifaces.is_empty(),
+                        "GetAdaptersAddresses returned empty despite active LAN route {out_v4}"
+                    );
+                }
+            }
+        }
     }
 }

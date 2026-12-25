@@ -3,7 +3,11 @@
 > Mappa di navigazione del progetto (aggiornare a ogni aggiunta/spostamento di moduli, simboli pubblici o dipendenze).
 
 ## 0. Stato Progetto & Matrice Dispositivi
-- **Stato attuale:** **TUTTE LE FASI 1–5 + PARSEC KILLER + AG-SYNC BIDIREZIONALE + HOSTING OPT-IN + FORTRESS SECURITY + ALWAYS-ADMIN ZERO-UAC + DIRECTX 12 OPZIONALE + KICK/BLOCCA DAL BADGE + SISTEMA AMICI `Username#12345` + ZERO-FRICTION UI PC/ANDROID + QR CODE NATIVO + mDNS/UDP RICERCA PER NOME + TWINDESK KILLER (`fx2` RESUMABLE CHUNKED TRANSFER, SOFTWARE KVM EDGE-CROSSING, `tdv2` INPUT DATAGRAM LANE, DSCP QoS, WAKE-ON-LAN, MEDIA REMOTE, REZUME `OpenUrl` ZERO-SYSTEM-BROWSER, CRONOLOGIA APPUNTI 20 CLIP, PASSWORD-SAFE CLIPBOARD, ANDROID QUICK SETTINGS TILE, STYLUS/S-PEN, `Ctrl+K`, QUIET-WHEN-IDLE, BULLETPROOF `PackageInstaller` & ZERO-STALE P2P UPDATER) (`v0.18.0`) IMPLEMENTATE, VERIFICATE & AUDITATE (2 ROUND AUDIT OSTILE ISOLATO PASS — `v0.18.0`, `307/307` test Rust OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`)**
+- **Stato attuale:** **TUTTE LE FASI 1–5 + PARSEC KILLER + AG-SYNC BIDIREZIONALE + HOSTING OPT-IN + FORTRESS SECURITY + ALWAYS-ADMIN ZERO-UAC + DIRECTX 12 OPZIONALE + KICK/BLOCCA DAL BADGE + SISTEMA AMICI `Username#12345` + ZERO-FRICTION UI PC/ANDROID + QR CODE NATIVO + mDNS/UDP RICERCA PER NOME + TWINDESK KILLER (`fx2` RESUMABLE, EDGE-KVM, `tdv2`, WoL, MEDIA, REZUME, CRONOLOGIA APPUNTI, QUICK TILE, STYLUS, `Ctrl+K`, QUIET-WHEN-IDLE) + IN-APP DIRECT2D APPROVAL MODAL & PUBLIC-WIFI PER-NIC LAN DISCOVERY (`v0.18.1`) IMPLEMENTATE, VERIFICATE & AUDITATE (2 ROUND AUDIT OSTILE ISOLATO PASS — `v0.18.1`, `313/313` test Rust OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`)**
+  - **In-App Approval Modal, Public Wi-Fi LAN Firewall & Per-NIC Discovery (`v0.18.1`, `service.rs`, `discovery.rs`, `lib.rs`, `ui_d2d.rs`, `tray.rs`, `updater.rs`, `TailscalePeerDiscovery.kt`, `ConnectScreen.kt`, `install-host-elevated.ps1`):**
+    - **Modale Direct2D In-App di Approvazione (`480×360` DIP, `ui_d2d.rs` + `tray.rs` + `service.rs` + `lib.rs`):** sostituisce i popup invisibili `WTSSendMessageW` con un modal nativo dentro `Velox.exe` (`CODICE DI SICUREZZA` in Consolas 28pt, badge semantico separato per provenienza `LAN`/`Tailscale`/`WAN` non oscurabile, 3 pulsanti chiari, `ESC` -> Rifiuta, `SW_RESTORE` + foreground + flash + beep). IPC blindato `SYSTEM + Administrators` (`pending_approval.json` / `pending_decision.json` creati via `CreateFileW`+`SECURITY_ATTRIBUTES` anti-TOCTOU/reparse + eventi `Global\VeloxApprovalRequest/Ack/Decision`), ACK esclusivamente sul thread UI dopo verifica `is_input_desktop_default()` (`OpenInputDesktop` + `CloseDesktop` RAII) e `ModalOpenGuard` (incluso `TrackPopupMenu`), fallback automatico a `WTSSendMessageW` dopo `1.5s` su Lock Screen / UAC / Dashboard chiusa.
+    - **LAN Discovery su Wi-Fi/Ethernet "Pubblica" & Per-NIC reale (`service.rs`, `lib.rs`, `discovery.rs`, `TailscalePeerDiscovery.kt`):** regole Firewall LAN (`UDP 47984`, `UDP 47986`, `UDP 5353`) passate a `profile=any` mantenendo stretto `remoteip=LocalSubnet` (zero esposizione WAN); enumerazione reale NIC Windows via `iphlpapi.dll!GetAdaptersAddresses` (`discover_local_lan_ifaces()` con `OnLinkPrefixLength` reale e `compute_subnet_broadcast`) e socket per-NIC LAN paralleli su Android (`255.255.255.255` + directed subnet broadcast, escludendo VPN/Tailscale/virtuali) così Tailscale/Hyper-V/WSL non bloccano mai il discovery locale.
+    - **Ricerca diretta `Username#12345` dalla barra Home (PC + Android):** scrivendo un tag nella barra di ricerca Home appare subito il CTA **`Cerca e aggiungi "<Tag>"`** (escludendo il proprio tag e dispositivi già visibili/salvati, Invio immediato, retry fresh scan senza cache stantia `includeSavedCache = false` su Android) con feedback progressivo veritiero e spiegazione chiara su reti LAN vs reti Internet separate.
   - **TwinDesk Killer Engine (`v0.18.0`, `clipboard_history.rs`, `file_sync.rs`, `kvm.rs`, `protocol.rs`, `settings.rs`, `transport.rs`, `lib.rs`, `updater.rs`, `tray.rs`, `ui_d2d.rs`, `overlay_d2d.rs`, `window.rs`, `VeloxClipboardTileService.kt`, `ClipboardHistoryStore.kt`, `TouchController.kt`, `MainActivity.kt`, `QuickKeyBar.kt`):**
     - **`fx2`-Beater Resumable Chunked Transfer (`file_sync.rs` + `file_sync_host.rs` + `client-windows` + `core-ffi`):** trasferimenti interrotti di file `>= 256 KiB` salvano `.velox-resume/<sha256>.part` verificati con handle `File` anti-TOCTOU/reparse (`VerifiedLocalResume` sotto `RESUME_LOCK`) e riprendono dal byte esatto con verifica SHA-256 prefisso + SHA-256 finale + fallback automatico `v0.17` (`ResumeHandshakeUnsupported` -> `send_push_stream_legacy`/`request_pull_stream_legacy`).
     - **Software KVM Edge-Crossing (`kvm.rs` + `settings.rs::KvmEdge` + `HostEvent::SessionModeChanged { kvm_only }`):** attraversa il bordo configurato dello schermo (`virtual_screen_rect()` multi-monitor safe, anti-bounce `80ms`, `SetCursorPos` verificato prima dell'aggancio) per controllare un altro PC/Android con **solo Mouse + Tastiera + Appunti (`0%` GPU video encoding, `< 1 ms` LAN su datagrammi `tdv2` + `CoalescedMouseSlot` lock-free + canale discreto unbounded anti-drop + `catch_unwind` su hook LL)**. Rientro garantito via bordo opposto, `Ctrl+Alt+S` (tracciamento `KvmModifierState` pre-swallow con esclusione `AltGr`), `Esc×3` o disconnect.
@@ -80,7 +84,7 @@ Parsec ma Meglio/
 ├── PROJECT_GRAPH.md                            # Questa mappa
 ├── docs/assets/                                # `hero-banner.png`, `velox-icon.png`, `windows-dashboard.png`, `android-connect.png`, `android-share.png`
 ├── installer/
-│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 (`Velox-Setup.exe`, `v0.15.0`)**: `PrivilegesRequired=admin`, pagina custom *"Scegli il tuo Username Velox"* (`--username`, saltata in `/VERYSILENT`), stop pulito `VeloxService`, installa `%ProgramFiles%\Velox\Velox.exe`, `--install-service --silent --no-relaunch --no-desktop-shortcut`, `[UninstallRun]` `--uninstall-service --silent`, 0 warning
+│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 (`Velox-Setup.exe`, `v0.18.1`)**: `PrivilegesRequired=admin`, pagina custom *"Scegli il tuo Username Velox"* (`--username`, saltata in `/VERYSILENT`), stop pulito `VeloxService`, installa `%ProgramFiles%\Velox\Velox.exe`, `--install-service --silent --no-relaunch --no-desktop-shortcut`, `[UninstallRun]` `--uninstall-service --silent`, 0 warning
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 │   ├── build-installer.ps1                     # Compila release `Velox.exe` + `ISCC.exe installer\velox.iss` -> `target\release\Velox-Setup.exe` + SHA-256
@@ -116,28 +120,28 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register..PresenceStatus + **`RegisterTag`, `TagRegistered`, `LookupByTag`, `PeerFoundByTag`** `v0.15.0`)
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq, **TagOwner legato a `owner_token` anti-hijack, `ever_issued_tags` non ripetibile, rate-limit rename 3/10m & anti-enumerazione 10/5m**)
 │   │       └── client.rs                       # register_peer, `register_peer_with_tag`, lookup_peer, `lookup_peer_by_tag`, `punch_and_lookup_by_tag_on_socket`, send_udp_punch_burst, check_presence
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 113 test)
-│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.0.0) via `llvm-windres`
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 119 test)
+│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.1.0) via `llvm-windres`
 │   │   └── src/
 │   │       ├── kvm.rs                          # **Native Software KVM Edge-Crossing (`v0.18.0`)**: `EdgeKvmController`, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` con `catch_unwind` + `PeekMessageW` anti-deadlock + `virtual_screen_rect()` multi-monitor + `SetCursorPos` verificato + `KvmModifierState` (`Ctrl+Alt+S` anti-AltGr) + `Esc×3` + `CoalescedMouseSlot` lock-free + canale discreto unbounded + `tdv2` 0% GPU
-│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `HostEvent::{PowerAction, SetHostVolume, MediaAction(SendInput 12/s), OpenUrl(Zero-SYSTEM-Browser + Medium Explorer token de-elevation), SessionModeChanged(kvm_only 0% GPU)}`, Zero-Copy VRAM, `HostClipboardDaemon`, `file_sync_host`)
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `discover_local_lan_ifaces()` via `iphlpapi.dll!GetAdaptersAddresses`, `prompt_via_in_app_dashboard_or_wts`, `HostEvent::{PowerAction, SetHostVolume, MediaAction, OpenUrl, SessionModeChanged}`, Zero-Copy VRAM, `HostClipboardDaemon`, `file_sync_host`)
 │   │       ├── file_sync_host.rs               # Ag-Sync Host Windows + fallback `ResumeHandshakeUnsupported` -> `send_push_stream_legacy` (`v0.18.0`)
 │   │       ├── display_mgr.rs                  # Multi-monitor Win32 (`enumerate_displays`, `resolve_dxgi_output`, `apply_display_mode` + RAII `DisplayResolutionGuard`)
-│   │       ├── service.rs                      # Servizio Windows `VeloxService` (`LocalSystem`) opt-in standby, Always-Admin Zero-UAC, `is_running_as_system_or_uncertain()` & `is_process_elevated()` fail-closed, `VeloxAutostart`, Firewall Fortress (+ `UDP 5353` mDNS `LocalSubnet`), `ServiceLiveStatus`
+│   │       ├── service.rs                      # Servizio Windows `VeloxService` (`LocalSystem`) opt-in standby, Always-Admin Zero-UAC, Firewall LAN `profile=any` + `LocalSubnet`, IPC In-App Approval `SYSTEM+Admins` (`PendingApprovalRequest`/`PendingApprovalDecision`, `CreateFileW`+`SECURITY_ATTRIBUTES`, `is_input_desktop_default()`), `VeloxAutostart`, `ServiceLiveStatus`
 │   │       ├── session_badge.rs                # Badge Flottante PC Controllato (`312×34` pillola con `Kick` + scheda espansa `Kick & Blocca (5m)`)
 │   │       ├── main.rs / bin/velox_app.rs      # Entrypoint CLI `velox-host.exe` & GUI/Service `Velox.exe`
-│   │       ├── discovery.rs                    # Responder UDP `:47986` (`VLXDISC1` + `mac` via `SendARP` 4B-aligned) + mDNS `_velox._udp.local.` (`224.0.0.251:5353`) + `discover_lan_and_mdns_peers` + `matches_device_search_query`
-│   │       ├── updater.rs                      # In-App Auto-Updater Windows (`0.18.0`, `DEFAULT_ANDROID_VERSION_CODE=24`), **fix zero-stale `resolve_windows_serve_binary` (preferisce sempre `current_exe()`)**, `android_meta.json` SHA-256 su Peer `<tailscale_ip>:47987`
+│   │       ├── discovery.rs                    # Responder UDP `:47986` (`VLXDISC1` + `mac` via `SendARP`) + mDNS `_velox._udp.local.` (`224.0.0.251:5353`) + socket per-NIC LAN con `compute_subnet_broadcast(ip, prefix_len)` + `discover_lan_and_mdns_peers` + `resolve_peer_by_user_tag_lan_ts`
+│   │       ├── updater.rs                      # In-App Auto-Updater Windows (`0.18.1`, `DEFAULT_ANDROID_VERSION_CODE=25`), `resolve_windows_serve_binary` (`current_exe()` first), `android_meta.json` SHA-256 su Peer `<tailscale_ip>:47987`
 │   │       ├── probe.rs                        # DPI v2, nvEncodeAPI64.dll probe
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer Zero-Copy VRAM ring 8-slot HDR/SDR
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder NVENC Zero-Copy VRAM (H.264 High / HEVC)
 │   │       ├── input/win32.rs                  # SendInput (`MOUSEEVENTF_VIRTUALDESK` + `MouseMoveRel`, Secure Desktop `SYSTEM`, `SendSAS`)
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback + Process Loopback Exclude -> Opus
 │   │       ├── clipboard.rs                    # `HostClipboardDaemon` + **Password-Manager Safe Clipboard fail-closed** (`read_privacy_safe_clipboard_text()` single-lock per KVM)
-│   │       ├── ui_d2d.rs                       # Zero-Friction UI GPU Direct2D (`v0.18.0`, `860×560` DIP, hint `Ctrl+K`, righe `Bordo KVM` & `Dispositivo KVM` in `Impostazioni → Avanzate`, Modal QR pixel-perfect)
-│   │       └── tray.rs                         # Controller Dashboard Direct2D (`v0.18.0`, **`Ctrl+K` Quick Command Palette**, **Quiet-When-Idle**, `EdgeKvmController` lifecycle, `WM_DPICHANGED`, ricerca live LAN+mDNS+Tailscale, 1-tap pair-on-connect, WoL)
+│   │       ├── ui_d2d.rs                       # Zero-Friction UI GPU Direct2D (`v0.18.1`, `860×560` DIP, **Modal Approvazione In-App `480×360` con codice `XXXX-XXXX` & badge rete**, CTA ricerca Tag in Home, hint `Ctrl+K`, KVM settings, Modal QR)
+│   │       └── tray.rs                         # Controller Dashboard Direct2D (`v0.18.1`, `velox-approval-watch` + ACK sul thread UI con `is_input_desktop_default()` + `ModalOpenGuard`, ricerca diretta Tag `Username#12345` in Home, `Ctrl+K`, Quiet-When-Idle, `EdgeKvmController`, WoL)
 │   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 57 test)
-│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.0.0) via `llvm-windres`
+│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.1.0) via `llvm-windres`
 │       └── src/
 │           ├── lib.rs                          # Core viewer runtime (windowed default, `--renderer d3d11|d3d12`, **fallback `fx2` resumable v0.17**, `PullRemotePath` -> auto-clipboard `CF_HDROP`)
 │           ├── file_dialog.rs                  # Dialoghi COM Win32 (`pick_files_to_send`, `pick_folder_to_send`)
@@ -149,7 +153,7 @@ Parsec ma Meglio/
 │           ├── audio.rs                        # WASAPI Render + `audio_mute_flag` + Opus
 │           ├── clipboard.rs                    # Rich Clipboard Client + **Password-Manager Safe fail-closed (`v0.18.0`)**
 │           └── window.rs                       # Win32 Viewer (`ClipboardHistory`, `OpenHistoryUrl` bloccato su Android host, `WM_MOUSEWHEEL` su Files & Clipboard, `WM_DROPFILES`, `WM_INPUT`, `WH_KEYBOARD_LL`)
-└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.18.0` `versionCode = 24`)
+└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.18.1` `versionCode = 25`)
     └── app/
         ├── build.gradle.kts / proguard-rules.pro
         └── src/main/
@@ -176,7 +180,7 @@ Parsec ma Meglio/
                 └── ui/
                     ├── theme/VeloxTheme.kt     # Midnight Obsidian + Electric Cyan WCAG AA+
                     ├── QrScannerDialog.kt      # Scanner QR Nativo Camera2 + ZXing offline
-                    ├── ConnectScreen.kt        # Home Zero-Friction + **Quiet-When-Idle (`RESUMED`-only)** + banner ReZume URL + `Accendi`/`Connetti` WoL + `Impostazioni → Avanzate`
+                    ├── ConnectScreen.kt        # Home Zero-Friction + **ricerca diretta Tag `Username#12345` in Home (`SearchTagRequestCard`)** + Quiet-When-Idle + banner ReZume URL + `Accendi`/`Connetti` WoL + `Impostazioni → Avanzate`
                     ├── FileTransferSheet.kt    # Bottom Sheet Ag-Sync Compose
                     ├── StreamScreen.kt         # Schermo Pulito + Safe-Area Notch (`displayCutout` + `safeDrawing`) + unico bottone flottante draggabile
                     └── QuickKeyBar.kt          # `QuickControlsPanel`: Tastiera, Trackpad/Touch, File, Appunti, Audio, Monitor, Tasti PC/Android, **`Azioni PC` (Media Remote `⏮ ⏯ ⏭` + Volume/Muto + Blocca/Sospendi)**, **`Cronologia Appunti` + ReZume `Apri`**, Avanzate, Disconnetti
@@ -209,7 +213,7 @@ client-android (Viewer + Phone Host)      crates/client-windows (PC Viewer)
 ## 3. Comandi Principali (Verificati)
 - **Lint & Test Rust:** `cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 - **Build Release Windows:** `cargo build -p velox-host-windows -p velox-client-windows -p velox-signaling --release`
-- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.15.0`
+- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.18.1`
 - **Avvio Host PC (Tray + DXGI + NVENC + Audio + Clipboard):** `.\target\release\velox-host.exe --serve`
 - **Smoke Test Live DXGI + NVENC:** `.\target\release\velox-host.exe --encode-test`
 - **Avvio Viewer PC (PC->PC o PC->Android):** `.\target\release\velox-client.exe --pair "velox://pair?..."` (oppure `--connect <ip[:port]> --pin <XXXX-XXXX>`)

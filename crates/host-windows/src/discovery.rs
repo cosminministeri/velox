@@ -15,7 +15,20 @@ use velox_core::settings::sanitize_device_name;
 use velox_core::wol::normalize_mac_address;
 
 use crate::tray::{discover_tailscale_status_peers, TailscalePeer};
-use crate::{discover_local_lan_ips, discover_tailscale_ipv4};
+use crate::{discover_local_lan_ifaces, discover_local_lan_ips, discover_tailscale_ipv4};
+
+/// Computes the directed IPv4 subnet broadcast address for `ip/prefix_len` (`u32::from(ip) | !mask`).
+///
+/// Handles arbitrary CIDR prefixes (`/16`, `/22`, `/23`, `/24`, etc.) and edge cases (`0` ->
+/// `255.255.255.255`, `31` -> `ip | 1`, `>= 32` -> `ip`) without shift overflow.
+pub fn compute_subnet_broadcast(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask: u32 = match prefix_len {
+        0 => 0,
+        1..=31 => !0u32 << (32 - u32::from(prefix_len)),
+        _ => !0u32,
+    };
+    Ipv4Addr::from(u32::from(ip) | !mask)
+}
 
 /// UDP port for Velox LAN / Tailscale peer discovery probes.
 pub const DISCOVERY_PORT: u16 = 47986;
@@ -925,8 +938,20 @@ pub fn discover_lan_and_mdns_peers(
     }
 
     let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len());
-    let mut mdns_ifaces: Vec<Ipv4Addr> = Vec::new();
-    let mut seen_mdns_ifaces: HashSet<Ipv4Addr> = HashSet::new();
+    let mut lan_ifaces: Vec<(Ipv4Addr, u8)> = Vec::new();
+    let mut seen_ifaces: HashSet<Ipv4Addr> = HashSet::new();
+    let enumerated_ifaces = discover_local_lan_ifaces();
+
+    for &(v4, prefix_len) in &enumerated_ifaces {
+        if is_private_lan_ipv4(v4) && seen_ifaces.insert(v4) {
+            lan_ifaces.push((v4, prefix_len));
+            let subnet_bcast =
+                SocketAddr::from((compute_subnet_broadcast(v4, prefix_len), DISCOVERY_PORT));
+            if seen_targets.insert(subnet_bcast) {
+                udp_targets.push(subnet_bcast);
+            }
+        }
+    }
 
     for raw in local_ips {
         let trimmed = raw.trim();
@@ -934,29 +959,34 @@ pub fn discover_lan_and_mdns_peers(
             exclude_ips.insert(trimmed.to_owned());
         }
         if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
-            if !v4.is_loopback() && !v4.is_unspecified() {
-                let [a, b, c, _] = v4.octets();
+            if is_private_lan_ipv4(v4) {
+                let prefix_len = enumerated_ifaces
+                    .iter()
+                    .find_map(|&(ip, p)| (ip == v4).then_some(p))
+                    .unwrap_or(24);
                 let subnet_bcast =
-                    SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
+                    SocketAddr::from((compute_subnet_broadcast(v4, prefix_len), DISCOVERY_PORT));
                 if seen_targets.insert(subnet_bcast) {
                     udp_targets.push(subnet_bcast);
                 }
-            }
-            if is_private_lan_ipv4(v4) && seen_mdns_ifaces.insert(v4) {
-                mdns_ifaces.push(v4);
+                if seen_ifaces.insert(v4) {
+                    lan_ifaces.push((v4, prefix_len));
+                }
             }
         }
     }
 
-    for lan_str in discover_local_lan_ips() {
-        if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
-            let [a, b, c, _] = v4.octets();
-            let subnet_bcast = SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
-            if seen_targets.insert(subnet_bcast) {
-                udp_targets.push(subnet_bcast);
-            }
-            if is_private_lan_ipv4(v4) && seen_mdns_ifaces.insert(v4) {
-                mdns_ifaces.push(v4);
+    if lan_ifaces.is_empty() {
+        for lan_str in discover_local_lan_ips() {
+            if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+                if is_private_lan_ipv4(v4) && seen_ifaces.insert(v4) {
+                    lan_ifaces.push((v4, 24));
+                    let subnet_bcast =
+                        SocketAddr::from((compute_subnet_broadcast(v4, 24), DISCOVERY_PORT));
+                    if seen_targets.insert(subnet_bcast) {
+                        udp_targets.push(subnet_bcast);
+                    }
+                }
             }
         }
     }
@@ -971,7 +1001,7 @@ pub fn discover_lan_and_mdns_peers(
         timeout,
         &udp_targets,
         &mdns_targets,
-        &mdns_ifaces,
+        &lan_ifaces,
         mdns_listener.as_ref(),
         &exclude_ips,
     )
@@ -1020,7 +1050,7 @@ fn discover_lan_and_mdns_peers_on_targets(
     timeout: Duration,
     udp_targets: &[SocketAddr],
     mdns_targets: &[SocketAddr],
-    mdns_ifaces: &[Ipv4Addr],
+    lan_ifaces: &[(Ipv4Addr, u8)],
     mdns_listener: Option<&UdpSocket>,
     exclude_ips: &HashSet<String>,
 ) -> Vec<DiscoveredNamePeer> {
@@ -1031,38 +1061,60 @@ fn discover_lan_and_mdns_peers_on_targets(
     let _ = socket.set_multicast_ttl_v4(255);
     let _ = socket.set_read_timeout(Some(Duration::from_millis(35)));
 
-    // Bind dedicated per-interface sockets (with explicit `IP_MULTICAST_IF`) so mDNS queries
-    // exit on every local private Wi-Fi/Ethernet adapter even with WSL2/Hyper-V/Tailscale present.
-    let mut mdns_iface_sockets: Vec<UdpSocket> = Vec::new();
-    if !mdns_targets.is_empty() {
-        for &lan_v4 in mdns_ifaces {
-            if !is_private_lan_ipv4(lan_v4) {
-                continue;
-            }
-            if let Ok(iface_sock) = UdpSocket::bind(SocketAddr::from((lan_v4, 0))) {
-                let _ = iface_sock.set_multicast_ttl_v4(255);
-                let _ = set_ipv4_multicast_if(&iface_sock, lan_v4);
-                let _ = iface_sock.set_nonblocking(true);
-                mdns_iface_sockets.push(iface_sock);
-            }
+    // Bind dedicated per-interface sockets (with `SO_BROADCAST` + explicit `IP_MULTICAST_IF`)
+    // so BOTH `VLXDISC1` LAN broadcasts (using real subnet masks) AND mDNS queries exit on every
+    // local private Wi-Fi/Ethernet adapter even when Tailscale/WSL2/Hyper-V owns the default route.
+    let mut iface_sockets: Vec<(Ipv4Addr, u8, UdpSocket)> = Vec::new();
+    for &(lan_v4, prefix_len) in lan_ifaces {
+        let allowed_iface = is_private_lan_ipv4(lan_v4) || (cfg!(test) && lan_v4.is_loopback());
+        if !allowed_iface {
+            continue;
+        }
+        if let Ok(iface_sock) = UdpSocket::bind(SocketAddr::from((lan_v4, 0))) {
+            let _ = iface_sock.set_broadcast(true);
+            let _ = iface_sock.set_multicast_ttl_v4(255);
+            let _ = set_ipv4_multicast_if(&iface_sock, lan_v4);
+            let _ = iface_sock.set_nonblocking(true);
+            iface_sockets.push((lan_v4, prefix_len, iface_sock));
         }
     }
 
     let mdns_query = build_mdns_query_packet();
-    let send_probes = |sock: &UdpSocket, iface_socks: &[UdpSocket]| {
+    let send_probes = |sock: &UdpSocket, iface_socks: &[(Ipv4Addr, u8, UdpSocket)]| {
         for &target in udp_targets {
             let _ = sock.send_to(DISCOVERY_MAGIC, target);
+        }
+        if !udp_targets.is_empty() {
+            for (lan_v4, prefix_len, iface_sock) in iface_socks {
+                if is_private_lan_ipv4(*lan_v4) {
+                    let global_bcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+                    let subnet_bcast = SocketAddr::from((
+                        compute_subnet_broadcast(*lan_v4, *prefix_len),
+                        DISCOVERY_PORT,
+                    ));
+                    let _ = iface_sock.send_to(DISCOVERY_MAGIC, global_bcast);
+                    if subnet_bcast != global_bcast {
+                        let _ = iface_sock.send_to(DISCOVERY_MAGIC, subnet_bcast);
+                    }
+                } else if cfg!(test) && lan_v4.is_loopback() {
+                    for &target in udp_targets {
+                        if target.ip().is_loopback() {
+                            let _ = iface_sock.send_to(DISCOVERY_MAGIC, target);
+                        }
+                    }
+                }
+            }
         }
         for &target in mdns_targets {
             let _ = sock.send_to(&mdns_query, target);
             if matches!(target.ip(), IpAddr::V4(v4) if v4.is_multicast()) {
-                for iface_sock in iface_socks {
+                for (_, _, iface_sock) in iface_socks {
                     let _ = iface_sock.send_to(&mdns_query, target);
                 }
             }
         }
     };
-    send_probes(&socket, &mdns_iface_sockets);
+    send_probes(&socket, &iface_sockets);
 
     let start = Instant::now();
     let mut resent = false;
@@ -1080,7 +1132,7 @@ fn discover_lan_and_mdns_peers_on_targets(
     while start.elapsed() < timeout {
         if !resent && start.elapsed() >= Duration::from_millis(250) && timeout > Duration::from_millis(300) {
             resent = true;
-            send_probes(&socket, &mdns_iface_sockets);
+            send_probes(&socket, &iface_sockets);
         }
 
         // 1. Drain replies on ephemeral probe socket (VLXDISC1 JSON + RFC 6762 legacy unicast mDNS).
@@ -1117,13 +1169,23 @@ fn discover_lan_and_mdns_peers_on_targets(
             Err(_) => break,
         }
 
-        // 2. Drain legacy unicast mDNS replies on per-interface probe sockets.
-        for iface_sock in &mdns_iface_sockets {
-            for _ in 0..16 {
+        // 2. Drain BOTH `VLXDISC1` JSON and legacy unicast mDNS replies on per-interface sockets.
+        for (_, _, iface_sock) in &iface_sockets {
+            for _ in 0..32 {
                 match iface_sock.recv_from(&mut buf) {
                     Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
-                        if let Some(MdnsPacket::Announcement(rec)) = parse_mdns_packet(&buf[..len])
-                        {
+                        let data = &buf[..len];
+                        if let Ok(text) = std::str::from_utf8(data) {
+                            if let Some(peer) =
+                                parse_discovered_name_peer_json(text, &src.ip().to_string())
+                            {
+                                if !is_excluded(&peer) {
+                                    upsert_discovered_name_peer(&mut peers, peer);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(MdnsPacket::Announcement(rec)) = parse_mdns_packet(data) {
                             if let Some(peer) = discovered_name_peer_from_mdns(rec, src.ip()) {
                                 if !is_excluded(&peer) {
                                     upsert_discovered_name_peer(&mut peers, peer);
@@ -1179,12 +1241,29 @@ pub fn resolve_peer_by_user_tag_lan_ts(
         targets.push(global_bcast);
     }
 
-    for lan_str in discover_local_lan_ips() {
-        if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
-            let [a, b, c, _] = v4.octets();
-            let subnet_bcast = SocketAddr::from((Ipv4Addr::new(a, b, c, 255), DISCOVERY_PORT));
+    let mut lan_ifaces: Vec<(Ipv4Addr, u8)> = Vec::new();
+    let mut seen_ifaces: HashSet<Ipv4Addr> = HashSet::new();
+    for (v4, prefix_len) in discover_local_lan_ifaces() {
+        if is_private_lan_ipv4(v4) && seen_ifaces.insert(v4) {
+            lan_ifaces.push((v4, prefix_len));
+            let subnet_bcast =
+                SocketAddr::from((compute_subnet_broadcast(v4, prefix_len), DISCOVERY_PORT));
             if seen.insert(subnet_bcast) {
                 targets.push(subnet_bcast);
+            }
+        }
+    }
+    if lan_ifaces.is_empty() {
+        for lan_str in discover_local_lan_ips() {
+            if let Ok(v4) = lan_str.trim().parse::<Ipv4Addr>() {
+                if is_private_lan_ipv4(v4) && seen_ifaces.insert(v4) {
+                    lan_ifaces.push((v4, 24));
+                    let subnet_bcast =
+                        SocketAddr::from((compute_subnet_broadcast(v4, 24), DISCOVERY_PORT));
+                    if seen.insert(subnet_bcast) {
+                        targets.push(subnet_bcast);
+                    }
+                }
             }
         }
     }
@@ -1200,25 +1279,74 @@ pub fn resolve_peer_by_user_tag_lan_ts(
         }
     }
 
-    resolve_peer_by_user_tag_on_targets(
+    resolve_peer_by_user_tag_on_targets_with_ifaces(
         &canonical_target,
         &targets,
+        &lan_ifaces,
         Duration::from_millis(1800),
     )
 }
 
+#[cfg(test)]
 fn resolve_peer_by_user_tag_on_targets(
     target_tag: &str,
     targets: &[SocketAddr],
     timeout: Duration,
 ) -> Option<DiscoveredTagPeer> {
+    resolve_peer_by_user_tag_on_targets_with_ifaces(target_tag, targets, &[], timeout)
+}
+
+fn resolve_peer_by_user_tag_on_targets_with_ifaces(
+    target_tag: &str,
+    targets: &[SocketAddr],
+    lan_ifaces: &[(Ipv4Addr, u8)],
+    timeout: Duration,
+) -> Option<DiscoveredTagPeer> {
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).ok()?;
     let _ = socket.set_broadcast(true);
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(40)));
 
-    for &target in targets {
-        let _ = socket.send_to(DISCOVERY_MAGIC, target);
+    // Bind dedicated per-NIC sockets so `VLXDISC1` tag-lookup broadcasts always reach every
+    // physical Wi-Fi/Ethernet subnet using its real CIDR mask even when Tailscale/WSL/Hyper-V
+    // alters the default route.
+    let mut iface_sockets: Vec<(Ipv4Addr, u8, UdpSocket)> = Vec::new();
+    for &(lan_v4, prefix_len) in lan_ifaces {
+        let allowed = is_private_lan_ipv4(lan_v4) || (cfg!(test) && lan_v4.is_loopback());
+        if !allowed {
+            continue;
+        }
+        if let Ok(iface_sock) = UdpSocket::bind(SocketAddr::from((lan_v4, 0))) {
+            let _ = iface_sock.set_broadcast(true);
+            let _ = iface_sock.set_nonblocking(true);
+            iface_sockets.push((lan_v4, prefix_len, iface_sock));
+        }
     }
+
+    let send_all = |main_sock: &UdpSocket, iface_socks: &[(Ipv4Addr, u8, UdpSocket)]| {
+        for &target in targets {
+            let _ = main_sock.send_to(DISCOVERY_MAGIC, target);
+        }
+        for (lan_v4, prefix_len, iface_sock) in iface_socks {
+            if is_private_lan_ipv4(*lan_v4) {
+                let global_bcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+                let subnet_bcast = SocketAddr::from((
+                    compute_subnet_broadcast(*lan_v4, *prefix_len),
+                    DISCOVERY_PORT,
+                ));
+                let _ = iface_sock.send_to(DISCOVERY_MAGIC, global_bcast);
+                if subnet_bcast != global_bcast {
+                    let _ = iface_sock.send_to(DISCOVERY_MAGIC, subnet_bcast);
+                }
+            } else if cfg!(test) && lan_v4.is_loopback() {
+                for &target in targets {
+                    if target.ip().is_loopback() {
+                        let _ = iface_sock.send_to(DISCOVERY_MAGIC, target);
+                    }
+                }
+            }
+        }
+    };
+    send_all(&socket, &iface_sockets);
 
     let start = Instant::now();
     let mut retry_stage: u8 = 0;
@@ -1234,26 +1362,24 @@ fn resolve_peer_by_user_tag_on_targets(
             } else {
                 1
             };
-            for &target in targets {
-                let _ = socket.send_to(DISCOVERY_MAGIC, target);
-            }
+            send_all(&socket, &iface_sockets);
         }
+
+        // 1. Check replies on main wildcard socket.
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
-                if !is_allowed_discovery_source(src.ip()) {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&buf[..len]) else {
-                    continue;
-                };
-                if let Some(mut peer) =
-                    parse_discovered_tag_peer_json(text, &src.ip().to_string())
-                {
-                    if peer.user_tag.eq_ignore_ascii_case(target_tag) {
-                        if peer.ip.is_empty() {
-                            peer.ip = src.ip().to_string();
+                if is_allowed_discovery_source(src.ip()) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                        if let Some(mut peer) =
+                            parse_discovered_tag_peer_json(text, &src.ip().to_string())
+                        {
+                            if peer.user_tag.eq_ignore_ascii_case(target_tag) {
+                                if peer.ip.is_empty() {
+                                    peer.ip = src.ip().to_string();
+                                }
+                                return Some(peer);
+                            }
                         }
-                        return Some(peer);
                     }
                 }
             }
@@ -1264,11 +1390,31 @@ fn resolve_peer_by_user_tag_on_targets(
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
                         | std::io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             Err(_) => break,
+        }
+
+        // 2. Drain replies on per-interface bound sockets.
+        for (_, _, iface_sock) in &iface_sockets {
+            for _ in 0..16 {
+                match iface_sock.recv_from(&mut buf) {
+                    Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
+                        if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                            if let Some(mut peer) =
+                                parse_discovered_tag_peer_json(text, &src.ip().to_string())
+                            {
+                                if peer.user_tag.eq_ignore_ascii_case(target_tag) {
+                                    if peer.ip.is_empty() {
+                                        peer.ip = src.ip().to_string();
+                                    }
+                                    return Some(peer);
+                                }
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
         }
     }
 
@@ -2515,6 +2661,148 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn per_interface_bound_sockets_discover_udp_peers_and_tags_without_regression() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let display_name = Arc::new(RwLock::new("NIC-Bound-PC".to_owned()));
+        let accepting = Arc::new(AtomicBool::new(true));
+        let tag_slot = Arc::new(RwLock::new(Some("MultiNic#77123".to_owned())));
+
+        let handle = start_discovery_responder_inner(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            DiscoveryConfig {
+                host_name: "NIC-Bound-PC".to_owned(),
+                velox_id: Some("VLX-9988-7766".to_owned()),
+                user_tag: Arc::clone(&tag_slot),
+                lan_ip: "192.168.50.10".to_owned(),
+                tailscale_ip: None,
+                port: 47984,
+                shutdown: Arc::clone(&shutdown),
+            },
+            Some(Arc::clone(&display_name)),
+            Some(Arc::clone(&accepting)),
+            MdnsBindMode::Disabled,
+            Box::new(|_| Vec::new()),
+            Box::new(|| ("192.168.50.10".to_owned(), None, None)),
+        )
+        .expect("bind loopback responder");
+
+        let target_addr = handle.local_addr();
+
+        // 1. Pure loopback per-NIC socket test (deterministic even if live Velox hosts exist on LAN):
+        //    with empty `mdns_targets`, per-NIC bound socket still sends `VLXDISC1` and deduplicates.
+        let discovered_loopback = discover_lan_and_mdns_peers_on_targets(
+            Duration::from_millis(250),
+            &[target_addr],
+            &[],
+            &[(Ipv4Addr::LOCALHOST, 8)],
+            None,
+            &HashSet::new(),
+        );
+        assert_eq!(discovered_loopback.len(), 1);
+        assert_eq!(discovered_loopback[0].name, "NIC-Bound-PC");
+        assert_eq!(
+            discovered_loopback[0].user_tag.as_deref(),
+            Some("MultiNic#77123")
+        );
+        assert!(discovered_loopback[0].velox_ready && discovered_loopback[0].online);
+
+        // 2. Also include real local private NIC IPs to verify multi-NIC binding + SO_BROADCAST
+        //    never fails/panics and never duplicates our target responder.
+        let mut ifaces = vec![(Ipv4Addr::LOCALHOST, 8u8)];
+        for (v4, prefix) in crate::discover_local_lan_ifaces() {
+            if super::is_private_lan_ipv4(v4) {
+                ifaces.push((v4, prefix));
+                break;
+            }
+        }
+        let discovered_multi = discover_lan_and_mdns_peers_on_targets(
+            Duration::from_millis(250),
+            &[target_addr],
+            &[],
+            &ifaces,
+            None,
+            &HashSet::new(),
+        );
+        let matches: Vec<_> = discovered_multi
+            .iter()
+            .filter(|p| p.velox_id.as_deref() == Some("VLX-9988-7766"))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "NIC-Bound-PC");
+
+        // 3. `resolve_peer_by_user_tag_on_targets_with_ifaces` resolves tags across per-NIC sockets.
+        let resolved = super::resolve_peer_by_user_tag_on_targets_with_ifaces(
+            "multinic#77123",
+            &[target_addr],
+            &ifaces,
+            Duration::from_millis(600),
+        )
+        .expect("per-interface tag resolution must succeed");
+        assert_eq!(resolved.user_tag, "MultiNic#77123");
+        assert_eq!(resolved.host_name, "NIC-Bound-PC");
+        assert_eq!(resolved.velox_id.as_deref(), Some("VLX-9988-7766"));
+
+        handle.stop();
+    }
+
+    #[test]
+    fn compute_subnet_broadcast_handles_common_cidrs_and_edge_cases() {
+        use super::compute_subnet_broadcast;
+
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 24),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(10, 20, 33, 5), 22),
+            Ipv4Addr::new(10, 20, 35, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(172, 16, 4, 10), 23),
+            Ipv4Addr::new(172, 16, 5, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(172, 16, 5, 10), 16),
+            Ipv4Addr::new(172, 16, 255, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 0),
+            Ipv4Addr::BROADCAST
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 31),
+            Ipv4Addr::new(192, 168, 1, 43)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 32),
+            Ipv4Addr::new(192, 168, 1, 42)
+        );
+        // Prefix > 32 saturates safely without shift overflow.
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(10, 0, 0, 7), 64),
+            Ipv4Addr::new(10, 0, 0, 7)
+        );
+    }
+
+    #[test]
+    fn discover_local_lan_ifaces_returns_valid_deduped_private_lan_entries() {
+        let ifaces = crate::discover_local_lan_ifaces();
+        assert!(ifaces.len() <= 8, "LAN interface enumeration must cap at 8");
+        let mut seen = HashSet::new();
+        for (ip, prefix) in ifaces {
+            assert!(seen.insert(ip), "duplicate LAN interface {ip}");
+            assert!(
+                super::is_private_lan_ipv4(ip),
+                "expected RFC1918 private LAN IP, got {ip}"
+            );
+            assert!(
+                (1..=30).contains(&prefix),
+                "expected prefix length in 1..=30, got {prefix} for {ip}"
+            );
         }
     }
 }

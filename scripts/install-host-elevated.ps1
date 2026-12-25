@@ -195,8 +195,8 @@ function Register-VeloxFirewallRules {
         -LocalPort "$Port" `
         -RemoteAddress "LocalSubnet" `
         -Program $ProgramPath `
-        -Profile Private,Domain `
-        -Description "Allow Velox native QUIC remote desktop traffic strictly on Private/Domain LAN (UDP $Port)." | Out-Null
+        -Profile Any `
+        -Description "Allow Velox native QUIC remote desktop traffic strictly on LocalSubnet (UDP $Port, Private and Public Wi-Fi/Ethernet)." | Out-Null
 
     New-NetFirewallRule `
         -DisplayName "Velox Host Tailscale (UDP $Port)" `
@@ -218,8 +218,8 @@ function Register-VeloxFirewallRules {
             -LocalPort "$discoveryPort" `
             -RemoteAddress "LocalSubnet" `
             -Program $ProgramPath `
-            -Profile Private,Domain `
-            -Description "Allow Velox LAN peer discovery strictly on Private/Domain LocalSubnet (UDP $discoveryPort)." | Out-Null
+            -Profile Any `
+            -Description "Allow Velox LAN peer discovery strictly on LocalSubnet (UDP $discoveryPort, Private and Public Wi-Fi/Ethernet)." | Out-Null
 
         New-NetFirewallRule `
             -DisplayName "Velox Host Discovery Tailscale (UDP $discoveryPort)" `
@@ -232,6 +232,17 @@ function Register-VeloxFirewallRules {
             -Profile Any `
             -Description "Allow Velox Tailscale peer discovery exclusively from Tailscale CGNAT (UDP $discoveryPort)." | Out-Null
     }
+
+    New-NetFirewallRule `
+        -DisplayName "Velox Host mDNS LAN (UDP 5353)" `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol UDP `
+        -LocalPort "5353" `
+        -RemoteAddress "LocalSubnet" `
+        -Program $ProgramPath `
+        -Profile Any `
+        -Description "Allow Velox mDNS LAN peer discovery strictly on LocalSubnet (UDP 5353, Private and Public Wi-Fi/Ethernet)." | Out-Null
 
     New-NetFirewallRule `
         -DisplayName "Velox Host Updater Tailscale (TCP $updatePort)" `
@@ -330,7 +341,9 @@ function Set-SharedConfigAcls {
         "live_pin.secret",
         "github.token",
         "security_audit.log",
-        "security_audit.log.1"
+        "security_audit.log.1",
+        "pending_approval.json",
+        "pending_decision.json"
     )
     foreach ($name in $secretFiles) {
         $filePath = Join-Path $sharedConfigDir $name

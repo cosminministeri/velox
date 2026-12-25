@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.18.0";
+pub const APP_VERSION: &str = "0.18.1";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.18.0` -> `24`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 24;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.18.1` -> `25`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 25;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -28,7 +28,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.18.0";
+const USER_AGENT: &str = "Velox-Updater/0.18.1";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;

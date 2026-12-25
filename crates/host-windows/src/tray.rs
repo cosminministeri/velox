@@ -378,7 +378,7 @@ mod platform {
         check_presence_on_socket, punch_and_lookup_by_tag_on_socket, register_peer,
     };
     use velox_signaling::protocol::{generate_auth_token, MAX_PRESENCE_QUERY_PEERS};
-    use windows::core::PCWSTR;
+    use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
         WAIT_OBJECT_0, WPARAM,
@@ -392,7 +392,7 @@ mod platform {
         FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
         TRANSPARENT,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -406,22 +406,23 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-        FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
-        TranslateMessage, UnregisterClassW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
-        GWLP_USERDATA, HICON, HMENU, HTCLIENT, ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW,
-        IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SIZE_MAXIMIZED,
-        SIZE_RESTORED, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-        SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-        WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-        WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-        WS_TABSTOP, WS_VISIBLE,
+        FindWindowW, FlashWindowEx, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+        LoadIconW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, EN_CHANGE, EN_KILLFOCUS,
+        EN_SETFOCUS, ES_AUTOHSCROLL, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, GWLP_USERDATA,
+        HICON, HMENU, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL,
+        IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+        SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SHOWWINDOW,
+        WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     use super::{TailscalePeer, TrayConfig};
@@ -430,15 +431,17 @@ mod platform {
         discover_lan_and_mdns_peers, discover_primary_lan_mac, matches_device_search_query,
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
+    use crate::service::{ApprovalDecisionKind, PendingApprovalDecision, PendingApprovalRequest};
     use crate::ui_d2d::{
-        compute_grid_max_scroll, compute_settings_max_scroll, hit_test, search_box_rect,
-        search_edit_box_dip, D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm,
-        DeviceIconKind, DipRect, GuestInviteVm, HitRegion, ModalHit, ModalRenderVm, ModalVmKind,
-        NavView, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
-        MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
-        MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
-        RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
-        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT,
+        compute_grid_max_scroll_with_banner, compute_settings_max_scroll, hit_test,
+        search_box_rect, search_edit_box_dip, D2dUiRenderer, DashboardHit, DashboardRenderVm,
+        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, ModalHit, ModalRenderVm,
+        ModalVmKind, NavView, PendingApprovalVm, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H,
+        MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H,
+        MODAL_MANUAL_W, MODAL_RENAME_H, MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W,
+        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT,
+        RECT_MODAL_MANUAL_PIN, RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT,
+        RECT_MODAL_USERNAME_INPUT,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -451,8 +454,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.18.0";
-    const WINDOW_TITLE: &str = "Velox v0.18.0";
+    const APP_VERSION_TAG: &str = "v0.18.1";
+    const WINDOW_TITLE: &str = "Velox v0.18.1";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -464,6 +467,8 @@ mod platform {
     const WM_VELOX_PEERS_UPDATED: u32 = WM_APP + 6;
     const WM_VELOX_FRIEND_REQ_DONE: u32 = WM_APP + 7;
     const WM_VELOX_WOL_REFRESH: u32 = WM_APP + 8;
+    const WM_VELOX_PENDING_APPROVAL: u32 = WM_APP + 9;
+    const WM_VELOX_FRIEND_REQ_PROGRESS: u32 = WM_APP + 10;
 
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
@@ -1121,6 +1126,36 @@ mod platform {
         // Surface Online devices first, then Saved ("I miei dispositivi") before discovered network peers.
         cards.sort_by_key(|c| (!c.online, !c.saved, c.index));
         (cards, guests)
+    }
+
+    /// Returns `Some(canonical_tag)` when the Home search query is a valid `Username#12345` tag,
+    /// is not the user's own tag, and no saved friend or visible discovered peer already matches that tag.
+    fn resolve_direct_tag_search_cta(
+        search_query: &str,
+        items: &[ComboEntry],
+        own_tag: Option<&str>,
+    ) -> Option<String> {
+        let (u, c) = parse_user_tag(search_query)?;
+        let canonical = format_user_tag(&u, &c);
+        if own_tag.is_some_and(|own| own.eq_ignore_ascii_case(&canonical)) {
+            return None;
+        }
+        let already_present = items.iter().any(|item| match item {
+            ComboEntry::RemoteFriend { entry, .. } => entry
+                .user_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(&canonical)),
+            ComboEntry::DiscoveredPeer(peer) => peer
+                .user_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(&canonical)),
+            _ => false,
+        });
+        if already_present {
+            None
+        } else {
+            Some(canonical)
+        }
     }
 
     const fn codec_arg_from_combo_index(idx: i32) -> &'static str {
@@ -2128,6 +2163,8 @@ mod platform {
         show_qr_modal: bool,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
+        pending_approval: Option<PendingApprovalRequest>,
+        last_decided_approval_id: Option<String>,
         selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
         selected_codec: usize,   // 0 = H.264, 1 = HEVC
         grid_scroll_y: f32,
@@ -2171,29 +2208,36 @@ mod platform {
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
         peer_refresh_in_flight: Arc<AtomicBool>,
         friend_req_in_flight: Arc<AtomicBool>,
+        friend_req_progress: Arc<Mutex<Option<String>>>,
         friend_req_result: Arc<Mutex<Option<FriendRequestUiResult>>>,
         gdi: RefCell<DashboardGdi>,
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<DashboardHit>>>,
         modal_open: Cell<bool>,
+        modal_open_atomic: Arc<AtomicBool>,
         state: RefCell<DashboardState>,
     }
 
-    struct ModalOpenGuard<'a>(&'a Cell<bool>);
+    struct ModalOpenGuard<'a> {
+        flag: &'a Cell<bool>,
+        atomic: &'a AtomicBool,
+    }
 
     impl<'a> ModalOpenGuard<'a> {
-        fn try_enter(flag: &'a Cell<bool>) -> Option<Self> {
+        fn try_enter(flag: &'a Cell<bool>, atomic: &'a AtomicBool) -> Option<Self> {
             if flag.get() {
                 return None;
             }
             flag.set(true);
-            Some(Self(flag))
+            atomic.store(true, Ordering::Release);
+            Some(Self { flag, atomic })
         }
     }
 
     impl Drop for ModalOpenGuard<'_> {
         fn drop(&mut self) {
-            self.0.set(false);
+            self.flag.set(false);
+            self.atomic.store(false, Ordering::Release);
         }
     }
 
@@ -2310,7 +2354,15 @@ mod platform {
             &st.tailscale_peers,
         );
         let (cards, guests) = build_home_cards_and_guests_vm(&items, &st.search_query);
-        let max_scroll = compute_grid_max_scroll(cards.len(), has_active_client);
+        let own_tag = st
+            .live
+            .user_tag
+            .clone()
+            .or_else(|| st.settings.current_user_tag());
+        let has_tag_cta =
+            resolve_direct_tag_search_cta(&st.search_query, &items, own_tag.as_deref()).is_some();
+        let max_scroll =
+            compute_grid_max_scroll_with_banner(cards.len(), has_active_client, has_tag_cta);
         st.grid_scroll_y = st.grid_scroll_y.clamp(0.0, max_scroll);
         let max_set_scroll = compute_settings_max_scroll(st.show_advanced_settings, guests.len());
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set_scroll);
@@ -4577,6 +4629,7 @@ mod platform {
         let peer_refresh_state = Arc::new(Mutex::new(PeerRefreshState::default()));
         let peer_refresh_in_flight = Arc::new(AtomicBool::new(false));
         let friend_req_in_flight = Arc::new(AtomicBool::new(false));
+        let friend_req_progress = Arc::new(Mutex::new(None));
         let friend_req_result = Arc::new(Mutex::new(None));
         let initial_friends_stamp = file_mtime_stamp(&config.config_dir.join(FRIENDS_FILENAME));
         let initial_settings_stamp = file_mtime_stamp(&config.config_dir.join(SETTINGS_FILENAME));
@@ -4589,6 +4642,7 @@ mod platform {
             crate::session_badge::HostSessionBadgeWindow::create(badge_disconnect_cb);
 
         let kvm_status_text = Arc::new(Mutex::new(String::new()));
+        let modal_open_atomic = Arc::new(AtomicBool::new(false));
         let initial_non_off_edge = if initial_settings.kvm_edge != KvmEdge::Off {
             initial_settings.kvm_edge
         } else {
@@ -4612,11 +4666,13 @@ mod platform {
             peer_refresh_state,
             peer_refresh_in_flight,
             friend_req_in_flight,
+            friend_req_progress,
             friend_req_result,
             gdi: RefCell::new(gdi),
             d2d: RefCell::new(d2d),
             hits: RefCell::new(Vec::new()),
             modal_open: Cell::new(false),
+            modal_open_atomic: Arc::clone(&modal_open_atomic),
             state: RefCell::new(DashboardState {
                 combo_items: initial_combo_items,
                 tailscale_peers: Vec::new(),
@@ -4630,6 +4686,8 @@ mod platform {
                 show_qr_modal: false,
                 qr_code: None,
                 qr_error: None,
+                pending_approval: None,
+                last_decided_approval_id: None,
                 selected_quality: 1, // Auto 1080p default
                 selected_codec: 0,   // H.264 default
                 grid_scroll_y: 0.0,
@@ -4703,12 +4761,96 @@ mod platform {
             let _ = SetTimer(hwnd, TIMER_LIVE_STATUS_ID, LIVE_STATUS_POLL_MS, None);
         }
 
+        // Lightweight background watcher for cross-process in-app connection approval requests.
+        // Terminates instantaneously via local manual-reset event when the Dashboard closes.
+        // Skipped in non-admin Companion mode because approval IPC objects are SYSTEM+Admins only.
+        let approval_watch_stop_flag = Arc::new(AtomicBool::new(false));
+        let approval_watch_stop_event = crate::service::create_local_manual_event().map(Arc::new);
+        let approval_watch_thread =
+            if ctx_box.config.companion_service_mode && !crate::service::is_running_as_admin() {
+                None
+            } else {
+                let stop_flag = Arc::clone(&approval_watch_stop_flag);
+                let stop_ev = approval_watch_stop_event.clone();
+                let global_shutdown = Arc::clone(&ctx_box.config.shutdown);
+                let watch_hwnd_slot = Arc::clone(&ctx_box.hwnd_slot);
+                let watch_hwnd_raw = hwnd.0 as isize;
+                let watch_config_dir = ctx_box.config.config_dir.clone();
+                let watch_modal_open = Arc::clone(&ctx_box.modal_open_atomic);
+                std::thread::Builder::new()
+                    .name("velox-approval-watch".to_owned())
+                    .spawn(move || {
+                        let ev_req = crate::service::create_or_open_admin_event(
+                            crate::service::EVENT_APPROVAL_REQUEST,
+                        );
+                        let mut last_notified_id: Option<String> = None;
+                        while !stop_flag.load(Ordering::Acquire)
+                            && !global_shutdown.load(Ordering::Acquire)
+                            && watch_hwnd_slot.load(Ordering::Acquire) == watch_hwnd_raw
+                        {
+                            let woke_by_event = match (&stop_ev, &ev_req) {
+                                (Some(s), Some(r)) => {
+                                    match crate::service::wait_two_events(s, r, 500) {
+                                        Some(0) => break,
+                                        Some(1) => true,
+                                        _ => false,
+                                    }
+                                }
+                                (Some(s), None) => {
+                                    if crate::service::wait_admin_event(s, 250) {
+                                        break;
+                                    }
+                                    false
+                                }
+                                (None, Some(r)) => crate::service::wait_admin_event(r, 500),
+                                (None, None) => {
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    false
+                                }
+                            };
+
+                            if stop_flag.load(Ordering::Acquire)
+                                || global_shutdown.load(Ordering::Acquire)
+                                || watch_hwnd_slot.load(Ordering::Acquire) != watch_hwnd_raw
+                            {
+                                break;
+                            }
+
+                            if let Some(req) =
+                                crate::service::read_pending_approval(&watch_config_dir)
+                            {
+                                let already_decided =
+                                    crate::service::read_pending_decision(&watch_config_dir)
+                                        .is_some_and(|d| d.request_id == req.request_id);
+                                if !already_decided && !watch_modal_open.load(Ordering::Acquire) {
+                                    let is_new = last_notified_id.as_deref()
+                                        != Some(req.request_id.as_str());
+                                    if is_new || woke_by_event {
+                                        last_notified_id = Some(req.request_id);
+                                        let _ = post_message_if_alive(
+                                            &watch_hwnd_slot,
+                                            watch_hwnd_raw,
+                                            WM_VELOX_PENDING_APPROVAL,
+                                        );
+                                    }
+                                }
+                            } else {
+                                last_notified_id = None;
+                            }
+                        }
+                    })
+                    .ok()
+            };
+
         if show_on_start {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
             }
             spawn_background_peer_refresh(hwnd, &ctx_box, false);
+        }
+        unsafe {
+            sync_pending_approval_from_disk(hwnd, &ctx_box, true);
         }
         sync_kvm_controller(hwnd, &ctx_box);
         spawn_background_update_check(hwnd, &ctx_box, false, Duration::from_secs(2));
@@ -4722,15 +4864,24 @@ mod platform {
                         unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
                     let alt_down =
                         unsafe { (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
-                    let (active_view, show_qr, search_focused, has_query) = {
+                    let (active_view, show_qr, has_pending_approval, search_focused, has_query) = {
                         let st = ctx_box.state.borrow();
                         (
                             st.active_view,
                             st.show_qr_modal,
+                            st.pending_approval.is_some(),
                             st.search_focused,
                             !st.search_query.is_empty(),
                         )
                     };
+                    if has_pending_approval {
+                        if vk == VK_ESCAPE.0 {
+                            unsafe {
+                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::ApprovalDeny);
+                            }
+                        }
+                        continue;
+                    }
                     if vk == b'K' as u16 && ctrl_down && !alt_down {
                         // `Ctrl+K` from ANY view (Home / Settings / QR): jump to Home and focus search!
                         if active_view != NavView::Home {
@@ -4799,7 +4950,14 @@ mod platform {
             }
         }
 
-        // Deterministic teardown of Software KVM hooks & QUIC session before exiting.
+        // Deterministic teardown of approval watcher, Software KVM hooks & QUIC session.
+        approval_watch_stop_flag.store(true, Ordering::Release);
+        if let Some(ref ev) = approval_watch_stop_event {
+            let _ = crate::service::signal_event_handle(ev);
+        }
+        if let Some(handle) = approval_watch_thread {
+            let _ = handle.join();
+        }
         ctx_box.kvm_controller.borrow_mut().take();
         ctx_box.kvm_active_key.borrow_mut().take();
 
@@ -4818,7 +4976,7 @@ mod platform {
 
     unsafe fn sync_dashboard_edit_visibility(hwnd: HWND, ctx: &DashboardContext) {
         let has_active_client = current_active_client_name(ctx).is_some();
-        let (active_view, show_qr, search_focused, has_query, layout_changed) = {
+        let (active_view, show_qr, has_pending_approval, search_focused, has_query, layout_changed) = {
             let mut st = ctx.state.borrow_mut();
             let hq = !st.search_query.is_empty();
             let key = (has_active_client, hq);
@@ -4826,7 +4984,14 @@ mod platform {
             if changed {
                 st.last_search_layout = Some(key);
             }
-            (st.active_view, st.show_qr_modal, st.search_focused, hq, changed)
+            (
+                st.active_view,
+                st.show_qr_modal,
+                st.pending_approval.is_some(),
+                st.search_focused,
+                hq,
+                changed,
+            )
         };
 
         if layout_changed {
@@ -4845,6 +5010,7 @@ mod platform {
 
         let show_search = active_view == NavView::Home
             && !show_qr
+            && !has_pending_approval
             && !ctx.modal_open.get()
             && (search_focused || has_query);
         let vis_changed = {
@@ -5042,6 +5208,53 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             QuickCommandAction::ConnectTopResult => {
+                if let Some((u, c)) = parse_user_tag(&query) {
+                    let canonical = format_user_tag(&u, &c);
+                    let (saved_card_idx, is_own_tag) = {
+                        let st = ctx.state.borrow();
+                        let own = st
+                            .live
+                            .user_tag
+                            .as_deref()
+                            .or(st.settings.current_user_tag().as_deref())
+                            .is_some_and(|t| t.eq_ignore_ascii_case(&canonical));
+                        let matched_idx = st.combo_items.iter().enumerate().find_map(|(i, item)| {
+                            match item {
+                                ComboEntry::RemoteFriend { entry, .. }
+                                    if entry
+                                        .user_tag
+                                        .as_deref()
+                                        .is_some_and(|t| t.eq_ignore_ascii_case(&canonical)) =>
+                                {
+                                    Some(i)
+                                }
+                                ComboEntry::DiscoveredPeer(peer)
+                                    if peer
+                                        .user_tag
+                                        .as_deref()
+                                        .is_some_and(|t| t.eq_ignore_ascii_case(&canonical)) =>
+                                {
+                                    Some(i)
+                                }
+                                _ => None,
+                            }
+                        });
+                        (matched_idx, own)
+                    };
+                    if let Some(card_idx) = saved_card_idx {
+                        handle_dashboard_hit(hwnd, ctx, DashboardHit::CardConnect(card_idx));
+                    } else if is_own_tag {
+                        set_home_feedback(
+                            ctx,
+                            "Non puoi aggiungere il tuo stesso Tag.".to_owned(),
+                            true,
+                        );
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        spawn_background_friend_request(hwnd, ctx, canonical);
+                    }
+                    return;
+                }
                 let top_idx = {
                     let st = ctx.state.borrow();
                     let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &query);
@@ -5200,6 +5413,27 @@ mod platform {
                 "Clicca per ciclare tra i dispositivi salvati".to_owned()
             };
 
+            let own_tag_opt = live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag());
+            let search_tag_cta =
+                resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag_opt.as_deref());
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let pending_approval = st.pending_approval.as_ref().map(|req| PendingApprovalVm {
+                request_id: req.request_id.clone(),
+                is_friend_request: req.is_friend_request,
+                from_name: req.from_name.clone(),
+                from_tag: req.from_tag.clone(),
+                security_code: req.security_code.clone(),
+                location: req.location.clone(),
+                already_known: req.already_known,
+                seconds_left: req.expires_unix.saturating_sub(now_unix).min(999) as u32,
+            });
+
             DashboardRenderVm {
                 active_view: st.active_view,
                 version_tag: APP_VERSION_TAG.to_owned(),
@@ -5208,9 +5442,11 @@ mod platform {
                 active_client_name,
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
+                search_tag_cta,
                 show_qr_modal: st.show_qr_modal,
                 qr_code: st.qr_code.clone(),
                 qr_error: st.qr_error.clone(),
+                pending_approval,
                 header_update_label,
                 header_update_clickable,
                 settings_update_subtitle,
@@ -5413,7 +5649,7 @@ mod platform {
         set_home_feedback(
             ctx,
             format!(
-                "Richiesta inviata a {target_name} — conferma sul dispositivo per collegarti... (Codice: {sec_code})"
+                "Richiesta inviata a {target_name} — premi Consenti su {target_name} verificando il codice {sec_code}"
             ),
             false,
         );
@@ -5696,11 +5932,10 @@ mod platform {
         };
 
         let my_sec_code = derive_security_check_code(&live.cert_sha256);
-        set_active_view_feedback(
-            ctx,
-            format!("Richiesta inviata a {target_tag}... (Codice: {my_sec_code})"),
-            false,
-        );
+        if let Ok(mut slot) = ctx.friend_req_progress.lock() {
+            *slot = None;
+        }
+        set_active_view_feedback(ctx, format!("Ricerca di {target_tag} in corso..."), false);
         let _ = InvalidateRect(hwnd, None, false);
 
         let config_dir = ctx.config.config_dir.clone();
@@ -5708,6 +5943,7 @@ mod platform {
         let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
         let hwnd_raw = hwnd.0 as isize;
         let in_flight = Arc::clone(&ctx.friend_req_in_flight);
+        let progress_slot = Arc::clone(&ctx.friend_req_progress);
         let result_slot = Arc::clone(&ctx.friend_req_result);
 
         let spawn_res = std::thread::Builder::new()
@@ -5759,6 +5995,18 @@ mod platform {
                 let mut resolved_public_ep: Option<String> = None;
                 let mut found_anywhere = false;
                 let mut final_reply = None;
+                let notify_sending = |peer_label: &str| {
+                    if let Ok(mut slot) = progress_slot.lock() {
+                        *slot = Some(format!(
+                            "Richiesta inviata a {peer_label} — premi Consenti verificando il codice {my_sec_code}"
+                        ));
+                    }
+                    let _ = post_message_if_alive(
+                        &hwnd_slot,
+                        hwnd_raw,
+                        WM_VELOX_FRIEND_REQ_PROGRESS,
+                    );
+                };
 
                 if let Some(peer) =
                     crate::discovery::resolve_peer_by_user_tag_lan_ts(&target_tag, &ts_ips)
@@ -5807,6 +6055,14 @@ mod platform {
                         }
                     }
 
+                    if !candidates.is_empty() {
+                        let peer_label = if peer.host_name.trim().is_empty() {
+                            target_tag.as_str()
+                        } else {
+                            peer.host_name.trim()
+                        };
+                        notify_sending(peer_label);
+                    }
                     for addr in candidates {
                         if let Ok(reply) = rt.block_on(QuicClientSession::send_friend_request(
                             addr,
@@ -5901,6 +6157,7 @@ mod platform {
                             }
 
                             if let Some(&first_addr) = candidates.first() {
+                                notify_sending(&target_tag);
                                 match rt.block_on(QuicClientSession::send_friend_request_with_socket(
                                     std_sock,
                                     first_addr,
@@ -6034,14 +6291,23 @@ mod platform {
                         added_velox_id: None,
                         auto_connect: false,
                     },
-                    None => FriendRequestUiResult {
-                        message: format!(
-                            "{target_tag} non trovato (apri Velox su entrambi i dispositivi)."
-                        ),
-                        is_err: true,
-                        added_velox_id: None,
-                        auto_connect: false,
-                    },
+                    None => {
+                        let msg = if live.signaling_server.is_none() {
+                            format!(
+                                "{target_tag} non trovato su questa rete Wi-Fi/LAN. Se l'altro PC è su un'altra rete Internet senza Tailscale, attivate Tailscale oppure usate un server Signaling in Impostazioni → Avanzate."
+                            )
+                        } else {
+                            format!(
+                                "{target_tag} non trovato su rete locale, Tailscale o server Signaling (verifica che Velox sia aperto)."
+                            )
+                        };
+                        FriendRequestUiResult {
+                            message: msg,
+                            is_err: true,
+                            added_velox_id: None,
+                            auto_connect: false,
+                        }
+                    }
                 };
 
                 if let Ok(mut slot) = result_slot.lock() {
@@ -6062,7 +6328,7 @@ mod platform {
         ctx: &DashboardContext,
         params: ModalDialogParams<'_>,
     ) -> Option<ModalOutcome> {
-        let _guard = ModalOpenGuard::try_enter(&ctx.modal_open)?;
+        let _guard = ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)?;
         sync_dashboard_edit_visibility(hwnd, ctx);
         let outcome = run_modal_dialog(params);
         drop(_guard);
@@ -6070,9 +6336,247 @@ mod platform {
         outcome
     }
 
+    unsafe fn play_approval_beep() {
+        const MB_ICONASTERISK_U32: u32 = 0x0000_0040;
+        let user32_w = encode_wide_null("user32.dll");
+        if let Ok(hmod) = GetModuleHandleW(PCWSTR::from_raw(user32_w.as_ptr())) {
+            if let Some(proc) =
+                GetProcAddress(hmod, PCSTR::from_raw(c"MessageBeep".as_ptr().cast()))
+            {
+                type MessageBeepFn = unsafe extern "system" fn(u32) -> i32;
+                let beep: MessageBeepFn = std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    MessageBeepFn,
+                >(proc);
+                let _ = beep(MB_ICONASTERISK_U32);
+            }
+        }
+    }
+
+    unsafe fn bring_dashboard_to_front_urgent(hwnd: HWND) {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let fw = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 5,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&fw);
+        play_approval_beep();
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn sync_pending_approval_from_disk(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        alert_on_new: bool,
+    ) {
+        let disk_req = crate::service::read_pending_approval(&ctx.config.config_dir).filter(|req| {
+            let already_decided_local = ctx
+                .state
+                .borrow()
+                .last_decided_approval_id
+                .as_deref()
+                == Some(req.request_id.as_str());
+            let already_decided_disk = crate::service::read_pending_decision(&ctx.config.config_dir)
+                .is_some_and(|d| d.request_id == req.request_id);
+            !already_decided_local && !already_decided_disk
+        });
+        match disk_req {
+            Some(req) => {
+                if ctx.modal_open.get() || !crate::service::is_input_desktop_default() {
+                    // Never adopt a new approval modal or send ACK while a Win32 modal/menu is open
+                    // or the active input desktop is not "Default" (Lock Screen / UAC / Screensaver),
+                    // so the host falls back cleanly to WTSSendMessageW after 1.5s.
+                    let cleared_stale = {
+                        let mut st = ctx.state.borrow_mut();
+                        if st
+                            .pending_approval
+                            .as_ref()
+                            .is_some_and(|p| p.request_id != req.request_id)
+                        {
+                            st.pending_approval = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cleared_stale {
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return;
+                }
+                let is_new = {
+                    let mut st = ctx.state.borrow_mut();
+                    let changed = st
+                        .pending_approval
+                        .as_ref()
+                        .map(|p| p.request_id.as_str())
+                        != Some(req.request_id.as_str());
+                    st.pending_approval = Some(req);
+                    if changed {
+                        st.show_qr_modal = false;
+                        st.hovered = None;
+                        st.pressed = None;
+                        st.window_was_visible_active = true;
+                    }
+                    changed
+                };
+                if is_new {
+                    sync_dashboard_edit_visibility(hwnd, ctx);
+                    if alert_on_new {
+                        bring_dashboard_to_front_urgent(hwnd);
+                    } else {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    // Signal ACK on the UI thread EXCLUSIVELY once per request_id, AFTER state
+                    // is populated and the Dashboard has been brought to front.
+                    crate::service::signal_approval_ack();
+                }
+            }
+            None => {
+                let was_showing = ctx.state.borrow_mut().pending_approval.take().is_some();
+                if was_showing {
+                    sync_dashboard_edit_visibility(hwnd, ctx);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+    }
+
+    fn cancel_pending_approval_if_open(ctx: &DashboardContext) {
+        let maybe_req = {
+            let mut st = ctx.state.borrow_mut();
+            let taken = st.pending_approval.take();
+            if let Some(ref req) = taken {
+                st.last_decided_approval_id = Some(req.request_id.clone());
+            }
+            taken
+        };
+        if let Some(req) = maybe_req {
+            let dec = PendingApprovalDecision {
+                request_id: req.request_id,
+                choice: ApprovalDecisionKind::Cancel,
+            };
+            let _ = crate::service::write_pending_decision(&ctx.config.config_dir, &dec);
+            let _ = crate::service::signal_admin_event(crate::service::EVENT_APPROVAL_DECISION);
+        }
+    }
+
+    unsafe fn submit_pending_approval_decision(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        choice: ApprovalDecisionKind,
+    ) {
+        let maybe_req = {
+            let mut st = ctx.state.borrow_mut();
+            st.hovered = None;
+            st.pressed = None;
+            let taken = st.pending_approval.take();
+            if let Some(ref req) = taken {
+                st.last_decided_approval_id = Some(req.request_id.clone());
+            }
+            taken
+        };
+        if let Some(req) = maybe_req {
+            let dec = PendingApprovalDecision {
+                request_id: req.request_id,
+                choice,
+            };
+            if let Err(err) = crate::service::write_pending_decision(&ctx.config.config_dir, &dec) {
+                tracing::warn!(error = %err, "failed to write pending_decision.json");
+                set_home_feedback(ctx, format!("Errore invio decisione: {err}"), true);
+            } else {
+                let _ = crate::service::signal_admin_event(crate::service::EVENT_APPROVAL_DECISION);
+                let msg = match choice {
+                    ApprovalDecisionKind::Yes => {
+                        if req.is_friend_request {
+                            format!("Connessione consentita per {} (sempre).", req.from_name)
+                        } else {
+                            format!("Accesso completo consentito a {}.", req.from_name)
+                        }
+                    }
+                    ApprovalDecisionKind::No => {
+                        if req.is_friend_request {
+                            format!("Connessione consentita per {} (con conferma).", req.from_name)
+                        } else {
+                            format!("Accesso solo vista consentito a {}.", req.from_name)
+                        }
+                    }
+                    ApprovalDecisionKind::Cancel => {
+                        format!("Richiesta di {} rifiutata.", req.from_name)
+                    }
+                };
+                set_home_feedback(ctx, msg, choice == ApprovalDecisionKind::Cancel);
+            }
+            sync_live_status_from_sources(ctx);
+            rebuild_combo_from_store(ctx);
+            if choice != ApprovalDecisionKind::Cancel {
+                spawn_background_peer_refresh(hwnd, ctx, false);
+            }
+        }
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
     unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
         match hit {
             DashboardHit::ModalBackdropConsume => {}
+            DashboardHit::ApprovalAcceptAlways => {
+                submit_pending_approval_decision(hwnd, ctx, ApprovalDecisionKind::Yes);
+            }
+            DashboardHit::ApprovalAcceptOnce => {
+                submit_pending_approval_decision(hwnd, ctx, ApprovalDecisionKind::No);
+            }
+            DashboardHit::ApprovalDeny => {
+                submit_pending_approval_decision(hwnd, ctx, ApprovalDecisionKind::Cancel);
+            }
+            DashboardHit::SearchAddByTag => {
+                let query = ctx.state.borrow().search_query.clone();
+                if let Some((u, c)) = parse_user_tag(&query) {
+                    let canonical = format_user_tag(&u, &c);
+                    let is_own = {
+                        let st = ctx.state.borrow();
+                        st.live
+                            .user_tag
+                            .as_deref()
+                            .or(st.settings.current_user_tag().as_deref())
+                            .is_some_and(|t| t.eq_ignore_ascii_case(&canonical))
+                    };
+                    if is_own {
+                        set_home_feedback(
+                            ctx,
+                            "Non puoi aggiungere il tuo stesso Tag.".to_owned(),
+                            true,
+                        );
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        spawn_background_friend_request(hwnd, ctx, canonical);
+                    }
+                }
+            }
             DashboardHit::NavSelect(view) => {
                 set_active_view(hwnd, ctx, view);
             }
@@ -6455,7 +6959,9 @@ mod platform {
                 if now_ms.saturating_sub(prev_ms) < 800 {
                     return;
                 }
-                let Some(_guard) = ModalOpenGuard::try_enter(&ctx.modal_open) else {
+                let Some(_guard) =
+                    ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)
+                else {
                     return;
                 };
                 LAST_ELEVATE_MS.store(now_ms, Ordering::Relaxed);
@@ -7066,6 +7572,7 @@ mod platform {
             }
             DashboardHit::ExitApp => {
                 tracing::info!("Exit requested from Velox Desktop UI / tray");
+                cancel_pending_approval_if_open(ctx);
                 ctx.hwnd_slot.store(0, Ordering::SeqCst);
                 ctx.config.shutdown.store(true, Ordering::SeqCst);
                 let _ = DestroyWindow(hwnd);
@@ -7081,6 +7588,11 @@ mod platform {
     }
 
     unsafe fn show_context_menu(hwnd: HWND, ctx: &DashboardContext) {
+        let Some(_modal_guard) =
+            ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)
+        else {
+            return;
+        };
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
@@ -7220,10 +7732,18 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     sync_live_status_from_sources(ctx);
+                    sync_pending_approval_from_disk(hwnd, ctx, true);
                     if is_window_visible_and_active(hwnd) {
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_PENDING_APPROVAL => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    sync_pending_approval_from_disk(hwnd, ctx, true);
                 }
                 LRESULT(0)
             }
@@ -7233,6 +7753,9 @@ mod platform {
                     if crate::service::poll_show_existing_ui_event() && !ctx.modal_open.get() {
                         show_dashboard_window(hwnd);
                     }
+                    // Always check for pending in-app approvals (backup to kernel event watcher),
+                    // even while hidden/minimized in Tray.
+                    sync_pending_approval_from_disk(hwnd, ctx, true);
                     let visible_now = is_window_visible_and_active(hwnd);
                     if !visible_now {
                         // Quiet-When-Idle battery optimization: 0 discovery refreshes and 0 GPU
@@ -7256,6 +7779,7 @@ mod platform {
                                 st.last_auto_peer_refresh = Instant::now();
                                 (true, false)
                             } else if !ctx.modal_open.get()
+                                && st.pending_approval.is_none()
                                 && st.active_view == NavView::Home
                                 && st.last_auto_peer_refresh.elapsed() >= AUTO_PEER_REFRESH_INTERVAL
                             {
@@ -7281,9 +7805,29 @@ mod platform {
                 }
                 LRESULT(0)
             }
+            WM_VELOX_FRIEND_REQ_PROGRESS => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(msg) = ctx
+                        .friend_req_progress
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        if ctx.friend_req_in_flight.load(Ordering::Acquire) {
+                            set_active_view_feedback(ctx, msg, false);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_VELOX_FRIEND_REQ_DONE => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    if let Ok(mut progress_slot) = ctx.friend_req_progress.lock() {
+                        *progress_slot = None;
+                    }
                     let maybe_res = ctx
                         .friend_req_result
                         .lock()
@@ -7292,7 +7836,18 @@ mod platform {
                     if let Some(res) = maybe_res {
                         ctx.state.borrow_mut().last_friends_stamp =
                             file_mtime_stamp(&ctx.config.config_dir.join(FRIENDS_FILENAME));
+                        if res.added_velox_id.is_some() {
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.suppress_search_change = true;
+                                st.search_query.clear();
+                                st.grid_scroll_y = 0.0;
+                            }
+                            set_window_text(ctx.edit_search, "");
+                            ctx.state.borrow_mut().suppress_search_change = false;
+                        }
                         rebuild_combo_from_store(ctx);
+                        sync_dashboard_edit_visibility(hwnd, ctx);
                         set_active_view_feedback(ctx, res.message, res.is_err);
                         if let Some(ref added_id) = res.added_velox_id {
                             if res.auto_connect {
@@ -7365,6 +7920,7 @@ mod platform {
             WM_VELOX_QUIT => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    cancel_pending_approval_if_open(ctx);
                     ctx.hwnd_slot.store(0, Ordering::SeqCst);
                     ctx.config.shutdown.store(true, Ordering::SeqCst);
                 }
@@ -7507,6 +8063,7 @@ mod platform {
                         let st = ctx.state.borrow();
                         st.active_view == NavView::Home
                             && !st.show_qr_modal
+                            && st.pending_approval.is_none()
                             && hit == Some(DashboardHit::FocusSearch)
                             && search_box_rect(has_active_client).contains(dx, dy)
                     };
@@ -7548,13 +8105,27 @@ mod platform {
                     let has_active_client = current_active_client_name(ctx).is_some();
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
-                        if st.show_qr_modal {
+                        if st.show_qr_modal || st.pending_approval.is_some() {
                             false
                         } else if st.active_view == NavView::Home {
                             let (cards, _) =
                                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
-                            let max_scroll =
-                                compute_grid_max_scroll(cards.len(), has_active_client);
+                            let own_tag = st
+                                .live
+                                .user_tag
+                                .clone()
+                                .or_else(|| st.settings.current_user_tag());
+                            let has_tag_cta = resolve_direct_tag_search_cta(
+                                &st.search_query,
+                                &st.combo_items,
+                                own_tag.as_deref(),
+                            )
+                            .is_some();
+                            let max_scroll = compute_grid_max_scroll_with_banner(
+                                cards.len(),
+                                has_active_client,
+                                has_tag_cta,
+                            );
                             if max_scroll > 0.0 {
                                 let next = (st.grid_scroll_y - (delta as f32 / 120.0) * 44.0)
                                     .clamp(0.0, max_scroll);
@@ -7708,6 +8279,7 @@ mod platform {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    cancel_pending_approval_if_open(ctx);
                     ctx.kvm_controller.borrow_mut().take();
                     ctx.kvm_active_key.borrow_mut().take();
                     ctx.session_badge.borrow_mut().take();
@@ -8248,10 +8820,71 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 1));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.17.0")
+                    > parse_velox_window_version("Velox v0.18.0")
+            );
+        }
+
+        #[test]
+        fn direct_tag_search_cta_triggers_only_for_unsaved_remote_tags() {
+            let saved_friend = ComboEntry::RemoteFriend {
+                entry: FriendEntry {
+                    velox_id: "VLX-7391-ABCD".to_owned(),
+                    user_tag: Some("SavedPc#12345".to_owned()),
+                    name: "PC-Salvato".to_owned(),
+                    cert_sha256: TEST_SHA.to_owned(),
+                    friend_secret: "SECRET1234567890".to_owned(),
+                    access: FriendAccess::Unattended,
+                    os: "windows".to_owned(),
+                    port: 47984,
+                    lan_ip: Some("192.168.1.20".to_owned()),
+                    public_endpoint: None,
+                    tailscale_ip: None,
+                    signaling_server: None,
+                    mac_address: None,
+                },
+                online: true,
+            };
+            let discovered_peer = ComboEntry::DiscoveredPeer(DiscoveredNamePeer {
+                name: "Laptop-LAN".to_owned(),
+                velox_id: Some("VLX-4444-5555".to_owned()),
+                user_tag: Some("LanPeer#88888".to_owned()),
+                os: "windows".to_owned(),
+                ip: "192.168.1.55".to_owned(),
+                lan_ip: Some("192.168.1.55".to_owned()),
+                mac_address: None,
+                port: 47984,
+                online: true,
+                velox_ready: true,
+            });
+            let items = vec![saved_friend, discovered_peer];
+
+            // Valid unsaved remote tag shows canonical CTA.
+            assert_eq!(
+                super::resolve_direct_tag_search_cta("alice#54321", &items, Some("Cosmin#99999")),
+                Some("alice#54321".to_owned())
+            );
+            // Already saved friend tag hides CTA (the saved card is already shown).
+            assert_eq!(
+                super::resolve_direct_tag_search_cta("savedpc#12345", &items, Some("Cosmin#99999")),
+                None
+            );
+            // Already visible discovered peer tag also hides duplicate CTA.
+            assert_eq!(
+                super::resolve_direct_tag_search_cta("lanpeer#88888", &items, Some("Cosmin#99999")),
+                None
+            );
+            // User's own tag never shows CTA.
+            assert_eq!(
+                super::resolve_direct_tag_search_cta("cosmin#99999", &items, Some("Cosmin#99999")),
+                None
+            );
+            // Plain text device name never shows CTA.
+            assert_eq!(
+                super::resolve_direct_tag_search_cta("PC-Ufficio", &items, Some("Cosmin#99999")),
+                None
             );
         }
 

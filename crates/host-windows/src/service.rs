@@ -2,12 +2,12 @@
 //! official `Ctrl+Alt+Del` (`SendSAS`) injection, and Companion Dashboard live-status IPC.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Windows Service Control Manager (SCM) service name.
 pub const SERVICE_NAME: &str = "VeloxService";
@@ -42,12 +42,65 @@ pub const FRIENDS_LOCK_MUTEX: &str = "Global\\VeloxFriendsLock";
 pub const AUTOSTART_TASK_NAME: &str = "VeloxAutostart";
 /// Marker file placed in `%PROGRAMDATA%\Velox` when installed in Windows Service mode.
 pub const SERVICE_MODE_MARKER: &str = "service.mode";
+/// IPC file written by `--system-host` (or local host) containing an active in-app approval request.
+pub const PENDING_APPROVAL_FILENAME: &str = "pending_approval.json";
+/// IPC file written by the Velox Dashboard containing the user's approval decision.
+pub const PENDING_DECISION_FILENAME: &str = "pending_decision.json";
+/// Named kernel event signaled when a new in-app approval request is waiting in `pending_approval.json`.
+pub const EVENT_APPROVAL_REQUEST: &str = "Global\\VeloxApprovalRequest";
+/// Named kernel event signaled by the live Velox Dashboard as soon as it displays the approval modal.
+pub const EVENT_APPROVAL_ACK: &str = "Global\\VeloxApprovalAck";
+/// Named kernel event signaled by the live Velox Dashboard after writing `pending_decision.json`.
+pub const EVENT_APPROVAL_DECISION: &str = "Global\\VeloxApprovalDecision";
 
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
+const MAX_APPROVAL_IPC_BYTES: usize = 8 * 1024;
 const MAX_JSON_SKIP_DEPTH: usize = 8;
 
 static LIVE_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static IN_PROCESS_APPROVAL_ACK: AtomicBool = AtomicBool::new(false);
+
+/// Cross-process approval request payload displayed inside the Velox Direct2D Dashboard modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalRequest {
+    pub request_id: String,
+    pub is_friend_request: bool,
+    pub from_name: String,
+    pub from_tag: String,
+    pub security_code: String,
+    pub location: String,
+    pub already_known: bool,
+    pub expires_unix: u64,
+}
+
+/// User choice from the in-app Direct2D approval modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecisionKind {
+    Yes,
+    No,
+    Cancel,
+}
+
+/// Cross-process approval decision payload written by the Velox Dashboard back to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalDecision {
+    pub request_id: String,
+    pub choice: ApprovalDecisionKind,
+}
+
+/// RAII handle for a `SYSTEM + Administrators`-only Win32 kernel Event object.
+pub struct AdminEventHandle {
+    #[cfg(windows)]
+    inner: win::HandleGuard,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+// SAFETY: Win32 kernel Event handles are process-wide and safe to wait/signal/close across threads.
+unsafe impl Send for AdminEventHandle {}
+// SAFETY: `AdminEventHandle` exposes no interior mutability on its raw handle.
+unsafe impl Sync for AdminEventHandle {}
 
 /// Result of attempting to attach the calling thread to the active Win32 input desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +218,32 @@ pub fn is_process_elevated() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Returns `true` if the current process token is an active member of `BUILTIN\Administrators`.
+pub fn is_running_as_admin() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_running_as_admin()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` iff the current Win32 input desktop can be opened with `DESKTOP_READOBJECTS`
+/// and its name (`UOI_NAME`) is `"Default"` (case-insensitive). Returns `false` on Lock Screen
+/// (`Winlogon`), UAC Secure Desktop, Screensaver, or if `OpenInputDesktop` fails.
+pub fn is_input_desktop_default() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_input_desktop_default()
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -1261,6 +1340,548 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
     Some(status)
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_unsafe_ipc_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_ipc_field(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|&ch| !is_unsafe_ipc_char(ch))
+        .take(max_chars)
+        .collect()
+}
+
+fn is_valid_request_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_symlink_or_reparse_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn read_bounded_ipc_file(path: &Path, max_bytes: usize) -> Option<String> {
+    if is_symlink_or_reparse_path(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        f
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let f = std::fs::File::open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        f
+    };
+
+    let mut buf = Vec::with_capacity(512);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn write_admin_only_json_atomic(
+    config_dir: &Path,
+    filename: &str,
+    payload: &str,
+) -> Result<(), String> {
+    if payload.len() > MAX_APPROVAL_IPC_BYTES {
+        return Err(format!(
+            "approval IPC payload exceeds {MAX_APPROVAL_IPC_BYTES} bytes"
+        ));
+    }
+    if is_symlink_or_reparse_path(config_dir) {
+        return Err("refusing to write approval IPC into symlink/reparse directory".to_owned());
+    }
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("failed to create approval IPC directory: {e}"))?;
+    let target = config_dir.join(filename);
+    if is_symlink_or_reparse_path(&target) {
+        return Err(format!(
+            "refusing to overwrite symlink/reparse file {}",
+            target.display()
+        ));
+    }
+
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
+    {
+        #[cfg(windows)]
+        let mut f = win::create_restricted_ipc_temp_file(&tmp)?;
+        #[cfg(not(windows))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp approval IPC file: {e}"))?;
+        if let Err(err) = f.write_all(payload.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to write temp approval IPC file: {err}"));
+        }
+        if let Err(err) = f.sync_all() {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to flush temp approval IPC file: {err}"));
+        }
+    }
+
+    #[cfg(windows)]
+    let enforce_admin_dacl = win::is_running_as_system() || win::is_running_as_admin();
+    #[cfg(not(windows))]
+    let enforce_admin_dacl = false;
+
+    let mut renamed = false;
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if is_symlink_or_reparse_path(&target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("refusing to rename over symlink/reparse approval IPC target".to_owned());
+        }
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err) if attempt < 2 => {
+                last_err = err.to_string();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    if !renamed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to atomically replace {}: {last_err}",
+            target.display()
+        ));
+    }
+
+    if enforce_admin_dacl {
+        let _ = restrict_file_to_system_and_admins(&target);
+    }
+    Ok(())
+}
+
+fn serialize_pending_approval_json(req: &PendingApprovalRequest) -> String {
+    let mut out = String::with_capacity(384);
+    out.push('{');
+    push_json_key(&mut out, "request_id", true);
+    push_json_str(&mut out, &sanitize_ipc_field(&req.request_id, 64));
+
+    push_json_key(&mut out, "is_friend_request", false);
+    out.push_str(if req.is_friend_request { "true" } else { "false" });
+
+    push_json_key(&mut out, "from_name", false);
+    push_json_str(&mut out, &sanitize_ipc_field(&req.from_name, 80));
+
+    push_json_key(&mut out, "from_tag", false);
+    push_json_str(&mut out, &sanitize_ipc_field(&req.from_tag, 64));
+
+    push_json_key(&mut out, "security_code", false);
+    push_json_str(&mut out, &sanitize_ipc_field(&req.security_code, 32));
+
+    push_json_key(&mut out, "location", false);
+    push_json_str(&mut out, &sanitize_ipc_field(&req.location, 80));
+
+    push_json_key(&mut out, "already_known", false);
+    out.push_str(if req.already_known { "true" } else { "false" });
+
+    push_json_key(&mut out, "expires_unix", false);
+    out.push_str(&req.expires_unix.to_string());
+
+    out.push('}');
+    out
+}
+
+fn parse_pending_approval_json(input: &str) -> Option<PendingApprovalRequest> {
+    let mut parser = JsonParser::new(input);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut request_id = String::new();
+    let mut is_friend_request = false;
+    let mut from_name = String::new();
+    let mut from_tag = String::new();
+    let mut security_code = String::new();
+    let mut location = String::new();
+    let mut already_known = false;
+    let mut expires_unix = 0u64;
+    let mut has_request_id = false;
+    let mut has_expires = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+
+        match key.as_str() {
+            "request_id" => {
+                request_id = sanitize_ipc_field(&parser.parse_string()?, 64);
+                has_request_id = true;
+            }
+            "is_friend_request" => is_friend_request = parser.parse_bool()?,
+            "from_name" => from_name = sanitize_ipc_field(&parser.parse_string()?, 80),
+            "from_tag" => from_tag = sanitize_ipc_field(&parser.parse_string()?, 64),
+            "security_code" => security_code = sanitize_ipc_field(&parser.parse_string()?, 32),
+            "location" => location = sanitize_ipc_field(&parser.parse_string()?, 80),
+            "already_known" => already_known = parser.parse_bool()?,
+            "expires_unix" => {
+                expires_unix = parser.parse_u64()?;
+                has_expires = true;
+            }
+            _ => parser.skip_value(0)?,
+        }
+
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !has_request_id || !has_expires {
+        return None;
+    }
+    if !is_valid_request_id(&request_id) {
+        return None;
+    }
+
+    Some(PendingApprovalRequest {
+        request_id,
+        is_friend_request,
+        from_name,
+        from_tag,
+        security_code,
+        location,
+        already_known,
+        expires_unix,
+    })
+}
+
+fn serialize_pending_decision_json(dec: &PendingApprovalDecision) -> String {
+    let mut out = String::with_capacity(128);
+    out.push('{');
+    push_json_key(&mut out, "request_id", true);
+    push_json_str(&mut out, &sanitize_ipc_field(&dec.request_id, 64));
+
+    push_json_key(&mut out, "choice", false);
+    let choice_str = match dec.choice {
+        ApprovalDecisionKind::Yes => "yes",
+        ApprovalDecisionKind::No => "no",
+        ApprovalDecisionKind::Cancel => "cancel",
+    };
+    push_json_str(&mut out, choice_str);
+    out.push('}');
+    out
+}
+
+fn parse_pending_decision_json(input: &str) -> Option<PendingApprovalDecision> {
+    let mut parser = JsonParser::new(input);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut request_id = String::new();
+    let mut choice: Option<ApprovalDecisionKind> = None;
+    let mut has_request_id = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+
+        match key.as_str() {
+            "request_id" => {
+                request_id = sanitize_ipc_field(&parser.parse_string()?, 64);
+                has_request_id = true;
+            }
+            "choice" => {
+                let raw = parser.parse_string()?;
+                choice = match raw.as_str() {
+                    "yes" => Some(ApprovalDecisionKind::Yes),
+                    "no" => Some(ApprovalDecisionKind::No),
+                    "cancel" => Some(ApprovalDecisionKind::Cancel),
+                    _ => return None,
+                };
+            }
+            _ => parser.skip_value(0)?,
+        }
+
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !has_request_id || !is_valid_request_id(&request_id) {
+        return None;
+    }
+
+    Some(PendingApprovalDecision {
+        request_id,
+        choice: choice?,
+    })
+}
+
+/// Atomically writes `pending_approval.json` with a protected `SYSTEM + Administrators` DACL.
+pub fn write_pending_approval(
+    config_dir: &Path,
+    req: &PendingApprovalRequest,
+) -> Result<(), String> {
+    if !is_valid_request_id(&req.request_id) {
+        return Err("invalid pending approval request_id".to_owned());
+    }
+    let payload = serialize_pending_approval_json(req);
+    write_admin_only_json_atomic(config_dir, PENDING_APPROVAL_FILENAME, &payload)
+}
+
+/// Reads and validates `pending_approval.json` (capped at 8 KiB, anti-reparse, auto-discards expired).
+pub fn read_pending_approval(config_dir: &Path) -> Option<PendingApprovalRequest> {
+    let path = config_dir.join(PENDING_APPROVAL_FILENAME);
+    let text = read_bounded_ipc_file(&path, MAX_APPROVAL_IPC_BYTES)?;
+    let parsed = parse_pending_approval_json(&text)?;
+    if current_unix_secs() > parsed.expires_unix {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Removes `pending_approval.json` and `pending_decision.json` safely without following symlinks.
+pub fn clear_pending_approval_files(config_dir: &Path) {
+    for name in [PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME] {
+        let path = config_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if !meta.file_type().is_symlink() && !is_reparse && meta.file_type().is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Atomically writes `pending_decision.json` with a protected `SYSTEM + Administrators` DACL.
+pub fn write_pending_decision(
+    config_dir: &Path,
+    dec: &PendingApprovalDecision,
+) -> Result<(), String> {
+    if !is_valid_request_id(&dec.request_id) {
+        return Err("invalid pending decision request_id".to_owned());
+    }
+    let payload = serialize_pending_decision_json(dec);
+    write_admin_only_json_atomic(config_dir, PENDING_DECISION_FILENAME, &payload)
+}
+
+/// Reads and validates `pending_decision.json` (capped at 8 KiB, anti-reparse).
+pub fn read_pending_decision(config_dir: &Path) -> Option<PendingApprovalDecision> {
+    let path = config_dir.join(PENDING_DECISION_FILENAME);
+    let text = read_bounded_ipc_file(&path, MAX_APPROVAL_IPC_BYTES)?;
+    parse_pending_decision_json(&text)
+}
+
+/// Creates or opens a `SYSTEM + Administrators`-only named Win32 kernel auto-reset event.
+pub fn create_or_open_admin_event(name: &str) -> Option<AdminEventHandle> {
+    #[cfg(windows)]
+    {
+        win::create_or_open_admin_event(name).map(|inner| AdminEventHandle { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Resets an `AdminEventHandle` to non-signaled state.
+pub fn reset_admin_event(handle: &AdminEventHandle) -> bool {
+    #[cfg(windows)]
+    {
+        win::reset_event_handle(&handle.inner)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// Signals a named `SYSTEM + Administrators`-only Win32 kernel event (creating it with protected
+/// `D:P(A;;GA;;;SY)(A;;GA;;;BA)` SDDL if not yet present).
+pub fn signal_admin_event(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win::signal_admin_event(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// Waits up to `timeout_ms` for an `AdminEventHandle` to become signaled.
+pub fn wait_admin_event(handle: &AdminEventHandle, timeout_ms: u32) -> bool {
+    #[cfg(windows)]
+    {
+        win::wait_event_handle(&handle.inner, timeout_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, timeout_ms);
+        false
+    }
+}
+
+/// Creates an unnamed local manual-reset Win32 event for instant background thread shutdown.
+pub fn create_local_manual_event() -> Option<AdminEventHandle> {
+    #[cfg(windows)]
+    {
+        win::create_local_manual_event().map(|inner| AdminEventHandle { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Signals a specific `AdminEventHandle`.
+pub fn signal_event_handle(handle: &AdminEventHandle) -> bool {
+    #[cfg(windows)]
+    {
+        win::signal_event_handle(&handle.inner)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// Waits on two `AdminEventHandle`s (`a` = index 0, `b` = index 1) up to `timeout_ms`.
+/// Returns `Some(0)` if `a` signaled, `Some(1)` if `b` signaled, `None` on timeout/error.
+pub fn wait_two_events(
+    a: &AdminEventHandle,
+    b: &AdminEventHandle,
+    timeout_ms: u32,
+) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        win::wait_two_event_handles(&a.inner, &b.inner, timeout_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b, timeout_ms);
+        None
+    }
+}
+
+/// Resets the same-process approval ACK flag (used only when Host and Dashboard share one process).
+pub fn reset_in_process_approval_ack() {
+    IN_PROCESS_APPROVAL_ACK.store(false, Ordering::Release);
+}
+
+/// Signals both the cross-process `EVENT_APPROVAL_ACK` kernel event and the same-process ACK flag.
+pub fn signal_approval_ack() {
+    IN_PROCESS_APPROVAL_ACK.store(true, Ordering::Release);
+    let _ = signal_admin_event(EVENT_APPROVAL_ACK);
+}
+
+/// Consumes the same-process approval ACK flag if set.
+pub fn take_in_process_approval_ack() -> bool {
+    IN_PROCESS_APPROVAL_ACK.swap(false, Ordering::AcqRel)
+}
+
 struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -1510,10 +2131,12 @@ mod win {
         extract_flag_u16, fill_default_service_args, filter_safe_service_args,
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
-        UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        AUTOSTART_TASK_NAME, FRIENDS_LOCK_MUTEX, KICK_ACTIVE_CLIENT_EVENT,
-        KICK_AND_BLOCK_CLIENT_EVENT, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
-        UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
+        UninstallServiceOptions, AUTOSTART_TASK_NAME, EVENT_APPROVAL_ACK, EVENT_APPROVAL_DECISION,
+        EVENT_APPROVAL_REQUEST, FRIENDS_LOCK_MUTEX, KICK_ACTIVE_CLIENT_EVENT,
+        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, PENDING_APPROVAL_FILENAME,
+        PENDING_DECISION_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
+        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT,
+        UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -1534,33 +2157,33 @@ mod win {
         CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED,
         ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER,
         ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
-        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ, HANDLE,
-        HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        WIN32_ERROR,
+        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_ABANDONED,
+        WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
-        SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
         EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateLoggedOnUser,
         LookupPrivilegeValueW, RevertToSelf, SetTokenInformation, SecurityIdentification,
         TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited,
-        TokenLinkedToken, TokenPrimary, TokenSessionId, WinBuiltinAdministratorsSid,
+        TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
         WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
         SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
         TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
-        TOKEN_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FindClose, FindFirstFileW, GetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WIN32_FIND_DATAW,
-        WRITE_DAC, WRITE_OWNER,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        READ_CONTROL, WIN32_FIND_DATAW, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -1623,6 +2246,9 @@ mod win {
     const SYSTEM_HOST_ALIVE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)";
     /// Full Control exclusively for SYSTEM (`SY`) and Built-in Administrators (`BA`).
     const SYSTEM_HOST_STOP_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+    /// Protected DACL (`D:P`) granting Full Control ONLY to SYSTEM (`SY`) and Administrators (`BA`)
+    /// for in-app approval kernel events (zero access for standard non-admin users).
+    const APPROVAL_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
     /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `EVENT_MODIFY_STATE` ONLY
     /// (`0x00000002`, no `SYNCHRONIZE`) for Interactive Console Users (`IU`) so the physical user
     /// sitting at the PC can always trigger Kick without allowing non-admin wait/signal-theft.
@@ -2062,6 +2688,104 @@ mod win {
         current_name.eq_ignore_ascii_case(&input_name)
     }
 
+    pub(super) fn is_input_desktop_default() -> bool {
+        // SAFETY: Opens a temporary read-only handle to the active input desktop and always
+        // releases it via `DesktopGuard` (`CloseDesktop`).
+        let Ok(hdesk) = (unsafe {
+            OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        }) else {
+            return false;
+        };
+        let guard = DesktopGuard(hdesk);
+        query_desktop_name(guard.raw())
+            .map(|name| name.eq_ignore_ascii_case("Default"))
+            .unwrap_or(false)
+    }
+
+    fn current_process_user_sid_string() -> Option<String> {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: Opens current process token strictly with `TOKEN_QUERY`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.ok()?;
+        let token = HandleGuard::new(raw_token)?;
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let mut ret_len = 0u32;
+        // SAFETY: `buf` is 8-byte aligned with at least `needed` bytes for `TOKEN_USER`.
+        unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut ret_len,
+            )
+        }
+        .ok()?;
+        // SAFETY: `GetTokenInformation(TokenUser)` initializes `TOKEN_USER` at the start of `buf`.
+        let user_sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if user_sid.0.is_null() {
+            return None;
+        }
+        let mut raw_str = PWSTR::null();
+        // SAFETY: `user_sid` is a valid SID; `raw_str` is allocated via `LocalAlloc` and freed below.
+        unsafe { ConvertSidToStringSidW(user_sid, &mut raw_str) }.ok()?;
+        if raw_str.0.is_null() {
+            return None;
+        }
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        let s = unsafe {
+            let mut len = 0usize;
+            while len < 256 && *raw_str.0.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(raw_str.0, len))
+        };
+        // SAFETY: `raw_str` was allocated by `ConvertSidToStringSidW` via `LocalAlloc`.
+        unsafe {
+            let _ = LocalFree(HLOCAL(raw_str.0.cast()));
+        }
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Creates a brand-new temp IPC file atomically with a protected DACL applied at creation
+    /// time (`CreateFileW` + `SECURITY_ATTRIBUTES` + `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT`),
+    /// eliminating any TOCTOU permission window in both Service/Admin and portable modes.
+    pub(super) fn create_restricted_ipc_temp_file(path: &Path) -> Result<File, String> {
+        let sddl = if is_running_as_system() || is_running_as_admin() {
+            FILE_SYSTEM_AND_ADMINS_ONLY_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{FILE_SYSTEM_AND_ADMINS_ONLY_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            FILE_SYSTEM_AND_ADMINS_ONLY_SDDL.to_owned()
+        };
+        let sd = SecurityDescriptorGuard::from_sddl(&sddl)?;
+        let sa = sd.as_security_attributes();
+        let wide = to_wide_null_os(path.as_os_str());
+        // SAFETY: `wide` is null-terminated UTF-16 and `sa` points to a valid `SECURITY_DESCRIPTOR`
+        // kept alive for the duration of `CreateFileW`.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                Some(&sa),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        }
+        .map_err(|e| format!("failed to create temp approval IPC file via CreateFileW: {e}"))?;
+        if handle.is_invalid() {
+            return Err("CreateFileW returned invalid handle for temp approval IPC file".to_owned());
+        }
+        // SAFETY: `handle` is a newly created owned Win32 file handle transferred exclusively to `File`.
+        Ok(unsafe { File::from_raw_handle(handle.0) })
+    }
+
     pub(super) fn is_running_as_admin() -> bool {
         is_member_of_well_known_sid(WinBuiltinAdministratorsSid)
     }
@@ -2315,6 +3039,75 @@ mod win {
         };
         // SAFETY: Auto-reset event; `WaitForSingleObject(..., 0)` consumes the signal atomically.
         unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn create_or_open_admin_event(name: &str) -> Option<HandleGuard> {
+        if let Ok(guard) = create_named_auto_event(name, APPROVAL_EVENT_SDDL) {
+            return Some(guard);
+        }
+        let wide = to_wide_null(name);
+        let access = SYNCHRONIZATION_ACCESS_RIGHTS(
+            EVENT_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0,
+        );
+        // SAFETY: `wide` is null-terminated UTF-16; requests minimal `EVENT_MODIFY_STATE | SYNCHRONIZE`.
+        let raw = unsafe { OpenEventW(access, false, PCWSTR::from_raw(wide.as_ptr())) }.ok()?;
+        HandleGuard::new(raw)
+    }
+
+    pub(super) fn signal_admin_event(name: &str) -> bool {
+        let wide = to_wide_null(name);
+        // SAFETY: `wide` is null-terminated UTF-16.
+        if let Ok(raw) =
+            unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(wide.as_ptr())) }
+        {
+            if let Some(guard) = HandleGuard::new(raw) {
+                // SAFETY: `guard.raw()` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+                return unsafe { SetEvent(guard.raw()) }.is_ok();
+            }
+        }
+        if let Ok(guard) = create_named_auto_event(name, APPROVAL_EVENT_SDDL) {
+            // SAFETY: `guard.raw()` is a freshly created valid event handle.
+            return unsafe { SetEvent(guard.raw()) }.is_ok();
+        }
+        false
+    }
+
+    pub(super) fn reset_event_handle(guard: &HandleGuard) -> bool {
+        // SAFETY: `guard.raw()` is a valid event handle owned by caller.
+        unsafe { ResetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn signal_event_handle(guard: &HandleGuard) -> bool {
+        // SAFETY: `guard.raw()` is a valid event handle owned by caller.
+        unsafe { SetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn wait_event_handle(guard: &HandleGuard, timeout_ms: u32) -> bool {
+        // SAFETY: `guard.raw()` is a valid event handle with `SYNCHRONIZE`.
+        unsafe { WaitForSingleObject(guard.raw(), timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn create_local_manual_event() -> Option<HandleGuard> {
+        // SAFETY: Unnamed manual-reset event scoped strictly to the current process.
+        let raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        HandleGuard::new(raw)
+    }
+
+    pub(super) fn wait_two_event_handles(
+        a: &HandleGuard,
+        b: &HandleGuard,
+        timeout_ms: u32,
+    ) -> Option<usize> {
+        let handles = [a.raw(), b.raw()];
+        // SAFETY: Both handles are valid event handles alive for the duration of the wait.
+        let res = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+        if res == WAIT_OBJECT_0 {
+            Some(0)
+        } else if res.0 == WAIT_OBJECT_0.0 + 1 {
+            Some(1)
+        } else {
+            None
+        }
     }
 
     fn xml_escape_attr(raw: &str) -> String {
@@ -3453,6 +4246,8 @@ mod win {
             "github.token",
             "security_audit.log",
             "security_audit.log.1",
+            PENDING_APPROVAL_FILENAME,
+            PENDING_DECISION_FILENAME,
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -3592,8 +4387,11 @@ mod win {
             "Velox Service Updates Tailscale (TCP 47987)".to_owned(),
             "Velox Service Updates LAN (TCP 47987)".to_owned(),
             "Velox Host (UDP 47984)".to_owned(),
+            "Velox Host LAN (UDP 47984)".to_owned(),
+            "Velox Host Tailscale (UDP 47984)".to_owned(),
             "Velox Host Discovery LAN (UDP 47986)".to_owned(),
             "Velox Host Discovery Tailscale (UDP 47986)".to_owned(),
+            "Velox Host mDNS LAN (UDP 5353)".to_owned(),
             "Velox Host Updater LAN (TCP 47987)".to_owned(),
             "Velox Host Updater Tailscale (TCP 47987)".to_owned(),
         ];
@@ -3602,6 +4400,8 @@ mod win {
             rule_names.push(format!("Velox Service LAN (UDP {custom_port})"));
             rule_names.push(format!("Velox Service Tailscale (UDP {custom_port})"));
             rule_names.push(format!("Velox Host (UDP {custom_port})"));
+            rule_names.push(format!("Velox Host LAN (UDP {custom_port})"));
+            rule_names.push(format!("Velox Host Tailscale (UDP {custom_port})"));
         }
         for rule in &rule_names {
             let _ = run_system32_silent(
@@ -3675,16 +4475,18 @@ mod win {
             }
         };
 
-        // Fortress Firewall Policy: ZERO wide-open Public/WAN inbound rules.
-        // QUIC host port is strictly scoped to trusted Private/Domain LocalSubnet + Tailscale CGNAT.
-        add_rule(&lan_rule, "UDP", port, "private,domain", Some("LocalSubnet"));
+        // Fortress Firewall Policy: ZERO wide-open WAN/Internet inbound rules.
+        // LAN rules use `profile=any` + `remoteip=LocalSubnet` so home Wi-Fi/Ethernet networks
+        // classified as "Public" by Windows 10/11 still allow local LAN discovery, mDNS and QUIC
+        // without exposing any port to external WAN/Internet traffic; Tailscale stays scoped to CGNAT.
+        add_rule(&lan_rule, "UDP", port, "any", Some("LocalSubnet"));
         add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"));
         if port != DISCOVERY_PORT {
             add_rule(
                 "Velox Service Discovery LAN (UDP 47986)",
                 "UDP",
                 DISCOVERY_PORT,
-                "private,domain",
+                "any",
                 Some("LocalSubnet"),
             );
             add_rule(
@@ -3695,12 +4497,12 @@ mod win {
                 Some("100.64.0.0/10"),
             );
         }
-        // mDNS LAN discovery (`_velox._udp.local.`, UDP 5353) scoped strictly to Private/Domain LocalSubnet.
+        // mDNS LAN discovery (`_velox._udp.local.`, UDP 5353) scoped strictly to LocalSubnet.
         add_rule(
             "Velox Service mDNS LAN (UDP 5353)",
             "UDP",
             velox_core::mdns::MDNS_PORT,
-            "private,domain",
+            "any",
             Some("LocalSubnet"),
         );
         // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on LAN/Public Wi-Fi).
@@ -4384,7 +5186,13 @@ mod win {
                 }
                 let _ = fs::remove_dir(&program_data_dir);
             } else {
-                for runtime_file in [SERVICE_MODE_MARKER, LIVE_STATUS_FILENAME, "live_pin.secret"] {
+                for runtime_file in [
+                    SERVICE_MODE_MARKER,
+                    LIVE_STATUS_FILENAME,
+                    "live_pin.secret",
+                    PENDING_APPROVAL_FILENAME,
+                    PENDING_DECISION_FILENAME,
+                ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
             }
@@ -4991,6 +5799,15 @@ mod win {
                 return;
             }
         };
+
+        // Pre-create protected `SYSTEM + Administrators` approval IPC events so standard users
+        // can never pre-create/squat the kernel event names before Velox uses them.
+        let _approval_req_event =
+            create_named_auto_event(EVENT_APPROVAL_REQUEST, APPROVAL_EVENT_SDDL).ok();
+        let _approval_ack_event =
+            create_named_auto_event(EVENT_APPROVAL_ACK, APPROVAL_EVENT_SDDL).ok();
+        let _approval_dec_event =
+            create_named_auto_event(EVENT_APPROVAL_DECISION, APPROVAL_EVENT_SDDL).ok();
 
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
@@ -6093,6 +6910,97 @@ mod tests {
             &["Desktop"],
             r"..\Velox.lnk"
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_approval_request_and_decision_json_roundtrip_expiry_and_bidi_sanitization() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-approval-ipc-test-{}-{}",
+            std::process::id(),
+            current_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        let future_exp = current_unix_secs().saturating_add(120);
+        let req = PendingApprovalRequest {
+            request_id: "a1b2c3d4e5f60708".to_owned(),
+            is_friend_request: true,
+            from_name: "PC \"Ufficio\" \\ É".to_owned(),
+            from_tag: "Cosmin#48291".to_owned(),
+            security_code: "7F9A-3C21".to_owned(),
+            location: "Rete locale (LAN)".to_owned(),
+            already_known: false,
+            expires_unix: future_exp,
+        };
+        write_pending_approval(&base, &req).expect("write pending approval");
+        let loaded = read_pending_approval(&base).expect("read pending approval");
+        assert_eq!(loaded, req);
+
+        // Bidi override & control characters must be stripped cleanly without breaking JSON.
+        let bidi_req = PendingApprovalRequest {
+            request_id: "0123456789abcdef".to_owned(),
+            is_friend_request: false,
+            from_name: "Safe\u{202E}Admin\nSpoof\r\tName".to_owned(),
+            from_tag: "User\u{2066}#12345\u{2069}".to_owned(),
+            security_code: "ABCD\u{200F}-1234".to_owned(),
+            location: "LAN\u{2028}Home".to_owned(),
+            already_known: true,
+            expires_unix: future_exp,
+        };
+        write_pending_approval(&base, &bidi_req).expect("write bidi request");
+        let cleaned = read_pending_approval(&base).expect("read cleaned bidi request");
+        assert_eq!(cleaned.from_name, "SafeAdminSpoofName");
+        assert_eq!(cleaned.from_tag, "User#12345");
+        assert_eq!(cleaned.security_code, "ABCD-1234");
+        assert_eq!(cleaned.location, "LANHome");
+        assert!(cleaned.already_known);
+        assert!(!cleaned.is_friend_request);
+
+        // Expired request must be automatically discarded on read.
+        let expired_req = PendingApprovalRequest {
+            expires_unix: current_unix_secs().saturating_sub(5),
+            ..req.clone()
+        };
+        write_pending_approval(&base, &expired_req).expect("write expired approval");
+        assert!(
+            read_pending_approval(&base).is_none(),
+            "expired pending approval request must be discarded"
+        );
+
+        // Decision roundtrip for all variants.
+        for choice in [
+            ApprovalDecisionKind::Yes,
+            ApprovalDecisionKind::No,
+            ApprovalDecisionKind::Cancel,
+        ] {
+            let dec = PendingApprovalDecision {
+                request_id: "a1b2c3d4e5f60708".to_owned(),
+                choice,
+            };
+            write_pending_decision(&base, &dec).expect("write decision");
+            let loaded_dec = read_pending_decision(&base).expect("read decision");
+            assert_eq!(loaded_dec, dec);
+        }
+
+        // Oversized (> 8 KiB) or invalid decision JSON must be rejected.
+        let big = "x".repeat(MAX_APPROVAL_IPC_BYTES + 64);
+        std::fs::write(base.join(PENDING_DECISION_FILENAME), big.as_bytes()).expect("write big");
+        assert!(read_pending_decision(&base).is_none());
+        std::fs::write(
+            base.join(PENDING_DECISION_FILENAME),
+            br#"{"request_id":"abc","choice":"hacked"}"#,
+        )
+        .expect("write invalid choice");
+        assert!(read_pending_decision(&base).is_none());
+
+        // Clear removes both files cleanly.
+        write_pending_approval(&base, &req).expect("rewrite approval");
+        clear_pending_approval_files(&base);
+        assert!(!base.join(PENDING_APPROVAL_FILENAME).exists());
+        assert!(!base.join(PENDING_DECISION_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
