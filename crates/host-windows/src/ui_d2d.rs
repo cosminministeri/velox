@@ -163,6 +163,7 @@ const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x8F, 0xA3, 0xBC);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardHit {
     InstallOrElevateService,
+    KickActiveClient,
     CopyVeloxId,
     CopyPin,
     InviteFriend,
@@ -1224,19 +1225,51 @@ impl D2dUiRenderer {
         self.draw_text(
             "QUESTO PC",
             &self.formats.section,
-            DipRect::new(32.0, 112.0, 90.0, 16.0),
+            DipRect::new(32.0, 112.0, 70.0, 16.0),
             C_CYAN,
         );
-        self.draw_text(
-            &vm.host_right_meta,
-            &self.formats.small_right,
-            DipRect::new(118.0, 112.0, 122.0, 16.0),
-            if vm.host_right_connected {
-                C_EMERALD
+        if vm.host_right_connected {
+            self.draw_text(
+                &vm.host_right_meta,
+                &self.formats.small_right,
+                DipRect::new(104.0, 112.0, 92.0, 16.0),
+                C_EMERALD,
+            );
+            let kick_rc = DipRect::new(200.0, 110.0, 44.0, 19.0);
+            let kick_hov = vm.hovered == Some(DashboardHit::KickActiveClient);
+            let kick_press = vm.pressed == Some(DashboardHit::KickActiveClient);
+            let kick_bg = if kick_press {
+                rgb(0x4C, 0x16, 0x20)
+            } else if kick_hov {
+                C_ROSE_BG_HOVER
             } else {
-                C_TEXT_MUTED
-            },
-        );
+                C_ROSE_BG
+            };
+            self.fill_and_stroke_rrect(
+                kick_rc,
+                9.5,
+                kick_bg,
+                if kick_hov { C_ROSE } else { C_ROSE_BORDER },
+                1.0,
+            );
+            self.draw_text(
+                "Kick",
+                &self.formats.chip_bold,
+                kick_rc,
+                if kick_hov { C_TEXT_PRIMARY } else { C_ROSE },
+            );
+            hits.push(HitRegion {
+                rect: kick_rc,
+                hit: DashboardHit::KickActiveClient,
+            });
+        } else {
+            self.draw_text(
+                &vm.host_right_meta,
+                &self.formats.small_right,
+                DipRect::new(118.0, 112.0, 122.0, 16.0),
+                C_TEXT_MUTED,
+            );
+        }
 
         // Hero Velox ID (click to copy)
         let velox_id_rc = DipRect::new(28.0, 134.0, 216.0, 28.0);

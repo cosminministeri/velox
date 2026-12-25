@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.14.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.14.1-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,10 +27,10 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.14.0 (DirectX 11 / DirectX 12 · Fortress · Always-Admin)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.14.1 (DirectX 11 / DirectX 12 · Kick Ospiti · Fortress · Always-Admin)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Motore Grafico Client PC (DirectX 11 / DirectX 12)** | **Scelta diretta in `⚙ Impostazioni → Client (Viewer) → Motore Grafico`**: **DirectX 11** *(default)* oppure **DirectX 12 nativo** (`ID3D12Device`, `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING`, shader HLSL BT.709 anti-bleed e **Zero-Copy GPU-to-GPU D3D11→D3D12** con shared fence, fallback automatico a DX11 e badge live **`DX12`** in HUD/Overlay) | Solo un backend fisso o compositing browser/WebGL |
-| **Sempre Admin (Zero UAC), Avvio Windows & Trasparenza Live** | **Si apre sempre come Amministratore senza UAC** (sia all'accensione di Windows con `VeloxAutostart` attivabile/disattivabile in `⚙ Impostazioni`, sia cliccando l'icona) · **Badge flottante sul PC controllato** (`● Controllato/Osservato da <Nome>`) con popup al click: **Nome PC, Indirizzo IP, Posizione** (LAN / Tailscale / Geo-IP WAN) e tasto 1-click **`Disconnetti`** | UAC ripetuti o nessuna indicazione visiva sul PC controllato |
+| **Sempre Admin (Zero UAC), Avvio Windows & Badge Kick Live** | **Si apre sempre come Amministratore senza UAC** (sia all'accensione di Windows con `VeloxAutostart` attivabile/disattivabile in `⚙ Impostazioni`, sia cliccando l'icona) · **Badge flottante sul PC controllato** (`● Controllato/Osservato da <Nome> ▾` + tasto 1-click **`Kick`** inline) con popup al click: **Nome PC, Indirizzo IP, Posizione** (LAN / Tailscale / Geo-IP WAN) e tasti **`Kick ospite`** + **`Kick & Blocca (5m)`** (oltre al tasto **`Kick`** nella Dashboard) | UAC ripetuti o nessuna indicazione visiva / kick rapido sul PC controllato |
 | **Sicurezza Fortress & Stealth** | **Invisibile su Internet pubblico (Blackhole pre-QUIC 0-byte)** · **Zero UPnP automatico sul router** · **Windows Firewall blindato solo LAN `LocalSubnet` + Tailscale `100.64.0.0/10`** (zero regole `Any/Any`) · **P2P Updater bindato SOLO su IP Tailscale** (mai `0.0.0.0`) · **Backoff esponenziale `30s→60m` + blocco globale anti-botnet** · **Chiave Personale vietata su WAN** + generatore **80-bit `Gen`** + `security_audit.log` blindato | Porte pubbliche esposte, account cloud centralizzati o UPnP silenzioso |
 | **Installazione & Privacy Opt-In** | **1 solo Wizard Windows (`Velox-Setup.exe`, ~5.1 MB)** + **1 APK Android (`Velox-Android.apk`)** · **Hosting attivo SOLO quando Velox è aperto** (a programma chiuso 0 porte aperte e 0 connessioni accettate) · scelta in `⚙ Impostazioni` tra **Chiudi del tutto** (default) o **Rimani nel Tray** · lista dispositivi pulita (1 sola card per PC/telefono) | Servizi sempre esposti in background o Electron 150–400 MB RAM |
 | **Ag-Sync Integrato Bidirezionale (PC ↔ PC · Android ↔ PC)** | **Sposta file & interi progetti in ENTRAMBE le direzioni** sul tunnel QUIC `0x05`: **Controllore → Controllato** (Drag & Drop, `Ctrl+C`/`Ctrl+V`, `Invia File/Progetto`) e **Controllato → Controllore** (`Ctrl+C` sul PC controllato → `Ctrl+V` sul PC controllore con toast live, oppure click 1-tap su pillola **`⇄ File` → `SCARICA ← PC CONTROLLATO`** su `Desktop`, **`OneDrive / Desktop`**, `Documenti`, `Download`, **dischi `D:\`..`Z:\`** con auto-copia `CF_HDROP`!) · **Smart Exclude**, **SHA-256** + **backup `.velox-backups/`** | Limiti dimensione, monodirezionali o upload su cloud terzi |
@@ -108,12 +108,12 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.14.0 — DirectX 12 Nativo, Always-Admin Zero-UAC, Badge PC Controllato & Major In-App Updater)
+### Scelte tecniche chiave (Velox v0.14.1 — DirectX 12 Nativo, Kick/Blocca Ospiti dal Badge, Always-Admin Zero-UAC & Major In-App Updater)
 - **Motore Grafico DirectX 12 Selezionabile (`render_d3d12.rs`):** in **`⚙ Impostazioni → Client (Viewer) → Motore Grafico`** (oppure via CLI `--renderer d3d12`) puoi passare al motore **DirectX 12** completamente nativo: `ID3D12Device` + `ID3D12CommandQueue` + `IDXGISwapChain3` con **`FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`)** e **`DXGI_PRESENT_ALLOW_TEARING`**, shader **HLSL BT.709 NV12→RGB** con clamping half-texel anti-bleed `1920x1080/1088`, doppio upload buffer per frame CPU e **Zero-Copy GPU-to-GPU D3D11→D3D12** (`SHARED_NTHANDLE` + `ID3D11Fence`/`ID3D12Fence` sullo stesso adapter LUID + barriere esplicite `COMMON ↔ PIXEL_SHADER_RESOURCE`). Se una GPU o un driver non supporta il percorso DX12 condiviso, Velox fa **fallback automatico e trasparente a DirectX 11** senza mai mostrare schermate nere. Quando DX12 è attivo compare il badge **`DX12`** nella barra del titolo e nell'Overlay.
 - **Sempre Amministratore di Default (Zero UAC) & Avvio Automatico con Windows:**
   - `Velox-Setup.exe` registra il task **`VeloxAutostart`** (`AtLogOn`, `BUILTIN\Administrators`, `RunLevel=HighestAvailable`, attivo anche a batteria) che accende Velox automaticamente all'avvio di Windows come Amministratore senza UAC — attivabile o disattivabile in tempo reale in **`⚙ Impostazioni → Host → Avvio con Windows`**.
   - Anche riaprendo manualmente Velox dall'icona Desktop/Start, `VeloxService` rileva `Global\VeloxRequestUiLaunch`, verifica rigorosamente che l'utente console sia un Amministratore reale (`TokenElevationTypeLimited`/`Full` — **rifiutato per utenti standard, zero LPE!**) e avvia `C:\Program Files\Velox\Velox.exe` col suo `TokenLinkedToken` elevato senza mostrare alcun popup UAC.
-- **Badge Flottante sul PC Controllato (`session_badge.rs`):** appena qualcuno controlla o osserva il PC, compare in alto al centro una pillola discreta Direct2D (`WS_EX_NOACTIVATE`, non ruba mai il focus): **`● Controllato da <Nome PC>`** (o **`● Osservato da <Nome PC>`**). Cliccandoci sopra si apre la scheda dettagli con **Nome PC & OS**, **Indirizzo IP**, **Posizione** (`Rete locale (LAN)`, `Rete privata Tailscale` o città/paese Geo-IP su WAN) e tasto rosso 1-click **`Disconnetti sessione`**.
+- **Badge Flottante sul PC Controllato con Kick & Kick+Blocca (`session_badge.rs` + Dashboard):** appena qualcuno controlla o osserva il PC, compare in alto al centro una pillola discreta Direct2D (`WS_EX_NOACTIVATE`, non ruba mai il focus): **`● Controllato da <Nome PC> ▾`** (o **`● Osservato da <Nome PC> ▾`**) con **tasto 1-click `Kick` direttamente sulla pillola** (e mini tasto **`Kick`** nella card `QUESTO PC` della Dashboard). Cliccando la pillola si apre la scheda dettagli con **Nome PC & OS**, **Indirizzo IP**, **Posizione** (`Rete locale (LAN)`, `Rete privata Tailscale` o città/paese Geo-IP su WAN) e i pulsanti **`Kick ospite`** (espulsione istantanea) e **`Kick & Blocca (5m)`** (espulsione + ban temporaneo 5 minuti dell'IP su QUIC e hole-punching, registrato in `security_audit.log`).
 - **Check Automatico GitHub all'Avvio & Major Update Direttamente In-App:** all'apertura su Windows e Android Velox controlla automaticamente GitHub Releases e peer Tailscale (`:47987`) e mostra un **banner cliccabile in cima alla finestra** (con tag **`MAJOR UPDATE`** per salti di major version, es. `v1.0.0`). Con 1 click scarica `Velox-Setup.exe` (o `Velox-Android.apk`), verifica SHA-256 e installa tutto in autonomia senza mai aprire il browser; in `⚙ Impostazioni` è presente anche il pulsante **`GitHub Token`** per repo privati.
 - **Architettura Fortress Security (`v0.12.0` — Superficie d'Attacco Zero su Internet):**
   - **Pre-QUIC Stealth Blackhole (`VeloxMuxUdpSocket`):** con `host_allow_public_wan = false` (default), ogni pacchetto UDP non richiesto da IP Internet pubblici (WAN) viene scartato silenziosamente con **0 byte di risposta** prima ancora che QUIC/TLS 1.3 lo veda — rendendo sia l'host Windows sia Android `Share Phone` completamente muti e invisibili agli scanner globali (`zmap`, `masscan`, Shodan). Con Signaling P2P attivo, consente esclusivamente il singolo IP dell'amico autenticato durante l'hole-punching (`punched_wan_peers` TTL 120s).
@@ -149,9 +149,9 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Encoding Hardware NVENC H.264 High Zero-Copy (1080p60 CBR)** | **`3.23 ms`** *(3.10–3.49 ms steady)* | Media Foundation Async MFT via `IMFDXGIDeviceManager`, High Profile, `QvS=50`, 0 B-frames |
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (DirectX 11 / DirectX 12 Zero-Copy)** | **`< 1 ms`** | `IDXGISwapChain1` (DX11) o `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING` + HLSL BT.709 (DX12), VSync ON/OFF |
-| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~4.95 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `12.48 MB` compresso LZMA2 + DX11/DX12 + Servizio opt-in + `VeloxAutostart` + Firewall Fortress) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.81 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Fortress Blackhole), Debug firmato `~16.26 MB` (`v0.14.0` / `versionCode 17`) |
-| **Qualità & Verifica automatica** | **`239/239` test OK** | `0` warning `clippy -D warnings` · test GPU reale Zero-Copy DX12 su RTX 3090 · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~4.97 MB`** | Installer grafico unico Inno Setup 6 (contiene `Velox.exe` `12.59 MB` compresso LZMA2 + DX11/DX12 + Kick/Blocca + Servizio opt-in + `VeloxAutostart` + Firewall Fortress) |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~6.82 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Fortress Blackhole & Kick-Block), Debug firmato `v0.14.1` / `versionCode 18` |
+| **Qualità & Verifica automatica** | **`240/240` test OK** | `0` warning `clippy -D warnings` · test GPU reale DX12 + QUIC Kick/Block · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -186,7 +186,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Imposta una **Chiave Personale** (min. 4 caratteri) nella sidebar sinistra e premi **Salva** (oppure usa **`+ Invita Amico`**). Dal secondo PC clicca **`Avvia ▶`** sulla card del tuo PC!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.14.0`, `versionCode 17`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.14.1`, `versionCode 18`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`▶`** sulla card del tuo PC (o incolla il link `velox://friend?...` / `velox://pair?...`), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -271,12 +271,12 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (239 test, incluso test GPU reale DX12)
+# 1. Lint rigoroso & suite completa test Rust (240 test, inclusi GPU reale DX12 e QUIC Kick/Block)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.14.0
+.\scripts\build-installer.ps1 -Version 0.14.1
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service

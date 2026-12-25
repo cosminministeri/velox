@@ -29,9 +29,12 @@ pub const UI_REQUEST_LAUNCH_EVENT: &str = "Global\\VeloxRequestUiLaunch";
 /// Auto-reset event signaled by `VeloxService` when an elevated `Velox.exe` Dashboard is already
 /// running and should be brought to the foreground (bypasses medium->high UIPI focus blocks).
 pub const UI_SHOW_EXISTING_EVENT: &str = "Global\\VeloxShowExistingUi";
-/// Auto-reset event signaled by the elevated Companion Dashboard (e.g. floating session badge
-/// "Disconnetti" button) so `--system-host` immediately disconnects the active remote client.
+/// Auto-reset event signaled by the Companion Dashboard (e.g. floating session badge
+/// `Kick` button) so `--system-host` immediately disconnects the active remote client.
 pub const KICK_ACTIVE_CLIENT_EVENT: &str = "Global\\VeloxKickClient";
+/// Auto-reset event signaled by the floating session badge `Kick & Blocca (5m)` button so
+/// `--system-host` kicks the active guest and blocks reconnects from their IP for 5 minutes.
+pub const KICK_AND_BLOCK_CLIENT_EVENT: &str = "Global\\VeloxKickBlockClient";
 /// Windows Task Scheduler name for automatic elevated login startup (`RunLevel=HighestAvailable`).
 pub const AUTOSTART_TASK_NAME: &str = "VeloxAutostart";
 /// Marker file placed in `%PROGRAMDATA%\Velox` when installed in Windows Service mode.
@@ -302,6 +305,31 @@ pub fn poll_kick_active_client() -> bool {
     #[cfg(windows)]
     {
         win::poll_kick_active_client()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Signals `--system-host` (`Global\VeloxKickBlockClient`) to kick the active guest AND
+/// temporarily block reconnects from their IP (5 minutes).
+pub fn signal_kick_and_block_active_client() -> bool {
+    #[cfg(windows)]
+    {
+        win::signal_kick_and_block_active_client()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Non-blocking poll (0ms) on `Global\VeloxKickBlockClient` (auto-reset).
+pub fn poll_kick_and_block_active_client() -> bool {
+    #[cfg(windows)]
+    {
+        win::poll_kick_and_block_active_client()
     }
     #[cfg(not(windows))]
     {
@@ -1365,9 +1393,9 @@ mod win {
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
         UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        AUTOSTART_TASK_NAME, KICK_ACTIVE_CLIENT_EVENT, SYSTEM_HOST_ALIVE_EVENT,
-        SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT,
-        UI_WAKE_EVENT,
+        AUTOSTART_TASK_NAME, KICK_ACTIVE_CLIENT_EVENT, KICK_AND_BLOCK_CLIENT_EVENT,
+        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX,
+        UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -1477,6 +1505,10 @@ mod win {
     const SYSTEM_HOST_ALIVE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)";
     /// Full Control exclusively for SYSTEM (`SY`) and Built-in Administrators (`BA`).
     const SYSTEM_HOST_STOP_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+    /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `EVENT_MODIFY_STATE` ONLY
+    /// (`0x00000002`, no `SYNCHRONIZE`) for Interactive Console Users (`IU`) so the physical user
+    /// sitting at the PC can always trigger Kick without allowing non-admin wait/signal-theft.
+    const UI_KICK_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000002;;;IU)";
     /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `SYNCHRONIZE | MUTEX_MODIFY_STATE`
     /// (`0x00100001`) exclusively for Interactive Console Users (`IU`).
     const UI_ACTIVE_MUTEX_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)";
@@ -2084,6 +2116,40 @@ mod win {
 
     pub(super) fn poll_kick_active_client() -> bool {
         let name = to_wide_null(KICK_ACTIVE_CLIENT_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) = (unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR::from_raw(name.as_ptr()),
+            )
+        }) else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: Auto-reset event; `WaitForSingleObject(..., 0)` consumes the signal atomically.
+        unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn signal_kick_and_block_active_client() -> bool {
+        let name = to_wide_null(KICK_AND_BLOCK_CLIENT_EVENT);
+        // SAFETY: `name` is null-terminated UTF-16.
+        let Ok(handle) =
+            (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name.as_ptr())) })
+        else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(handle) else {
+            return false;
+        };
+        // SAFETY: `guard.raw()` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+        unsafe { SetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn poll_kick_and_block_active_client() -> bool {
+        let name = to_wide_null(KICK_AND_BLOCK_CLIENT_EVENT);
         // SAFETY: `name` is null-terminated UTF-16.
         let Ok(handle) = (unsafe {
             OpenEventW(
@@ -4664,10 +4730,19 @@ mod win {
             }
         };
 
-        let _kick_client_event = match create_named_auto_event(KICK_ACTIVE_CLIENT_EVENT, SYSTEM_HOST_STOP_SDDL) {
+        let _kick_client_event = match create_named_auto_event(KICK_ACTIVE_CLIENT_EVENT, UI_KICK_EVENT_SDDL) {
             Ok(ev) => ev,
             Err(err) => {
                 tracing::error!(error = %err, "failed to create Global\\VeloxKickClient");
+                report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+                return;
+            }
+        };
+
+        let _kick_block_client_event = match create_named_auto_event(KICK_AND_BLOCK_CLIENT_EVENT, UI_KICK_EVENT_SDDL) {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create Global\\VeloxKickBlockClient");
                 report_service_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
                 return;
             }

@@ -2,10 +2,11 @@
 //! whenever a remote peer is actively controlling or observing this machine.
 //!
 //! - Compact pill at top-center of the primary monitor (`Controllato da <Nome>` / `Osservato da <Nome>`)
-//!   using `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so it never steals focus.
+//!   with an inline 1-click `Kick` pill using `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
+//!   so it never steals focus.
 //! - Clicking the pill expands a glass details card showing **Nome PC**, **Indirizzo IP**,
-//!   **Posizione** (LAN / Tailscale / Geo-IP for public WAN), access mode, and a 1-click
-//!   **Disconnetti sessione** button.
+//!   **Posizione** (LAN / Tailscale / Geo-IP for public WAN), access mode, and 1-click
+//!   **Kick ospite** / **Kick & Blocca (5m)** buttons.
 
 use std::sync::Arc;
 
@@ -62,10 +63,10 @@ fn sanitize_badge_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Logical DIP layout metrics shared between renderer, hit-testing, and unit tests.
-pub const BADGE_PILL_W: f32 = 276.0;
+pub const BADGE_PILL_W: f32 = 312.0;
 pub const BADGE_PILL_H: f32 = 34.0;
-pub const BADGE_CARD_W: f32 = 324.0;
-pub const BADGE_CARD_H: f32 = 200.0;
+pub const BADGE_CARD_W: f32 = 336.0;
+pub const BADGE_CARD_H: f32 = 204.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BadgeRect {
@@ -85,27 +86,44 @@ impl BadgeRect {
     }
 }
 
-pub const RECT_CARD_CLOSE: BadgeRect = BadgeRect::new(288.0, 10.0, 24.0, 24.0);
-pub const RECT_CARD_DISCONNECT: BadgeRect = BadgeRect::new(14.0, 156.0, 296.0, 30.0);
+/// 1-click inline `Kick` pill right on the collapsed floating badge (kicks guest immediately).
+pub const RECT_PILL_KICK: BadgeRect = BadgeRect::new(258.0, 5.0, 48.0, 24.0);
+pub const RECT_CARD_CLOSE: BadgeRect = BadgeRect::new(300.0, 10.0, 24.0, 24.0);
+/// Left button in expanded details card: immediate kick (`Kick ospite`).
+pub const RECT_CARD_KICK: BadgeRect = BadgeRect::new(14.0, 158.0, 146.0, 32.0);
+/// Right button in expanded details card: immediate kick + 5-minute reconnect ban (`Kick & Blocca 5m`).
+pub const RECT_CARD_KICK_BLOCK: BadgeRect = BadgeRect::new(168.0, 158.0, 154.0, 32.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeKickMode {
+    KickNow,
+    KickAndBlock5m,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeClickAction {
     ToggleExpand,
     Collapse,
-    Disconnect,
+    Kick(BadgeKickMode),
 }
 
 pub fn hit_test_badge(expanded: bool, dx: f32, dy: f32) -> BadgeClickAction {
     if !expanded {
-        BadgeClickAction::ToggleExpand
-    } else if RECT_CARD_DISCONNECT.contains(dx, dy) {
-        BadgeClickAction::Disconnect
+        if RECT_PILL_KICK.contains(dx, dy) {
+            BadgeClickAction::Kick(BadgeKickMode::KickNow)
+        } else {
+            BadgeClickAction::ToggleExpand
+        }
+    } else if RECT_CARD_KICK.contains(dx, dy) {
+        BadgeClickAction::Kick(BadgeKickMode::KickNow)
+    } else if RECT_CARD_KICK_BLOCK.contains(dx, dy) {
+        BadgeClickAction::Kick(BadgeKickMode::KickAndBlock5m)
     } else {
         BadgeClickAction::Collapse
     }
 }
 
-pub type BadgeDisconnectCallback = Arc<dyn Fn() + Send + Sync>;
+pub type BadgeDisconnectCallback = Arc<dyn Fn(BadgeKickMode) + Send + Sync>;
 
 #[cfg(windows)]
 pub use platform::HostSessionBadgeWindow;
@@ -144,7 +162,8 @@ mod platform {
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
         DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
@@ -171,7 +190,7 @@ mod platform {
     use super::{
         hit_test_badge, BadgeClickAction, BadgeDisconnectCallback, BadgeRect,
         RemoteSessionBadgeInfo, BADGE_CARD_H, BADGE_CARD_W, BADGE_PILL_H, BADGE_PILL_W,
-        RECT_CARD_CLOSE, RECT_CARD_DISCONNECT,
+        RECT_CARD_CLOSE, RECT_CARD_KICK, RECT_CARD_KICK_BLOCK, RECT_PILL_KICK,
     };
 
     const MA_NOACTIVATE: isize = 3;
@@ -195,6 +214,9 @@ mod platform {
     const C_ROSE_BG: D2D1_COLOR_F = rgb(0x2E, 0x13, 0x1A);
     const C_ROSE_BG_HOV: D2D1_COLOR_F = rgb(0x45, 0x1A, 0x24);
     const C_ROSE_BORDER: D2D1_COLOR_F = rgb(0x7A, 0x29, 0x37);
+    const C_CRIMSON_BG: D2D1_COLOR_F = rgb(0x7F, 0x1D, 0x1D);
+    const C_CRIMSON_BG_HOV: D2D1_COLOR_F = rgb(0x99, 0x1B, 0x1B);
+    const C_CRIMSON_BORDER: D2D1_COLOR_F = rgb(0xEF, 0x44, 0x44);
     const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF1, 0xF5, 0xF9);
     const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x94, 0xA3, 0xB8);
 
@@ -255,6 +277,14 @@ mod platform {
                     let _ = fmt.SetTextAlignment(align);
                     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let trimming = DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        };
+                        let _ = fmt.SetTrimming(&trimming, &ellipsis);
+                    }
                 }
                 Some(fmt)
             };
@@ -394,7 +424,8 @@ mod platform {
             let info = args.info;
             let expanded = args.expanded;
             let hovered = args.hovered;
-            let hover_disconnect = args.hover_disconnect;
+            let hover_kick = args.hover_kick;
+            let hover_kick_block = args.hover_kick_block;
             let Some(mem_dc) = self.ensure_dib(screen_dc, px_w, px_h) else {
                 return;
             };
@@ -453,14 +484,41 @@ mod platform {
                 self.draw_text(
                     &info.pill_text(),
                     &self.fmt_pill,
-                    BadgeRect::new(28.0, 2.0, 224.0, 30.0),
+                    BadgeRect::new(28.0, 2.0, 206.0, 30.0),
                     C_TEXT_PRIMARY,
                 );
                 self.draw_text(
                     "▾",
                     &self.fmt_btn,
-                    BadgeRect::new(250.0, 2.0, 18.0, 30.0),
+                    BadgeRect::new(234.0, 2.0, 18.0, 30.0),
                     accent,
+                );
+
+                // Inline 1-click `Kick` pill button right on the collapsed floating badge.
+                let pill_kick_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: RECT_PILL_KICK.x,
+                        top: RECT_PILL_KICK.y,
+                        right: RECT_PILL_KICK.x + RECT_PILL_KICK.w,
+                        bottom: RECT_PILL_KICK.y + RECT_PILL_KICK.h,
+                    },
+                    radiusX: 11.0,
+                    radiusY: 11.0,
+                };
+                self.brush
+                    .SetColor(if hover_kick { &C_CRIMSON_BG_HOV } else { &C_ROSE_BG });
+                self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
+                self.brush.SetColor(if hover_kick {
+                    &C_CRIMSON_BORDER
+                } else {
+                    &C_ROSE_BORDER
+                });
+                self.rt.DrawRoundedRectangle(&pill_kick_rr, &self.brush, 1.0, None);
+                self.draw_text(
+                    "Kick",
+                    &self.fmt_btn,
+                    RECT_PILL_KICK,
+                    if hover_kick { C_TEXT_PRIMARY } else { C_ROSE },
                 );
             } else {
                 self.brush.SetColor(&C_BG);
@@ -496,7 +554,7 @@ mod platform {
                 self.draw_text(
                     header_title,
                     &self.fmt_header,
-                    BadgeRect::new(30.0, 11.0, 250.0, 22.0),
+                    BadgeRect::new(30.0, 11.0, 260.0, 22.0),
                     accent,
                 );
                 self.draw_text("×", &self.fmt_btn, RECT_CARD_CLOSE, C_TEXT_MUTED);
@@ -540,36 +598,53 @@ mod platform {
                     self.draw_text(
                         value,
                         if *mono { &self.fmt_mono } else { &self.fmt_value },
-                        BadgeRect::new(102.0, y, 208.0, 22.0),
+                        BadgeRect::new(102.0, y, 220.0, 22.0),
                         if *mono { C_CYAN } else { C_TEXT_PRIMARY },
                     );
                 }
 
-                // Disconnect button
-                let btn_bg = if hover_disconnect {
-                    C_ROSE_BG_HOV
-                } else {
-                    C_ROSE_BG
-                };
-                let btn_rr = D2D1_ROUNDED_RECT {
+                // Action 1: Kick ospite (immediate disconnect)
+                let kick_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: RECT_CARD_DISCONNECT.x,
-                        top: RECT_CARD_DISCONNECT.y,
-                        right: RECT_CARD_DISCONNECT.x + RECT_CARD_DISCONNECT.w,
-                        bottom: RECT_CARD_DISCONNECT.y + RECT_CARD_DISCONNECT.h,
+                        left: RECT_CARD_KICK.x,
+                        top: RECT_CARD_KICK.y,
+                        right: RECT_CARD_KICK.x + RECT_CARD_KICK.w,
+                        bottom: RECT_CARD_KICK.y + RECT_CARD_KICK.h,
                     },
                     radiusX: 8.0,
                     radiusY: 8.0,
                 };
-                self.brush.SetColor(&btn_bg);
-                self.rt.FillRoundedRectangle(&btn_rr, &self.brush);
+                self.brush
+                    .SetColor(if hover_kick { &C_ROSE_BG_HOV } else { &C_ROSE_BG });
+                self.rt.FillRoundedRectangle(&kick_rr, &self.brush);
                 self.brush.SetColor(&C_ROSE_BORDER);
-                self.rt.DrawRoundedRectangle(&btn_rr, &self.brush, 1.0, None);
+                self.rt.DrawRoundedRectangle(&kick_rr, &self.brush, 1.0, None);
+                self.draw_text("Kick ospite", &self.fmt_btn, RECT_CARD_KICK, C_ROSE);
+
+                // Action 2: Kick & Blocca 5m (disconnect + 5-minute IP block)
+                let block_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: RECT_CARD_KICK_BLOCK.x,
+                        top: RECT_CARD_KICK_BLOCK.y,
+                        right: RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w,
+                        bottom: RECT_CARD_KICK_BLOCK.y + RECT_CARD_KICK_BLOCK.h,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                self.brush.SetColor(if hover_kick_block {
+                    &C_CRIMSON_BG_HOV
+                } else {
+                    &C_CRIMSON_BG
+                });
+                self.rt.FillRoundedRectangle(&block_rr, &self.brush);
+                self.brush.SetColor(&C_CRIMSON_BORDER);
+                self.rt.DrawRoundedRectangle(&block_rr, &self.brush, 1.1, None);
                 self.draw_text(
-                    "Disconnetti sessione",
+                    "Kick & Blocca (5m)",
                     &self.fmt_btn,
-                    RECT_CARD_DISCONNECT,
-                    C_ROSE,
+                    RECT_CARD_KICK_BLOCK,
+                    C_TEXT_PRIMARY,
                 );
             }
 
@@ -592,14 +667,16 @@ mod platform {
         info: &'a RemoteSessionBadgeInfo,
         expanded: bool,
         hovered: bool,
-        hover_disconnect: bool,
+        hover_kick: bool,
+        hover_kick_block: bool,
     }
 
     struct BadgeState {
         info: Option<RemoteSessionBadgeInfo>,
         expanded: bool,
         hovered: bool,
-        hover_disconnect: bool,
+        hover_kick: bool,
+        hover_kick_block: bool,
         mouse_tracked: bool,
         gfx: Option<BadgeGfx>,
         on_disconnect: BadgeDisconnectCallback,
@@ -633,7 +710,8 @@ mod platform {
                 info: None,
                 expanded: false,
                 hovered: false,
-                hover_disconnect: false,
+                hover_kick: false,
+                hover_kick_block: false,
                 mouse_tracked: false,
                 gfx: BadgeGfx::new(),
                 on_disconnect,
@@ -648,8 +726,8 @@ mod platform {
                     WS_POPUP,
                     0,
                     0,
-                    276,
-                    34,
+                    BADGE_PILL_W as i32,
+                    BADGE_PILL_H as i32,
                     HWND::default(),
                     None,
                     hinst,
@@ -688,7 +766,8 @@ mod platform {
                 if !is_some || !was_some {
                     st.expanded = false;
                     st.hovered = false;
-                    st.hover_disconnect = false;
+                    st.hover_kick = false;
+                    st.hover_kick_block = false;
                 }
                 (true, is_some, st.expanded)
             };
@@ -797,10 +876,19 @@ mod platform {
                         let _ = TrackMouseEvent(&mut tme);
                         st.mouse_tracked = true;
                     }
-                    let new_hov_disc = st.expanded && RECT_CARD_DISCONNECT.contains(lx, ly);
-                    if !st.hovered || st.hover_disconnect != new_hov_disc {
+                    let new_hov_kick = if st.expanded {
+                        RECT_CARD_KICK.contains(lx, ly)
+                    } else {
+                        RECT_PILL_KICK.contains(lx, ly)
+                    };
+                    let new_hov_block = st.expanded && RECT_CARD_KICK_BLOCK.contains(lx, ly);
+                    if !st.hovered
+                        || st.hover_kick != new_hov_kick
+                        || st.hover_kick_block != new_hov_block
+                    {
                         st.hovered = true;
-                        st.hover_disconnect = new_hov_disc;
+                        st.hover_kick = new_hov_kick;
+                        st.hover_kick_block = new_hov_block;
                         need_repaint = true;
                     }
                 }
@@ -815,7 +903,8 @@ mod platform {
                     let mut st = cell.borrow_mut();
                     st.mouse_tracked = false;
                     st.hovered = false;
-                    st.hover_disconnect = false;
+                    st.hover_kick = false;
+                    st.hover_kick_block = false;
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
@@ -832,16 +921,20 @@ mod platform {
                     match act {
                         BadgeClickAction::ToggleExpand => {
                             st.expanded = true;
+                            st.hover_kick = false;
+                            st.hover_kick_block = false;
                             (act, None)
                         }
                         BadgeClickAction::Collapse => {
                             st.expanded = false;
-                            st.hover_disconnect = false;
+                            st.hover_kick = false;
+                            st.hover_kick_block = false;
                             (act, None)
                         }
-                        BadgeClickAction::Disconnect => {
+                        BadgeClickAction::Kick(_) => {
                             st.expanded = false;
-                            st.hover_disconnect = false;
+                            st.hover_kick = false;
+                            st.hover_kick_block = false;
                             (act, Some(std::sync::Arc::clone(&st.on_disconnect)))
                         }
                     }
@@ -855,9 +948,11 @@ mod platform {
                         apply_badge_geometry(hwnd, false);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
-                    BadgeClickAction::Disconnect => {
+                    BadgeClickAction::Kick(mode) => {
+                        apply_badge_geometry(hwnd, false);
+                        let _ = InvalidateRect(hwnd, None, false);
                         if let Some(cb) = disconnect_cb {
-                            cb();
+                            cb(mode);
                         }
                     }
                 }
@@ -875,7 +970,8 @@ mod platform {
                     let info_opt = st.info.clone();
                     let expanded = st.expanded;
                     let hovered = st.hovered;
-                    let hover_disc = st.hover_disconnect;
+                    let hover_kick = st.hover_kick;
+                    let hover_kick_block = st.hover_kick_block;
                     if let (Some(info), Some(gfx)) = (info_opt.as_ref(), st.gfx.as_mut()) {
                         gfx.paint(&BadgePaintArgs {
                             screen_dc: hdc,
@@ -885,7 +981,8 @@ mod platform {
                             info,
                             expanded,
                             hovered,
-                            hover_disconnect: hover_disc,
+                            hover_kick,
+                            hover_kick_block,
                         });
                     }
                 }
@@ -912,13 +1009,30 @@ mod tests {
     #[test]
     fn badge_layout_and_hit_testing_work_cleanly() {
         const {
+            assert!(RECT_PILL_KICK.x + RECT_PILL_KICK.w <= BADGE_PILL_W);
+            assert!(RECT_PILL_KICK.y + RECT_PILL_KICK.h <= BADGE_PILL_H);
             assert!(RECT_CARD_CLOSE.x + RECT_CARD_CLOSE.w <= BADGE_CARD_W);
-            assert!(RECT_CARD_DISCONNECT.x + RECT_CARD_DISCONNECT.w <= BADGE_CARD_W);
-            assert!(RECT_CARD_DISCONNECT.y + RECT_CARD_DISCONNECT.h <= BADGE_CARD_H);
+            assert!(RECT_CARD_KICK.x + RECT_CARD_KICK.w < RECT_CARD_KICK_BLOCK.x);
+            assert!(RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w <= BADGE_CARD_W);
+            assert!(RECT_CARD_KICK.y + RECT_CARD_KICK.h <= BADGE_CARD_H);
+            assert!(RECT_CARD_KICK_BLOCK.y + RECT_CARD_KICK_BLOCK.h <= BADGE_CARD_H);
         }
+        // Collapsed pill: left area toggles expand, right `Kick` button kicks immediately.
         assert_eq!(hit_test_badge(false, 40.0, 15.0), BadgeClickAction::ToggleExpand);
-        assert_eq!(hit_test_badge(true, 150.0, 170.0), BadgeClickAction::Disconnect);
-        assert_eq!(hit_test_badge(true, 295.0, 18.0), BadgeClickAction::Collapse);
+        assert_eq!(
+            hit_test_badge(false, 280.0, 17.0),
+            BadgeClickAction::Kick(BadgeKickMode::KickNow)
+        );
+        // Expanded card: `Kick ospite` vs `Kick & Blocca (5m)` vs close/collapse.
+        assert_eq!(
+            hit_test_badge(true, 80.0, 174.0),
+            BadgeClickAction::Kick(BadgeKickMode::KickNow)
+        );
+        assert_eq!(
+            hit_test_badge(true, 240.0, 174.0),
+            BadgeClickAction::Kick(BadgeKickMode::KickAndBlock5m)
+        );
+        assert_eq!(hit_test_badge(true, 310.0, 18.0), BadgeClickAction::Collapse);
 
         let info = RemoteSessionBadgeInfo {
             client_name: "LAPTOP-COSMIN\r\n".to_owned(),

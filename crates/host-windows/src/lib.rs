@@ -1359,6 +1359,7 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
         SecurityAuditKind::AuthDenied => "AUTH_DENY",
         SecurityAuditKind::RateLimited => "RATE_LIMIT",
         SecurityAuditKind::LoopbackRejected => "LOOPBACK_REJECT",
+        SecurityAuditKind::ClientKicked => "CLIENT_KICKED",
     };
     let ts = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -2944,10 +2945,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let server_for_disconnect = Arc::clone(&server);
         let rt_for_disconnect = tokio::runtime::Handle::current();
-        let on_disconnect_client: crate::tray::DisconnectClientCallback = Arc::new(move || {
+        let on_disconnect_client: crate::tray::DisconnectClientCallback = Arc::new(move |mode| {
             let srv = Arc::clone(&server_for_disconnect);
             rt_for_disconnect.spawn(async move {
-                let _ = srv.disconnect_active_client("Disconnesso dall'host").await;
+                match mode {
+                    session_badge::BadgeKickMode::KickNow => {
+                        let _ = srv.kick_active_client("Espulso dall'host", None).await;
+                    }
+                    session_badge::BadgeKickMode::KickAndBlock5m => {
+                        let _ = srv
+                            .kick_active_client(
+                                "Espulso dall'host (bloccato 5 min)",
+                                Some(Duration::from_secs(300)),
+                            )
+                            .await;
+                    }
+                }
             });
         });
 
@@ -3434,11 +3447,28 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     }
 
                     if opts.system_host_mode {
-                        if service::poll_kick_active_client() {
-                            tracing::info!("disconnecting active remote client per controlled-PC badge request");
-                            let _ = server
-                                .disconnect_active_client("Disconnesso dall'host")
-                                .await;
+                        // Drain both kick events unconditionally so neither remains armed for the
+                        // next tick, and spawn `kick_active_client` off the `event_rx` drain loop
+                        // so a flooded `event_tx` channel can NEVER self-deadlock `--system-host`.
+                        let kick_block = service::poll_kick_and_block_active_client();
+                        let kick_only = service::poll_kick_active_client();
+                        if kick_block {
+                            tracing::info!("kicking & blocking active guest (5m) per controlled-PC badge request");
+                            let srv = Arc::clone(&server);
+                            tokio::spawn(async move {
+                                let _ = srv
+                                    .kick_active_client(
+                                        "Espulso dall'host (bloccato 5 min)",
+                                        Some(Duration::from_secs(300)),
+                                    )
+                                    .await;
+                            });
+                        } else if kick_only {
+                            tracing::info!("kicking active remote client per controlled-PC badge request");
+                            let srv = Arc::clone(&server);
+                            tokio::spawn(async move {
+                                let _ = srv.kick_active_client("Espulso dall'host", None).await;
+                            });
                         }
                         let dirty = live_status_dirty.swap(false, Ordering::AcqRel);
                         let periodic = last_live_sync.elapsed() >= LIVE_STATUS_SYNC_INTERVAL;
@@ -4148,8 +4178,15 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         network_snapshot,
         on_access_key_saved: Some(on_access_key_saved),
         on_signaling_saved: Some(on_signaling_saved),
-        on_disconnect_client: Some(Arc::new(|| {
-            let _ = service::signal_kick_active_client();
+        on_disconnect_client: Some(Arc::new(|mode| {
+            match mode {
+                session_badge::BadgeKickMode::KickNow => {
+                    let _ = service::signal_kick_active_client();
+                }
+                session_badge::BadgeKickMode::KickAndBlock5m => {
+                    let _ = service::signal_kick_and_block_active_client();
+                }
+            }
         })),
         shutdown,
     }) else {

@@ -140,7 +140,7 @@ pub(crate) type AccessKeySaveCallback =
     Arc<dyn Fn(Option<String>) -> Result<bool, String> + Send + Sync>;
 pub(crate) type SignalingSaveCallback =
     Arc<dyn Fn(Option<String>) -> Result<Option<String>, String> + Send + Sync>;
-pub(crate) type DisconnectClientCallback = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type DisconnectClientCallback = crate::session_badge::BadgeDisconnectCallback;
 
 /// Lightweight thread-safe notifier that asks the live Dashboard window to repaint on status changes.
 #[derive(Clone)]
@@ -438,8 +438,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.14.0";
-    const WINDOW_TITLE: &str = "Velox v0.14.0";
+    const APP_VERSION_TAG: &str = "v0.14.1";
+    const WINDOW_TITLE: &str = "Velox v0.14.1";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -3502,7 +3502,7 @@ mod platform {
         let badge_disconnect_cb: crate::session_badge::BadgeDisconnectCallback = config
             .on_disconnect_client
             .clone()
-            .unwrap_or_else(|| Arc::new(|| {}));
+            .unwrap_or_else(|| Arc::new(|_| {}));
         let session_badge =
             crate::session_badge::HostSessionBadgeWindow::create(badge_disconnect_cb);
 
@@ -4582,6 +4582,17 @@ mod platform {
                     }
                     UpdateClickAction::Ignore => {}
                 }
+            }
+            DashboardHit::KickActiveClient => {
+                if let Some(ref cb) = ctx.config.on_disconnect_client {
+                    cb(crate::session_badge::BadgeKickMode::KickNow);
+                }
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.host_feedback = "Ospite espulso.".to_owned();
+                    st.host_feedback_is_err = false;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::HideToTray => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -5976,14 +5987,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.11.0"), (0, 11, 0));
             assert_eq!(parse_velox_window_version("Velox v0.12.0"), (0, 12, 0));
             assert_eq!(parse_velox_window_version("Velox v0.13.0"), (0, 13, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 14, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.14.0"), (0, 14, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 14, 1));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.14.0")
-                    > parse_velox_window_version("Velox v0.13.0")
+                parse_velox_window_version("Velox v0.14.1")
+                    > parse_velox_window_version("Velox v0.14.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.14.1")
+                parse_velox_window_version("Velox v0.14.2")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

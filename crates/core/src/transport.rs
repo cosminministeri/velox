@@ -671,6 +671,7 @@ struct PairingFailureState {
     consecutive_failures: u32,
     lockout_strikes: u32,
     locked_until: Option<Instant>,
+    kicked_by_host: bool,
     last_attempt: Instant,
 }
 
@@ -710,10 +711,10 @@ impl PairingRateLimiter {
         });
     }
 
-    fn is_locked_out(&mut self, ip: IpAddr, now: Instant) -> bool {
+    fn lockout_reason(&mut self, ip: IpAddr, now: Instant) -> Option<&'static str> {
         if let Some(until) = self.global_locked_until {
             if now < until {
-                return true;
+                return Some("too many failed pairing attempts");
             }
             self.global_locked_until = None;
             self.global_failures = 0;
@@ -723,15 +724,67 @@ impl PairingRateLimiter {
         if let Some(state) = self.entries.get_mut(&ip) {
             if let Some(until) = state.locked_until {
                 if now < until {
-                    return true;
+                    return Some(if state.kicked_by_host {
+                        "Espulso temporaneamente dall'host"
+                    } else {
+                        "too many failed pairing attempts"
+                    });
                 }
                 // Lockout expired: reset attempt counter but keep `lockout_strikes` so
                 // repeated brute-force waves escalate exponentially.
                 state.consecutive_failures = 0;
                 state.locked_until = None;
+                state.kicked_by_host = false;
             }
         }
-        false
+        None
+    }
+
+    fn is_locked_out(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.lockout_reason(ip, now).is_some()
+    }
+
+    fn ensure_capacity(&mut self, ip: IpAddr, now: Instant) {
+        if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
+            self.prune(now);
+            if self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
+                let victim = self
+                    .entries
+                    .iter()
+                    .filter(|(_, s)| s.locked_until.is_none())
+                    .min_by_key(|(_, s)| s.last_attempt)
+                    .or_else(|| self.entries.iter().min_by_key(|(_, s)| s.last_attempt))
+                    .map(|(&k, _)| k);
+                if let Some(k) = victim {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn block_ip_for(&mut self, ip: IpAddr, duration: Duration, now: Instant) {
+        if duration.is_zero() {
+            return;
+        }
+        // Cap host kick-block duration to 24 hours and use checked arithmetic to avoid Instant overflow.
+        let clamped = duration.min(Duration::from_secs(86_400));
+        let Some(target) = now.checked_add(clamped) else {
+            return;
+        };
+        let ip = canonical_ip(ip);
+        self.ensure_capacity(ip, now);
+        let state = self.entries.entry(ip).or_insert(PairingFailureState {
+            consecutive_failures: 0,
+            lockout_strikes: 0,
+            locked_until: None,
+            kicked_by_host: false,
+            last_attempt: now,
+        });
+        state.last_attempt = now;
+        if state.locked_until.is_none_or(|cur| target > cur) {
+            state.locked_until = Some(target);
+        }
+        state.kicked_by_host = true;
     }
 
     fn record_failure(&mut self, ip: IpAddr, now: Instant) -> Duration {
@@ -751,31 +804,19 @@ impl PairingRateLimiter {
         }
 
         let ip = canonical_ip(ip);
-        if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
-            self.prune(now);
-            if self.entries.len() >= MAX_PAIRING_LIMITER_IPS {
-                let victim = self
-                    .entries
-                    .iter()
-                    .filter(|(_, s)| s.locked_until.is_none())
-                    .min_by_key(|(_, s)| s.last_attempt)
-                    .or_else(|| self.entries.iter().min_by_key(|(_, s)| s.last_attempt))
-                    .map(|(&k, _)| k);
-                if let Some(k) = victim {
-                    self.entries.remove(&k);
-                }
-            }
-        }
+        self.ensure_capacity(ip, now);
         let state = self.entries.entry(ip).or_insert(PairingFailureState {
             consecutive_failures: 0,
             lockout_strikes: 0,
             locked_until: None,
+            kicked_by_host: false,
             last_attempt: now,
         });
         state.last_attempt = now;
         if state.locked_until.is_some_and(|until| now >= until) {
             state.consecutive_failures = 0;
             state.locked_until = None;
+            state.kicked_by_host = false;
         }
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         if state.consecutive_failures >= PAIRING_MAX_FAILURES {
@@ -783,6 +824,7 @@ impl PairingRateLimiter {
             state.consecutive_failures = 0;
             let dur = Self::lockout_duration_for_strike(state.lockout_strikes);
             state.locked_until = Some(now + dur);
+            state.kicked_by_host = false;
             if dur > applied_lockout {
                 applied_lockout = dur;
             }
@@ -803,6 +845,7 @@ struct ActiveVideoStream {
 #[derive(Clone)]
 struct ActiveClient {
     conn: quinn::Connection,
+    client_name: String,
     control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     video_stream: Arc<tokio::sync::Mutex<Option<ActiveVideoStream>>>,
@@ -836,6 +879,7 @@ pub enum SecurityAuditKind {
     AuthDenied,
     RateLimited,
     LoopbackRejected,
+    ClientKicked,
 }
 
 #[derive(Debug, Clone)]
@@ -961,6 +1005,8 @@ pub struct QuicHostServer {
     fec_enabled: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
+    event_tx: mpsc::Sender<HostEvent>,
     shutdown_tx: watch::Sender<bool>,
     runtime_handle: tokio::runtime::Handle,
 }
@@ -1066,6 +1112,8 @@ impl QuicHostServer {
         let (event_tx, event_rx) = mpsc::channel::<HostEvent>(512);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let pairing_limiter_for_server = Arc::clone(&pairing_limiter);
+        let event_tx_for_server = event_tx.clone();
         let ep_clone = endpoint.clone();
         let shared = HostSharedState {
             host_cfg,
@@ -1112,18 +1160,21 @@ impl QuicHostServer {
                             drop(connecting);
                             continue;
                         }
-                        if shared.host_cfg.require_pairing_code {
+                        // Enforce pairing / host-kick IP bans unconditionally (even when
+                        // `require_pairing_code == false`, so `Kick & Block` always holds).
+                        {
                             let remote_addr = connecting.remote_address();
                             let remote_ip = remote_addr.ip();
-                            let locked = shared
+                            let lockout_msg = shared
                                 .pairing_limiter
                                 .lock()
                                 .ok()
-                                .is_some_and(|mut lim| lim.is_locked_out(remote_ip, Instant::now()));
-                            if locked {
+                                .and_then(|mut lim| lim.lockout_reason(remote_ip, Instant::now()));
+                            if let Some(reason_msg) = lockout_msg {
                                 tracing::warn!(
                                     remote = %remote_addr,
-                                    "dropping incoming QUIC connection from pairing-locked IP"
+                                    reason = reason_msg,
+                                    "dropping incoming QUIC connection from locked/kicked IP"
                                 );
                                 emit_security_audit(
                                     &shared,
@@ -1131,7 +1182,7 @@ impl QuicHostServer {
                                     remote_addr,
                                     "-",
                                     "pre_accept",
-                                    "source or global pairing lockout active",
+                                    reason_msg,
                                 );
                                 drop(connecting);
                                 continue;
@@ -1177,6 +1228,8 @@ impl QuicHostServer {
                 fec_enabled,
                 active_client,
                 active_client_fec,
+                pairing_limiter: pairing_limiter_for_server,
+                event_tx: event_tx_for_server,
                 shutdown_tx,
                 runtime_handle,
             },
@@ -1206,6 +1259,15 @@ impl QuicHostServer {
             )));
         }
         if data.starts_with(MUX_PUNCH_MAGIC) {
+            // Never hole-punch or re-allowlist a WAN IP that is currently locked out or kicked-and-blocked.
+            let blocked = self
+                .pairing_limiter
+                .lock()
+                .ok()
+                .is_some_and(|mut lim| lim.is_locked_out(target.ip(), Instant::now()));
+            if blocked {
+                return Ok(());
+            }
             self.mux_socket
                 .allow_punched_wan_peer(target.ip(), Instant::now());
         }
@@ -1683,19 +1745,41 @@ impl QuicHostServer {
     }
 
     /// Immediately disconnects the currently connected remote client (e.g. from the controlled-PC
-    /// floating session badge "Disconnetti" button), sending a clean `ControlMessage::Disconnect`
-    /// and closing the QUIC connection. Returns `true` if an active client was disconnected.
+    /// floating session badge or Dashboard `Kick` button), sending a clean
+    /// `ControlMessage::Disconnect`, closing the QUIC connection, and emitting
+    /// `HostEvent::ClientDisconnected`. Returns `true` if an active client was disconnected.
     pub async fn disconnect_active_client(&self, reason: &str) -> bool {
+        self.kick_active_client(reason, None).await
+    }
+
+    /// Kicks the currently connected remote client immediately, optionally applying a temporary
+    /// IP reconnect ban (`block_duration`) so unwanted guests cannot reconnect right back.
+    /// Always emits `HostEvent::ClientDisconnected` so host capture/resolution/badge clean up
+    /// synchronously without missing a disconnect event.
+    pub async fn kick_active_client(
+        &self,
+        reason: &str,
+        block_duration: Option<Duration>,
+    ) -> bool {
         let clean_reason = sanitize_disconnect_reason(reason);
         let active = {
             let mut guard = self.active_client.write().await;
             let taken = guard.take();
-            if taken.is_some() {
+            if let Some(ref client) = taken {
+                let remote_ip = canonical_ip(client.conn.remote_address().ip());
                 if let Ok(mut fec_guard) = self.active_client_fec.lock() {
                     *fec_guard = None;
                 }
                 if let Ok(mut wan_guard) = self.mux_socket.authenticated_wan_ip.lock() {
                     *wan_guard = None;
+                }
+                if let Ok(mut punched) = self.mux_socket.punched_wan_peers.lock() {
+                    punched.remove(&remote_ip);
+                }
+                if let Some(dur) = block_duration {
+                    if let Ok(mut lim) = self.pairing_limiter.lock() {
+                        lim.block_ip_for(remote_ip, dur, Instant::now());
+                    }
                 }
             }
             taken
@@ -1703,6 +1787,26 @@ impl QuicHostServer {
         let Some(active) = active else {
             return false;
         };
+
+        let remote_addr = active.conn.remote_address();
+        let cb = self.security_audit.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            let (method, detail) = match block_duration {
+                Some(dur) => (
+                    "host_kick_block".to_owned(),
+                    format!("{clean_reason} (block={}s)", dur.as_secs()),
+                ),
+                None => ("host_kick".to_owned(), clean_reason.clone()),
+            };
+            cb(SecurityAuditEvent {
+                kind: SecurityAuditKind::ClientKicked,
+                remote_addr,
+                client_name: active.client_name.clone(),
+                method,
+                detail,
+            });
+        }
+
         let _ = active
             .control_tx
             .try_send(ControlMessage::Disconnect {
@@ -1710,6 +1814,19 @@ impl QuicHostServer {
             });
         tokio::time::sleep(Duration::from_millis(40)).await;
         active.conn.close(0u32.into(), clean_reason.as_bytes());
+        // Emit `HostEvent::ClientDisconnected` directly since we atomically cleared `active_client`
+        // (making `was_active == false` in `handle_host_connection`, guaranteeing exactly 1 event).
+        // Guard against a newer client connecting during the 40ms grace window AND race against
+        // host shutdown so a full channel can never hang shutdown.
+        if !self.has_client().await {
+            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = self.event_tx.send(HostEvent::ClientDisconnected {
+                    reason: clean_reason,
+                }) => {}
+            }
+        }
         true
     }
 
@@ -1823,35 +1940,37 @@ async fn handle_host_connection(
     let (conn, mut ctrl_send, mut ctrl_recv, mut peer_info, pairing_code) = hello_result
         .map_err(|_| TransportError::Handshake("host handshake timed out".to_owned()))??;
 
+    // Enforce pairing / host-kick IP bans unconditionally (even when `require_pairing_code == false`).
+    let remote_ip = peer_info.remote_addr.ip();
+    let now = Instant::now();
+    let lockout_msg = shared
+        .pairing_limiter
+        .lock()
+        .ok()
+        .and_then(|mut lim| lim.lockout_reason(remote_ip, now));
+    if let Some(reason_msg) = lockout_msg {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::RateLimited,
+            peer_info.remote_addr,
+            peer_info.client_name.clone(),
+            "handshake",
+            reason_msg,
+        );
+        let reject = encode_message(&ControlMessage::Disconnect {
+            reason: reason_msg.to_owned(),
+        })?;
+        let _ = write_framed(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        conn.close(3u32.into(), b"pairing rate limited");
+        return Err(TransportError::PairingRejected);
+    }
+
     // Authorize outside the 5s network handshake timeout so interactive Parsec-style approval
     // prompts via `auth_hook` have up to 30s without blocking Tokio or timing out prematurely.
     let mut input_allowed = true;
     if shared.host_cfg.require_pairing_code {
-        let remote_ip = peer_info.remote_addr.ip();
-        let now = Instant::now();
-        let locked = shared
-            .pairing_limiter
-            .lock()
-            .ok()
-            .is_some_and(|mut lim| lim.is_locked_out(remote_ip, now));
-        if locked {
-            emit_security_audit(
-                &shared,
-                SecurityAuditKind::RateLimited,
-                peer_info.remote_addr,
-                peer_info.client_name.clone(),
-                "handshake",
-                "too many failed pairing attempts",
-            );
-            let reject = encode_message(&ControlMessage::Disconnect {
-                reason: "too many failed pairing attempts".to_owned(),
-            })?;
-            let _ = write_framed(&mut ctrl_send, &reject).await;
-            let _ = ctrl_send.finish();
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            conn.close(3u32.into(), b"pairing rate limited");
-            return Err(TransportError::PairingRejected);
-        }
 
         let from_trusted_network = is_trusted_local_or_tailscale_ip(remote_ip);
         let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
@@ -2030,6 +2149,7 @@ async fn handle_host_connection(
         }
         if let Some(prev) = guard.replace(ActiveClient {
             conn: conn.clone(),
+            client_name: peer_info.client_name.clone(),
             control_tx: host_ctrl_tx.clone(),
             clipboard_tx: clip_tx,
             video_stream: Arc::new(tokio::sync::Mutex::new(None)),
@@ -5449,5 +5569,127 @@ mod tests {
         let fresh_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
         assert!(botnet_limiter.is_locked_out(fresh_ip, t3 + Duration::from_secs(10)));
         assert!(!botnet_limiter.is_locked_out(fresh_ip, t3 + PAIRING_GLOBAL_LOCKOUT_DURATION + Duration::from_secs(1)));
+
+        // Host Kick & Block sets explicit host-kick lockout reason, clamps Duration::MAX safely, and expires cleanly.
+        let mut kick_limiter = PairingRateLimiter::default();
+        let guest_ip: IpAddr = "100.95.240.45".parse().unwrap();
+        let tk = Instant::now();
+        kick_limiter.block_ip_for(guest_ip, Duration::from_secs(300), tk);
+        assert_eq!(
+            kick_limiter.lockout_reason(guest_ip, tk + Duration::from_secs(10)),
+            Some("Espulso temporaneamente dall'host")
+        );
+        assert_eq!(
+            kick_limiter.lockout_reason(guest_ip, tk + Duration::from_secs(301)),
+            None
+        );
+        kick_limiter.block_ip_for(guest_ip, Duration::MAX, tk);
+        assert_eq!(
+            kick_limiter.lockout_reason(guest_ip, tk + Duration::from_secs(3600)),
+            Some("Espulso temporaneamente dall'host")
+        );
+    }
+
+    #[tokio::test]
+    async fn kick_active_client_emits_disconnect_and_blocks_reconnect_when_requested() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let (server, mut host_events) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        let addr = server.local_addr();
+        let fp = server.cert_sha256().to_owned();
+        let pin = server.pairing_code().to_owned();
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "GuestPC".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(pin),
+        };
+
+        let (client, mut client_events) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            hello.clone(),
+            QualityProfile::Auto,
+        )
+        .await
+        .expect("initial connect");
+
+        // Consume ClientConnected event on host.
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connect timeout")
+            .expect("host event");
+        assert!(matches!(ev, HostEvent::ClientConnected(_)));
+        assert!(server.has_client().await);
+
+        // Kick & Block guest for 300 seconds.
+        let kicked = server
+            .kick_active_client(
+                "Espulso dall'host (bloccato 5 min)",
+                Some(Duration::from_secs(300)),
+            )
+            .await;
+        assert!(kicked);
+        assert!(!server.has_client().await);
+
+        // Host MUST receive HostEvent::ClientDisconnected so badge/capture/resolution clean up
+        // (drain any initial BitrateHint/KeyframeRequested queued right after connect).
+        let mut host_saw_disc = false;
+        let host_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(host_deadline, host_events.recv()).await {
+            if matches!(ev, HostEvent::ClientDisconnected { .. }) {
+                host_saw_disc = true;
+                break;
+            }
+        }
+        assert!(host_saw_disc, "host must receive HostEvent::ClientDisconnected on kick");
+
+        // Client MUST receive Disconnected event.
+        let mut client_saw_disc = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(cev)) = tokio::time::timeout_at(deadline, client_events.recv()).await {
+            if matches!(cev, ClientEvent::Disconnected { .. }) {
+                client_saw_disc = true;
+                break;
+            }
+        }
+        assert!(client_saw_disc, "kicked client must receive Disconnected event");
+        drop(client);
+
+        // Immediate reconnect attempt from same IP must be rejected!
+        let retry = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            hello,
+            QualityProfile::Auto,
+        )
+        .await;
+        assert!(
+            retry.is_err(),
+            "kicked & blocked guest must NOT be allowed to reconnect immediately"
+        );
+
+        server.shutdown_nonblocking();
     }
 }
