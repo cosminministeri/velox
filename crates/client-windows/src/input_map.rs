@@ -558,6 +558,7 @@ pub struct HudTelemetry {
     pub encode_us: u32,
     pub decode_us: u32,
     pub zero_copy: bool,
+    pub dx12_active: bool,
     pub fec_active: bool,
     pub relative_mouse: bool,
     pub show_stats_hud: bool,
@@ -569,6 +570,7 @@ impl Default for HudTelemetry {
             encode_us: 0,
             decode_us: 0,
             zero_copy: false,
+            dx12_active: false,
             fec_active: false,
             relative_mouse: false,
             show_stats_hud: true,
@@ -605,6 +607,9 @@ pub fn format_overlay_stats_line(stats: Option<SessionStats>, telemetry: HudTele
         parts.push(format!("{mbps:.1} Mb/s"));
     } else if parts.is_empty() {
         parts.push("In attesa stream...".to_owned());
+    }
+    if telemetry.dx12_active {
+        parts.push("DX12".to_owned());
     }
     if telemetry.zero_copy {
         parts.push("ZC".to_owned());
@@ -708,6 +713,9 @@ pub fn format_hud_title_with_grab(
         None => parts.push("Waiting for stream...".to_owned()),
     }
 
+    if telemetry.dx12_active {
+        parts.push("DX12".to_owned());
+    }
     if telemetry.zero_copy {
         parts.push("ZC".to_owned());
     }
@@ -1044,6 +1052,7 @@ mod tests {
                 encode_us: 3_800,
                 decode_us: 900,
                 zero_copy: true,
+                dx12_active: false,
                 fec_active: true,
                 relative_mouse: true,
                 show_stats_hud: true,
@@ -1084,6 +1093,7 @@ mod tests {
                 encode_us: 3_600,
                 decode_us: 800,
                 zero_copy: true,
+                dx12_active: false,
                 fec_active: true,
                 relative_mouse: false,
                 show_stats_hud: true,
@@ -1471,5 +1481,49 @@ mod tests {
             extended: true,
             pressed: false,
         }));
+    }
+
+    #[test]
+    fn hud_and_overlay_report_dx12_badge_only_when_active() {
+        let stats = Some(SessionStats {
+            fps: 60.0,
+            rtt_ms: 2.1,
+            bitrate_kbps: 15_000,
+            packet_loss_pct: 0.0,
+        });
+        let t11 = HudTelemetry {
+            dx12_active: false,
+            ..HudTelemetry::default()
+        };
+        let t12 = HudTelemetry {
+            dx12_active: true,
+            ..HudTelemetry::default()
+        };
+
+        let title_11 = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (1920, 1080),
+            "HEVC",
+            QualityProfile::Auto,
+            stats,
+            true,
+            t11,
+        );
+        let title_12 = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (1920, 1080),
+            "HEVC",
+            QualityProfile::Auto,
+            stats,
+            true,
+            t12,
+        );
+        assert!(!title_11.contains("DX12"));
+        assert!(title_12.contains("DX12"));
+
+        let ov_11 = format_overlay_stats_line(stats, t11);
+        let ov_12 = format_overlay_stats_line(stats, t12);
+        assert!(!ov_11.contains("DX12"));
+        assert!(ov_12.contains("DX12"));
     }
 }

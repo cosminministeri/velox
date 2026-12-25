@@ -11,7 +11,7 @@
 
 use std::ffi::c_void;
 
-use velox_core::settings::{ResolutionMode, VeloxSettings};
+use velox_core::settings::{GraphicsEngine, ResolutionMode, VeloxSettings};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -193,6 +193,7 @@ pub enum DashboardHit {
     SettingCloseToTray(bool),
     ConfigureGitHubToken,
     SettingClientWindowed(bool),
+    SettingClientGraphicsEngine(GraphicsEngine),
     SettingClientVsync(bool),
     SettingClientImmersive(bool),
     SettingClientOverlay(bool),
@@ -681,6 +682,24 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
     } else {
         vec![
             SettingRowSpec {
+                title: "Motore Grafico",
+                subtitle: "Renderer video PC (Zero-Copy VRAM)".to_owned(),
+                options: vec![
+                    SettingOptionSpec {
+                        label: "DirectX 11",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX11),
+                        active: settings.client_graphics_engine == GraphicsEngine::DirectX11,
+                    },
+                    SettingOptionSpec {
+                        label: "DirectX 12",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX12),
+                        active: settings.client_graphics_engine == GraphicsEngine::DirectX12,
+                    },
+                ],
+            },
+            SettingRowSpec {
                 title: "Apertura Viewer",
                 subtitle: "Modalità finestra alla connessione".to_owned(),
                 options: vec![
@@ -700,7 +719,7 @@ fn settings_rows_spec(tab: usize, settings: &VeloxSettings) -> Vec<SettingRowSpe
             },
             SettingRowSpec {
                 title: "VSync",
-                subtitle: "Sincronizzazione verticale DX11".to_owned(),
+                subtitle: "Sincronizzazione verticale DX11/DX12".to_owned(),
                 options: vec![
                     SettingOptionSpec {
                         label: "OFF (Bassa latenza)",
@@ -1832,7 +1851,7 @@ impl D2dUiRenderer {
             hit: DashboardHit::SettingsTab(1),
         });
 
-        // Settings Glass Card with cleanly aligned rows (7 on Client, 8 on Host)
+        // Settings Glass Card with cleanly aligned rows (8 on Client, 9 on Host)
         self.draw_glass_card(SETTINGS_CARD_RECT, 14.0, false, false);
         let rows = settings_rows_spec(vm.settings_tab, &vm.settings);
         let (start_y, row_h, track_h) = settings_row_metrics(rows.len());
@@ -3423,6 +3442,12 @@ mod tests {
 
         // Spot-check key hits in Client tab (tab = 1)
         let client_regions = compute_settings_hit_regions(1, &defaults);
+        assert!(client_regions.iter().any(|r| {
+            r.hit == DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX11)
+        }));
+        assert!(client_regions.iter().any(|r| {
+            r.hit == DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX12)
+        }));
         assert!(client_regions
             .iter()
             .any(|r| r.hit == DashboardHit::SettingClientWindowed(true)));

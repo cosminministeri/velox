@@ -370,7 +370,7 @@ mod platform {
     };
     use velox_core::protocol::PairingPayload;
     use velox_core::security::encode_pairing_uri;
-    use velox_core::settings::{VeloxSettings, SETTINGS_FILENAME};
+    use velox_core::settings::{GraphicsEngine, VeloxSettings, SETTINGS_FILENAME};
     use velox_signaling::client::{check_presence_on_socket, register_peer};
     use velox_signaling::protocol::{generate_auth_token, MAX_PRESENCE_QUERY_PEERS};
     use windows::core::PCWSTR;
@@ -438,8 +438,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.13.0";
-    const WINDOW_TITLE: &str = "Velox v0.13.0";
+    const APP_VERSION_TAG: &str = "v0.14.0";
+    const WINDOW_TITLE: &str = "Velox v0.14.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -838,6 +838,10 @@ mod platform {
     }
 
     fn append_client_settings_args(args: &mut Vec<String>, settings: &VeloxSettings) {
+        if settings.client_graphics_engine == GraphicsEngine::DirectX12 {
+            args.push("--renderer".to_owned());
+            args.push("d3d12".to_owned());
+        }
         if !settings.client_windowed_default {
             args.push("--fullscreen".to_owned());
         }
@@ -883,6 +887,7 @@ mod platform {
     }
 
     fn overlay_client_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
+        dst.client_graphics_engine = src.client_graphics_engine;
         dst.client_windowed_default = src.client_windowed_default;
         dst.client_vsync = src.client_vsync;
         dst.client_immersive_default = src.client_immersive_default;
@@ -4708,6 +4713,23 @@ mod platform {
                 // `close_to_tray` controls whether clicking `X` exits completely or hides to tray.
                 apply_and_save_setting(hwnd, ctx, false, |s| s.close_to_tray = close_to_tray);
             }
+            DashboardHit::SettingClientGraphicsEngine(engine) => {
+                apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.client_graphics_engine = engine;
+                });
+                let mut st = ctx.state.borrow_mut();
+                if !st.settings_feedback_is_err {
+                    st.settings_feedback = match engine {
+                        GraphicsEngine::DirectX12 => {
+                            "Motore DirectX 12 attivo dalla prossima connessione!".to_owned()
+                        }
+                        GraphicsEngine::DirectX11 => {
+                            "Motore DirectX 11 selezionato.".to_owned()
+                        }
+                    };
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             DashboardHit::SettingClientWindowed(windowed) => {
                 apply_and_save_setting(hwnd, ctx, false, |s| s.client_windowed_default = windowed);
             }
@@ -5439,6 +5461,7 @@ mod platform {
             }
 
             let all_custom = VeloxSettings {
+                client_graphics_engine: velox_core::settings::GraphicsEngine::DirectX12,
                 client_windowed_default: false,
                 client_vsync: true,
                 client_immersive_default: false,
@@ -5457,6 +5480,8 @@ mod platform {
             )
             .expect("custom args");
             for required in [
+                "--renderer",
+                "d3d12",
                 "--fullscreen",
                 "--vsync",
                 "--no-immersive",
@@ -5488,6 +5513,8 @@ mod platform {
                 build_friend_launch_args(&friend, None, "auto", "h264", &all_custom)
                     .expect("friend custom args");
             for required in [
+                "--renderer",
+                "d3d12",
                 "--fullscreen",
                 "--vsync",
                 "--no-immersive",
@@ -5547,6 +5574,8 @@ mod platform {
             // Simulated non-elevated Companion Mode PermissionDenied on Client change -> local fallback!
             let mut client_changed = base.clone();
             client_changed.host_fps = 30; // must NOT override host setting on reload
+            client_changed.client_graphics_engine =
+                velox_core::settings::GraphicsEngine::DirectX12;
             client_changed.client_windowed_default = false;
             client_changed.client_vsync = true;
             let client_ok = finalize_settings_save(
@@ -5564,6 +5593,10 @@ mod platform {
             let merged = load_effective_settings(&main_dir, Some(&fallback_path));
             assert_eq!(merged.host_fps, 120);
             assert_eq!(merged.host_resolution_mode, ResolutionMode::MatchClient);
+            assert_eq!(
+                merged.client_graphics_engine,
+                velox_core::settings::GraphicsEngine::DirectX12
+            );
             assert!(!merged.client_windowed_default);
             assert!(merged.client_vsync);
 
@@ -5942,14 +5975,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.10.0"), (0, 10, 0));
             assert_eq!(parse_velox_window_version("Velox v0.11.0"), (0, 11, 0));
             assert_eq!(parse_velox_window_version("Velox v0.12.0"), (0, 12, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 13, 0));
+            assert_eq!(parse_velox_window_version("Velox v0.13.0"), (0, 13, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 14, 0));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.13.0")
-                    > parse_velox_window_version("Velox v0.12.0")
+                parse_velox_window_version("Velox v0.14.0")
+                    > parse_velox_window_version("Velox v0.13.0")
             );
             assert!(
-                parse_velox_window_version("Velox v0.13.1")
+                parse_velox_window_version("Velox v0.14.1")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

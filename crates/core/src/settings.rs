@@ -48,6 +48,30 @@ impl ResolutionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GraphicsEngine {
+    #[default]
+    DirectX11,
+    DirectX12,
+}
+
+impl GraphicsEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DirectX11 => "d3d11",
+            Self::DirectX12 => "d3d12",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "d3d11" | "dx11" | "directx11" | "11" => Some(Self::DirectX11),
+            "d3d12" | "dx12" | "directx12" | "12" => Some(Self::DirectX12),
+            _ => None,
+        }
+    }
+}
+
 /// Persistent shared Host + Client settings stored atomically as JSON (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeloxSettings {
@@ -65,6 +89,7 @@ pub struct VeloxSettings {
     pub host_allow_public_wan: bool,
 
     // Client settings
+    pub client_graphics_engine: GraphicsEngine,
     pub client_windowed_default: bool,
     pub client_vsync: bool,
     pub client_immersive_default: bool,
@@ -88,6 +113,7 @@ impl Default for VeloxSettings {
             start_minimized: false,
             close_to_tray: false,
             host_allow_public_wan: false,
+            client_graphics_engine: GraphicsEngine::DirectX11,
             client_windowed_default: true,
             client_vsync: false,
             client_immersive_default: true,
@@ -279,6 +305,9 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         "  \"host_allow_public_wan\": {},",
         s.host_allow_public_wan
     );
+    out.push_str("  \"client_graphics_engine\": ");
+    push_json_escaped(&mut out, s.client_graphics_engine.as_str());
+    out.push_str(",\n");
     let _ = writeln!(
         &mut out,
         "  \"client_windowed_default\": {},",
@@ -606,6 +635,11 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             ("start_minimized", JsonValue::Bool(b)) => out.start_minimized = b,
             ("close_to_tray", JsonValue::Bool(b)) => out.close_to_tray = b,
             ("host_allow_public_wan", JsonValue::Bool(b)) => out.host_allow_public_wan = b,
+            ("client_graphics_engine", JsonValue::Str(s)) => {
+                if let Some(engine) = GraphicsEngine::parse_str(&s) {
+                    out.client_graphics_engine = engine;
+                }
+            }
             ("client_windowed_default", JsonValue::Bool(b)) => out.client_windowed_default = b,
             ("client_vsync", JsonValue::Bool(b)) => out.client_vsync = b,
             ("client_immersive_default", JsonValue::Bool(b)) => out.client_immersive_default = b,
@@ -638,6 +672,7 @@ mod tests {
     #[test]
     fn defaults_enforce_windowed_client_and_expected_values() {
         let def = VeloxSettings::default();
+        assert_eq!(def.client_graphics_engine, GraphicsEngine::DirectX11);
         assert!(def.client_windowed_default);
         assert!(!def.close_to_tray);
         assert!(!def.host_allow_public_wan);
@@ -673,6 +708,7 @@ mod tests {
             start_minimized: true,
             close_to_tray: true,
             host_allow_public_wan: true,
+            client_graphics_engine: GraphicsEngine::DirectX12,
             client_windowed_default: false,
             client_vsync: true,
             client_immersive_default: false,

@@ -2891,6 +2891,7 @@ mod tests {
                 encode_us: 3_800,
                 decode_us: 900,
                 zero_copy: true,
+                dx12_active: false,
                 fec_active: true,
                 relative_mouse: false,
                 show_stats_hud: true,

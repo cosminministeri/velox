@@ -6,6 +6,7 @@ mod input_map;
 mod overlay_d2d;
 mod probe;
 mod render_d3d11;
+mod render_d3d12;
 mod target;
 mod window;
 
@@ -36,6 +37,7 @@ use velox_core::protocol::{
     TouchPhase,
 };
 use velox_core::security::{decode_pairing_uri, normalize_fingerprint, SecurityError};
+use velox_core::settings::GraphicsEngine;
 use velox_core::transport::{ClientConnectOptions, ClientEvent, QuicClientSession, TransportError};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::client::{punch_and_lookup_on_socket, register_peer};
@@ -86,7 +88,8 @@ OPTIONS:
     --profile <auto|cellular|balanced|ultra>
                                   Adaptive bitrate & resolution profile (default: auto)
     --fullscreen                  Start in borderless fullscreen (default: windowed; F11 toggles)
-    --vsync                       Enable D3D11 VSync presentation (default: off for lowest latency)
+    --renderer <d3d11|d3d12>      Graphics engine: DirectX 11 (default) or DirectX 12 native
+    --vsync                       Enable DirectX VSync presentation (default: off for lowest latency)
     --no-immersive                Disable Windows system-key capture (Win/Alt+Tab) by default
     --no-overlay                  Hide the discreet top-left V overlay button (Ctrl+Shift+M still opens menu)
     --no-hud                      Disable live telemetry stats in the window titlebar
@@ -157,6 +160,7 @@ struct ConnectOptions {
     enable_audio: bool,
     /// Must remain `false` by default (Velox opens windowed!).
     fullscreen: bool,
+    graphics_engine: GraphicsEngine,
     vsync: bool,
     immersive: bool,
     show_overlay_button: bool,
@@ -181,6 +185,7 @@ impl ConnectOptions {
             profile: QualityProfile::Auto,
             enable_audio: true,
             fullscreen: false,
+            graphics_engine: GraphicsEngine::DirectX11,
             vsync: false,
             immersive: true,
             show_overlay_button: true,
@@ -423,6 +428,7 @@ where
     let mut profile = QualityProfile::Auto;
     let mut enable_audio = true;
     let mut fullscreen = false;
+    let mut graphics_engine = GraphicsEngine::DirectX11;
     let mut vsync = false;
     let mut immersive = true;
     let mut show_overlay_button = true;
@@ -547,6 +553,15 @@ where
             enable_audio = false;
         } else if arg == "--fullscreen" {
             fullscreen = true;
+        } else if arg == "--renderer" {
+            let raw = take_opt_str(&mut iter, "--renderer", false)?;
+            graphics_engine = GraphicsEngine::parse_str(&raw).ok_or_else(|| {
+                ClientError::UnknownArgument(format!("--renderer {raw} (use d3d11 or d3d12)"))
+            })?;
+        } else if let Some(raw) = arg.strip_prefix("--renderer=") {
+            graphics_engine = GraphicsEngine::parse_str(raw).ok_or_else(|| {
+                ClientError::UnknownArgument(format!("--renderer={raw} (use d3d11 or d3d12)"))
+            })?;
         } else if arg == "--vsync" {
             vsync = true;
         } else if arg == "--no-immersive" {
@@ -590,6 +605,7 @@ where
         profile,
         enable_audio,
         fullscreen,
+        graphics_engine,
         vsync,
         immersive,
         show_overlay_button,
@@ -2110,6 +2126,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             screen_height: caps.primary_height,
             start_fullscreen: opts.fullscreen,
             initial_vsync: opts.vsync,
+            preferred_graphics_engine: opts.graphics_engine,
             initial_immersive: opts.immersive,
             show_overlay_button: opts.show_overlay_button,
             show_stats_hud: opts.show_stats_hud,
@@ -2415,6 +2432,7 @@ mod tests {
                 profile: QualityProfile::LanUltra,
                 enable_audio: false,
                 fullscreen: false,
+                graphics_engine: GraphicsEngine::DirectX11,
                 vsync: false,
                 immersive: true,
                 show_overlay_button: true,
@@ -2452,6 +2470,7 @@ mod tests {
                 profile: QualityProfile::CellularLow,
                 enable_audio: true,
                 fullscreen: false,
+                graphics_engine: GraphicsEngine::DirectX11,
                 vsync: false,
                 immersive: true,
                 show_overlay_button: true,
@@ -2603,6 +2622,7 @@ mod tests {
                 profile: QualityProfile::Auto,
                 enable_audio: true,
                 fullscreen: false,
+                graphics_engine: GraphicsEngine::DirectX11,
                 vsync: false,
                 immersive: true,
                 show_overlay_button: true,
@@ -2637,6 +2657,7 @@ mod tests {
                 profile: QualityProfile::Auto,
                 enable_audio: true,
                 fullscreen: false,
+                graphics_engine: GraphicsEngine::DirectX11,
                 vsync: false,
                 immersive: true,
                 show_overlay_button: true,
@@ -2915,6 +2936,68 @@ mod tests {
                 "--resolution-mode"
             ]),
             Err(ClientError::MissingOptionValue("--resolution-mode"))
+        ));
+    }
+
+    #[test]
+    fn cli_parses_graphics_renderer_option() {
+        // Default is DirectX 11.
+        let RunMode::Connect(def) =
+            parse_args(["velox-client", "--connect", "192.168.1.50"]).expect("default renderer")
+        else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(def.graphics_engine, GraphicsEngine::DirectX11);
+
+        // Space-separated and equals-form aliases for DirectX 12 / DirectX 11.
+        let RunMode::Connect(dx12_a) = parse_args([
+            "velox-client",
+            "--connect",
+            "192.168.1.50",
+            "--renderer",
+            "d3d12",
+        ])
+        .expect("parse --renderer d3d12") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(dx12_a.graphics_engine, GraphicsEngine::DirectX12);
+
+        let RunMode::Connect(dx12_b) =
+            parse_args(["velox-client", "--connect=192.168.1.50", "--renderer=dx12"])
+                .expect("parse --renderer=dx12")
+        else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(dx12_b.graphics_engine, GraphicsEngine::DirectX12);
+
+        let RunMode::Connect(dx11) = parse_args([
+            "velox-client",
+            "--connect=192.168.1.50",
+            "--renderer=d3d11",
+        ])
+        .expect("parse --renderer=d3d11") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(dx11.graphics_engine, GraphicsEngine::DirectX11);
+
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--connect",
+                "192.168.1.50",
+                "--renderer",
+                "vulkan"
+            ]),
+            Err(ClientError::UnknownArgument(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--connect",
+                "192.168.1.50",
+                "--renderer"
+            ]),
+            Err(ClientError::MissingOptionValue("--renderer"))
         ));
     }
 }

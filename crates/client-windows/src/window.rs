@@ -106,6 +106,7 @@ pub struct ViewerWindowConfig {
     /// Must remain `false` by default so Velox always opens windowed unless `--fullscreen` is passed.
     pub start_fullscreen: bool,
     pub initial_vsync: bool,
+    pub preferred_graphics_engine: velox_core::settings::GraphicsEngine,
     pub initial_immersive: bool,
     pub show_overlay_button: bool,
     pub show_stats_hud: bool,
@@ -147,6 +148,7 @@ struct SharedWindowState {
     decode_us: AtomicU32,
     host_zero_copy: AtomicBool,
     client_zero_copy: AtomicBool,
+    dx12_active: AtomicBool,
     fec_active: AtomicBool,
     active_display: AtomicU8,
     display_count: AtomicU8,
@@ -174,6 +176,7 @@ impl SharedWindowState {
             decode_us: self.decode_us.load(Ordering::Relaxed),
             zero_copy: self.host_zero_copy.load(Ordering::Relaxed)
                 || self.client_zero_copy.load(Ordering::Relaxed),
+            dx12_active: self.dx12_active.load(Ordering::Relaxed),
             fec_active: self.fec_active.load(Ordering::Relaxed),
             relative_mouse: self.relative_mouse_active.load(Ordering::Relaxed),
             show_stats_hud: self.show_stats_hud.load(Ordering::Relaxed),
@@ -248,6 +251,7 @@ impl WindowHandle {
                 decode_us: AtomicU32::new(0),
                 host_zero_copy: AtomicBool::new(false),
                 client_zero_copy: AtomicBool::new(false),
+                dx12_active: AtomicBool::new(false),
                 fec_active: AtomicBool::new(fec_enabled),
                 active_display: AtomicU8::new(0),
                 display_count: AtomicU8::new(1),
@@ -714,7 +718,7 @@ mod win_impl {
         decode_overlay_action, NativeOverlay, OverlayAction, OverlayRenderVm,
         OverlayResolutionChoice,
     };
-    use crate::render_d3d11::D3d11VideoRenderer;
+    use crate::render_d3d12::VideoRenderer;
 
     pub const WM_APP_NEW_FRAME: u32 = WM_USER + 1;
     pub const WM_APP_UPDATE_TITLE: u32 = WM_USER + 2;
@@ -1358,7 +1362,8 @@ mod win_impl {
         has_focus: bool,
         keyboard_hook: Option<KeyboardHookGuard>,
         held_modifiers: RemoteModifierTracker,
-        d3d11: Option<D3d11VideoRenderer>,
+        preferred_graphics_engine: velox_core::settings::GraphicsEngine,
+        d3d11: Option<VideoRenderer>,
         d3d11_in_use: bool,
         d3d11_retry_after: Option<std::time::Instant>,
         d3d11_retry_attempts: u8,
@@ -2528,7 +2533,8 @@ mod win_impl {
         InUse,
         Unavailable,
         Ready {
-            renderer: Option<D3d11VideoRenderer>,
+            renderer: Option<VideoRenderer>,
+            preferred_engine: velox_core::settings::GraphicsEngine,
             frame: Option<Rc<DecodedFrame>>,
             video_rect: VideoRect,
             cw: i32,
@@ -2538,8 +2544,8 @@ mod win_impl {
         },
     }
 
-    /// Presents the current frame via D3D11 without holding a `RefCell<WindowState>` borrow
-    /// across DXGI/D3D11 calls.
+    /// Presents the current frame via DirectX 11/12 without holding a `RefCell<WindowState>`
+    /// borrow across DXGI/D3D calls.
     fn present_with_d3d11(hwnd: HWND) -> bool {
         let acquired = with_state_mut(hwnd, |state| {
             if state.d3d11_in_use {
@@ -2549,6 +2555,7 @@ mod win_impl {
                 state.d3d11_in_use = true;
                 return D3d11Acquire::Ready {
                     renderer: Some(renderer),
+                    preferred_engine: state.preferred_graphics_engine,
                     frame: state.current_frame.clone(),
                     video_rect: state.video_rect,
                     cw: state.client_w,
@@ -2569,6 +2576,7 @@ mod win_impl {
                 state.d3d11_retry_attempts = state.d3d11_retry_attempts.saturating_add(1);
                 return D3d11Acquire::Ready {
                     renderer: None,
+                    preferred_engine: state.preferred_graphics_engine,
                     frame: state.current_frame.clone(),
                     video_rect: state.video_rect,
                     cw: state.client_w,
@@ -2581,18 +2589,19 @@ mod win_impl {
         })
         .unwrap_or(D3d11Acquire::Unavailable);
 
-        let (renderer_opt, frame, video_rect, cw, ch, vsync, shared) = match acquired {
+        let (renderer_opt, preferred_engine, frame, video_rect, cw, ch, vsync, shared) = match acquired {
             D3d11Acquire::InUse => return true,
             D3d11Acquire::Unavailable => return false,
             D3d11Acquire::Ready {
                 renderer,
+                preferred_engine,
                 frame,
                 video_rect,
                 cw,
                 ch,
                 vsync,
                 shared,
-            } => (renderer, frame, video_rect, cw, ch, vsync, shared),
+            } => (renderer, preferred_engine, frame, video_rect, cw, ch, vsync, shared),
         };
 
         if cw <= 0 || ch <= 0 {
@@ -2605,7 +2614,10 @@ mod win_impl {
             return true;
         }
 
+        let mut failed_engine = preferred_engine;
+        let mut had_runtime_failure = false;
         if let Some(mut renderer) = renderer_opt {
+            failed_engine = renderer.engine();
             renderer.set_vsync(vsync);
             // Guard against cross-device textures still in flight after a TDR device recovery:
             // discard any zero-copy frame belonging to an older `ID3D11Device` generation before
@@ -2619,20 +2631,25 @@ mod win_impl {
             });
             match renderer.render(safe_frame, video_rect, cw as u32, ch as u32) {
                 Ok(()) => {
+                    let rendered_video = safe_frame.is_some();
                     let _ = with_state_mut(hwnd, |state| {
                         if state.d3d11.is_none() {
                             state.d3d11 = Some(renderer);
                         }
-                        state.d3d11_retry_attempts = 0;
+                        if rendered_video {
+                            state.d3d11_retry_attempts = 0;
+                        }
                         state.d3d11_retry_after = None;
                         state.d3d11_in_use = false;
                     });
                     return true;
                 }
                 Err(err) => {
+                    had_runtime_failure = true;
                     tracing::warn!(
+                        engine = ?failed_engine,
                         error = %err,
-                        "D3D11 presentation failed; attempting device recovery"
+                        "Hardware video presentation failed; attempting device recovery"
                     );
                     drop(renderer);
                 }
@@ -2644,16 +2661,42 @@ mod win_impl {
             return true;
         }
 
-        match D3d11VideoRenderer::new(hwnd, cw as u32, ch as u32) {
+        // If DirectX 12 failed at runtime (e.g. driver interop error or TDR), step down to
+        // DirectX 11 for recovery so we can never enter an infinite DX12 black-screen recreate loop.
+        let recovery_engine = if had_runtime_failure
+            && failed_engine == velox_core::settings::GraphicsEngine::DirectX12
+        {
+            tracing::warn!(
+                "DirectX 12 runtime failure detected; degrading viewer recovery to DirectX 11"
+            );
+            let _ = with_state_mut(hwnd, |state| {
+                state.preferred_graphics_engine =
+                    velox_core::settings::GraphicsEngine::DirectX11;
+            });
+            velox_core::settings::GraphicsEngine::DirectX11
+        } else {
+            preferred_engine
+        };
+
+        match VideoRenderer::new(recovery_engine, hwnd, cw as u32, ch as u32) {
             Ok(mut recovered) => {
                 recovered.set_vsync(vsync);
+                let active_engine = recovered.engine();
+                shared.dx12_active.store(
+                    active_engine == velox_core::settings::GraphicsEngine::DirectX12,
+                    Ordering::Relaxed,
+                );
                 // Publish the fresh device immediately so the zero-copy decoder re-binds cleanly.
                 shared.publish_d3d11_device(Some(recovered.d3d11_device().clone()));
                 // Drop any old zero-copy texture tied to the lost D3D11 device before presenting.
                 let safe_frame = frame.as_deref().filter(|f| !f.is_zero_copy());
                 match recovered.render(safe_frame, video_rect, cw as u32, ch as u32) {
                     Ok(()) => {
-                        tracing::info!("D3D11 video renderer recovered cleanly");
+                        tracing::info!(
+                            engine = ?active_engine,
+                            "Hardware video renderer recovered cleanly"
+                        );
+                        let rendered_video = safe_frame.is_some();
                         let _ = with_state_mut(hwnd, |state| {
                             if state.d3d11.is_none() {
                                 state.d3d11 = Some(recovered);
@@ -2665,7 +2708,9 @@ mod win_impl {
                             {
                                 state.current_frame = None;
                             }
-                            state.d3d11_retry_attempts = 0;
+                            if rendered_video {
+                                state.d3d11_retry_attempts = 0;
+                            }
                             state.d3d11_retry_after = None;
                             state.d3d11_in_use = false;
                         });
@@ -2673,10 +2718,12 @@ mod win_impl {
                     }
                     Err(retry_err) => {
                         drop(recovered);
+                        shared.dx12_active.store(false, Ordering::Relaxed);
                         shared.publish_d3d11_device(None);
                         tracing::warn!(
+                            engine = ?active_engine,
                             error = %retry_err,
-                            "D3D11 post-recovery render failed; using temporary GDI fallback"
+                            "Post-recovery hardware render failed; using temporary GDI fallback"
                         );
                         let _ = with_state_mut(hwnd, |state| {
                             if state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES {
@@ -2690,10 +2737,12 @@ mod win_impl {
                 }
             }
             Err(recreate_err) => {
+                shared.dx12_active.store(false, Ordering::Relaxed);
                 shared.publish_d3d11_device(None);
                 tracing::warn!(
+                    engine = ?recovery_engine,
                     error = %recreate_err,
-                    "D3D11 recovery failed; using temporary GDI fallback"
+                    "Hardware renderer recovery failed; using temporary GDI fallback"
                 );
                 let _ = with_state_mut(hwnd, |state| {
                     if state.d3d11_retry_attempts < D3D11_MAX_RECOVERY_RETRIES {
@@ -3856,29 +3905,37 @@ mod win_impl {
             config.initial_video_height,
         );
 
-        let d3d11 = match D3d11VideoRenderer::new(
+        let d3d11 = match VideoRenderer::new(
+            config.preferred_graphics_engine,
             hwnd,
             init_cw.max(1) as u32,
             init_ch.max(1) as u32,
         ) {
             Ok(mut renderer) => {
                 renderer.set_vsync(config.initial_vsync);
+                let active_engine = renderer.engine();
+                handle.shared.dx12_active.store(
+                    active_engine == velox_core::settings::GraphicsEngine::DirectX12,
+                    Ordering::Relaxed,
+                );
                 handle
                     .shared
                     .publish_d3d11_device(Some(renderer.d3d11_device().clone()));
                 tracing::info!(
+                    engine = active_engine.as_str(),
                     width = init_cw.max(1),
                     height = init_ch.max(1),
                     vsync = config.initial_vsync,
-                    "D3D11 hardware NV12 zero-copy video renderer initialized"
+                    "Hardware NV12 zero-copy video renderer initialized"
                 );
                 Some(renderer)
             }
             Err(err) => {
+                handle.shared.dx12_active.store(false, Ordering::Relaxed);
                 handle.shared.publish_d3d11_device(None);
                 tracing::warn!(
                     error = %err,
-                    "D3D11 video renderer unavailable; falling back to GDI COLORONCOLOR"
+                    "DirectX video renderer unavailable; falling back to GDI COLORONCOLOR"
                 );
                 None
             }
@@ -3994,6 +4051,7 @@ mod win_impl {
             has_focus: false,
             keyboard_hook: None,
             held_modifiers: RemoteModifierTracker::default(),
+            preferred_graphics_engine: config.preferred_graphics_engine,
             d3d11,
             d3d11_in_use: false,
             d3d11_retry_after: None,
