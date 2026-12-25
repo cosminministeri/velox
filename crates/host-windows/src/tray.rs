@@ -445,8 +445,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.15.1";
-    const WINDOW_TITLE: &str = "Velox v0.15.1";
+    const APP_VERSION_TAG: &str = "v0.15.2";
+    const WINDOW_TITLE: &str = "Velox v0.15.2";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -4633,17 +4633,34 @@ mod platform {
         let in_flight = Arc::clone(&ctx.friend_req_in_flight);
         let result_slot = Arc::clone(&ctx.friend_req_result);
 
+        let connected_client_ip = if ctx.config.companion_service_mode {
+            live.active_client.as_ref().map(|c| c.client_ip.clone())
+        } else {
+            ctx.connected_session
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.client_ip.clone()))
+        };
+
         let spawn_res = std::thread::Builder::new()
             .name("velox-friend-req".to_owned())
             .spawn(move || {
                 let _reset_guard = AtomicBoolResetGuard(in_flight);
 
                 let mut ts_ips = known_ts_ips;
-                if ts_ips.is_empty() {
-                    ts_ips = super::discover_tailscale_status_peers(live.tailscale_ip.as_deref())
-                        .into_iter()
-                        .map(|p| p.ip)
-                        .collect();
+                if let Some(ref client_ip) = connected_client_ip {
+                    let clean = client_ip.trim();
+                    let is_local_or_ts = clean.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                        velox_core::transport::is_trusted_local_or_tailscale_ip(ip)
+                    });
+                    if is_local_or_ts && !ts_ips.iter().any(|ip| ip == clean) {
+                        ts_ips.push(clean.to_owned());
+                    }
+                }
+                for fresh in super::discover_tailscale_status_peers(live.tailscale_ip.as_deref()) {
+                    if !ts_ips.iter().any(|ip| ip == &fresh.ip) {
+                        ts_ips.push(fresh.ip);
+                    }
                 }
 
                 let outgoing_req = OutgoingFriendRequest {
@@ -6995,14 +7012,15 @@ mod platform {
             assert_eq!(parse_velox_window_version("Velox v0.14.0"), (0, 14, 0));
             assert_eq!(parse_velox_window_version("Velox v0.14.1"), (0, 14, 1));
             assert_eq!(parse_velox_window_version("Velox v0.15.0"), (0, 15, 0));
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 15, 1));
+            assert_eq!(parse_velox_window_version("Velox v0.15.1"), (0, 15, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 15, 2));
             assert_eq!(parse_velox_window_version("Velox v1.12"), (1, 12, 0));
             assert!(
-                parse_velox_window_version("Velox v0.15.1")
-                    > parse_velox_window_version("Velox v0.15.0")
+                parse_velox_window_version("Velox v0.15.2")
+                    > parse_velox_window_version("Velox v0.15.1")
             );
             assert!(
-                parse_velox_window_version("Velox v0.15.2")
+                parse_velox_window_version("Velox v0.15.3")
                     > parse_velox_window_version(WINDOW_TITLE)
             );
             assert!(

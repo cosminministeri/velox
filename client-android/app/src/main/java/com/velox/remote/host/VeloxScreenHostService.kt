@@ -32,8 +32,6 @@ import com.velox.remote.MainActivity
 import com.velox.remote.R
 import com.velox.remote.bridge.ClipboardSync
 import com.velox.remote.bridge.FileSyncStorage
-import com.velox.remote.bridge.InboundFriendSecret
-import com.velox.remote.bridge.SavedFriend
 import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiCodec
@@ -51,21 +49,10 @@ import com.velox.remote.ffi.PhoneHostCallback
 import com.velox.remote.ffi.VeloxPhoneHostHandle
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
-import com.velox.remote.ffi.generateFriendSecretFfi
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.Inet4Address
-import java.net.Inet6Address
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.SocketException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 import kotlinx.coroutines.CancellationException
@@ -136,14 +123,14 @@ class VeloxScreenHostService : Service() {
         val encoder: ScreenEncoder?,
         val clipboard: ClipboardSync?,
         val projection: MediaProjection?,
-        val discoveryResponder: UdpDiscoveryResponder?,
+        val discoveryResponder: VeloxUdpDiscoveryResponder?,
     )
 
     private var hostHandle: VeloxPhoneHostHandle? = null
     private var screenEncoder: ScreenEncoder? = null
     private var clipboardSync: ClipboardSync? = null
     private var mediaProjection: MediaProjection? = null
-    private var discoveryResponder: UdpDiscoveryResponder? = null
+    private var discoveryResponder: VeloxUdpDiscoveryResponder? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -295,13 +282,13 @@ class VeloxScreenHostService : Service() {
 
     override fun onDestroy() {
         sessionGeneration.incrementAndGet()
+        _isRunning.value = false
         cancelPendingFriendRequest()
         cancelPendingConnectionApproval()
         cancelFriendRequestNotification()
         cancelConnectionApprovalNotification()
         detachAndTeardownAsync()
         serviceScope.cancel()
-        _isRunning.value = false
         if (_uiState.value.isRunning) {
             _uiState.value = _uiState.value.copy(
                 isRunning = false,
@@ -318,6 +305,16 @@ class VeloxScreenHostService : Service() {
         encodedWidth: Int,
         encodedHeight: Int,
     ) {
+        // Synchronously release UDP :47984 & :47986 from the foreground Friend Inbox before binding
+        // the full Phone Host QUIC server so handoff is deterministic with zero EADDRINUSE.
+        AndroidFriendInbox.suspendForScreenHost()
+        if (sessionGeneration.get() != generation) {
+            if (!_isRunning.value) {
+                AndroidFriendInbox.resumeAfterScreenHost(applicationContext)
+            }
+            return
+        }
+
         val identityDir = File(filesDir, IDENTITY_DIR_NAME).apply { mkdirs() }.absolutePath
         val receiveDir = FileSyncStorage.resolveReceiveDir(applicationContext)
         val bindPort = try {
@@ -435,6 +432,9 @@ class VeloxScreenHostService : Service() {
 
         if (sessionGeneration.get() != generation) {
             closeHandleSafely(handle)
+            if (!_isRunning.value) {
+                AndroidFriendInbox.resumeAfterScreenHost(applicationContext)
+            }
             return
         }
 
@@ -584,6 +584,9 @@ class VeloxScreenHostService : Service() {
         if (!attached) {
             encoder.stop()
             closeHandleSafely(handle)
+            if (!_isRunning.value) {
+                AndroidFriendInbox.resumeAfterScreenHost(applicationContext)
+            }
             return
         }
 
@@ -617,13 +620,13 @@ class VeloxScreenHostService : Service() {
             }
             if (hostVeloxId.isNotEmpty()) {
                 val hostName = VeloxPrefs.sanitizeDisplayText(Build.MODEL, 64) ?: "Velox Android"
-                val responder = UdpDiscoveryResponder(
+                val responder = VeloxUdpDiscoveryResponder(
                     context = applicationContext,
                     hostPort = port,
                     hostVeloxId = hostVeloxId,
                     hostName = hostName,
                     certSha256 = certSha,
-                    isGenerationActive = { sessionGeneration.get() == generation },
+                    isStillActive = { sessionGeneration.get() == generation },
                 )
                 val attachedResponder = synchronized(sessionLock) {
                     if (sessionGeneration.get() != generation) {
@@ -658,12 +661,12 @@ class VeloxScreenHostService : Service() {
 
     private fun stopHostSession(errorMessage: String?) {
         val stopGeneration = sessionGeneration.incrementAndGet()
+        _isRunning.value = false
         cancelPendingFriendRequest()
         cancelPendingConnectionApproval()
         cancelFriendRequestNotification()
         cancelConnectionApprovalNotification()
         detachAndTeardownAsync()
-        _isRunning.value = false
         _uiState.value = PhoneHostUiState(
             isRunning = false,
             errorMessage = errorMessage,
@@ -712,20 +715,29 @@ class VeloxScreenHostService : Service() {
         detached.clipboard?.stop()
         detached.discoveryResponder?.stop()
 
+        val appCtx = applicationContext
         if (detached.encoder != null || detached.projection != null || detached.handle != null) {
             teardownScope.launch {
-                detached.encoder?.stop()
-                if (detached.encoder == null && detached.projection != null) {
-                    try {
-                        detached.projection.stop()
-                    } catch (_: IllegalStateException) {
-                        // Already stopped.
+                try {
+                    detached.encoder?.stop()
+                    if (detached.encoder == null && detached.projection != null) {
+                        try {
+                            detached.projection.stop()
+                        } catch (_: IllegalStateException) {
+                            // Already stopped.
+                        }
+                    }
+                    if (detached.handle != null) {
+                        closeHandleSafely(detached.handle)
+                    }
+                } finally {
+                    if (!_isRunning.value) {
+                        AndroidFriendInbox.resumeAfterScreenHost(appCtx)
                     }
                 }
-                if (detached.handle != null) {
-                    closeHandleSafely(detached.handle)
-                }
             }
+        } else if (!_isRunning.value) {
+            AndroidFriendInbox.resumeAfterScreenHost(appCtx)
         }
     }
 
@@ -825,157 +837,28 @@ class VeloxScreenHostService : Service() {
         handle: VeloxPhoneHostHandle,
         req: FfiIncomingFriendRequest,
     ): FfiFriendRequestDecision {
-        fun reject(reason: String) = FfiFriendRequestDecision(
-            accepted = false,
-            access = "",
-            hostTag = "",
-            hostVeloxId = "",
-            hostName = "",
-            hostOs = "",
-            grantedSecret = "",
-            rejectReason = reason,
-        )
-
-        if (sessionGeneration.get() != generation) {
-            return reject("Condivisione telefono non attiva.")
-        }
-
-        val requestId = friendRequestSeq.incrementAndGet()
-        val slot = PendingDecisionSlot(requestId = requestId)
-        val safeTag = VeloxPrefs.sanitizeDisplayText(req.fromTag, 32) ?: req.fromVeloxId
-        val safeName = VeloxPrefs.sanitizeDisplayText(req.fromName, 64) ?: safeTag
-        val safeOs = VeloxPrefs.sanitizeDisplayText(req.fromOs, 24) ?: "windows"
-        val safeRemote = VeloxPrefs.sanitizeDisplayText(req.remoteAddr, 64) ?: ""
-        val safeCode = VeloxPrefs.sanitizeDisplayText(req.securityCode, 32) ?: ""
-        val pendingInfo = PendingIncomingFriendRequest(
-            requestId = requestId,
-            fromTag = safeTag,
-            fromVeloxId = req.fromVeloxId,
-            fromName = safeName,
-            fromOs = safeOs,
-            remoteAddr = safeRemote,
-            securityCode = safeCode,
-        )
-
-        synchronized(friendRequestLock) {
-            if (activePendingSlot != null) {
-                return reject("Un'altra richiesta di amicizia è già in attesa.")
-            }
-            activePendingSlot = slot
-            _pendingFriendRequest.value = pendingInfo
-        }
-
-        return try {
-            mainHandler.post {
-                if (sessionGeneration.get() == generation) {
-                    showFriendRequestNotification(pendingInfo)
-                }
-            }
-
-            val responded = try {
-                slot.latch.await(FRIEND_REQUEST_WAIT_SECONDS, TimeUnit.SECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
-
-            if (sessionGeneration.get() != generation) {
-                return reject("Condivisione telefono interrotta.")
-            }
-            if (!responded) {
-                return reject("Richiesta scaduta sul telefono.")
-            }
-            if (!slot.accepted) {
-                return reject("Richiesta rifiutata.")
-            }
-
-            val hostCert = try {
-                handle.certSha256().trim()
-            } catch (_: RuntimeException) {
-                ""
-            }
-            if (hostCert.length != 64) {
-                return reject("Certificato telefono non disponibile.")
-            }
-            val hostVeloxId = try {
-                deriveVeloxId(hostCert)
-            } catch (_: RuntimeException) {
-                return reject("Velox ID telefono non disponibile.")
-            }
-            val hostName = VeloxPrefs.sanitizeDisplayText(Build.MODEL, 64) ?: "Velox Android"
-            val hostTag = VeloxPrefs.getOrCreateUserTag(applicationContext, hostCert, hostName)
-
-            // Security [B1]: ALWAYS mint a unique per-friend 80-bit secret; NEVER hand out personalKey or pairingPin.
-            val uniqueSecret = try {
-                generateFriendSecretFfi()
-            } catch (_: FfiException) {
-                return reject("Impossibile generare la chiave amico.")
-            } catch (_: LinkageError) {
-                return reject("Core nativo non disponibile.")
-            } catch (_: RuntimeException) {
-                return reject("Impossibile generare la chiave amico.")
-            }
-            val chosenAccess = when (slot.access) {
-                "unattended", "view_only", "ask_approval" -> slot.access
-                else -> "ask_approval"
-            }
-
-            val remoteIp = extractRemoteIpHost(req.remoteAddr)
-            val fallbackLanIp = remoteIp?.takeIf { isPrivateLanIpv4(it) }
-            val fallbackTsIp = remoteIp?.takeIf { isTailscaleCgnatIpv4(it) }
-            val savedSender = SavedFriend(
-                veloxId = req.fromVeloxId,
-                name = safeName,
-                certSha256 = req.fromCertSha256,
-                friendSecret = req.proposedSecret,
-                access = "ask_approval",
-                os = safeOs,
-                port = req.fromPort.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_FALLBACK,
-                lanIp = req.fromLanIp?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackLanIp,
-                publicEndpoint = null,
-                tailscaleIp = req.fromTailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackTsIp,
-                signalingServer = VeloxPrefs.getSignalingServer(applicationContext).takeIf { it.isNotBlank() },
-                userTag = safeTag,
-            )
-            VeloxPrefs.upsertSavedFriend(applicationContext, savedSender)
-            VeloxPrefs.saveInboundFriendSecret(
-                applicationContext,
-                InboundFriendSecret(
-                    veloxId = req.fromVeloxId,
-                    userTag = safeTag,
-                    name = safeName,
-                    secret = uniqueSecret,
-                    access = chosenAccess,
-                ),
-            )
-            pushInboundFriendGrants(applicationContext, handle)
-            _friendsUpdatedVersion.value = _friendsUpdatedVersion.value + 1L
-
-            FfiFriendRequestDecision(
-                accepted = true,
-                access = chosenAccess,
-                hostTag = hostTag,
-                hostVeloxId = hostVeloxId,
-                hostName = hostName,
-                hostOs = "android",
-                grantedSecret = uniqueSecret,
-                rejectReason = "",
-            )
-        } catch (_: LinkageError) {
-            reject("Core nativo non disponibile.")
+        val hostCert = try {
+            handle.certSha256().trim()
         } catch (_: RuntimeException) {
-            reject("Errore interno durante la richiesta.")
-        } finally {
-            synchronized(friendRequestLock) {
-                if (activePendingSlot === slot) {
-                    activePendingSlot = null
-                }
-                if (_pendingFriendRequest.value?.requestId == requestId) {
-                    _pendingFriendRequest.value = null
-                }
-            }
-            mainHandler.post { cancelFriendRequestNotification() }
+            ""
         }
+        return AndroidFriendInbox.handleIncomingFriendRequest(
+            context = applicationContext,
+            hostCertSha256 = hostCert,
+            req = req,
+            isStillActive = { sessionGeneration.get() == generation },
+            onFriendSaved = { pushInboundFriendGrants(applicationContext, handle) },
+            showNotification = { pendingInfo ->
+                mainHandler.post {
+                    if (sessionGeneration.get() == generation) {
+                        showFriendRequestNotification(pendingInfo)
+                    }
+                }
+            },
+            cancelNotification = {
+                mainHandler.post { cancelFriendRequestNotification() }
+            },
+        )
     }
 
     private fun showConnectionApprovalNotification(req: PendingConnectionApproval) {
@@ -1150,43 +1033,6 @@ class VeloxScreenHostService : Service() {
         } catch (_: RuntimeException) {
             // Best-effort cancel.
         }
-    }
-
-    private fun extractRemoteIpHost(remoteAddr: String): String? {
-        val trimmed = remoteAddr.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.startsWith('[')) {
-            val close = trimmed.indexOf(']')
-            return if (close > 1) trimmed.substring(1, close).trim().takeIf { it.isNotEmpty() } else null
-        }
-        val colonIdx = trimmed.lastIndexOf(':')
-        return if (colonIdx > 0 && trimmed.indexOf(':') == colonIdx) {
-            trimmed.substring(0, colonIdx).trim().takeIf { it.isNotEmpty() }
-        } else {
-            trimmed
-        }
-    }
-
-    private fun parseIpv4Octets(ip: String): IntArray? {
-        val parts = ip.split('.')
-        if (parts.size != 4) return null
-        val out = IntArray(4)
-        for (i in 0 until 4) {
-            val v = parts[i].toIntOrNull() ?: return null
-            if (v !in 0..255) return null
-            out[i] = v
-        }
-        return out
-    }
-
-    private fun isPrivateLanIpv4(ip: String): Boolean {
-        val o = parseIpv4Octets(ip) ?: return false
-        return o[0] == 10 || (o[0] == 172 && o[1] in 16..31) || (o[0] == 192 && o[1] == 168)
-    }
-
-    private fun isTailscaleCgnatIpv4(ip: String): Boolean {
-        val o = parseIpv4Octets(ip) ?: return false
-        return o[0] == 100 && o[1] in 64..127
     }
 
     private fun resolveDisplayInfo(): DisplayInfo {
@@ -1536,234 +1382,11 @@ class VeloxScreenHostService : Service() {
         }
     }
 
-    private class PendingDecisionSlot(
-        val requestId: Long,
-        val latch: CountDownLatch = CountDownLatch(1),
-        @Volatile var accepted: Boolean = false,
-        @Volatile var access: String = "ask_approval",
-    )
-
     private class PendingApprovalSlot(
         val approvalId: Long,
         val latch: CountDownLatch = CountDownLatch(1),
         @Volatile var decision: String = "deny",
     )
-
-    /**
-     * Lightweight best-effort UDP `:47986` (`VLXDISC1`) discovery responder active only while
-     * Phone Host streaming is running so Windows/desktop peers can discover this phone by
-     * `Username#12345` over private LAN and Tailscale CGNAT.
-     */
-    private class UdpDiscoveryResponder(
-        private val context: Context,
-        private val hostPort: Int,
-        private val hostVeloxId: String,
-        private val hostName: String,
-        private val certSha256: String,
-        private val isGenerationActive: () -> Boolean,
-    ) {
-        private val running = AtomicBoolean(false)
-        @Volatile
-        private var socket: DatagramSocket? = null
-        private var workerThread: Thread? = null
-
-        fun start() {
-            if (!running.compareAndSet(false, true)) return
-            val sock = try {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), DISCOVERY_UDP_PORT))
-                }
-            } catch (_: SocketException) {
-                running.set(false)
-                return
-            } catch (_: SecurityException) {
-                running.set(false)
-                return
-            } catch (_: IllegalArgumentException) {
-                running.set(false)
-                return
-            }
-            socket = sock
-
-            val thread = Thread(
-                {
-                    runLoop(sock)
-                },
-                "velox-phone-udp-discovery",
-            ).apply {
-                isDaemon = true
-            }
-            workerThread = thread
-            thread.start()
-        }
-
-        fun stop() {
-            running.set(false)
-            val s = socket
-            socket = null
-            if (s != null) {
-                try {
-                    s.close()
-                } catch (_: RuntimeException) {
-                    // Best-effort close.
-                }
-            }
-            workerThread?.interrupt()
-            workerThread = null
-        }
-
-        private fun runLoop(sock: DatagramSocket) {
-            val rxBuf = ByteArray(256)
-            val packet = DatagramPacket(rxBuf, rxBuf.size)
-            val lastReplyMsByIp = HashMap<String, Long>()
-            var cachedIps: List<String> = emptyList()
-            var cachedIpsAtMs = 0L
-
-            try {
-                while (running.get() && isGenerationActive() && !sock.isClosed) {
-                    packet.setData(rxBuf, 0, rxBuf.size)
-                    try {
-                        sock.receive(packet)
-                    } catch (_: IOException) {
-                        break
-                    } catch (_: SecurityException) {
-                        break
-                    }
-
-                    if (!running.get() || !isGenerationActive()) break
-                    if (packet.length != DISCOVERY_MAGIC_BYTES.size) continue
-                    if (!matchesMagic(packet.data, packet.offset)) continue
-
-                    val senderIp = extractIpv4FromInetAddress(packet.address) ?: continue
-                    if (!isAllowedDiscoverySourceIpv4(senderIp)) continue
-
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val prevReply = lastReplyMsByIp[senderIp]
-                    if (prevReply != null && nowMs - prevReply < DISCOVERY_RATE_LIMIT_MS) {
-                        continue
-                    }
-                    if (lastReplyMsByIp.size >= MAX_DISCOVERY_RATE_TRACKED_IPS && senderIp !in lastReplyMsByIp) {
-                        lastReplyMsByIp.entries.removeAll { (_, ts) -> nowMs - ts > 10_000L }
-                        if (lastReplyMsByIp.size >= MAX_DISCOVERY_RATE_TRACKED_IPS) {
-                            lastReplyMsByIp.clear()
-                        }
-                    }
-                    lastReplyMsByIp[senderIp] = nowMs
-
-                    if (cachedIps.isEmpty() || nowMs - cachedIpsAtMs > DISCOVERY_IP_CACHE_TTL_MS) {
-                        cachedIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
-                        cachedIpsAtMs = nowMs
-                    }
-
-                    val tsIp = cachedIps.firstOrNull { isTailscaleCgnatIpv4Static(it) }
-                    val lanIp = cachedIps.firstOrNull { isPrivateLanIpv4Static(it) }
-                    val primaryIp = tsIp ?: lanIp ?: cachedIps.firstOrNull()
-                    val userTag = VeloxPrefs.getSavedUserTag(context)
-                        ?: VeloxPrefs.getOrCreateUserTag(context, certSha256, hostName)
-
-                    val hostJson = JSONObject()
-                        .put("name", hostName)
-                        .put("os", "android")
-                        .put("port", hostPort)
-                        .put("online", true)
-                        .put("velox", true)
-                        .put("velox_id", hostVeloxId)
-                        .put("user_tag", userTag)
-                    if (primaryIp != null) {
-                        hostJson.put("ip", primaryIp)
-                    }
-                    if (lanIp != null) {
-                        hostJson.put("lan_ip", lanIp)
-                    }
-                    val rootJson = JSONObject()
-                        .put("v", 1)
-                        .put("host", hostJson)
-                        .put("peers", JSONArray())
-
-                    val payload = rootJson.toString().toByteArray(Charsets.UTF_8)
-                    val replyPacket = DatagramPacket(payload, payload.size, packet.address, packet.port)
-                    try {
-                        sock.send(replyPacket)
-                    } catch (_: IOException) {
-                        // Best-effort UDP reply.
-                    } catch (_: SecurityException) {
-                        // Best-effort UDP reply.
-                    }
-                }
-            } finally {
-                try {
-                    if (!sock.isClosed) sock.close()
-                } catch (_: RuntimeException) {
-                    // Ignore close error.
-                }
-            }
-        }
-
-        private fun matchesMagic(data: ByteArray, offset: Int): Boolean {
-            if (offset < 0 || offset + DISCOVERY_MAGIC_BYTES.size > data.size) return false
-            for (i in DISCOVERY_MAGIC_BYTES.indices) {
-                if (data[offset + i] != DISCOVERY_MAGIC_BYTES[i]) return false
-            }
-            return true
-        }
-
-        private fun extractIpv4FromInetAddress(addr: InetAddress?): String? =
-            when (addr) {
-                is Inet4Address -> {
-                    val b = addr.address
-                    if (b.size == 4) {
-                        "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}.${b[2].toInt() and 0xFF}.${b[3].toInt() and 0xFF}"
-                    } else {
-                        null
-                    }
-                }
-
-                is Inet6Address -> {
-                    val b = addr.address
-                    if (b.size == 16 &&
-                        b[0] == 0.toByte() && b[1] == 0.toByte() && b[2] == 0.toByte() && b[3] == 0.toByte() &&
-                        b[4] == 0.toByte() && b[5] == 0.toByte() && b[6] == 0.toByte() && b[7] == 0.toByte() &&
-                        b[8] == 0.toByte() && b[9] == 0.toByte() &&
-                        (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF
-                    ) {
-                        "${b[12].toInt() and 0xFF}.${b[13].toInt() and 0xFF}.${b[14].toInt() and 0xFF}.${b[15].toInt() and 0xFF}"
-                    } else {
-                        null
-                    }
-                }
-
-                else -> null
-            }
-
-        private fun isAllowedDiscoverySourceIpv4(ip: String): Boolean {
-            val parts = ip.split('.')
-            if (parts.size != 4) return false
-            val b0 = parts[0].toIntOrNull() ?: return false
-            val b1 = parts[1].toIntOrNull() ?: return false
-            return b0 == 127 ||
-                b0 == 10 ||
-                (b0 == 172 && b1 in 16..31) ||
-                (b0 == 192 && b1 == 168) ||
-                (b0 == 100 && b1 in 64..127)
-        }
-
-        private fun isPrivateLanIpv4Static(ip: String): Boolean {
-            val parts = ip.split('.')
-            if (parts.size != 4) return false
-            val b0 = parts[0].toIntOrNull() ?: return false
-            val b1 = parts[1].toIntOrNull() ?: return false
-            return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
-        }
-
-        private fun isTailscaleCgnatIpv4Static(ip: String): Boolean {
-            val parts = ip.split('.')
-            if (parts.size != 4) return false
-            val b0 = parts[0].toIntOrNull() ?: return false
-            val b1 = parts[1].toIntOrNull() ?: return false
-            return b0 == 100 && b1 in 64..127
-        }
-    }
 
     companion object {
         const val ACTION_START = "com.velox.remote.host.action.START_SCREEN_HOST"
@@ -1792,49 +1415,32 @@ class VeloxScreenHostService : Service() {
         private const val REQUEST_CODE_ALLOW_CONN = 1007
         private const val REQUEST_CODE_VIEW_ONLY_CONN = 1008
         private const val REQUEST_CODE_DENY_CONN = 1009
-        private const val FRIEND_REQUEST_WAIT_SECONDS = 45L
         private const val CONNECTION_APPROVAL_WAIT_SECONDS = 30L
-        private const val DISCOVERY_UDP_PORT = 47_986
-        private const val DISCOVERY_RATE_LIMIT_MS = 50L
-        private const val DISCOVERY_IP_CACHE_TTL_MS = 5_000L
-        private const val MAX_DISCOVERY_RATE_TRACKED_IPS = 128
-        private val DISCOVERY_MAGIC_BYTES: ByteArray = "VLXDISC1".toByteArray(Charsets.US_ASCII)
         private const val DEFAULT_PORT_FALLBACK = 47_984
         private const val IDENTITY_DIR_NAME = VeloxPrefs.PHONE_HOST_IDENTITY_DIR_NAME
-
-        private val friendRequestLock = Any()
-        private val friendRequestSeq = AtomicLong(0L)
-        private var activePendingSlot: PendingDecisionSlot? = null
 
         private val connectionApprovalLock = Any()
         private val connectionApprovalSeq = AtomicLong(0L)
         private var activeApprovalSlot: PendingApprovalSlot? = null
 
-        private val _pendingFriendRequest = MutableStateFlow<PendingIncomingFriendRequest?>(null)
-        val pendingFriendRequest: StateFlow<PendingIncomingFriendRequest?> = _pendingFriendRequest.asStateFlow()
+        val pendingFriendRequest: StateFlow<PendingIncomingFriendRequest?> =
+            AndroidFriendInbox.pendingFriendRequest
 
         private val _pendingConnectionApproval = MutableStateFlow<PendingConnectionApproval?>(null)
         val pendingConnectionApproval: StateFlow<PendingConnectionApproval?> = _pendingConnectionApproval.asStateFlow()
 
-        private val _friendsUpdatedVersion = MutableStateFlow(0L)
-        val friendsUpdatedVersion: StateFlow<Long> = _friendsUpdatedVersion.asStateFlow()
+        val friendsUpdatedVersion: StateFlow<Long> = AndroidFriendInbox.friendsUpdatedVersion
 
         fun respondToFriendRequest(
             requestId: Long,
             accepted: Boolean,
             access: String = "ask_approval",
         ) {
-            synchronized(friendRequestLock) {
-                val slot = activePendingSlot
-                if (slot != null && slot.requestId == requestId) {
-                    slot.accepted = accepted
-                    slot.access = access
-                    slot.latch.countDown()
-                }
-                if (_pendingFriendRequest.value?.requestId == requestId) {
-                    _pendingFriendRequest.value = null
-                }
-            }
+            AndroidFriendInbox.respondToFriendRequest(
+                requestId = requestId,
+                accepted = accepted,
+                access = access,
+            )
         }
 
         fun respondToConnectionApproval(
@@ -1858,15 +1464,7 @@ class VeloxScreenHostService : Service() {
         }
 
         private fun cancelPendingFriendRequest() {
-            synchronized(friendRequestLock) {
-                val slot = activePendingSlot
-                if (slot != null) {
-                    slot.accepted = false
-                    slot.latch.countDown()
-                    activePendingSlot = null
-                }
-                _pendingFriendRequest.value = null
-            }
+            AndroidFriendInbox.cancelPendingFriendRequest()
         }
 
         private fun cancelPendingConnectionApproval() {

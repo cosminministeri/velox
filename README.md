@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.15.1-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.15.2-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -190,7 +190,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.15.1`, `versionCode 20`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.15.2`, `versionCode 21`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 

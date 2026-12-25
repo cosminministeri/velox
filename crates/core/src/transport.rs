@@ -4,7 +4,7 @@ use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -136,6 +136,22 @@ fn matches_signaling_peer(src: SocketAddr, peer: SocketAddr) -> bool {
     }
 }
 
+/// Signals a waiting thread STRICTLY AFTER both underlying OS UDP sockets inside
+/// [`VeloxMuxUdpSocket`] have been dropped (placed as the last struct field so Rust's
+/// declaration-order drop rules close the FDs first).
+#[derive(Debug)]
+struct SocketDropSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SocketDropSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut dropped) = lock.lock() {
+            *dropped = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Multiplexes Quinn QUIC traffic with Signaling & UDP hole-punching datagrams on the exact
 /// same local UDP port (e.g. `47984`) while delegating all ECN/GSO/GRO/Mio I/O to Quinn's
 /// wrapped `TokioRuntime` socket.
@@ -153,6 +169,8 @@ struct VeloxMuxUdpSocket {
     authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
     wan_dropped_packets: Arc<AtomicU64>,
     raw_rx_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    // MUST remain the final field so its Drop fires strictly after `inner` and `raw_send_socket`.
+    _drop_signal: SocketDropSignal,
 }
 
 impl VeloxMuxUdpSocket {
@@ -194,9 +212,29 @@ impl VeloxMuxUdpSocket {
     }
 }
 
+#[derive(Debug)]
+struct MuxUdpPoller {
+    inner: Pin<Box<dyn quinn::UdpPoller>>,
+    // Keeps `VeloxMuxUdpSocket` (and its `SocketDropSignal`) alive until Quinn drops this poller.
+    _keepalive: Arc<VeloxMuxUdpSocket>,
+}
+
+impl quinn::UdpPoller for MuxUdpPoller {
+    fn poll_writable(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_writable(cx)
+    }
+}
+
 impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(MuxUdpPoller {
+            inner,
+            _keepalive: self,
+        })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
@@ -1058,6 +1096,7 @@ struct HostSharedState {
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     file_transfer_sem: Arc<Semaphore>,
     reject_loopback_clients: Arc<AtomicBool>,
+    friend_inbox_only: Arc<AtomicBool>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
@@ -1122,7 +1161,9 @@ pub struct QuicHostServer {
     security_audit: Arc<Mutex<Option<SecurityAuditCallback>>>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
     reject_loopback_clients: Arc<AtomicBool>,
+    friend_inbox_only: Arc<AtomicBool>,
     fec_enabled: Arc<AtomicBool>,
+    socket_dropped: Arc<(Mutex<bool>, Condvar)>,
     active_client: Arc<RwLock<Option<ActiveClient>>>,
     active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
@@ -1147,7 +1188,36 @@ impl QuicHostServer {
         host_cfg: HostSessionConfig,
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-        Self::bind_std_socket(std_sock, identity, host_cfg)
+        Self::bind_std_socket(std_sock, identity, host_cfg, false, None)
+    }
+
+    /// Binds a minimal, fail-closed QUIC Friend-Inbox-Only listener that handles encrypted
+    /// `ControlMessage::FriendRequest` handshakes while unconditionally rejecting EVERY
+    /// `ControlMessage::Hello` remote desktop session before checking PINs, personal keys,
+    /// or friend grants.
+    pub fn bind_friend_inbox(
+        bind_addr: SocketAddr,
+        identity: HostIdentity,
+        host_platform: PlatformKind,
+        friend_request_hook: HostFriendRequestHook,
+    ) -> Result<Self, TransportError> {
+        let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+        let cfg = HostSessionConfig {
+            host_platform,
+            capabilities: DeviceCapabilities {
+                supports_touch: false,
+                supports_mouse_keyboard: false,
+                supports_clipboard: false,
+            },
+            default_codec: CodecId::H264,
+            width: 320,
+            height: 320,
+            fps: 15,
+            require_pairing_code: true,
+        };
+        let (server, _unused_events) =
+            Self::bind_std_socket(std_sock, identity, cfg, true, Some(friend_request_hook))?;
+        Ok(server)
     }
 
     /// Binds the QUIC server onto a pre-bound `std::net::UdpSocket` (e.g. after STUN /
@@ -1157,13 +1227,15 @@ impl QuicHostServer {
         identity: HostIdentity,
         host_cfg: HostSessionConfig,
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
-        Self::bind_std_socket(socket, identity, host_cfg)
+        Self::bind_std_socket(socket, identity, host_cfg, false, None)
     }
 
     fn bind_std_socket(
         socket: std::net::UdpSocket,
         identity: HostIdentity,
         host_cfg: HostSessionConfig,
+        friend_inbox_only: bool,
+        initial_friend_hook: Option<HostFriendRequestHook>,
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let server_cfg = build_server_config(&identity)?;
         let _ = socket.set_read_timeout(None);
@@ -1177,6 +1249,7 @@ impl QuicHostServer {
             Arc::new(Mutex::new(HashMap::new()));
         let authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
         let wan_dropped_packets = Arc::new(AtomicU64::new(0));
+        let socket_dropped = Arc::new((Mutex::new(false), Condvar::new()));
         let (raw_rx_tx, raw_rx_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(MUX_SIGNALING_RX_CAP);
         let mux_socket = Arc::new(VeloxMuxUdpSocket {
             inner,
@@ -1187,6 +1260,7 @@ impl QuicHostServer {
             authenticated_wan_ip,
             wan_dropped_packets,
             raw_rx_tx,
+            _drop_signal: SocketDropSignal(Arc::clone(&socket_dropped)),
         });
         let abstract_socket: Arc<dyn quinn::AsyncUdpSocket> = mux_socket.clone();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -1202,9 +1276,13 @@ impl QuicHostServer {
             mux_socket,
             signaling_peer,
             raw_rx_rx,
+            socket_dropped,
+            friend_inbox_only,
+            initial_friend_hook,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_endpoint(
         endpoint: quinn::Endpoint,
         cert_sha256: String,
@@ -1212,6 +1290,9 @@ impl QuicHostServer {
         mux_socket: Arc<VeloxMuxUdpSocket>,
         signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
         raw_rx_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        socket_dropped: Arc<(Mutex<bool>, Condvar)>,
+        friend_inbox_only_initial: bool,
+        initial_friend_hook: Option<HostFriendRequestHook>,
     ) -> Result<(Self, mpsc::Receiver<HostEvent>), TransportError> {
         let local_addr = endpoint.local_addr()?;
         let pairing_code = generate_pairing_code()?;
@@ -1222,12 +1303,13 @@ impl QuicHostServer {
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
         let friend_request_hook: Arc<Mutex<Option<HostFriendRequestHook>>> =
-            Arc::new(Mutex::new(None));
+            Arc::new(Mutex::new(initial_friend_hook));
         let security_audit: Arc<Mutex<Option<SecurityAuditCallback>>> = Arc::new(Mutex::new(None));
         let file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>> =
             Arc::new(Mutex::new(None));
         let file_transfer_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFER_STREAMS));
         let reject_loopback_clients = Arc::new(AtomicBool::new(false));
+        let friend_inbox_only = Arc::new(AtomicBool::new(friend_inbox_only_initial));
         let fec_enabled = Arc::new(AtomicBool::new(false));
         let pairing_limiter = Arc::new(Mutex::new(PairingRateLimiter::default()));
         let friend_request_limiter = Arc::new(Mutex::new(FriendRequestLimiter::default()));
@@ -1250,6 +1332,7 @@ impl QuicHostServer {
             file_sync_handler: Arc::clone(&file_sync_handler),
             file_transfer_sem,
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
+            friend_inbox_only: Arc::clone(&friend_inbox_only),
             active_client: Arc::clone(&active_client),
             active_client_fec: Arc::clone(&active_client_fec),
             authenticated_wan_ip: Arc::clone(&mux_socket.authenticated_wan_ip),
@@ -1354,7 +1437,9 @@ impl QuicHostServer {
                 security_audit,
                 file_sync_handler,
                 reject_loopback_clients,
+                friend_inbox_only,
                 fec_enabled,
+                socket_dropped,
                 active_client,
                 active_client_fec,
                 pairing_limiter: pairing_limiter_for_server,
@@ -1364,6 +1449,40 @@ impl QuicHostServer {
             },
             event_rx,
         ))
+    }
+
+    /// Returns `true` when this server was bound via [`Self::bind_friend_inbox`] and
+    /// unconditionally rejects all streaming sessions.
+    pub fn is_friend_inbox_only(&self) -> bool {
+        self.friend_inbox_only.load(Ordering::Acquire)
+    }
+
+    /// Returns a signal notified strictly AFTER the underlying OS UDP socket has been closed
+    /// once this server and its Quinn driver drop.
+    pub fn socket_drop_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.socket_dropped)
+    }
+
+    /// Blocks up to `timeout` waiting for a [`Self::socket_drop_signal`] to fire.
+    pub fn wait_for_socket_drop(signal: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+        let (lock, cvar) = signal;
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
+        if *guard {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*guard {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match cvar.wait_timeout(guard, rem) {
+                Ok((g, _)) => guard = g,
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Configures the signaling server endpoint whose inbound UDP datagrams are demultiplexed
@@ -2412,6 +2531,19 @@ async fn handle_host_connection(
         let _ = ctrl_send.finish();
         tokio::time::sleep(Duration::from_millis(60)).await;
         conn.close(3u32.into(), b"pairing rate limited");
+        return Err(TransportError::PairingRejected);
+    }
+
+    // Fail-closed Friend-Inbox-Only mode (used by Android while Velox is open without Share Phone):
+    // unconditionally reject EVERY streaming/control Hello BEFORE checking PIN, personal key, or grants.
+    if shared.friend_inbox_only.load(Ordering::Acquire) {
+        let reject = encode_message(&ControlMessage::Disconnect {
+            reason: "Condivisione schermo non attiva sul dispositivo.".to_owned(),
+        })?;
+        let _ = write_framed(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        conn.close(3u32.into(), b"friend inbox only");
         return Err(TransportError::PairingRejected);
     }
 
@@ -6517,5 +6649,110 @@ mod tests {
 
         drop(stream_client);
         server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn friend_inbox_only_rejects_hello_accepts_friend_request_and_releases_port_synchronously() {
+        let identity = HostIdentity::generate(&["127.0.0.1", "localhost"]).expect("host id");
+        let host_fp = identity.cert_sha256.clone();
+        let host_vid = derive_velox_id(&host_fp);
+        let host_vid_hook = host_vid.clone();
+
+        let inbox = QuicHostServer::bind_friend_inbox(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            identity,
+            PlatformKind::Android,
+            Arc::new(move |incoming| {
+                assert_eq!(incoming.from_tag, "Cosmin#28679");
+                FriendRequestDecision::Accept {
+                    access: FriendAccess::AskApproval,
+                    host_tag: "CosmoPixel#49899".to_owned(),
+                    host_velox_id: host_vid_hook.clone(),
+                    host_name: "Pixel".to_owned(),
+                    host_os: "android".to_owned(),
+                    granted_secret: "1111-2222-3333-4444".to_owned(),
+                }
+            }),
+        )
+        .expect("bind friend inbox");
+
+        let addr = inbox.local_addr();
+        let pin = inbox.pairing_code().to_owned();
+        let drop_sig = inbox.socket_drop_signal();
+        assert!(inbox.is_friend_inbox_only());
+
+        // 1. Even with the exact pairing PIN, Hello MUST be unconditionally rejected.
+        let hello_res = QuicClientSession::connect(
+            addr,
+            Some(&host_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "PC".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some(pin),
+            },
+            QualityProfile::Balanced,
+        )
+        .await;
+        assert!(hello_res.is_err(), "friend inbox must reject Hello even with PIN");
+        assert!(!inbox.has_client().await);
+
+        // 2. Encrypted FriendRequest MUST succeed cleanly.
+        let sender_fp = "a3f98b2c".to_owned() + &"2".repeat(56);
+        let reply = QuicClientSession::send_friend_request(
+            addr,
+            Some(&host_fp),
+            OutgoingFriendRequest {
+                from_tag: "Cosmin#28679".to_owned(),
+                from_velox_id: derive_velox_id(&sender_fp),
+                from_name: "cosmin-fisso".to_owned(),
+                from_os: "windows".to_owned(),
+                from_port: 47984,
+                from_lan_ip: Some("192.168.1.50".to_owned()),
+                from_tailscale_ip: Some("100.70.188.79".to_owned()),
+                from_cert_sha256: sender_fp,
+                proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+            },
+        )
+        .await
+        .expect("friend request succeeds on inbox");
+        assert!(reply.accepted);
+        assert_eq!(reply.host_tag, "CosmoPixel#49899");
+        assert_eq!(reply.host_velox_id, host_vid);
+
+        // 3. Shutdown + drop + wait_for_socket_drop releases UDP port deterministically for rebind.
+        inbox.shutdown_nonblocking();
+        drop(inbox);
+        let dropped = tokio::task::spawn_blocking(move || {
+            QuicHostServer::wait_for_socket_drop(&drop_sig, Duration::from_secs(2))
+        })
+        .await
+        .expect("join wait");
+        assert!(dropped, "OS UDP socket drop signal must fire promptly");
+
+        let rebind_id = HostIdentity::generate(&["127.0.0.1", "localhost"]).expect("rebind id");
+        let (rebound, _rx) = QuicHostServer::bind(
+            addr,
+            rebind_id,
+            HostSessionConfig {
+                host_platform: PlatformKind::Android,
+                capabilities: DeviceCapabilities {
+                    supports_touch: true,
+                    supports_mouse_keyboard: false,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1080,
+                height: 2400,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("immediate rebind on exact same UDP port after socket drop");
+        rebound.shutdown_nonblocking();
     }
 }

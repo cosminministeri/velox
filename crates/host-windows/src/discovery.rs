@@ -559,7 +559,7 @@ pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<D
 }
 
 /// Probes LAN broadcasts (`255.255.255.255:47986` + local `/24` subnet broadcasts) and all
-/// provided Tailscale / known peer IPs (`:47986`) for up to ~1.2s to resolve a live peer by its
+/// provided Tailscale / known peer IPs (`:47986`) for up to ~1.8s to resolve a live peer by its
 /// Parsec-style `Username#12345` tag (case-insensitive).
 pub fn resolve_peer_by_user_tag_lan_ts(
     target_tag: &str,
@@ -600,7 +600,7 @@ pub fn resolve_peer_by_user_tag_lan_ts(
     resolve_peer_by_user_tag_on_targets(
         &canonical_target,
         &targets,
-        Duration::from_millis(1200),
+        Duration::from_millis(1800),
     )
 }
 
@@ -618,12 +618,19 @@ fn resolve_peer_by_user_tag_on_targets(
     }
 
     let start = Instant::now();
-    let mut resent = false;
+    let mut retry_stage: u8 = 0;
     let mut buf = [0u8; 2048];
 
     while start.elapsed() < timeout {
-        if !resent && start.elapsed() >= Duration::from_millis(260) {
-            resent = true;
+        let elapsed = start.elapsed();
+        if (retry_stage == 0 && elapsed >= Duration::from_millis(260))
+            || (retry_stage == 1 && elapsed >= Duration::from_millis(850))
+        {
+            retry_stage = if elapsed >= Duration::from_millis(850) {
+                2
+            } else {
+                1
+            };
             for &target in targets {
                 let _ = socket.send_to(DISCOVERY_MAGIC, target);
             }

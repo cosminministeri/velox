@@ -124,6 +124,7 @@ import com.velox.remote.ffi.generateFriendSecretFfi
 import com.velox.remote.ffi.parseUserTagFfi
 import com.velox.remote.ffi.sendFriendRequestFfi
 import com.velox.remote.ffi.sendFriendRequestViaSignalingFfi
+import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.NetworkAddressProbe
 import com.velox.remote.host.PendingConnectionApproval
 import com.velox.remote.host.PendingIncomingFriendRequest
@@ -683,10 +684,17 @@ fun ConnectScreen(
     // Share Phone (Phone-Host) state (hoisted so effectivePhoneCert is available for signaling & Share tab)
     val phoneHostState by VeloxScreenHostService.uiState.collectAsState()
     val isHostRunning by VeloxScreenHostService.isRunning.collectAsState()
-    val pendingIncomingRequest by VeloxScreenHostService.pendingFriendRequest.collectAsState()
-    val pendingConnectionApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
-    val serviceFriendsVersion by VeloxScreenHostService.friendsUpdatedVersion.collectAsState()
+    val serviceFriendsVersion by AndroidFriendInbox.friendsUpdatedVersion.collectAsState()
+    val acceptedFriendBanner by AndroidFriendInbox.lastAcceptedFriendBanner.collectAsState()
     val hostActive = isHostRunning || phoneHostState.isRunning
+
+    LaunchedEffect(acceptedFriendBanner) {
+        val msg = acceptedFriendBanner
+        if (msg != null) {
+            tagBannerMessage = msg
+            AndroidFriendInbox.consumeAcceptedFriendBanner()
+        }
+    }
 
     LaunchedEffect(serviceFriendsVersion) {
         if (serviceFriendsVersion > 0L && initialFriends == null) {
@@ -1785,39 +1793,6 @@ fun ConnectScreen(
                 usernameSetupDone = true
                 showEditUsernameDialog = false
                 tagBannerMessage = "Tag aggiornato: $newTag"
-            },
-        )
-    }
-
-    val incomingReq = pendingIncomingRequest
-    if (incomingReq != null) {
-        IncomingFriendRequestDialog(
-            request = incomingReq,
-            onAccept = {
-                VeloxScreenHostService.respondToFriendRequest(
-                    requestId = incomingReq.requestId,
-                    accepted = true,
-                )
-                tagBannerMessage = "✓ ${VeloxPrefs.sanitizeDisplayText(incomingReq.fromTag, 32) ?: incomingReq.fromVeloxId} aggiunto agli amici!"
-            },
-            onReject = {
-                VeloxScreenHostService.respondToFriendRequest(
-                    requestId = incomingReq.requestId,
-                    accepted = false,
-                )
-            },
-        )
-    }
-
-    val incomingConn = pendingConnectionApproval
-    if (incomingConn != null) {
-        IncomingConnectionApprovalDialog(
-            approval = incomingConn,
-            onDecision = { decision ->
-                VeloxScreenHostService.respondToConnectionApproval(
-                    approvalId = incomingConn.approvalId,
-                    decision = decision,
-                )
             },
         )
     }
@@ -4214,9 +4189,9 @@ private fun EditUsernameDialog(
 }
 
 @Composable
-private fun IncomingFriendRequestDialog(
+internal fun IncomingFriendRequestDialog(
     request: PendingIncomingFriendRequest,
-    onAccept: () -> Unit,
+    onAccept: (access: String) -> Unit,
     onReject: () -> Unit,
 ) {
     val safeTag = VeloxPrefs.sanitizeDisplayText(request.fromTag, 32) ?: request.fromVeloxId
@@ -4224,6 +4199,7 @@ private fun IncomingFriendRequestDialog(
     val safeOs = VeloxPrefs.sanitizeDisplayText(request.fromOs, 24) ?: "windows"
     val safeRemote = VeloxPrefs.sanitizeDisplayText(request.remoteAddr, 64) ?: ""
     val safeCode = VeloxPrefs.sanitizeDisplayText(request.securityCode, 32) ?: ""
+    var selectedAccess by remember(request.requestId) { mutableStateOf("ask_approval") }
 
     AlertDialog(
         onDismissRequest = onReject,
@@ -4240,18 +4216,24 @@ private fun IncomingFriendRequestDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     text = safeTag,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = VeloxColors.Cyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "$safeName ($safeOs) · $safeRemote",
                     style = MaterialTheme.typography.bodySmall,
                     color = VeloxColors.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -4277,11 +4259,69 @@ private fun IncomingFriendRequestDialog(
                         )
                     }
                 }
+                Text(
+                    text = "Accesso consentito al tuo telefono (quando Condividi è attivo):",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.TextSecondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val askSelected = selectedAccess == "ask_approval"
+                    Surface(
+                        onClick = { selectedAccess = "ask_approval" },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (askSelected) VeloxColors.CyanContainer else VeloxColors.Obsidian,
+                        border = BorderStroke(
+                            1.dp,
+                            if (askSelected) VeloxColors.Cyan else VeloxColors.SlateBorder,
+                        ),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                            Text(
+                                text = "Conferma",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (askSelected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    val freeSelected = selectedAccess == "unattended"
+                    Surface(
+                        onClick = { selectedAccess = "unattended" },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (freeSelected) VeloxColors.EmeraldContainer else VeloxColors.Obsidian,
+                        border = BorderStroke(
+                            1.dp,
+                            if (freeSelected) VeloxColors.Emerald else VeloxColors.SlateBorder,
+                        ),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                            Text(
+                                text = "Libero",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (freeSelected) VeloxColors.Emerald else VeloxColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = onAccept,
+                onClick = { onAccept(selectedAccess) },
                 modifier = Modifier.heightIn(min = 44.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -4304,7 +4344,7 @@ private fun IncomingFriendRequestDialog(
 }
 
 @Composable
-private fun IncomingConnectionApprovalDialog(
+internal fun IncomingConnectionApprovalDialog(
     approval: PendingConnectionApproval,
     onDecision: (String) -> Unit,
 ) {
@@ -4327,13 +4367,17 @@ private fun IncomingConnectionApprovalDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     text = safeName,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = VeloxColors.Cyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (safeRemote.isNotBlank()) {
                     Text(

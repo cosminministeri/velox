@@ -1749,7 +1749,10 @@ impl Drop for VeloxClientHandle {
 
 #[derive(uniffi::Object)]
 pub struct VeloxPhoneHostHandle {
-    server: Arc<QuicHostServer>,
+    local_port: u16,
+    cert_sha256: String,
+    pairing_code: String,
+    server: RwLock<Option<Arc<QuicHostServer>>>,
     video_tx: mpsc::Sender<OutboundVideoFrame>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
@@ -2112,8 +2115,15 @@ impl VeloxPhoneHostHandle {
             }
         });
 
+        let local_port = server.local_addr().port();
+        let cert_sha256 = server.cert_sha256().to_owned();
+        let pairing_code = server.pairing_code().to_owned();
+
         Ok(Arc::new(Self {
-            server,
+            local_port,
+            cert_sha256,
+            pairing_code,
+            server: RwLock::new(Some(server)),
             video_tx,
             clipboard_tx,
             file_receive_dir,
@@ -2126,21 +2136,25 @@ impl VeloxPhoneHostHandle {
     }
 
     pub fn local_port(&self) -> u16 {
-        self.server.local_addr().port()
+        self.local_port
     }
 
     pub fn cert_sha256(&self) -> String {
-        self.server.cert_sha256().to_owned()
+        self.cert_sha256.clone()
     }
 
     pub fn pairing_code(&self) -> String {
-        self.server.pairing_code().to_owned()
+        self.pairing_code.clone()
     }
 
     /// Sets or clears a permanent personal access key (4..=64 printable chars) accepted alongside
     /// the one-time pairing PIN so PCs/phones can connect unattended without reading a new PIN.
     pub fn set_access_key(&self, access_key: Option<String>) -> bool {
-        self.server.set_persistent_access_key(access_key.as_deref())
+        self.server
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|srv| srv.set_persistent_access_key(access_key.as_deref()))
     }
 
     /// Sets or clears an optional callback invoked on incoming encrypted TLS 1.3 friend requests.
@@ -2149,10 +2163,13 @@ impl VeloxPhoneHostHandle {
         &self,
         callback: Option<Box<dyn PhoneFriendRequestCallback>>,
     ) {
+        let Some(srv) = self.server.read().ok().and_then(|g| g.clone()) else {
+            return;
+        };
         match callback {
             Some(cb) => {
                 let cb: Arc<dyn PhoneFriendRequestCallback> = Arc::from(cb);
-                self.server.set_friend_request_hook(Some(Arc::new(move |req| {
+                srv.set_friend_request_hook(Some(Arc::new(move |req| {
                     let ffi_req = FfiIncomingFriendRequest {
                         remote_addr: req.remote_addr.to_string(),
                         from_tag: req.from_tag,
@@ -2188,7 +2205,7 @@ impl VeloxPhoneHostHandle {
                     }
                 })));
             }
-            None => self.server.set_friend_request_hook(None),
+            None => srv.set_friend_request_hook(None),
         }
     }
 
@@ -2211,8 +2228,15 @@ impl VeloxPhoneHostHandle {
     }
 
     pub fn pairing_uri(&self, advertised_host: String) -> Result<String, FfiError> {
-        self.server
-            .pairing_uri(advertised_host.trim())
+        let srv = self
+            .server
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| FfiError::HostError {
+                detail: "phone host is stopped".to_owned(),
+            })?;
+        srv.pairing_uri(advertised_host.trim())
             .map_err(|e| FfiError::HostError {
                 detail: e.to_string(),
             })
@@ -2316,11 +2340,133 @@ impl VeloxPhoneHostHandle {
 
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
-        self.server.shutdown_nonblocking();
+        let taken = self.server.write().ok().and_then(|mut g| g.take());
+        if let Some(srv) = taken {
+            let drop_sig = srv.socket_drop_signal();
+            srv.shutdown_nonblocking();
+            drop(srv);
+            let _ = QuicHostServer::wait_for_socket_drop(&drop_sig, Duration::from_millis(500));
+        }
     }
 }
 
 impl Drop for VeloxPhoneHostHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Fail-closed QUIC listener active while Android Velox is open in foreground without Share Phone.
+/// Accepts encrypted TLS 1.3 `FriendRequest` handshakes and unconditionally rejects every streaming
+/// session, guaranteeing deterministic synchronous UDP port release on [`Self::stop`].
+#[derive(uniffi::Object)]
+pub struct VeloxFriendInboxHandle {
+    cert_sha256: String,
+    local_port: u16,
+    server: Mutex<Option<QuicHostServer>>,
+}
+
+#[uniffi::export]
+impl VeloxFriendInboxHandle {
+    #[uniffi::constructor]
+    pub fn start(
+        bind_port: u16,
+        identity_dir: String,
+        callback: Box<dyn PhoneFriendRequestCallback>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let rt = shared_runtime()?;
+        let identity = if identity_dir.trim().is_empty() {
+            HostIdentity::generate(&["velox.local", "localhost"])
+        } else {
+            HostIdentity::load_or_generate(&PathBuf::from(identity_dir.trim()))
+        }
+        .map_err(|e| FfiError::HostError {
+            detail: e.to_string(),
+        })?;
+
+        let cb: Arc<dyn PhoneFriendRequestCallback> = Arc::from(callback);
+        let hook: velox_core::transport::HostFriendRequestHook = Arc::new(move |req| {
+            let ffi_req = FfiIncomingFriendRequest {
+                remote_addr: req.remote_addr.to_string(),
+                from_tag: req.from_tag,
+                from_velox_id: req.from_velox_id,
+                from_name: req.from_name,
+                from_os: req.from_os,
+                from_port: req.from_port,
+                from_lan_ip: req.from_lan_ip,
+                from_tailscale_ip: req.from_tailscale_ip,
+                from_cert_sha256: req.from_cert_sha256,
+                proposed_secret: req.proposed_secret,
+                security_code: req.security_code,
+            };
+            let dec = cb.on_friend_request(ffi_req);
+            if dec.accepted {
+                let access = FriendAccess::parse_str(&dec.access)
+                    .unwrap_or(FriendAccess::AskApproval);
+                FriendRequestDecision::Accept {
+                    access,
+                    host_tag: dec.host_tag,
+                    host_velox_id: dec.host_velox_id,
+                    host_name: dec.host_name,
+                    host_os: dec.host_os,
+                    granted_secret: dec.granted_secret,
+                }
+            } else {
+                let reason = if dec.reject_reason.trim().is_empty() {
+                    "Richiesta rifiutata".to_owned()
+                } else {
+                    dec.reject_reason
+                };
+                FriendRequestDecision::Reject(reason)
+            }
+        });
+
+        let bind_addr = SocketAddr::from(([0, 0, 0, 0], bind_port));
+        let server = rt
+            .block_on(async {
+                QuicHostServer::bind_friend_inbox(
+                    bind_addr,
+                    identity,
+                    PlatformKind::Android,
+                    hook,
+                )
+            })
+            .map_err(|e| FfiError::HostError {
+                detail: e.to_string(),
+            })?;
+
+        let cert_sha256 = server.cert_sha256().to_owned();
+        let local_port = server.local_addr().port();
+
+        Ok(Arc::new(Self {
+            cert_sha256,
+            local_port,
+            server: Mutex::new(Some(server)),
+        }))
+    }
+
+    pub fn cert_sha256(&self) -> String {
+        self.cert_sha256.clone()
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Stops the inbox and waits up to 500ms for the underlying OS UDP socket to close so
+    /// `VeloxScreenHostService` can immediately rebind the exact same port without `EADDRINUSE`.
+    pub fn stop(&self) {
+        let taken = self.server.lock().ok().and_then(|mut g| g.take());
+        if let Some(server) = taken {
+            let drop_sig = server.socket_drop_signal();
+            server.shutdown_nonblocking();
+            drop(server);
+            let _ = QuicHostServer::wait_for_socket_drop(&drop_sig, Duration::from_millis(500));
+        }
+    }
+}
+
+impl Drop for VeloxFriendInboxHandle {
     fn drop(&mut self) {
         self.stop();
     }
@@ -3689,8 +3835,13 @@ mod tests {
         let probe_bundle = scan_paths_for_transfer(std::slice::from_ref(&probe_file), false)
             .expect("scan probe");
         let fail_closed_res = rt.block_on(async {
-            let (s, r) = host
+            let srv = host
                 .server
+                .read()
+                .expect("server read lock")
+                .clone()
+                .expect("active server");
+            let (s, r) = srv
                 .open_file_transfer_stream()
                 .await
                 .expect("open host->client stream");

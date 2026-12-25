@@ -3,6 +3,8 @@ package com.velox.remote.video
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.velox.remote.ffi.FfiCodec
@@ -35,8 +37,17 @@ class HardwareDecoder(
     private var released: Boolean = false
     private var awaitingKeyframe: Boolean = true
     private var lastPtsUs: Long = -1L
+    private var lastQueuedPtsUs: Long = -1L
     private var pendingFormatWidth: Int = 0
     private var pendingFormatHeight: Int = 0
+    private var hasPendingOutput: Boolean = false
+    private var idleDrainStage: Int = 0
+    private var drainThread: HandlerThread? = null
+    private var drainHandler: Handler? = null
+
+    private val idleDrainRunnable = Runnable {
+        drainPendingOutputFromIdleTimer()
+    }
 
     val isReady: Boolean
         get() = synchronized(lock) { !released && mediaCodec != null }
@@ -52,7 +63,20 @@ class HardwareDecoder(
         val safeWidth = width.coerceAtLeast(MIN_DIMENSION)
         val safeHeight = height.coerceAtLeast(MIN_DIMENSION)
         val started = configureAndStart(safeWidth, safeHeight)
-        if (!started) {
+        if (started) {
+            val thread = HandlerThread("velox-dec-drain").apply {
+                isDaemon = true
+                start()
+            }
+            synchronized(lock) {
+                if (released) {
+                    thread.quitSafely()
+                } else {
+                    drainThread = thread
+                    drainHandler = Handler(thread.looper)
+                }
+            }
+        } else {
             onCodecError()
         }
     }
@@ -96,7 +120,10 @@ class HardwareDecoder(
 
                 if (inputIndex < 0) {
                     awaitingKeyframe = true
+                    hasPendingOutput = false
+                    lastQueuedPtsUs = -1L
                     clearTimingRingLocked()
+                    cancelIdleDrainLocked()
                     notifyCodecError = true
                 } else {
                     val inputBuffer = activeCodec.getInputBuffer(inputIndex)
@@ -104,17 +131,31 @@ class HardwareDecoder(
                     if (inputBuffer == null || data.size > inputBuffer.capacity()) {
                         activeCodec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
                         awaitingKeyframe = true
+                        hasPendingOutput = false
+                        lastQueuedPtsUs = -1L
                         clearTimingRingLocked()
+                        cancelIdleDrainLocked()
                         notifyCodecError = true
                     } else {
                         inputBuffer.clear()
                         inputBuffer.put(data)
                         val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        recordEnqueueTimeLocked(ptsUs, SystemClock.elapsedRealtimeNanos())
+                        val queueNs = SystemClock.elapsedRealtimeNanos()
+                        recordEnqueueTimeLocked(ptsUs, queueNs)
                         activeCodec.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
+                        lastQueuedPtsUs = ptsUs
+                        val renderedPtsUs = drainOutputLocked(activeCodec, queueNs)
+                        if (renderedPtsUs >= lastQueuedPtsUs) {
+                            hasPendingOutput = false
+                            cancelIdleDrainLocked()
+                        } else {
+                            // Schedule short non-blocking idle drain passes (4ms -> 10ms -> 20ms)
+                            // so low-FPS / static-desktop frames (including multi-frame decoder
+                            // pipelines) render immediately instead of stalling until next frame.
+                            hasPendingOutput = true
+                            scheduleIdleDrainLocked(stage = 0)
+                        }
                     }
-
-                    drainOutputLocked(activeCodec, submitStartNs)
                 }
             } catch (e: MediaCodec.CodecException) {
                 handleCodecFailureLocked(activeCodec, recoverable = e.isTransient || e.isRecoverable)
@@ -147,7 +188,10 @@ class HardwareDecoder(
         synchronized(lock) {
             if (released) return
             awaitingKeyframe = true
+            hasPendingOutput = false
+            lastQueuedPtsUs = -1L
             clearTimingRingLocked()
+            cancelIdleDrainLocked()
         }
     }
 
@@ -158,12 +202,20 @@ class HardwareDecoder(
      */
     fun release() {
         val codecToRelease: MediaCodec?
+        val threadToQuit: HandlerThread?
         synchronized(lock) {
             if (released) return
             released = true
+            hasPendingOutput = false
+            lastQueuedPtsUs = -1L
+            cancelIdleDrainLocked()
+            drainHandler = null
+            threadToQuit = drainThread
+            drainThread = null
             codecToRelease = mediaCodec
             mediaCodec = null
         }
+        threadToQuit?.quitSafely()
         releaseCodecSafely(codecToRelease)
     }
 
@@ -245,11 +297,12 @@ class HardwareDecoder(
 
     private fun drainOutputLocked(
         activeCodec: MediaCodec,
-        submitStartNs: Long,
-    ) {
+        fallbackStartNs: Long,
+    ): Long {
         var pendingRenderIndex = -1
         var pendingRenderPtsUs = -1L
         var iterations = 0
+        var renderedPtsResult = -1L
         try {
             while (iterations < MAX_DRAIN_ITERATIONS) {
                 iterations++
@@ -312,20 +365,23 @@ class HardwareDecoder(
                 pendingRenderIndex = -1
                 pendingRenderPtsUs = -1L
                 activeCodec.releaseOutputBuffer(indexToRender, true)
+                renderedPtsResult = renderedPtsUs.coerceAtLeast(0L)
                 val nowNs = SystemClock.elapsedRealtimeNanos()
-                val startNs = if (renderedPtsUs >= 0L) {
-                    val matched = consumeEnqueueNsLocked(renderedPtsUs)
-                    if (matched > 0L) matched else submitStartNs
+                val matchedNs = if (renderedPtsUs >= 0L) {
+                    consumeEnqueueNsLocked(renderedPtsUs)
                 } else {
-                    submitStartNs
+                    -1L
                 }
-                val sampleMs = (nowNs - startNs) / 1_000_000f
-                if (sampleMs.isFinite() && sampleMs in 0f..MAX_VALID_DECODE_MS) {
-                    val prev = decodeMsEma
-                    decodeMsEma = if (prev <= 0f) {
-                        sampleMs
-                    } else {
-                        prev * (1f - DECODE_EMA_ALPHA) + sampleMs * DECODE_EMA_ALPHA
+                val startNs = if (matchedNs > 0L) matchedNs else fallbackStartNs
+                if (startNs > 0L) {
+                    val sampleMs = (nowNs - startNs) / 1_000_000f
+                    if (sampleMs.isFinite() && sampleMs in 0f..MAX_VALID_DECODE_MS) {
+                        val prev = decodeMsEma
+                        decodeMsEma = if (prev <= 0f) {
+                            sampleMs
+                        } else {
+                            prev * (1f - DECODE_EMA_ALPHA) + sampleMs * DECODE_EMA_ALPHA
+                        }
                     }
                 }
             }
@@ -342,11 +398,83 @@ class HardwareDecoder(
                 }
             }
         }
+        return renderedPtsResult
+    }
+
+    private fun scheduleIdleDrainLocked(stage: Int) {
+        val handler = drainHandler ?: return
+        if (released || stage !in IDLE_DRAIN_DELAYS_MS.indices) return
+        idleDrainStage = stage
+        handler.removeCallbacks(idleDrainRunnable)
+        handler.postDelayed(idleDrainRunnable, IDLE_DRAIN_DELAYS_MS[stage])
+    }
+
+    private fun cancelIdleDrainLocked() {
+        idleDrainStage = 0
+        drainHandler?.removeCallbacks(idleDrainRunnable)
+    }
+
+    private fun drainPendingOutputFromIdleTimer() {
+        var newWidth = 0
+        var newHeight = 0
+        var notifyCodecError = false
+
+        synchronized(lock) {
+            val activeCodec = mediaCodec
+            if (released || activeCodec == null || !hasPendingOutput) return
+            try {
+                // Pass fallbackStartNs = -1L so timing-ring misses never inject synthetic 0ms samples.
+                val renderedPtsUs = drainOutputLocked(activeCodec, -1L)
+                val targetPts = lastQueuedPtsUs
+                when {
+                    renderedPtsUs >= 0L && (targetPts < 0L || renderedPtsUs >= targetPts) -> {
+                        hasPendingOutput = false
+                        idleDrainStage = 0
+                    }
+                    renderedPtsUs >= 0L -> {
+                        // Drained an older pipelined frame; keep polling for `lastQueuedPtsUs`.
+                        scheduleIdleDrainLocked(stage = 0)
+                    }
+                    else -> {
+                        val nextStage = idleDrainStage + 1
+                        if (nextStage in IDLE_DRAIN_DELAYS_MS.indices) {
+                            scheduleIdleDrainLocked(nextStage)
+                        } else {
+                            hasPendingOutput = false
+                            idleDrainStage = 0
+                        }
+                    }
+                }
+            } catch (e: MediaCodec.CodecException) {
+                handleCodecFailureLocked(activeCodec, recoverable = e.isTransient || e.isRecoverable)
+                notifyCodecError = true
+            } catch (_: IllegalStateException) {
+                handleCodecFailureLocked(activeCodec, recoverable = false)
+                notifyCodecError = true
+            }
+
+            if (pendingFormatWidth > 0 && pendingFormatHeight > 0) {
+                newWidth = pendingFormatWidth
+                newHeight = pendingFormatHeight
+                pendingFormatWidth = 0
+                pendingFormatHeight = 0
+            }
+        }
+
+        if (newWidth > 0 && newHeight > 0) {
+            onVideoSizeChanged(newWidth, newHeight)
+        }
+        if (notifyCodecError) {
+            onCodecError()
+        }
     }
 
     private fun handleCodecFailureLocked(activeCodec: MediaCodec, recoverable: Boolean) {
         awaitingKeyframe = true
+        hasPendingOutput = false
+        lastQueuedPtsUs = -1L
         clearTimingRingLocked()
+        cancelIdleDrainLocked()
         if (recoverable) {
             val flushed = try {
                 activeCodec.flush()
@@ -359,8 +487,12 @@ class HardwareDecoder(
             if (flushed) return
         }
 
+        val threadToQuit = drainThread
+        drainHandler = null
+        drainThread = null
         mediaCodec = null
         released = true
+        threadToQuit?.quitSafely()
         releaseCodecSafely(activeCodec)
     }
 
@@ -441,6 +573,7 @@ class HardwareDecoder(
         private const val TIMING_RING_MASK = TIMING_RING_SIZE - 1
         private const val DECODE_EMA_ALPHA = 0.2f
         private const val MAX_VALID_DECODE_MS = 500f
+        private val IDLE_DRAIN_DELAYS_MS = longArrayOf(4L, 10L, 20L)
         private const val KEY_CROP_LEFT = "crop-left"
         private const val KEY_CROP_RIGHT = "crop-right"
         private const val KEY_CROP_TOP = "crop-top"

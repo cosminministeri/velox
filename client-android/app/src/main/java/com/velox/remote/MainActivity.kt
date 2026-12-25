@@ -6,13 +6,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.ui.ConnectScreen
+import com.velox.remote.ui.IncomingConnectionApprovalDialog
+import com.velox.remote.ui.IncomingFriendRequestDialog
 import com.velox.remote.ui.StreamScreen
 import com.velox.remote.ui.theme.VeloxTheme
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +44,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             VeloxTheme {
                 val currentSession = activeSession
+                val pendingFriendReq by AndroidFriendInbox.pendingFriendRequest.collectAsState()
+                val pendingConnApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
+
                 if (currentSession == null) {
                     ConnectScreen(
                         onSessionConnected = { newSession ->
@@ -64,8 +71,53 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+
+                // Render incoming Friend Requests & Connection Approvals above BOTH ConnectScreen
+                // and StreamScreen so requests sent from a PC while streaming appear immediately.
+                val incomingReq = pendingFriendReq
+                if (incomingReq != null) {
+                    IncomingFriendRequestDialog(
+                        request = incomingReq,
+                        onAccept = { access ->
+                            AndroidFriendInbox.respondToFriendRequest(
+                                requestId = incomingReq.requestId,
+                                accepted = true,
+                                access = access,
+                            )
+                        },
+                        onReject = {
+                            AndroidFriendInbox.respondToFriendRequest(
+                                requestId = incomingReq.requestId,
+                                accepted = false,
+                            )
+                        },
+                    )
+                }
+
+                val incomingConn = pendingConnApproval
+                if (incomingConn != null) {
+                    IncomingConnectionApprovalDialog(
+                        approval = incomingConn,
+                        onDecision = { decision ->
+                            VeloxScreenHostService.respondToConnectionApproval(
+                                approvalId = incomingConn.approvalId,
+                                decision = decision,
+                            )
+                        },
+                    )
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AndroidFriendInbox.onAppForegrounded(applicationContext)
+    }
+
+    override fun onStop() {
+        AndroidFriendInbox.onAppBackgrounded(isConfigChange = isChangingConfigurations)
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
