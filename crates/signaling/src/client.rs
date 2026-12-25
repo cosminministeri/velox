@@ -607,34 +607,34 @@ mod tests {
         let tok_c = generate_auth_token().expect("tok C");
         let timeout = Duration::from_secs(2);
 
-        // 1. Peer A claims Cosmin#48291 cleanly.
+        // 1. Peer A claims Alice#12345 cleanly.
         let reg_a = register_peer_with_tag(
             &sock_a,
             server_addr,
             "VLX-AAAA-1111",
-            "Cosmin#48291",
+            "Alice#12345",
             lan_a,
             tok_a,
             timeout,
         )
         .await
         .expect("peer A registers tag");
-        assert_eq!(reg_a.user_tag, "Cosmin#48291");
+        assert_eq!(reg_a.user_tag, "Alice#12345");
 
         // 2. Peer B tries to claim the SAME tag (different casing) -> collision resolved with fresh code!
         let reg_b = register_peer_with_tag(
             &sock_b,
             server_addr,
             "VLX-BBBB-2222",
-            "cosmin#48291",
+            "alice#12345",
             lan_b,
             tok_b,
             timeout,
         )
         .await
         .expect("peer B gets non-colliding tag");
-        assert!(reg_b.user_tag.starts_with("cosmin#"));
-        assert!(!reg_b.user_tag.eq_ignore_ascii_case("Cosmin#48291"));
+        assert!(reg_b.user_tag.starts_with("alice#"));
+        assert!(!reg_b.user_tag.eq_ignore_ascii_case("Alice#12345"));
 
         // 3. Peer B looks up Peer A by tag (case-insensitive) -> receives PeerFoundByTag + Peer A gets PunchNotify!
         let found = lookup_peer_by_tag(
@@ -642,13 +642,13 @@ mod tests {
             server_addr,
             "VLX-BBBB-2222",
             tok_b,
-            "COSMIN#48291",
+            "ALICE#12345",
             timeout,
         )
         .await
         .expect("lookup by tag succeeds");
         assert_eq!(found.peer_id, "VLX-AAAA-1111");
-        assert_eq!(found.user_tag, "Cosmin#48291");
+        assert_eq!(found.user_tag, "Alice#12345");
         assert_eq!(found.public_addr, sock_a.local_addr().expect("addr A"));
         assert_eq!(found.local_addr, lan_a);
 
@@ -657,32 +657,32 @@ mod tests {
             .expect("peer A receives PunchNotify from LookupByTag");
         assert_eq!(notify.from_peer_id, "VLX-BBBB-2222");
 
-        // 4. Peer A renames its tag to CosminPro#48291 -> old Cosmin#48291 is retired and NEVER re-issued to Peer C!
+        // 4. Peer A renames its tag to AlicePro#12345 -> old Alice#12345 is retired and NEVER re-issued to Peer C!
         let reg_a2 = register_peer_with_tag(
             &sock_a,
             server_addr,
             "VLX-AAAA-1111",
-            "CosminPro#48291",
+            "AlicePro#12345",
             lan_a,
             tok_a,
             timeout,
         )
         .await
         .expect("peer A updates tag");
-        assert_eq!(reg_a2.user_tag, "CosminPro#48291");
+        assert_eq!(reg_a2.user_tag, "AlicePro#12345");
 
         let reg_c = register_peer_with_tag(
             &sock_c,
             server_addr,
             "VLX-CCCC-3333",
-            "Cosmin#48291",
+            "Alice#12345",
             lan_c,
             tok_c,
             timeout,
         )
         .await
         .expect("peer C gets fresh code instead of retired tag");
-        assert!(!reg_c.user_tag.eq_ignore_ascii_case("Cosmin#48291"));
+        assert!(!reg_c.user_tag.eq_ignore_ascii_case("Alice#12345"));
 
         // 5. Lookup of unknown tag returns PeerNotFound cleanly.
         let not_found = lookup_peer_by_tag(

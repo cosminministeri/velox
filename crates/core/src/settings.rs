@@ -1188,8 +1188,8 @@ mod tests {
             client_show_stats_hud: true,
             client_relative_mouse_default: true,
             client_fec_enabled: true,
-            user_name: Some("Cosmin_PC".to_owned()),
-            user_tag_code: Some("48291".to_owned()),
+            user_name: Some("Alice_PC".to_owned()),
+            user_tag_code: Some("12345".to_owned()),
             retired_tags: vec!["OldName#11111".to_owned(), "PrevUser#22222".to_owned()],
             device_name: "PC-Fisso-Casa".to_owned(),
             host_accepting_connections: false,
@@ -1384,9 +1384,9 @@ mod tests {
 
         // Rename to non-colliding username retires old tag and keeps existing 5-digit code.
         let renamed = s
-            .set_username("Cosmin", &fp, &[])
+            .set_username("Alice", &fp, &[])
             .expect("rename succeeds");
-        assert_eq!(renamed, format!("Cosmin#{initial_code}"));
+        assert_eq!(renamed, format!("Alice#{initial_code}"));
         assert_eq!(s.retired_tags, vec![format!("MyPC#{initial_code}")]);
 
         // Rename when new_username#old_code collides in avoid_tags MUST pick a brand-new code.
@@ -1399,7 +1399,7 @@ mod tests {
         assert!(s
             .retired_tags
             .iter()
-            .any(|t| t == &format!("Cosmin#{initial_code}")));
+            .any(|t| t == &format!("Alice#{initial_code}")));
 
         // Adopting server-assigned tag retires previous tag and switches to server tag.
         assert!(s.adopt_server_assigned_tag("Alpha#99887"));

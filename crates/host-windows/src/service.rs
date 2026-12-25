@@ -6535,7 +6535,7 @@ mod tests {
             cert_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_owned(),
             velox_id: "VELOX-ABCD-1234".to_owned(),
-            user_tag: Some("Cosmin#48291".to_owned()),
+            user_tag: Some("Alice#12345".to_owned()),
             device_name: "PC-Fisso-Casa".to_owned(),
             host_accepting_connections: false,
             lan_ip: "192.168.1.50".to_owned(),
@@ -6544,8 +6544,8 @@ mod tests {
             upnp_active: true,
             signaling_status: "Connected \"peer\" \\ line1\nline2".to_owned(),
             running_as_system: true,
-            active_client_name: Some("LAPTOP-COSMIN".to_owned()),
-            active_client_ip: Some("100.95.240.45".to_owned()),
+            active_client_name: Some("LAPTOP-ALICE".to_owned()),
+            active_client_ip: Some("100.64.0.11".to_owned()),
             active_client_platform: Some("Windows".to_owned()),
             active_client_view_only: true,
             active_client_location: Some("Rete privata Tailscale".to_owned()),
@@ -6804,9 +6804,9 @@ mod tests {
         let with_user = parse_install_service_options(&[
             OsString::from("--silent"),
             OsString::from("--username"),
-            OsString::from("Cosmin_99"),
+            OsString::from("Alice_99"),
         ]);
-        assert_eq!(with_user.username.as_deref(), Some("Cosmin_99"));
+        assert_eq!(with_user.username.as_deref(), Some("Alice_99"));
         assert!(with_user.silent);
 
         let with_inline_user = parse_install_service_options(&[
@@ -6929,7 +6929,7 @@ mod tests {
             request_id: "a1b2c3d4e5f60708".to_owned(),
             is_friend_request: true,
             from_name: "PC \"Ufficio\" \\ É".to_owned(),
-            from_tag: "Cosmin#48291".to_owned(),
+            from_tag: "Alice#12345".to_owned(),
             security_code: "7F9A-3C21".to_owned(),
             location: "Rete locale (LAN)".to_owned(),
             already_known: false,

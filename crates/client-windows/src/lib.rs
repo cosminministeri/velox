@@ -2680,7 +2680,7 @@ mod tests {
         let multi = parse_args([
             "velox-client",
             "--endpoints",
-            "192.168.1.3:47984,95.245.10.20:47984,100.70.188.79",
+            "192.168.1.3:47984,95.245.10.20:47984,100.64.0.10",
             "--signaling",
             "signal.velox.example:47985",
             "--peer-id",
@@ -2704,7 +2704,7 @@ mod tests {
                         port: 47984,
                     },
                     TargetEndpoint {
-                        host: "100.70.188.79".to_owned(),
+                        host: "100.64.0.10".to_owned(),
                         port: DEFAULT_PORT,
                     },
                 ],
@@ -2822,7 +2822,7 @@ mod tests {
         let RunMode::Connect(opts) = parse_args([
             "velox-client",
             "--endpoints",
-            "95.245.10.20:47984,192.168.1.3:47984,100.70.188.79:47984",
+            "95.245.10.20:47984,192.168.1.3:47984,100.64.0.10:47984",
             "--signaling",
             "203.0.113.5:47985",
             "--peer-id",
@@ -2859,7 +2859,7 @@ mod tests {
                     port: 47984,
                 },
                 TargetEndpoint {
-                    host: "100.70.188.79".to_owned(),
+                    host: "100.64.0.10".to_owned(),
                     port: 47984,
                 },
             ]
@@ -2875,7 +2875,7 @@ mod tests {
         assert!(!lan_plan.has_fallbacks_after_lan());
 
         // Tailscale CGNAT (100.64.0.0/10) is NOT classified as RFC1918 LAN.
-        assert!(!is_lan_host("100.70.188.79"));
+        assert!(!is_lan_host("100.64.0.10"));
         assert!(!is_lan_host("95.245.10.20"));
         assert!(is_lan_host("192.168.1.3"));
         assert!(is_lan_host("10.0.0.5"));

@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.18.1";
+pub const APP_VERSION: &str = "0.18.2";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.18.1` -> `25`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 25;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.18.2` -> `26`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 26;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -28,7 +28,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.18.1";
+const USER_AGENT: &str = "Velox-Updater/0.18.2";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -3092,14 +3092,14 @@ mod tests {
 
         let peer_upd = parse_peer_manifest_update(
             &manifest,
-            IpAddr::V4(std::net::Ipv4Addr::new(100, 70, 188, 79)),
+            IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10)),
             UPDATE_HTTP_PORT,
         )
         .expect("valid peer manifest");
         assert_eq!(peer_upd.version, "0.4.1");
         assert_eq!(
             peer_upd.download_url,
-            "http://100.70.188.79:47987/velox-update/Velox.exe"
+            "http://100.64.0.10:47987/velox-update/Velox.exe"
         );
         assert_eq!(peer_upd.sha256.as_deref(), Some(sha));
         assert_eq!(peer_upd.size, Some(2_097_152));
@@ -3112,7 +3112,7 @@ mod tests {
               "url": "https://api.github.com/repos/cosminministeri/velox/releases/99",
               "tag_name": "v0.4.2",
               "name": "Velox \"v0.4.2\"\nRelease",
-              "author": {{ "login": "cosmin", "url": "https://api.github.com/users/cosmin" }},
+              "author": {{ "login": "velox-bot", "url": "https://api.github.com/users/velox-bot" }},
               "assets": [
                 {{
                   "url": "https://api.github.com/repos/cosminministeri/velox/releases/assets/1",
@@ -3250,9 +3250,9 @@ mod tests {
         assert_eq!(https.port, 443);
         assert_eq!(https.path_and_query, "/repos/a/b?x=1");
 
-        let peer = parse_url("http://100.70.188.79:47987/velox-update/Velox.exe").expect("peer");
+        let peer = parse_url("http://100.64.0.10:47987/velox-update/Velox.exe").expect("peer");
         assert!(!peer.is_https);
-        assert_eq!(peer.host, "100.70.188.79");
+        assert_eq!(peer.host, "100.64.0.10");
         assert_eq!(peer.port, 47987);
         assert_eq!(peer.path_and_query, "/velox-update/Velox.exe");
 
@@ -3269,7 +3269,7 @@ mod tests {
         assert!(parse_url("file:///C:/Windows/win.ini").is_err());
         assert!(parse_url("https://user:pass@api.github.com/x").is_err());
         assert!(parse_url("https://api.github.com/x\r\nX-Inject: 1").is_err());
-        assert!(parse_url("http://100.70.188.79:0/x").is_err());
+        assert!(parse_url("http://100.64.0.10:0/x").is_err());
         // Non-ASCII multibyte UTF-8 straddling byte indices 7 and 8 must never panic.
         assert!(!starts_with_https_ignore_ascii_case("aaaaaaa€"));
         assert!(!starts_with_http_ignore_ascii_case("aaaaa€€"));
@@ -3279,7 +3279,7 @@ mod tests {
 
     #[test]
     fn peer_manifest_enforces_relative_velox_path_and_mandatory_sha256() {
-        let peer_ip = IpAddr::V4(std::net::Ipv4Addr::new(100, 70, 188, 79));
+        let peer_ip = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10));
         let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         // Accepts sha256: prefix and relative /velox-update/ path.
@@ -3299,7 +3299,7 @@ mod tests {
 
         // Cross-host URLs, traversal, query, fragment, whitespace, and control chars must be rejected.
         for bad_url in [
-            "http://100.70.188.79:47987/velox-update/Velox.exe",
+            "http://100.64.0.10:47987/velox-update/Velox.exe",
             "https://evil.example/Velox.exe",
             "/other/Velox.exe",
             "/velox-update/",
@@ -3628,7 +3628,7 @@ mod tests {
             Some("Rete locale (LAN)")
         );
         assert_eq!(
-            resolve_client_location_local("100.70.188.79".parse().unwrap()).as_deref(),
+            resolve_client_location_local("100.64.0.10".parse().unwrap()).as_deref(),
             Some("Rete privata Tailscale")
         );
         assert_eq!(

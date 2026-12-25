@@ -76,7 +76,7 @@ pub fn validate_username(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Parses `<username>#<5digits>` (e.g. `"Cosmin#48291"` -> `Some(("Cosmin", "48291"))`),
+/// Parses `<username>#<5digits>` (e.g. `"Alice#12345"` -> `Some(("Alice", "12345"))`),
 /// strictly validating both the username and exact 5 ASCII digits.
 pub fn parse_user_tag(raw: &str) -> Option<(String, String)> {
     if raw.chars().any(char::is_control) {
@@ -1255,7 +1255,7 @@ mod tests {
         let fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned();
         FriendEntry {
             velox_id: derive_velox_id(&fp),
-            user_tag: Some("Cosmin#48291".to_owned()),
+            user_tag: Some("Alice#12345".to_owned()),
             name: "PC Casa & Studio (RTX 3090) 🚀".to_owned(),
             cert_sha256: fp,
             friend_secret: generate_friend_secret().expect("secret"),
@@ -1415,7 +1415,7 @@ mod tests {
 
     #[test]
     fn user_tag_validation_sanitization_and_security_code() {
-        assert_eq!(sanitize_username("  __Cosmin_PC!  "), "Cosmin_PC");
+        assert_eq!(sanitize_username("  __Alice_PC!  "), "Alice_PC");
         assert_eq!(sanitize_username("---ab"), "VeloxUser");
         assert_eq!(sanitize_username(""), "VeloxUser");
         assert_eq!(
@@ -1423,7 +1423,7 @@ mod tests {
             "ABCDEFGHIJKLMNOPQRSTUVWX"
         );
 
-        assert_eq!(validate_username("Cosmin_01").as_deref(), Ok("Cosmin_01"));
+        assert_eq!(validate_username("Alice_01").as_deref(), Ok("Alice_01"));
         assert_eq!(validate_username("  Alice-9  ").as_deref(), Ok("Alice-9"));
         assert!(validate_username("ab").is_err());
         assert!(validate_username("_abc").is_err());
@@ -1433,25 +1433,25 @@ mod tests {
         assert!(validate_username(&"a".repeat(25)).is_err());
 
         assert_eq!(
-            parse_user_tag("Cosmin#48291"),
-            Some(("Cosmin".to_owned(), "48291".to_owned()))
+            parse_user_tag("Alice#12345"),
+            Some(("Alice".to_owned(), "12345".to_owned()))
         );
         assert_eq!(
             parse_user_tag("  Alice_1#00007  "),
             Some(("Alice_1".to_owned(), "00007".to_owned()))
         );
-        assert_eq!(format_user_tag("Cosmin", "48291"), "Cosmin#48291");
+        assert_eq!(format_user_tag("Alice", "12345"), "Alice#12345");
 
         for bad in [
-            "Cosmin#1234",
-            "Cosmin#123456",
-            "Cosmin#12a45",
-            "Cosmin #12345",
-            "Cosmin#12345#1",
+            "Alice#1234",
+            "Alice#123456",
+            "Alice#12a45",
+            "Alice #12345",
+            "Alice#12345#1",
             "ab#12345",
             "_abc#12345",
-            "Cosmin\n#12345",
-            "Cosmin",
+            "Alice\n#12345",
+            "Alice",
         ] {
             assert_eq!(parse_user_tag(bad), None, "expected None for {bad:?}");
         }
@@ -1465,8 +1465,8 @@ mod tests {
         let fp = "a1b2c3d4".to_owned() + &"e".repeat(56);
         let code = generate_unique_discriminator(
             &fp,
-            "Cosmin",
-            &["cosmin#12345".to_owned()],
+            "Alice",
+            &["alice#12345".to_owned()],
             &["54321".to_owned()],
         );
         assert_eq!(code.len(), USER_TAG_DIGITS);
@@ -1480,7 +1480,7 @@ mod tests {
             .filter(|&v| v != survivor)
             .map(|v| format!("{v:05}"))
             .collect();
-        let found = generate_unique_discriminator(&fp, "Cosmin", &[], &blocked_codes);
+        let found = generate_unique_discriminator(&fp, "Alice", &[], &blocked_codes);
         assert_eq!(found, format!("{survivor:05}"));
     }
 
@@ -1514,11 +1514,11 @@ mod tests {
 
         // Upsert entry with user_tag and verify case-insensitive lookup.
         let mut tagged = sample_entry();
-        tagged.user_tag = Some("Cosmin#48291".to_owned());
+        tagged.user_tag = Some("Alice#12345".to_owned());
         tagged.access = FriendAccess::AskApproval;
         store.upsert(tagged.clone()).expect("upsert tagged");
         assert_eq!(
-            store.find_by_tag("cosmin#48291").map(|e| e.velox_id.as_str()),
+            store.find_by_tag("alice#12345").map(|e| e.velox_id.as_str()),
             Some(tagged.velox_id.as_str())
         );
 
@@ -1530,7 +1530,7 @@ mod tests {
         upgraded.access = FriendAccess::Unattended;
         store.upsert(upgraded.clone()).expect("upsert upgraded");
         assert_eq!(
-            store.find_by_tag("COSMIN#48291").map(|e| e.velox_id.as_str()),
+            store.find_by_tag("ALICE#12345").map(|e| e.velox_id.as_str()),
             Some(upgraded.velox_id.as_str())
         );
         assert_eq!(
@@ -1540,7 +1540,7 @@ mod tests {
                 .filter(|e| e
                     .user_tag
                     .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Cosmin#48291")))
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Alice#12345")))
                 .count(),
             1
         );

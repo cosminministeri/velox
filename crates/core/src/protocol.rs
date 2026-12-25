@@ -1856,7 +1856,7 @@ mod tests {
 
         let fp = "a1b2c3d4".to_owned() + &"e".repeat(56);
         let req = ControlMessage::FriendRequest {
-            from_tag: "Cosmin#48291".to_owned(),
+            from_tag: "Alice#12345".to_owned(),
             from_velox_id: "VLX-A1B2-C3D4".to_owned(),
             from_name: "Desktop-Main".to_owned(),
             from_os: "windows".to_owned(),

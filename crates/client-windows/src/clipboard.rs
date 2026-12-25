@@ -1780,7 +1780,7 @@ mod tests {
     #[test]
     fn dropfiles_encode_and_parse_roundtrip_handles_unicode_and_errors() {
         let paths = vec![
-            PathBuf::from(r"C:\Users\Cosmin\Desktop\Progetto Città\main.rs"),
+            PathBuf::from(r"C:\Users\Alice\Desktop\Progetto Città\main.rs"),
             PathBuf::from(r"D:\Lavoro\Specifica_v0.9.pdf"),
             PathBuf::from(r"C:\Temp\spazi nel nome\file (1).png"),
         ];

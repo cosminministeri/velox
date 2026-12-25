@@ -582,7 +582,7 @@ mod tests {
                 ipv4: "192.168.1.44".to_owned(),
                 port: 47984,
                 velox_id: Some("VLX-7F3A-9C1B".to_owned()),
-                user_tag: Some("Cosmin#48291".to_owned()),
+                user_tag: Some("Alice#12345".to_owned()),
                 os: "windows".to_owned(),
             };
             let pkt = build_mdns_response_packet(&record);
@@ -767,7 +767,7 @@ mod tests {
             [192, 168, 1, 44],
             [10, 0, 0, 5],
             [172, 16, 0, 12],
-            [100, 70, 188, 79],
+            [100, 64, 0, 10],
             [127, 0, 0, 1],
         ] {
             let pkt = craft_response_with_ip(allowed);

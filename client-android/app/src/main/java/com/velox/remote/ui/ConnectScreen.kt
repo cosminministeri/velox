@@ -4925,7 +4925,7 @@ private fun EditUsernameDialog(
                     singleLine = true,
                     enabled = !saving,
                     label = { Text("Username") },
-                    placeholder = { Text("es. Cosmin") },
+                    placeholder = { Text("es. Nome") },
                     suffix = currentCode?.let { code ->
                         {
                             Text(
@@ -5283,7 +5283,7 @@ private fun AddFriendDialog(
         }
         val targetTag = parsed?.normalized ?: VeloxPrefs.sanitizeUserTag(trimmed)
         if (targetTag == null) {
-            requestError = "Formato non valido. Usa Nome#12345 (es. Cosmin#48291)."
+            requestError = "Formato non valido. Usa Nome#12345."
             return
         }
         if (!localUserTag.isNullOrBlank() && targetTag.equals(localUserTag, ignoreCase = true)) {
@@ -5518,7 +5518,7 @@ private fun AddFriendDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Inserisci il Tag del PC (es. Cosmin#48291) oppure incolla un link velox://friend?...",
+                    text = "Inserisci il Tag del PC (es. Nome#12345) oppure incolla un link velox://friend?...",
                     style = MaterialTheme.typography.bodySmall,
                     color = VeloxColors.TextSecondary,
                 )
@@ -5532,7 +5532,7 @@ private fun AddFriendDialog(
                     enabled = !isSendingRequest,
                     maxLines = 3,
                     label = { Text("Tag o link") },
-                    placeholder = { Text("Cosmin#48291") },
+                    placeholder = { Text("Nome#12345") },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Ascii,
                         autoCorrectEnabled = false,
@@ -6242,7 +6242,7 @@ private fun ConnectZeroFrictionPreview() {
             initialDiagnostics = CoreDiagnostics(true, "0.17.0", 1, 1120, 47984, null),
             initialLocalIps = listOf("192.168.1.44"),
             initialAccessibilityEnabled = true,
-            initialUserTag = "Cosmin#48291",
+            initialUserTag = "Alice#12345",
             initialFriends = listOf(
                 SavedFriend(
                     veloxId = "VLX-4F9A-82C1",
@@ -6253,7 +6253,7 @@ private fun ConnectZeroFrictionPreview() {
                     os = "windows",
                     port = 47984,
                     lanIp = "192.168.1.10",
-                    tailscaleIp = "100.70.188.79",
+                    tailscaleIp = "100.64.0.10",
                     userTag = "StudioPC#90123",
                 ),
             ),

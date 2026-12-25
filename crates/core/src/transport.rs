@@ -6831,11 +6831,11 @@ mod tests {
         assert!(is_trusted_local_or_tailscale_ip("192.168.1.42".parse().unwrap()));
         assert!(is_trusted_local_or_tailscale_ip("10.0.0.9".parse().unwrap()));
         assert!(is_trusted_local_or_tailscale_ip("172.16.5.2".parse().unwrap()));
-        assert!(is_trusted_local_or_tailscale_ip("100.70.188.79".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("100.64.0.10".parse().unwrap()));
         assert!(is_trusted_local_or_tailscale_ip("100.127.255.254".parse().unwrap()));
         assert!(is_trusted_local_or_tailscale_ip("::1".parse().unwrap()));
         assert!(is_trusted_local_or_tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap()));
-        assert!(is_trusted_local_or_tailscale_ip("::ffff:100.70.188.79".parse().unwrap()));
+        assert!(is_trusted_local_or_tailscale_ip("::ffff:100.64.0.10".parse().unwrap()));
 
         // Public WAN addresses must NEVER be trusted.
         assert!(!is_trusted_local_or_tailscale_ip("8.8.8.8".parse().unwrap()));
@@ -6889,7 +6889,7 @@ mod tests {
 
         // Host Kick & Block sets explicit host-kick lockout reason, clamps Duration::MAX safely, and expires cleanly.
         let mut kick_limiter = PairingRateLimiter::default();
-        let guest_ip: IpAddr = "100.95.240.45".parse().unwrap();
+        let guest_ip: IpAddr = "100.64.0.11".parse().unwrap();
         let tk = Instant::now();
         kick_limiter.block_ip_for(guest_ip, Duration::from_secs(300), tk);
         assert_eq!(
@@ -7069,9 +7069,9 @@ mod tests {
 
         let sender_fp = "a3f98b2c".to_owned() + &"1".repeat(56);
         let base_req = OutgoingFriendRequest {
-            from_tag: "Cosmin#48291".to_owned(),
+            from_tag: "Alice#12345".to_owned(),
             from_velox_id: derive_velox_id(&sender_fp),
-            from_name: "Laptop-Cosmin".to_owned(),
+            from_name: "Laptop-Alice".to_owned(),
             from_os: "windows".to_owned(),
             from_port: 47984,
             from_lan_ip: Some("192.168.1.90".to_owned()),
@@ -7083,7 +7083,7 @@ mod tests {
         // 1. Accepted friend request verifies TLS cert SHA-256 + security code + leaves stream intact.
         let host_vid_hook = host_vid.clone();
         server.set_friend_request_hook(Some(Arc::new(move |incoming| {
-            assert_eq!(incoming.from_tag, "Cosmin#48291");
+            assert_eq!(incoming.from_tag, "Alice#12345");
             assert_eq!(incoming.security_code, "A3F9-8B2C");
             FriendRequestDecision::Accept {
                 access: FriendAccess::Unattended,
@@ -7200,10 +7200,10 @@ mod tests {
             identity,
             PlatformKind::Android,
             Arc::new(move |incoming| {
-                assert_eq!(incoming.from_tag, "Cosmin#28679");
+                assert_eq!(incoming.from_tag, "Alice#12345");
                 FriendRequestDecision::Accept {
                     access: FriendAccess::AskApproval,
-                    host_tag: "CosmoPixel#49899".to_owned(),
+                    host_tag: "PhoneAlpha#54321".to_owned(),
                     host_velox_id: host_vid_hook.clone(),
                     host_name: "Pixel".to_owned(),
                     host_os: "android".to_owned(),
@@ -7244,13 +7244,13 @@ mod tests {
             addr,
             Some(&host_fp),
             OutgoingFriendRequest {
-                from_tag: "Cosmin#28679".to_owned(),
+                from_tag: "Alice#12345".to_owned(),
                 from_velox_id: derive_velox_id(&sender_fp),
-                from_name: "cosmin-fisso".to_owned(),
+                from_name: "pc-fisso".to_owned(),
                 from_os: "windows".to_owned(),
                 from_port: 47984,
                 from_lan_ip: Some("192.168.1.50".to_owned()),
-                from_tailscale_ip: Some("100.70.188.79".to_owned()),
+                from_tailscale_ip: Some("100.64.0.10".to_owned()),
                 from_cert_sha256: sender_fp,
                 proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
             },
@@ -7258,7 +7258,7 @@ mod tests {
         .await
         .expect("friend request succeeds on inbox");
         assert!(reply.accepted);
-        assert_eq!(reply.host_tag, "CosmoPixel#49899");
+        assert_eq!(reply.host_tag, "PhoneAlpha#54321");
         assert_eq!(reply.host_velox_id, host_vid);
 
         // 3. Shutdown + drop + wait_for_socket_drop releases UDP port deterministically for rebind.

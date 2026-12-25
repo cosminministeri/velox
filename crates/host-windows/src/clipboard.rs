@@ -2112,8 +2112,8 @@ mod tests {
     #[test]
     fn dropfiles_encode_decode_roundtrip_and_rejects_malformed() {
         let paths = vec![
-            PathBuf::from(r"C:\Users\Cosmin\Desktop\Progetto Velox\src\main.rs"),
-            PathBuf::from(r"C:\Users\Cosmin\Downloads\foto_città.png"),
+            PathBuf::from(r"C:\Users\Alice\Desktop\Progetto Velox\src\main.rs"),
+            PathBuf::from(r"C:\Users\Alice\Downloads\foto_città.png"),
         ];
         let encoded = encode_dropfiles_bytes(&paths).expect("encode DROPFILES");
         assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), 20);

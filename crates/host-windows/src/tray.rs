@@ -454,8 +454,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.18.1";
-    const WINDOW_TITLE: &str = "Velox v0.18.1";
+    const APP_VERSION_TAG: &str = "v0.18.2";
+    const WINDOW_TITLE: &str = "Velox v0.18.2";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1203,7 +1203,7 @@ mod platform {
             );
         }
         Err(
-            "Inserisci un tag valido (es. Cosmin#48291) oppure un link velox://friend?..."
+            "Inserisci un tag valido (es. Nome#12345) oppure un link velox://friend?..."
                 .to_owned(),
         )
     }
@@ -3667,7 +3667,7 @@ mod platform {
                 ModalKind::AddFriend => ModalRenderVm {
                     kind: ModalVmKind::AddFriend,
                     title: "Aggiungi per Tag o Codice".to_owned(),
-                    subtitle: "Inserisci un Tag (es. Cosmin#48291), un link velox://friend o il Signaling P2P"
+                    subtitle: "Inserisci un Tag (es. Nome#12345), un link velox://friend o il Signaling P2P"
                         .to_owned(),
                     extra_info: String::new(),
                     selected_access: 0,
@@ -8320,7 +8320,7 @@ mod platform {
         fn builds_pair_uri_and_manual_connect_args_cleanly() {
             let defaults = VeloxSettings::default();
             let uri_args = build_client_launch_args(
-                "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
+                "velox://pair?host=100.64.0.10&port=47984&fp=abc&code=1234",
                 "",
                 "cellular",
                 "h264",
@@ -8331,7 +8331,7 @@ mod platform {
                 uri_args,
                 vec![
                     "--pair",
-                    "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
+                    "velox://pair?host=100.64.0.10&port=47984&fp=abc&code=1234",
                     "--codec",
                     "h264",
                     "--profile",
@@ -8342,7 +8342,7 @@ mod platform {
             assert!(!uri_args.contains(&"--fullscreen".to_owned()));
 
             let manual_args = build_client_launch_args(
-                "100.123.217.67",
+                "100.64.0.12",
                 "MyKey123",
                 "auto",
                 "hevc",
@@ -8353,7 +8353,7 @@ mod platform {
                 manual_args,
                 vec![
                     "--connect",
-                    "100.123.217.67:47984",
+                    "100.64.0.12:47984",
                     "--pin",
                     "MyKey123",
                     "--codec",
@@ -8374,7 +8374,7 @@ mod platform {
             let defaults = VeloxSettings::default();
             let friend = FriendEntry {
                 velox_id: "VLX-7F3A-9C1B".to_owned(),
-                user_tag: Some("MarcoPC#48291".to_owned()),
+                user_tag: Some("MarcoPC#12345".to_owned()),
                 name: "Marco-PC".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "ABCD-EFGH-JKLM-NPQR".to_owned(),
@@ -8383,7 +8383,7 @@ mod platform {
                 port: 47984,
                 lan_ip: Some("192.168.1.25".to_owned()),
                 public_endpoint: Some("203.0.113.55:47984".to_owned()),
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: Some("sig.example:47985".to_owned()),
                 mac_address: None,
             };
@@ -8394,7 +8394,7 @@ mod platform {
                 args,
                 vec![
                     "--endpoints",
-                    "192.168.1.25:47984,203.0.113.55:47984,100.70.188.79:47984",
+                    "192.168.1.25:47984,203.0.113.55:47984,100.64.0.10:47984",
                     "--fp",
                     TEST_SHA,
                     "--pin",
@@ -8513,7 +8513,7 @@ mod platform {
         fn home_filter_hides_offline_tailscale_noise_and_supports_live_search() {
             let saved = FriendEntry {
                 velox_id: "VLX-MAIN-1111".to_owned(),
-                user_tag: Some("Cosmin#48291".to_owned()),
+                user_tag: Some("Alice#12345".to_owned()),
                 name: "PC-Fisso-Casa".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
@@ -8522,7 +8522,7 @@ mod platform {
                 port: 47984,
                 lan_ip: Some("192.168.1.50".to_owned()),
                 public_endpoint: None,
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
             };
@@ -8546,7 +8546,7 @@ mod platform {
                     online: false,
                 },
                 TailscalePeer {
-                    name: "poco-x6-pro-5g".to_owned(),
+                    name: "phone-beta".to_owned(),
                     ip: "100.69.10.2".to_owned(),
                     os: "android".to_owned(),
                     online: false,
@@ -8573,7 +8573,7 @@ mod platform {
             assert!(titles.contains(&"PC-Fisso-Casa"));
             assert!(titles.contains(&"Portatile-Lavoro"));
             assert!(!titles.contains(&"iphone-11"));
-            assert!(!titles.contains(&"poco-x6-pro-5g"));
+            assert!(!titles.contains(&"phone-beta"));
             assert!(!titles.contains(&"s200"));
             // Online LAN peer appears first since saved PC is offline here
             assert_eq!(home_cards[0].title, "Portatile-Lavoro");
@@ -8583,9 +8583,9 @@ mod platform {
             assert!(home_cards[1].saved);
 
             // Explicit search reveals matching Tailscale peer by name
-            let (search_cards, _) = build_home_cards_and_guests_vm(&combo, "poco");
+            let (search_cards, _) = build_home_cards_and_guests_vm(&combo, "beta");
             assert_eq!(search_cards.len(), 1);
-            assert_eq!(search_cards[0].title, "poco-x6-pro-5g");
+            assert_eq!(search_cards[0].title, "phone-beta");
         }
 
         #[test]
@@ -8674,15 +8674,15 @@ mod platform {
         #[test]
         fn add_friend_modal_parses_user_tags_and_rejects_self() {
             assert_eq!(
-                parse_add_friend_input("  Cosmin#48291  ", Some("Other#11111")),
-                Ok(AddFriendInput::UserTag("Cosmin#48291".to_owned()))
+                parse_add_friend_input("  Alice#12345  ", Some("Other#11111")),
+                Ok(AddFriendInput::UserTag("Alice#12345".to_owned()))
             );
-            let self_err = parse_add_friend_input("cosmin#48291", Some("Cosmin#48291"))
+            let self_err = parse_add_friend_input("alice#12345", Some("Alice#12345"))
                 .expect_err("self-tag must be rejected");
             assert!(self_err.contains("te stesso"));
 
             let pair_err = parse_add_friend_input(
-                "velox://pair?host=100.70.188.79&port=47984&fp=abc&code=1234",
+                "velox://pair?host=100.64.0.10&port=47984&fp=abc&code=1234",
                 None,
             )
             .expect_err("pair link rejected");
@@ -8754,12 +8754,12 @@ mod platform {
                 &InviteBuildParams {
                     host_name: "PC-Fisso-Casa",
                     velox_id: "VLX-7F3A-9C1B",
-                    user_tag: Some("Cosmin#48291"),
+                    user_tag: Some("Alice#12345"),
                     cert_sha256: TEST_SHA,
                     port: 47984,
                     lan_ip: "192.168.1.3",
                     public_endpoint: Some("203.0.113.10:47984"),
-                    tailscale_ip: Some("100.70.188.79"),
+                    tailscale_ip: Some("100.64.0.10"),
                     signaling_server: Some("sig.example:47985"),
                     friend_name: "Marco",
                     access: FriendAccess::AskApproval,
@@ -8773,7 +8773,7 @@ mod platform {
                 &InviteBuildParams {
                     host_name: "PC-Fisso-Casa",
                     velox_id: "VLX-7F3A-9C1B",
-                    user_tag: Some("Cosmin#48291"),
+                    user_tag: Some("Alice#12345"),
                     cert_sha256: TEST_SHA,
                     port: 47984,
                     lan_ip: "192.168.1.3",
@@ -8801,15 +8801,15 @@ mod platform {
         #[test]
         fn parses_tailscale_status_peers_excluding_self_and_sorting_online_first() {
             let sample = "\
-100.70.188.79   cosmin-fisso   user@  windows  -
-100.69.245.104  poco-x6        user@  android  offline, last seen 3d ago
-100.123.217.67  cosmin-pixel   user@  android  active; direct 1.2.3.4:44253
+100.64.0.10     pc-fisso       user@  windows  -
+100.64.0.13     phone-beta     user@  android  offline, last seen 3d ago
+100.64.0.12     phone-alpha    user@  android  active; direct 1.2.3.4:44253
 ";
-            let peers = parse_tailscale_status_peers(sample, Some("100.70.188.79"));
+            let peers = parse_tailscale_status_peers(sample, Some("100.64.0.10"));
             assert_eq!(peers.len(), 2);
-            assert_eq!(peers[0].ip, "100.123.217.67");
+            assert_eq!(peers[0].ip, "100.64.0.12");
             assert!(peers[0].online);
-            assert_eq!(peers[1].ip, "100.69.245.104");
+            assert_eq!(peers[1].ip, "100.64.0.13");
             assert!(!peers[1].online);
         }
 
@@ -8820,7 +8820,7 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 2));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
                     > parse_velox_window_version("Velox v0.18.0")
@@ -8863,27 +8863,27 @@ mod platform {
 
             // Valid unsaved remote tag shows canonical CTA.
             assert_eq!(
-                super::resolve_direct_tag_search_cta("alice#54321", &items, Some("Cosmin#99999")),
+                super::resolve_direct_tag_search_cta("alice#54321", &items, Some("LocalUser#99999")),
                 Some("alice#54321".to_owned())
             );
             // Already saved friend tag hides CTA (the saved card is already shown).
             assert_eq!(
-                super::resolve_direct_tag_search_cta("savedpc#12345", &items, Some("Cosmin#99999")),
+                super::resolve_direct_tag_search_cta("savedpc#12345", &items, Some("LocalUser#99999")),
                 None
             );
             // Already visible discovered peer tag also hides duplicate CTA.
             assert_eq!(
-                super::resolve_direct_tag_search_cta("lanpeer#88888", &items, Some("Cosmin#99999")),
+                super::resolve_direct_tag_search_cta("lanpeer#88888", &items, Some("LocalUser#99999")),
                 None
             );
             // User's own tag never shows CTA.
             assert_eq!(
-                super::resolve_direct_tag_search_cta("cosmin#99999", &items, Some("Cosmin#99999")),
+                super::resolve_direct_tag_search_cta("localuser#99999", &items, Some("LocalUser#99999")),
                 None
             );
             // Plain text device name never shows CTA.
             assert_eq!(
-                super::resolve_direct_tag_search_cta("PC-Ufficio", &items, Some("Cosmin#99999")),
+                super::resolve_direct_tag_search_cta("PC-Ufficio", &items, Some("LocalUser#99999")),
                 None
             );
         }
@@ -8903,7 +8903,7 @@ mod platform {
 
             let remote = FriendEntry {
                 velox_id: "VLX-7391-ABCD".to_owned(),
-                user_tag: Some("CosminLaptop#73910".to_owned()),
+                user_tag: Some("AliceLaptop#73910".to_owned()),
                 name: "Portatile-Lavoro".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "AAAA-2222-3333-4444".to_owned(),
@@ -8912,13 +8912,13 @@ mod platform {
                 port: 47984,
                 lan_ip: Some("192.168.1.77".to_owned()),
                 public_endpoint: None,
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
             };
             let local_inv = FriendEntry {
                 velox_id: "INV-7391-ABCD".to_owned(),
-                user_tag: Some("CosminLaptop#73910".to_owned()),
+                user_tag: Some("AliceLaptop#73910".to_owned()),
                 name: "Portatile-Lavoro".to_owned(),
                 cert_sha256: TEST_SHA.to_owned(),
                 friend_secret: "BBBB-5555-6666-7777".to_owned(),
@@ -8927,7 +8927,7 @@ mod platform {
                 port: 47984,
                 lan_ip: Some("192.168.1.77".to_owned()),
                 public_endpoint: None,
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
             };
@@ -8958,7 +8958,7 @@ mod platform {
         fn distinct_velox_ids_with_same_name_stay_separate_cards() {
             let saved_a = FriendEntry {
                 velox_id: "VLX-1111-AAAA".to_owned(),
-                user_tag: Some("Cosmin#11111".to_owned()),
+                user_tag: Some("Alice#11111".to_owned()),
                 name: "PC-Fisso-Casa".to_owned(),
                 cert_sha256: "a".repeat(64),
                 friend_secret: "AAAA-1111-2222-3333".to_owned(),
@@ -8974,7 +8974,7 @@ mod platform {
             let discovered_b = crate::discovery::DiscoveredNamePeer {
                 name: "PC-Fisso-Casa".to_owned(),
                 velox_id: Some("VLX-2222-BBBB".to_owned()),
-                user_tag: Some("Cosmin#22222".to_owned()),
+                user_tag: Some("Alice#22222".to_owned()),
                 os: "windows".to_owned(),
                 ip: "192.168.1.20".to_owned(),
                 lan_ip: Some("192.168.1.20".to_owned()),
@@ -9021,7 +9021,7 @@ mod platform {
             // Two saved friends sharing the exact same display name but different velox_id must also remain separate.
             let saved_c = FriendEntry {
                 velox_id: "VLX-3333-CCCC".to_owned(),
-                user_tag: Some("Cosmin#33333".to_owned()),
+                user_tag: Some("Alice#33333".to_owned()),
                 cert_sha256: "c".repeat(64),
                 lan_ip: Some("192.168.1.30".to_owned()),
                 ..saved_a.clone()
@@ -9053,7 +9053,7 @@ mod platform {
                 velox_id: Some("VLX-BBBB-2222".to_owned()),
                 user_tag: Some("Bob#22222".to_owned()),
                 os: "windows".to_owned(),
-                ip: "100.70.188.99".to_owned(),
+                ip: "100.64.0.99".to_owned(),
                 lan_ip: Some("192.168.1.50".to_owned()),
                 mac_address: Some("02:AA:BB:CC:DD:EE".to_owned()),
                 port: 47984,

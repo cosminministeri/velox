@@ -1,4 +1,4 @@
-; Velox 0.18.1 — Single-File Windows Wizard Installer (Inno Setup 6)
+; Velox 0.18.2 — Single-File Windows Wizard Installer (Inno Setup 6)
 ; Installa e configura tutto in un unico wizard pulito (zero .zip, zero .bat, zero .ps1):
 ;   1. Arresta in modo pulito VeloxService (senza ritardi su PC nuovi e senza innescare SC_ACTION_RESTART)
 ;   2. Installa Velox.exe in C:\Program Files\Velox\Velox.exe
@@ -8,7 +8,7 @@
 ;   5. Avvia Velox automaticamente al termine (sia in modalità wizard sia in aggiornamento silenzioso)
 
 #ifndef VeloxVersion
-  #define VeloxVersion "0.18.1"
+  #define VeloxVersion "0.18.2"
 #endif
 
 [Setup]
@@ -16,11 +16,11 @@ AppId={{9F4E2C1B-7A83-4D6E-B5F2-3C8A1D9E4B70}
 AppName=Velox
 AppVersion={#VeloxVersion}
 AppVerName=Velox {#VeloxVersion}
-AppPublisher=Cosmin Ministeri
+AppPublisher=Velox
 AppPublisherURL=https://github.com/cosminministeri/velox
 AppSupportURL=https://github.com/cosminministeri/velox/issues
 VersionInfoVersion={#VeloxVersion}.0
-VersionInfoCompany=Cosmin Ministeri
+VersionInfoCompany=Velox
 VersionInfoDescription=Velox Setup - Remote Desktop Nativo Ultra-Low Latency
 VersionInfoProductName=Velox
 VersionInfoProductVersion={#VeloxVersion}

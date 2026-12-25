@@ -3497,7 +3497,7 @@ mod tests {
 
         let info = FfiFriendInfo {
             velox_id: velox_id.clone(),
-            user_tag: Some("PixelUser#48291".to_owned()),
+            user_tag: Some("PixelUser#12345".to_owned()),
             name: "Android Pixel 9".to_owned(),
             cert_sha256: fp,
             friend_secret: secret,
@@ -3526,24 +3526,24 @@ mod tests {
         assert!(encode_friend_code_ffi(bad_access).is_err());
 
         assert_eq!(sanitize_username_ffi("  __Pixel 9! ".to_owned()), "Pixel9");
-        assert!(validate_username_ffi("Cosmin_PC".to_owned()).ok);
+        assert!(validate_username_ffi("Alice_PC".to_owned()).ok);
         assert!(!validate_username_ffi("_bad".to_owned()).ok);
-        let parsed = parse_user_tag_ffi("Cosmin#48291".to_owned()).expect("parse tag");
-        assert_eq!(parsed.username, "Cosmin");
-        assert_eq!(parsed.code5, "48291");
-        assert_eq!(parsed.normalized, "Cosmin#48291");
+        let parsed = parse_user_tag_ffi("Alice#12345".to_owned()).expect("parse tag");
+        assert_eq!(parsed.username, "Alice");
+        assert_eq!(parsed.code5, "12345");
+        assert_eq!(parsed.normalized, "Alice#12345");
         assert!(parse_user_tag_ffi("bad".to_owned()).is_none());
 
         let fp_sec = "a3f98b2c".to_owned() + &"0".repeat(56);
         assert_eq!(derive_security_code_ffi(fp_sec.clone()), "A3F9-8B2C");
         let generated = generate_unique_user_tag_ffi(
-            "Cosmin".to_owned(),
+            "Alice".to_owned(),
             fp_sec,
-            vec!["Cosmin#11111".to_owned()],
+            vec!["Alice#11111".to_owned()],
             vec!["22222".to_owned()],
         );
         let gen_parsed = parse_user_tag_ffi(generated).expect("generated tag parses");
-        assert_eq!(gen_parsed.username, "Cosmin");
+        assert_eq!(gen_parsed.username, "Alice");
         assert_ne!(gen_parsed.code5, "11111");
         assert_ne!(gen_parsed.code5, "22222");
     }
@@ -3565,7 +3565,7 @@ mod tests {
     }
     impl PhoneFriendRequestCallback for AcceptFriendCallback {
         fn on_friend_request(&self, req: FfiIncomingFriendRequest) -> FfiFriendRequestDecision {
-            assert_eq!(req.from_tag, "Cosmin#48291");
+            assert_eq!(req.from_tag, "Alice#12345");
             FfiFriendRequestDecision {
                 accepted: true,
                 access: "ask_approval".to_owned(),
@@ -3604,7 +3604,7 @@ mod tests {
             "127.0.0.1".to_owned(),
             host_port,
             Some(host_fp.clone()),
-            "Cosmin#48291".to_owned(),
+            "Alice#12345".to_owned(),
             derive_velox_id(sender_fp.clone()),
             "Desktop PC".to_owned(),
             "windows".to_owned(),
@@ -4230,16 +4230,16 @@ mod tests {
         let cert = "0123456789abcdef".repeat(4);
         let expected_vid = velox_core::friends::derive_velox_id(&cert);
         let uri = format!(
-            "velox://qr?id={expected_vid}&name=PC%20Fisso%20Casa&cert={cert}&host=192.168.1.44&ts=100.70.188.79&port=47984&tag=Cosmin%2348291"
+            "velox://qr?id={expected_vid}&name=PC%20Fisso%20Casa&cert={cert}&host=192.168.1.44&ts=100.64.0.10&port=47984&tag=Alice%2312345"
         );
         let parsed = parse_velox_qr_uri_ffi(uri).expect("parse qr uri ffi");
         assert_eq!(parsed.velox_id, expected_vid);
         assert_eq!(parsed.name, "PC Fisso Casa");
         assert_eq!(parsed.cert_sha256, cert);
         assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.44"));
-        assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.70.188.79"));
+        assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.64.0.10"));
         assert_eq!(parsed.port, 47984);
-        assert_eq!(parsed.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(parsed.user_tag.as_deref(), Some("Alice#12345"));
         assert!(parse_velox_qr_uri_ffi("https://invalid".to_owned()).is_err());
         let mismatch_uri = format!(
             "velox://qr?id=VLX-0000-0000&name=Spoof&cert={cert}&host=192.168.1.44&port=47984"
@@ -4256,7 +4256,7 @@ mod tests {
                 ipv4: "192.168.1.44".to_owned(),
                 port: 47984,
                 velox_id: Some("VLX-7F3A-9C1B".to_owned()),
-                user_tag: Some("Cosmin#48291".to_owned()),
+                user_tag: Some("Alice#12345".to_owned()),
                 os: "windows".to_owned(),
             },
         );
@@ -4265,7 +4265,7 @@ mod tests {
         assert_eq!(peer.ipv4, "192.168.1.44");
         assert_eq!(peer.port, 47984);
         assert_eq!(peer.velox_id.as_deref(), Some("VLX-7F3A-9C1B"));
-        assert_eq!(peer.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(peer.user_tag.as_deref(), Some("Alice#12345"));
         assert_eq!(peer.os, "windows");
 
         assert_eq!(

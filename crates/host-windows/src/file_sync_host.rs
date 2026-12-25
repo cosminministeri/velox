@@ -1066,19 +1066,19 @@ mod tests {
             r"C:\ProgramData\Velox\host_key.der"
         )));
         assert!(is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\AppData\Roaming\Velox\access.key"
+            r"C:\Users\Alice\AppData\Roaming\Velox\access.key"
         )));
         assert!(is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\AppData\Local\Velox"
+            r"C:\Users\Alice\AppData\Local\Velox"
         )));
         assert!(is_forbidden_browse_path(Path::new(
             r"C:\Windows\System32\config\systemprofile\Desktop"
         )));
         assert!(is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\.ssh\id_ed25519"
+            r"C:\Users\Alice\.ssh\id_ed25519"
         )));
         assert!(!is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\Desktop\MyProject"
+            r"C:\Users\Alice\Desktop\MyProject"
         )));
 
         let profile = make_temp_profile("roots");
@@ -1127,17 +1127,17 @@ mod tests {
         assert!(is_forbidden_browse_path(Path::new(r"D:\ProgramData\Velox")));
         assert!(is_forbidden_browse_path(Path::new(r"D:\.ssh\id_ed25519")));
         assert!(is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\OneDrive\.aws\credentials"
+            r"C:\Users\Alice\OneDrive\.aws\credentials"
         )));
         assert!(is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\OneDrive\AppData\Roaming\Velox"
+            r"C:\Users\Alice\OneDrive\AppData\Roaming\Velox"
         )));
         assert!(!is_forbidden_browse_path(Path::new(r"C:\Projects\velox")));
         assert!(!is_forbidden_browse_path(Path::new(
             r"C:\Projects\velox\windows"
         )));
         assert!(!is_forbidden_browse_path(Path::new(
-            r"C:\Users\Cosmin\OneDrive\Desktop"
+            r"C:\Users\Alice\OneDrive\Desktop"
         )));
 
         // Top-level system drive (C:\) filter rejects every OS/system/dot/dollar folder and permits user work dirs.
@@ -1234,10 +1234,10 @@ mod tests {
             r"D:\ProgramData\Velox",
             r"C:\Windows\System32\cmd.exe",
             r"C:\Windows",
-            r"C:\Users\Cosmin\AppData\Roaming\Velox",
+            r"C:\Users\Alice\AppData\Roaming\Velox",
             r"D:\Backup\AppData\Local\Google",
             r"D:\.ssh\id_ed25519",
-            r"C:\Users\Cosmin\OneDrive\.aws\credentials",
+            r"C:\Users\Alice\OneDrive\.aws\credentials",
             r"D:\Dev\.gnupg\secring.gpg",
             r"D:\Dev\.kube\config",
             r"D:\Dev\.azure\accessTokens.json",
@@ -1266,7 +1266,7 @@ mod tests {
             r"D:\Work\app\.env",
             r"D:\Work\app\.gitignore",
             r"D:\Work\app\.vscode\settings.json",
-            r"C:\Users\Cosmin\Desktop\report.pdf",
+            r"C:\Users\Alice\Desktop\report.pdf",
         ] {
             assert!(
                 !is_forbidden_nested_browse_or_pull_path(Path::new(allowed)),
@@ -1304,7 +1304,7 @@ mod tests {
     #[test]
     fn clipboard_push_lexical_validator_rejects_unc_nt_device_ads_and_protected_paths() {
         assert!(validate_clipboard_push_paths_lexical(&[PathBuf::from(
-            r"C:\Users\Cosmin\Desktop\notes.txt"
+            r"C:\Users\Alice\Desktop\notes.txt"
         )])
         .is_ok());
 
@@ -1313,11 +1313,11 @@ mod tests {
             r"//attacker/share/payload.txt",
             r"\\.\pipe\velox",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows\win.ini",
-            r"C:\Users\Cosmin\Desktop\file.txt:Zone.Identifier",
-            r"C:\Users\Cosmin\..\Windows\win.ini",
+            r"C:\Users\Alice\Desktop\file.txt:Zone.Identifier",
+            r"C:\Users\Alice\..\Windows\win.ini",
             r"C:\ProgramData\Velox\host_key.der",
             r"C:\Windows\System32\drivers\etc\hosts",
-            r"C:\Users\Cosmin\AppData\Roaming\Velox\access.key",
+            r"C:\Users\Alice\AppData\Roaming\Velox\access.key",
         ] {
             assert!(
                 validate_clipboard_push_paths_lexical(&[PathBuf::from(bad)]).is_err(),

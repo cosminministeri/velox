@@ -1290,9 +1290,9 @@ mod tests {
             name: "PC Fisso Casa Studio".to_owned(),
             cert_sha256: sample_cert,
             lan_ip: Some("192.168.1.44".to_owned()),
-            tailscale_ip: Some("100.70.188.79".to_owned()),
+            tailscale_ip: Some("100.64.0.10".to_owned()),
             port: 47984,
-            user_tag: Some("Cosmin#48291".to_owned()),
+            user_tag: Some("Alice#12345".to_owned()),
         };
         let real_uri = build_velox_qr_uri(&target).expect("build real qr uri");
         assert!(
@@ -1338,9 +1338,9 @@ mod tests {
             name: "PC Fisso Casa".to_owned(),
             cert_sha256: full_cert,
             lan_ip: Some("192.168.1.3".to_owned()),
-            tailscale_ip: Some("100.70.188.79".to_owned()),
+            tailscale_ip: Some("100.64.0.10".to_owned()),
             port: 47984,
-            user_tag: Some("Cosmin#48291".to_owned()),
+            user_tag: Some("Alice#12345".to_owned()),
         };
         let uri = build_velox_qr_uri(&full).expect("build full uri");
         assert!(uri.starts_with("velox://qr?"));
@@ -1349,9 +1349,9 @@ mod tests {
         assert_eq!(parsed.name, "PC Fisso Casa");
         assert_eq!(parsed.cert_sha256, full.cert_sha256.to_ascii_lowercase());
         assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.3"));
-        assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.70.188.79"));
+        assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.64.0.10"));
         assert_eq!(parsed.port, 47984);
-        assert_eq!(parsed.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(parsed.user_tag.as_deref(), Some("Alice#12345"));
 
         // Optional empty fields must be omitted for compact QR output.
         let compact_cert = "a".repeat(64);

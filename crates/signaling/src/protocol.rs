@@ -454,29 +454,29 @@ mod tests {
             },
             SignalMessage::RegisterTag {
                 peer_id: "VLX-1111-2222".to_owned(),
-                user_tag: "Cosmin#48291".to_owned(),
+                user_tag: "Alice#12345".to_owned(),
                 local_addr: sample_v4(47984),
                 auth_token: token_a,
             },
             SignalMessage::TagRegistered {
                 peer_id: "VLX-1111-2222".to_owned(),
-                user_tag: "Cosmin#48291".to_owned(),
+                user_tag: "Alice#12345".to_owned(),
                 observed_addr: sample_v4(52341),
                 ttl_secs: 60,
             },
             SignalMessage::LookupByTag {
                 requester_peer_id: "VLX-3333-4444".to_owned(),
                 requester_token: token_b,
-                target_tag: "Cosmin#48291".to_owned(),
+                target_tag: "Alice#12345".to_owned(),
             },
             SignalMessage::PeerFoundByTag {
                 peer_id: "VLX-1111-2222".to_owned(),
-                user_tag: "Cosmin#48291".to_owned(),
+                user_tag: "Alice#12345".to_owned(),
                 public_addr: sample_v4(52341),
                 local_addr: sample_v4(47984),
             },
             SignalMessage::PeerNotFound {
-                peer_id: "Cosmin#99999".to_owned(),
+                peer_id: "Alice#99999".to_owned(),
             },
         ];
 
@@ -610,16 +610,16 @@ mod tests {
             Err(SignalingError::InvalidPeerId(_))
         ));
 
-        assert!(validate_user_tag("Cosmin#48291").is_ok());
+        assert!(validate_user_tag("Alice#12345").is_ok());
         assert!(validate_user_tag("A1_-b#00000").is_ok());
         for bad_tag in [
             "ab#12345",
             "_abc#12345",
-            "Cosmin#1234",
-            "Cosmin#123456",
-            "Cosmin#12a45",
-            "Cosmin #12345",
-            "Cosmin#12345\n",
+            "Alice#1234",
+            "Alice#123456",
+            "Alice#12a45",
+            "Alice #12345",
+            "Alice#12345\n",
             &format!("{}#12345", "a".repeat(25)),
         ] {
             assert!(

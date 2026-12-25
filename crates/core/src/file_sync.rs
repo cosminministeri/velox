@@ -4893,8 +4893,8 @@ mod tests {
             "C:relative",
             r"C:foo\bar",
             r"C:\Users\..\..\Windows",
-            r"C:\Users\Cosmin\.\Desktop",
-            r"C:\Users\Cosmin\file.txt:hidden_ads",
+            r"C:\Users\Alice\.\Desktop",
+            r"C:\Users\Alice\file.txt:hidden_ads",
             "relative/path",
             "C:\\Users\\bad\0null",
             "C:\\Users\\bad\nnewline",
@@ -4916,7 +4916,7 @@ mod tests {
         // Verify lexical allowed_roots check catches sibling prefix confusion (`C:\SharedEvil` vs `C:\Shared`).
         #[cfg(windows)]
         {
-            assert!(validate_host_browse_path_lexical(r"C:\Users\Cosmin\Desktop").is_ok());
+            assert!(validate_host_browse_path_lexical(r"C:\Users\Alice\Desktop").is_ok());
             assert!(is_lexically_within_allowed_roots(
                 Path::new(r"C:\Shared\Sub\file.txt"),
                 &[PathBuf::from(r"C:\Shared")]

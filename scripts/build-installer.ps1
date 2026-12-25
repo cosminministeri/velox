@@ -9,7 +9,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "0.18.1",
+    [string]$Version = "0.18.2",
     [switch]$SkipCargoBuild
 )
 

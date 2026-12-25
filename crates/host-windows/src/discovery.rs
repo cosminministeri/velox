@@ -2044,7 +2044,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)),
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 3)),
             IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(100, 70, 188, 79)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
             IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
             IpAddr::V6("fc00::1".parse().expect("valid ipv6")),
@@ -2082,31 +2082,31 @@ mod tests {
     fn discovery_json_escapes_special_chars_and_bounds_response_size() {
         let peers = vec![
             TailscalePeer {
-                name: "cosmin\"pc\\1\n\t\x01".to_owned(),
-                ip: "100.95.240.45".to_owned(),
+                name: "alice\"pc\\1\n\t\x01".to_owned(),
+                ip: "100.64.0.11".to_owned(),
                 os: "windows".to_owned(),
                 online: true,
             },
             TailscalePeer {
-                name: "cosmin-pixel".to_owned(),
-                ip: "100.123.217.67".to_owned(),
+                name: "phone-alpha".to_owned(),
+                ip: "100.64.0.12".to_owned(),
                 os: "android".to_owned(),
                 online: false,
             },
         ];
 
         let raw = build_discovery_response_json(
-            "COSMIN-\"FISSO\"\\",
+            "PC-\"FISSO\"\\",
             "192.168.1.3",
-            Some("100.70.188.79"),
+            Some("100.64.0.10"),
             47984,
             &peers,
         );
         let text = String::from_utf8(raw).expect("valid utf-8");
         assert!(text.len() <= MAX_RESPONSE_BYTES);
         let ver = crate::updater::APP_VERSION;
-        assert!(text.starts_with(&format!(r#"{{"v":1,"host":{{"name":"COSMIN-\"FISSO\"\\","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":["#)));
-        assert!(text.contains(r#""name":"cosmin\"pc\\1\n\t\u0001""#));
+        assert!(text.starts_with(&format!(r#"{{"v":1,"host":{{"name":"PC-\"FISSO\"\\","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":["#)));
+        assert!(text.contains(r#""name":"alice\"pc\\1\n\t\u0001""#));
         assert!(text.ends_with("]}"));
 
         // Fallback to lan_ip when tailscale_ip is None.
@@ -2133,9 +2133,9 @@ mod tests {
             })
             .collect();
         let bounded = build_discovery_response_json(
-            "COSMIN-FISSO",
+            "PC-FISSO",
             "192.168.1.3",
-            Some("100.70.188.79"),
+            Some("100.64.0.10"),
             47984,
             &many_peers,
         );
@@ -2152,11 +2152,11 @@ mod tests {
         let handle = start_discovery_responder_inner(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             DiscoveryConfig {
-                host_name: "COSMIN-FISSO".to_owned(),
+                host_name: "PC-FISSO".to_owned(),
                 velox_id: None,
                 user_tag: Arc::new(RwLock::new(None)),
                 lan_ip: "192.168.1.3".to_owned(),
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 port: 47984,
                 shutdown: Arc::clone(&shutdown),
             },
@@ -2166,14 +2166,14 @@ mod tests {
             Box::new(|_| {
                 vec![
                     TailscalePeer {
-                        name: "cosmin".to_owned(),
-                        ip: "100.95.240.45".to_owned(),
+                        name: "alice".to_owned(),
+                        ip: "100.64.0.11".to_owned(),
                         os: "windows".to_owned(),
                         online: true,
                     },
                     TailscalePeer {
-                        name: "cosmin-pixel".to_owned(),
-                        ip: "100.123.217.67".to_owned(),
+                        name: "phone-alpha".to_owned(),
+                        ip: "100.64.0.12".to_owned(),
                         os: "android".to_owned(),
                         online: true,
                     },
@@ -2182,7 +2182,7 @@ mod tests {
             Box::new(|| {
                 (
                     "192.168.1.3".to_owned(),
-                    Some("100.70.188.79".to_owned()),
+                    Some("100.64.0.10".to_owned()),
                     None,
                 )
             }),
@@ -2190,7 +2190,7 @@ mod tests {
         .expect("discovery responder should bind loopback ephemeral port");
 
         assert!(is_tailscale_or_loopback_source(IpAddr::V4(Ipv4Addr::new(
-            100, 123, 217, 67
+            100, 64, 0, 12
         ))));
         assert!(is_tailscale_or_loopback_source(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(!is_tailscale_or_loopback_source(IpAddr::V4(Ipv4Addr::new(
@@ -2229,7 +2229,7 @@ mod tests {
         let ver = crate::updater::APP_VERSION;
         assert_eq!(
             body,
-            format!(r#"{{"v":1,"host":{{"name":"COSMIN-FISSO","os":"windows","ip":"100.70.188.79","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[{{"name":"cosmin","os":"windows","ip":"100.95.240.45","online":true}},{{"name":"cosmin-pixel","os":"android","ip":"100.123.217.67","online":true}}]}}"#)
+            format!(r#"{{"v":1,"host":{{"name":"PC-FISSO","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[{{"name":"alice","os":"windows","ip":"100.64.0.11","online":true}},{{"name":"phone-alpha","os":"android","ip":"100.64.0.12","online":true}}]}}"#)
         );
 
         handle.stop();
@@ -2238,9 +2238,9 @@ mod tests {
     #[test]
     fn discovery_json_advertises_app_version_velox_id_and_user_tag() {
         let with_id = String::from_utf8(build_discovery_response_json_with_velox_id(
-            "COSMIN-FISSO",
+            "PC-FISSO",
             Some("VLX-7F3A-9C1B"),
-            Some("Cosmin#48291"),
+            Some("Alice#12345"),
             "192.168.1.3",
             None,
             47984,
@@ -2250,19 +2250,19 @@ mod tests {
         assert!(with_id.len() <= MAX_RESPONSE_BYTES);
         assert!(with_id.contains(&format!(r#""app_version":"{}""#, crate::updater::APP_VERSION)));
         assert!(with_id.contains(r#""velox_id":"VLX-7F3A-9C1B""#));
-        assert!(with_id.contains(r#""user_tag":"Cosmin#48291""#));
+        assert!(with_id.contains(r#""user_tag":"Alice#12345""#));
 
         let parsed = parse_discovered_tag_peer_json(&with_id, "192.168.1.3")
             .expect("discovery JSON with user_tag must parse");
-        assert_eq!(parsed.user_tag, "Cosmin#48291");
-        assert_eq!(parsed.host_name, "COSMIN-FISSO");
+        assert_eq!(parsed.user_tag, "Alice#12345");
+        assert_eq!(parsed.host_name, "PC-FISSO");
         assert_eq!(parsed.velox_id.as_deref(), Some("VLX-7F3A-9C1B"));
         assert_eq!(parsed.ip, "192.168.1.3");
         assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.3"));
         assert_eq!(parsed.port, 47984);
 
         let blank_id = String::from_utf8(build_discovery_response_json_with_velox_id(
-            "COSMIN-FISSO",
+            "PC-FISSO",
             Some("   "),
             Some("invalid_tag"),
             "192.168.1.3",
@@ -2279,7 +2279,7 @@ mod tests {
     #[test]
     fn resolve_peer_by_user_tag_roundtrip_and_live_tag_hot_update() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let tag_slot = Arc::new(RwLock::new(Some("Cosmin#48291".to_owned())));
+        let tag_slot = Arc::new(RwLock::new(Some("Alice#12345".to_owned())));
         let handle = start_discovery_responder_inner(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             DiscoveryConfig {
@@ -2287,7 +2287,7 @@ mod tests {
                 velox_id: Some("VLX-1234-ABCD".to_owned()),
                 user_tag: Arc::clone(&tag_slot),
                 lan_ip: "192.168.1.44".to_owned(),
-                tailscale_ip: Some("100.70.188.79".to_owned()),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
                 port: 47984,
                 shutdown: Arc::clone(&shutdown),
             },
@@ -2298,7 +2298,7 @@ mod tests {
             Box::new(|| {
                 (
                     "192.168.1.44".to_owned(),
-                    Some("100.70.188.79".to_owned()),
+                    Some("100.64.0.10".to_owned()),
                     None,
                 )
             }),
@@ -2307,27 +2307,27 @@ mod tests {
 
         let target_addr = handle.local_addr();
         let found = resolve_peer_by_user_tag_on_targets(
-            "cosmin#48291",
+            "alice#12345",
             &[target_addr],
             Duration::from_millis(800),
         )
         .expect("case-insensitive tag lookup must succeed");
-        assert_eq!(found.user_tag, "Cosmin#48291");
+        assert_eq!(found.user_tag, "Alice#12345");
         assert_eq!(found.host_name, "STUDIO-PC");
         assert_eq!(found.velox_id.as_deref(), Some("VLX-1234-ABCD"));
-        assert_eq!(found.ip, "100.70.188.79");
+        assert_eq!(found.ip, "100.64.0.10");
         assert_eq!(found.lan_ip.as_deref(), Some("192.168.1.44"));
 
         // Live username update should be served immediately without waiting for PEER_CACHE_TTL.
-        *tag_slot.write().expect("lock") = Some("CosminPro#99001".to_owned());
+        *tag_slot.write().expect("lock") = Some("AlicePro#99001".to_owned());
         std::thread::sleep(Duration::from_millis(60));
         let updated = resolve_peer_by_user_tag_on_targets(
-            "COSMINPRO#99001",
+            "ALICEPRO#99001",
             &[target_addr],
             Duration::from_millis(800),
         )
         .expect("updated tag must resolve immediately");
-        assert_eq!(updated.user_tag, "CosminPro#99001");
+        assert_eq!(updated.user_tag, "AlicePro#99001");
 
         let missing = resolve_peer_by_user_tag_on_targets(
             "Nobody#00001",
@@ -2344,7 +2344,7 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let display_name = Arc::new(RwLock::new("PC-Fisso-Casa".to_owned()));
         let accepting = Arc::new(AtomicBool::new(true));
-        let tag_slot = Arc::new(RwLock::new(Some("Cosmin#48291".to_owned())));
+        let tag_slot = Arc::new(RwLock::new(Some("Alice#12345".to_owned())));
 
         let handle = start_discovery_responder_inner(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -2385,7 +2385,7 @@ mod tests {
         .expect("parse discovered peer");
         assert_eq!(parsed.name, "PC-Fisso-Casa");
         assert_eq!(parsed.velox_id.as_deref(), Some("VLX-CAFE-BEEF"));
-        assert_eq!(parsed.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(parsed.user_tag.as_deref(), Some("Alice#12345"));
 
         // 2. mDNS responder answers _velox._udp.local. query with same custom display_name.
         let query = build_mdns_query_packet();
@@ -2398,7 +2398,7 @@ mod tests {
         assert_eq!(mdns_rec.ipv4, "192.168.1.44");
         assert_eq!(mdns_rec.port, 47984);
         assert_eq!(mdns_rec.velox_id.as_deref(), Some("VLX-CAFE-BEEF"));
-        assert_eq!(mdns_rec.user_tag.as_deref(), Some("Cosmin#48291"));
+        assert_eq!(mdns_rec.user_tag.as_deref(), Some("Alice#12345"));
 
         // 3. Hot-updating display_name via RwLock updates BOTH UDP and mDNS immediately!
         *display_name.write().expect("write display_name") = "Workstation Studio 4K".to_owned();
@@ -2494,32 +2494,32 @@ mod tests {
         assert!(matches_device_search_query(
             "fisso",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
         assert!(matches_device_search_query(
             "pc casa",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
         assert!(matches_device_search_query(
-            "48291 casa",
+            "12345 casa",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
         assert!(matches_device_search_query(
-            "COSMIN#48291",
+            "ALICE#12345",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
         assert!(!matches_device_search_query(
             "macbook",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
         assert!(!matches_device_search_query(
             "casa laptop",
             "PC-Fisso-Casa",
-            Some("Cosmin#48291")
+            Some("Alice#12345")
         ));
 
         // Zero-timeout LAN/mDNS probe returns cleanly without blocking.
@@ -2612,9 +2612,9 @@ mod tests {
         let json_valid = String::from_utf8(build_discovery_response_json_full(
             "GAMING-PC",
             Some("VLX-AAAA-1111"),
-            Some("Cosmin#48291"),
+            Some("Alice#12345"),
             "192.168.1.44",
-            Some("100.70.188.79"),
+            Some("100.64.0.10"),
             Some("02-1a-2b-3c-4d-5e"),
             47984,
             &[],
@@ -2647,7 +2647,7 @@ mod tests {
         // Non-private IPs must return None immediately from discover_primary_lan_mac.
         assert_eq!(discover_primary_lan_mac("127.0.0.1"), None);
         assert_eq!(discover_primary_lan_mac("8.8.8.8"), None);
-        assert_eq!(discover_primary_lan_mac("100.70.188.79"), None);
+        assert_eq!(discover_primary_lan_mac("100.64.0.10"), None);
         assert_eq!(discover_primary_lan_mac("not-an-ip"), None);
 
         // On Windows hosts with an active private LAN interface, SendARP resolves a valid unicast MAC.

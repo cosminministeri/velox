@@ -1035,19 +1035,19 @@ mod tests {
         assert_eq!(hit_test_badge(true, 310.0, 18.0), BadgeClickAction::Collapse);
 
         let info = RemoteSessionBadgeInfo {
-            client_name: "LAPTOP-COSMIN\r\n".to_owned(),
-            client_ip: "100.95.240.45".to_owned(),
+            client_name: "LAPTOP-ALICE\r\n".to_owned(),
+            client_ip: "100.64.0.11".to_owned(),
             client_platform: "Windows".to_owned(),
             view_only: false,
             location: "Rete privata Tailscale".to_owned(),
         };
-        assert_eq!(info.pill_text(), "Controllato da LAPTOP-COSMIN");
-        assert_eq!(info.device_display(), "LAPTOP-COSMIN (Windows)");
+        assert_eq!(info.pill_text(), "Controllato da LAPTOP-ALICE");
+        assert_eq!(info.device_display(), "LAPTOP-ALICE (Windows)");
 
         let viewer = RemoteSessionBadgeInfo {
             view_only: true,
             ..info
         };
-        assert_eq!(viewer.pill_text(), "Osservato da LAPTOP-COSMIN");
+        assert_eq!(viewer.pill_text(), "Osservato da LAPTOP-ALICE");
     }
 }

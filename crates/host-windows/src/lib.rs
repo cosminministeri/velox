@@ -6844,14 +6844,14 @@ mod tests {
         assert!(body.contains("Annulla = Rifiuta"));
 
         let req = IncomingFriendRequest {
-            remote_addr: SocketAddr::from((Ipv4Addr::new(100, 70, 188, 79), 51234)),
-            from_tag: "CosminLaptop#73910\r\n\u{202E}EVIL\u{2066}\u{2028}".to_owned(),
+            remote_addr: SocketAddr::from((Ipv4Addr::new(100, 64, 0, 10), 51234)),
+            from_tag: "AliceLaptop#73910\r\n\u{202E}EVIL\u{2066}\u{2028}".to_owned(),
             from_velox_id: "VLX-7391-ABCD".to_owned(),
             from_name: "Portatile-Lavoro\r\n\u{202E}SPOOF\u{2066}\u{2028}".to_owned(),
             from_os: "windows\x07\u{200F}\u{061C}".to_owned(),
             from_port: 47984,
             from_lan_ip: Some("192.168.1.40".to_owned()),
-            from_tailscale_ip: Some("100.70.188.79".to_owned()),
+            from_tailscale_ip: Some("100.64.0.10".to_owned()),
             from_cert_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_owned(),
             proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),

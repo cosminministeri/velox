@@ -3471,7 +3471,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::AddFriend => {
                 self.draw_text(
-                    "TAG AMICO (ES. COSMIN#48291) O CODICE INVITO",
+                    "TAG AMICO (ES. NOME#12345) O CODICE INVITO",
                     &self.formats.section,
                     DipRect::new(24.0, 64.0, 432.0, 16.0),
                     C_CYAN,
@@ -4744,7 +4744,7 @@ mod tests {
 
         for (loc, tag) in [
             ("Rete locale (LAN)", None),
-            ("Rete privata Tailscale", Some("CosminWorkstation#48291")),
+            ("Rete privata Tailscale", Some("Workstation-A#12345")),
             (
                 "Rete esterna (WAN)",
                 Some("VeryLongRemoteUsernameXX#99999"),
