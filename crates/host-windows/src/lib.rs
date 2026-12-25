@@ -121,6 +121,9 @@ OPTIONS:
     --service               Run as Windows SCM NT AUTHORITY\\SYSTEM service supervisor
     --system-host           Run headless interactive Session-1 SYSTEM host (spawned by --service)
     --install-service       Install/repair VeloxService (NT AUTHORITY\\SYSTEM) natively without PowerShell
+    --uninstall-service     Stop and delete VeloxService, scheduled task, and firewall rules (Admin)
+      --silent              Suppress Win32 error dialogs during --install-service / --uninstall-service
+      --purge-config        Also remove C:\\ProgramData\\Velox config/keys during --uninstall-service
     -h, --help              Print this help message and exit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3695,6 +3698,7 @@ enum ServiceDispatch {
     WindowsService(Vec<OsString>),
     SystemHost(Vec<OsString>),
     InstallService(Vec<OsString>),
+    UninstallService(Vec<OsString>),
 }
 
 fn detect_service_dispatch(raw_args: &[OsString]) -> Option<ServiceDispatch> {
@@ -3703,6 +3707,7 @@ fn detect_service_dispatch(raw_args: &[OsString]) -> Option<ServiceDispatch> {
         "--service" => Some(ServiceDispatch::WindowsService(raw_args[1..].to_vec())),
         "--system-host" => Some(ServiceDispatch::SystemHost(raw_args[1..].to_vec())),
         "--install-service" => Some(ServiceDispatch::InstallService(raw_args[1..].to_vec())),
+        "--uninstall-service" => Some(ServiceDispatch::UninstallService(raw_args[1..].to_vec())),
         _ => None,
     }
 }
@@ -3716,6 +3721,10 @@ fn try_dispatch_service_modes(raw_args: &[OsString]) -> Option<ExitCode> {
         ServiceDispatch::InstallService(rest_args) => {
             init_tracing();
             Some(service::run_install_service_cli(&rest_args))
+        }
+        ServiceDispatch::UninstallService(rest_args) => {
+            init_tracing();
+            Some(service::run_uninstall_service_cli(&rest_args))
         }
         ServiceDispatch::SystemHost(rest_args) => {
             init_tracing();
@@ -4357,6 +4366,17 @@ mod tests {
             Some(ServiceDispatch::InstallService(vec![OsString::from(
                 "--no-relaunch"
             )]))
+        );
+        assert_eq!(
+            detect_service_dispatch(&[
+                OsString::from("--uninstall-service"),
+                OsString::from("--silent"),
+                OsString::from("--purge-config"),
+            ]),
+            Some(ServiceDispatch::UninstallService(vec![
+                OsString::from("--silent"),
+                OsString::from("--purge-config"),
+            ]))
         );
         assert_eq!(
             detect_service_dispatch(&[OsString::from("--serve")]),

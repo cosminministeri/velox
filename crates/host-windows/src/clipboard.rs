@@ -1260,7 +1260,11 @@ mod platform {
             let copied = unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize;
             if copied > 0 && copied <= char_len {
                 let path = PathBuf::from(OsString::from_wide(&buf[..copied]));
-                if path.exists() {
+                // Do NOT call `path.exists()` here: `HostClipboardDaemon` runs under
+                // `NT AUTHORITY\SYSTEM` without active-user impersonation, so `exists()` would
+                // wrongly drop OneDrive / user-ACL / mapped paths. Real existence and security
+                // validation run under `ActiveUserFsScope` in `push_clipboard_files_to_client`.
+                if !path.as_os_str().is_empty() {
                     paths.push(path);
                 }
             }

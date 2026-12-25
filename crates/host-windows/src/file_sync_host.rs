@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use velox_core::file_sync::{
     ensure_no_reparse_or_symlink, generate_transfer_id, handle_incoming_file_sync_stream,
-    scan_paths_for_transfer, send_push_stream_with_scope, validate_single_name, FileSyncError,
-    FsSecurityScope, IncomingFileSyncConfig, ReceivedPushResult,
+    scan_paths_for_transfer, send_push_stream_with_scope, validate_host_browse_path_lexical,
+    validate_single_name, FileSyncError, FsSecurityScope, IncomingFileSyncConfig,
+    ReceivedPushResult,
 };
 use velox_core::protocol::{ClipboardPayload, MAX_CLIPBOARD_FILES};
 use velox_core::transport::{FileSyncStreamHandler, QuicHostServer};
@@ -36,6 +37,62 @@ const PRIORITY_USER_FOLDERS: &[&str] = &[
     "Music",
     "OneDrive",
 ];
+
+/// Top-level directory names on the Windows system drive (`C:\`) that must NEVER be exposed
+/// via remote directory browsing (protects Windows OS, `ProgramData\Velox`, other user profiles,
+/// driver caches, and boot/recovery volumes).
+const FORBIDDEN_SYSTEM_DRIVE_TOP_DIRS: &[&str] = &[
+    "windows",
+    "programdata",
+    "program files",
+    "program files (x86)",
+    "users",
+    "perflogs",
+    "recovery",
+    "$recycle.bin",
+    "system volume information",
+    "msocache",
+    "intel",
+    "amd",
+    "nvidia",
+    "boot",
+    "efi",
+    "documents and settings",
+    "config.msi",
+];
+
+/// Dot-prefixed credential/secret directories and files that must NEVER be browsed or pulled
+/// remotely even when nested under an allowed root (e.g. `D:\`, `OneDrive\`, or user folders).
+/// Deliberately preserves developer project metadata such as `.git`, `.agent`, `.env`,
+/// `.gitignore`, and `.vscode`.
+const FORBIDDEN_CREDENTIAL_DOT_ENTRIES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".docker",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".git-credentials",
+    ".pki",
+    ".password-store",
+    ".mozilla",
+    ".thunderbird",
+    ".config",
+    ".local",
+];
+
+/// Returns `true` iff a top-level directory name on the Windows system drive (`C:\`) is safe
+/// to consider for remote browsing (rejects OS/system/hidden/dot/dollar directories).
+fn is_allowed_system_drive_top_dir_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') || name.starts_with('$') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !FORBIDDEN_SYSTEM_DRIVE_TOP_DIRS.contains(&lower.as_str())
+}
 
 /// Sensitive/system directory names inside a Windows user profile that must NEVER be exposed
 /// via remote browsing or pull (prevents exposing `%APPDATA%\Velox`, credentials, and OS junctions).
@@ -106,12 +163,38 @@ pub(crate) fn resolve_receive_dir_from_profile(
         let canon_profile = fs::canonicalize(&profile_dir).ok()?;
 
         let desktop = profile_dir.join("Desktop");
+        let onedrive = profile_dir.join("OneDrive");
+        let onedrive_desktop = onedrive.join("Desktop");
         let downloads = profile_dir.join("Downloads");
 
         let parent = if desktop.exists() {
             ensure_no_reparse_or_symlink(&desktop).ok()?;
             if desktop.is_dir() {
-                desktop
+                // OneDrive Known Folder Move often leaves an empty remnant `%USERPROFILE%\Desktop`
+                // while the active user desktop lives at `%USERPROFILE%\OneDrive\Desktop`.
+                let desktop_is_empty = fs::read_dir(&desktop)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if desktop_is_empty
+                    && onedrive_desktop.exists()
+                    && ensure_no_reparse_or_symlink(&onedrive).is_ok()
+                    && ensure_no_reparse_or_symlink(&onedrive_desktop).is_ok()
+                    && onedrive_desktop.is_dir()
+                    && fs::canonicalize(&onedrive_desktop)
+                        .is_ok_and(|canon_od| canon_od.starts_with(&canon_profile))
+                {
+                    onedrive_desktop
+                } else {
+                    desktop
+                }
+            } else {
+                profile_dir
+            }
+        } else if onedrive_desktop.exists() {
+            ensure_no_reparse_or_symlink(&onedrive).ok()?;
+            ensure_no_reparse_or_symlink(&onedrive_desktop).ok()?;
+            if onedrive_desktop.is_dir() {
+                onedrive_desktop
             } else {
                 profile_dir
             }
@@ -177,6 +260,37 @@ pub fn is_forbidden_browse_path(path: &Path) -> bool {
     false
 }
 
+/// Returns `true` if `path` targets a sensitive system/Velox/credential location during nested
+/// remote directory browsing or file pull (`ListDir` / `PullStart`).
+///
+/// Always blocks:
+/// - `ProgramData`, `Windows`, `Windows\System32`, `systemprofile`, `AppData\*\Velox`
+/// - `AppData`, `Application Data`, `Local Settings`
+/// - Sensitive credential dot-entries (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.azure`, `.docker`,
+///   `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, `.pki`, `.password-store`, `.mozilla`,
+///   `.thunderbird`, `.config`, `.local`)
+///
+/// Preserves developer project files/folders such as `.git`, `.agent`, `.env`, `.gitignore`,
+/// and `.vscode`.
+pub fn is_forbidden_nested_browse_or_pull_path(path: &Path) -> bool {
+    if is_forbidden_system_or_velox_dir(path) {
+        return true;
+    }
+    for comp in path.components() {
+        if let Component::Normal(os_seg) = comp {
+            let seg = os_seg.to_string_lossy().to_ascii_lowercase();
+            if seg == "appdata"
+                || seg == "application data"
+                || seg == "local settings"
+                || FORBIDDEN_CREDENTIAL_DOT_ENTRIES.contains(&seg.as_str())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Checks OS-level sensitive paths (`ProgramData`, `Windows\System32`, `systemprofile`, and
 /// `AppData\{Roaming,Local}\Velox`) independently of user profile ancestor names.
 fn is_forbidden_system_or_velox_dir(path: &Path) -> bool {
@@ -192,7 +306,9 @@ fn is_forbidden_system_or_velox_dir(path: &Path) -> bool {
         if seg == "programdata" || seg == "systemprofile" {
             return true;
         }
-        if seg == "windows" && segs.get(idx + 1).is_some_and(|n| n == "system32") {
+        if (idx == 0 && seg == "windows")
+            || (seg == "windows" && segs.get(idx + 1).is_some_and(|n| n == "system32"))
+        {
             return true;
         }
         if seg == "appdata"
@@ -257,6 +373,20 @@ pub(crate) fn build_browse_roots_for_profile(profile: Option<PathBuf>) -> Vec<Pa
         }
     };
 
+    // 1. Desktop first, immediately followed by OneDrive\Desktop and OneDrive\Documents
+    //    (for Windows Known Folder Backup profiles where Desktop/Documents live under OneDrive).
+    push_safe_dir(profile_dir.join("Desktop"));
+
+    let onedrive_dir = profile_dir.join("OneDrive");
+    if !is_forbidden_system_or_velox_dir(&onedrive_dir)
+        && ensure_no_reparse_or_symlink(&onedrive_dir).is_ok()
+        && fs::symlink_metadata(&onedrive_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        push_safe_dir(onedrive_dir.join("Desktop"));
+        push_safe_dir(onedrive_dir.join("Documents"));
+    }
+
     for name in PRIORITY_USER_FOLDERS {
         push_safe_dir(profile_dir.join(name));
     }
@@ -297,7 +427,183 @@ pub(crate) fn build_browse_roots_for_profile(profile: Option<PathBuf>) -> Vec<Pa
         }
     }
 
+    #[cfg(windows)]
+    append_windows_fixed_drives_and_system_drive_dirs(&mut roots, &mut seen_lower);
+
     roots
+}
+
+/// Scans `root_dir` (e.g. `C:\`) for accessible, non-hidden, non-system top-level folders
+/// suitable for remote browsing (e.g. `C:\Projects`, `C:\Dev`, `C:\Work`).
+fn collect_safe_system_drive_top_dirs(
+    root_dir: &Path,
+    enforce_full_path_forbidden: bool,
+) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(root_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let raw_name = entry.file_name();
+        let Some(name_str) = raw_name.to_str() else {
+            continue;
+        };
+        if !is_allowed_system_drive_top_dir_name(name_str) {
+            continue;
+        }
+        let dir = entry.path();
+        if is_hidden_or_system_dir(&dir) || is_forbidden_system_or_velox_dir(&dir) {
+            continue;
+        }
+        if enforce_full_path_forbidden && is_forbidden_browse_path(&dir) {
+            continue;
+        }
+        if is_forbidden_browse_path(Path::new(name_str)) {
+            continue;
+        }
+        if ensure_no_reparse_or_symlink(&dir).is_err() {
+            continue;
+        }
+        // Only expose directories actually accessible under the active user token.
+        if fs::read_dir(&dir).is_err() {
+            continue;
+        }
+        dirs.push(dir);
+    }
+    dirs.sort_by(|a, b| {
+        a.to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&b.to_string_lossy().to_ascii_lowercase())
+    });
+    dirs
+}
+
+/// Returns `true` iff a `QueryDosDeviceW` target string belongs to a genuine local fixed disk
+/// volume (`\Device\HarddiskVolume...` or `\Device\Volume...`) and NOT a `subst` / `DefineDosDevice`
+/// directory alias (`\??\C:\ProgramData`) or network redirector.
+#[cfg(any(windows, test))]
+fn is_real_fixed_volume_dos_target(target: &str) -> bool {
+    if target.is_empty() || target.starts_with(r"\??\") {
+        return false;
+    }
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with(r"\device\harddiskvolume") || lower.starts_with(r"\device\volume")
+}
+
+/// Returns `true` iff `canon` is strictly the pure root of drive `expected_letter` (e.g.
+/// `\\?\D:\` or `D:\`) with zero extra subdirectories, preventing `subst` or mounted-folder
+/// aliases from silently pointing at subdirectories like `C:\ProgramData`.
+#[cfg(any(windows, test))]
+fn is_canonical_pure_drive_root(canon: &Path, expected_letter: u8) -> bool {
+    let mut comps = canon.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return false;
+    };
+    let matches_letter = match prefix.kind() {
+        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+            d.eq_ignore_ascii_case(&expected_letter)
+        }
+        _ => false,
+    };
+    matches_letter && matches!(comps.next(), Some(Component::RootDir)) && comps.next().is_none()
+}
+
+#[cfg(windows)]
+fn query_dos_device_primary_target(letter: u8) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    // `QueryDosDeviceW` expects `"D:"` (NO trailing backslash).
+    let dev_name: [u16; 3] = [u16::from(letter), u16::from(b':'), 0];
+    let mut buf = [0u16; 512];
+    // SAFETY: `dev_name` is a valid NUL-terminated UTF-16 DOS device name; `buf` is writable.
+    let len = unsafe { QueryDosDeviceW(PCWSTR::from_raw(dev_name.as_ptr()), Some(&mut buf)) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let first_end = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+    if first_end == 0 {
+        return None;
+    }
+    Some(OsString::from_wide(&slice[..first_end]).to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn append_windows_fixed_drives_and_system_drive_dirs(
+    roots: &mut Vec<PathBuf>,
+    seen_lower: &mut HashSet<String>,
+) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_FIXED: u32 = 3;
+    let sys_drive = crate::service::system_drive_letter();
+
+    // 1. Secondary local fixed drives (`D:\`..`Z:\`, excluding the OS system drive if non-C:).
+    //    Strictly checks `GetDriveTypeW == DRIVE_FIXED`, verifies via `QueryDosDeviceW` that the
+    //    drive maps to a real `\Device\HarddiskVolume` / `\Device\Volume` (blocking `subst` /
+    //    `DefineDosDevice` aliases like `\??\C:\ProgramData`), confirms `canonicalize` resolves
+    //    exclusively to the same drive root with zero extra segments, and verifies readability.
+    for letter in b'D'..=b'Z' {
+        if letter.eq_ignore_ascii_case(&sys_drive) {
+            continue;
+        }
+        let root_wide: [u16; 4] = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `root_wide` is a valid NUL-terminated UTF-16 drive root path like `D:\`.
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR::from_raw(root_wide.as_ptr())) };
+        if drive_type != DRIVE_FIXED {
+            continue;
+        }
+        let Some(dos_target) = query_dos_device_primary_target(letter) else {
+            continue;
+        };
+        if !is_real_fixed_volume_dos_target(&dos_target) {
+            continue;
+        }
+        let drive_root = PathBuf::from(format!("{}:\\", letter as char));
+        if is_forbidden_browse_path(&drive_root)
+            || ensure_no_reparse_or_symlink(&drive_root).is_err()
+        {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&drive_root) else {
+            continue;
+        };
+        if !is_canonical_pure_drive_root(&canon, letter) || is_forbidden_browse_path(&canon) {
+            continue;
+        }
+        // NTFS volume roots naturally carry `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM`, so
+        // do NOT run `is_hidden_or_system_dir` here; instead verify the volume is readable.
+        if fs::read_dir(&drive_root).is_err() {
+            continue;
+        }
+        let key = drive_root.to_string_lossy().to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            roots.push(drive_root);
+        }
+    }
+
+    // 2. Non-system top-level directories on the system drive (`C:\`), e.g. `C:\Projects`, `C:\Dev`,
+    //    WITHOUT ever exposing `C:\` itself, `C:\Windows`, `C:\ProgramData`, or `C:\Users`.
+    let sys_root = PathBuf::from(format!("{}:\\", sys_drive as char));
+    for dir in collect_safe_system_drive_top_dirs(&sys_root, true) {
+        let key = dir.to_string_lossy().to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            roots.push(dir);
+        }
+    }
 }
 
 fn is_hidden_or_system_dir(path: &Path) -> bool {
@@ -384,6 +690,9 @@ pub fn build_host_file_sync_handler(
                 allow_push,
                 allow_browse_and_pull,
                 allowed_browse_roots: Some(browse_roots),
+                path_filter: Some(Arc::new(|p: &Path| {
+                    !is_forbidden_nested_browse_or_pull_path(p)
+                })),
                 cancel: Some(cancel_token),
                 on_progress: None,
                 on_push_received,
@@ -474,6 +783,26 @@ fn build_files_clipboard_payload(
     Some(payload)
 }
 
+/// Purely lexical pre-I/O validator for Host `Ctrl+C` (`CF_HDROP`) file push selections.
+/// Blocks UNC (`\\attacker\share`), NT devices (`\\.\pipe\...`), verbatim paths (`\\?\...`),
+/// NTFS ADS (`:`), traversal (`..`), non-UTF-8 paths, and protected Velox/system directories
+/// BEFORE any filesystem syscall runs.
+fn validate_clipboard_push_paths_lexical(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        let Some(p_str) = p.to_str() else {
+            return Err("non-UTF-8 path disallowed in clipboard file push".to_owned());
+        };
+        validate_host_browse_path_lexical(p_str).map_err(|err| err.to_string())?;
+        if is_forbidden_system_or_velox_dir(p) {
+            return Err(format!(
+                "protected Velox/system path disallowed: {}",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Automatically pushes files/folders copied via `Ctrl+C` (`CF_HDROP`) on the Windows Host
 /// to the connected full-control client over QUIC stream `0x05` (`place_in_clipboard = true`),
 /// enforcing Smart Exclude, size/count guardrails (`<= 256 MiB`, `<= 2_000` files), and throttling.
@@ -487,8 +816,11 @@ pub async fn push_clipboard_files_to_client(
     if paths.is_empty() || shutdown.load(Ordering::Relaxed) {
         return;
     }
-    if paths.iter().any(|p| is_forbidden_system_or_velox_dir(p)) {
-        tracing::warn!("blocking Host Ctrl+C file auto-push for protected Velox/system path");
+    if let Err(reason) = validate_clipboard_push_paths_lexical(&paths) {
+        tracing::warn!(
+            reason = %reason,
+            "blocking Host Ctrl+C file auto-push: invalid or protected path"
+        );
         return;
     }
     let Some(_in_flight) = guard.try_begin(files_hash) else {
@@ -509,6 +841,14 @@ pub async fn push_clipboard_files_to_client(
         let _guard = scan_scope.enter()?;
         for p in &paths_for_scan {
             ensure_no_reparse_or_symlink(p)?;
+            if let Ok(canon) = fs::canonicalize(p) {
+                if is_forbidden_system_or_velox_dir(&canon) {
+                    return Err(FileSyncError::InvalidPath {
+                        path: p.to_string_lossy().into_owned(),
+                        reason: "canonical path resolves to protected Velox/system directory",
+                    });
+                }
+            }
         }
         scan_paths_for_transfer(&paths_for_scan, true)
     })
@@ -517,7 +857,11 @@ pub async fn push_clipboard_files_to_client(
     let bundle = match scan_res {
         Ok(Ok(bundle)) => bundle,
         Ok(Err(err)) => {
-            tracing::debug!(error = %err, "Host Ctrl+C file auto-push skipped during scan");
+            tracing::warn!(
+                paths_count = paths.len(),
+                error = %err,
+                "Host Ctrl+C file auto-push skipped during scan"
+            );
             return;
         }
         Err(err) => {
@@ -530,7 +874,7 @@ pub async fn push_clipboard_files_to_client(
         return;
     }
     if bundle.files.len() > AUTO_PUSH_MAX_FILES {
-        tracing::info!(
+        tracing::warn!(
             files = bundle.files.len(),
             max_files = AUTO_PUSH_MAX_FILES,
             root = %bundle.root_name,
@@ -539,7 +883,7 @@ pub async fn push_clipboard_files_to_client(
         return;
     }
     if bundle.total_bytes > AUTO_PUSH_MAX_BYTES {
-        tracing::info!(
+        tracing::warn!(
             total_bytes = bundle.total_bytes,
             max_bytes = AUTO_PUSH_MAX_BYTES,
             root = %bundle.root_name,
@@ -640,11 +984,27 @@ mod tests {
             Some(profile.join("Downloads").join(RECEIVED_FOLDER_NAME))
         );
 
-        // Desktop exists -> <profile>\Desktop\Velox Received (works identically in SYSTEM mode with valid user profile)
-        fs::create_dir_all(profile.join("Desktop")).expect("mkdir Desktop");
+        // OneDrive\Desktop exists while Desktop does not -> <profile>\OneDrive\Desktop\Velox Received
+        let onedrive_desktop = profile.join("OneDrive").join("Desktop");
+        fs::create_dir_all(&onedrive_desktop).expect("mkdir OneDrive/Desktop");
         assert_eq!(
             resolve_receive_dir_from_profile(Some(profile.clone()), true),
-            Some(profile.join("Desktop").join(RECEIVED_FOLDER_NAME))
+            Some(onedrive_desktop.join(RECEIVED_FOLDER_NAME))
+        );
+
+        // Empty remnant Desktop alongside OneDrive\Desktop (OneDrive Known Folder Move) -> still picks OneDrive\Desktop!
+        let desktop = profile.join("Desktop");
+        fs::create_dir_all(&desktop).expect("mkdir empty Desktop");
+        assert_eq!(
+            resolve_receive_dir_from_profile(Some(profile.clone()), true),
+            Some(onedrive_desktop.join(RECEIVED_FOLDER_NAME))
+        );
+
+        // Non-empty Desktop -> <profile>\Desktop\Velox Received takes priority (works identically in SYSTEM mode)
+        fs::write(desktop.join("readme.txt"), b"desktop file").expect("seed Desktop");
+        assert_eq!(
+            resolve_receive_dir_from_profile(Some(profile.clone()), true),
+            Some(desktop.join(RECEIVED_FOLDER_NAME))
         );
 
         // Fail-closed in SYSTEM mode when no active console user is logged in (NEVER C:\Windows\Temp!).
@@ -719,6 +1079,213 @@ mod tests {
         assert!(denied_programdata.entries.is_empty());
 
         let _ = fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn onedrive_desktop_included_and_system_drive_filters_block_sensitive_paths() {
+        // Explicit path guards for C:\Windows, ProgramData\Velox, AppData, and dot-dirs even on D:\ or OneDrive.
+        assert!(is_forbidden_browse_path(Path::new(r"C:\Windows")));
+        assert!(is_forbidden_browse_path(Path::new(r"C:\Windows\System32")));
+        assert!(is_forbidden_browse_path(Path::new(r"D:\ProgramData\Velox")));
+        assert!(is_forbidden_browse_path(Path::new(r"D:\.ssh\id_ed25519")));
+        assert!(is_forbidden_browse_path(Path::new(
+            r"C:\Users\Cosmin\OneDrive\.aws\credentials"
+        )));
+        assert!(is_forbidden_browse_path(Path::new(
+            r"C:\Users\Cosmin\OneDrive\AppData\Roaming\Velox"
+        )));
+        assert!(!is_forbidden_browse_path(Path::new(r"C:\Projects\velox")));
+        assert!(!is_forbidden_browse_path(Path::new(
+            r"C:\Projects\velox\windows"
+        )));
+        assert!(!is_forbidden_browse_path(Path::new(
+            r"C:\Users\Cosmin\OneDrive\Desktop"
+        )));
+
+        // Top-level system drive (C:\) filter rejects every OS/system/dot/dollar folder and permits user work dirs.
+        for blocked in [
+            "Windows",
+            "ProgramData",
+            "Program Files",
+            "Program Files (x86)",
+            "Users",
+            "PerfLogs",
+            "Recovery",
+            "$Recycle.Bin",
+            "System Volume Information",
+            "MSOCache",
+            "Intel",
+            "AMD",
+            "NVIDIA",
+            "Boot",
+            "EFI",
+            "Documents and Settings",
+            "Config.Msi",
+            ".ssh",
+            "$Windows.~BT",
+        ] {
+            assert!(
+                !is_allowed_system_drive_top_dir_name(blocked),
+                "expected system drive top dir {blocked:?} to be blocked"
+            );
+        }
+        for allowed in ["Projects", "Dev", "Work", "Games"] {
+            assert!(
+                is_allowed_system_drive_top_dir_name(allowed),
+                "expected system drive top dir {allowed:?} to be allowed"
+            );
+        }
+
+        // Verify OneDrive\Desktop and OneDrive\Documents are placed immediately after Desktop.
+        let profile = make_temp_profile("onedrive_roots");
+        let desktop = profile.join("Desktop");
+        let od_desktop = profile.join("OneDrive").join("Desktop");
+        let od_docs = profile.join("OneDrive").join("Documents");
+        let docs = profile.join("Documents");
+        fs::create_dir_all(&desktop).expect("mkdir Desktop");
+        fs::create_dir_all(&od_desktop).expect("mkdir OneDrive/Desktop");
+        fs::create_dir_all(&od_docs).expect("mkdir OneDrive/Documents");
+        fs::create_dir_all(&docs).expect("mkdir Documents");
+
+        let roots = build_browse_roots_for_profile(Some(profile.clone()));
+        let pos_desktop = roots.iter().position(|p| p == &desktop).expect("Desktop present");
+        let pos_od_desktop = roots
+            .iter()
+            .position(|p| p == &od_desktop)
+            .expect("OneDrive/Desktop present");
+        let pos_od_docs = roots
+            .iter()
+            .position(|p| p == &od_docs)
+            .expect("OneDrive/Documents present");
+        let pos_docs = roots.iter().position(|p| p == &docs).expect("Documents present");
+        assert_eq!(pos_desktop, 0);
+        assert_eq!(pos_od_desktop, 1);
+        assert_eq!(pos_od_docs, 2);
+        assert!(pos_docs > pos_od_docs);
+
+        // Simulated C:\ root scan keeps only safe non-system top-level directories.
+        let fake_c = make_temp_profile("fake_c_root");
+        for dir in [
+            "Windows",
+            "ProgramData",
+            "Program Files",
+            "Users",
+            "$Recycle.Bin",
+            ".ssh",
+            "AppData",
+            "Projects",
+            "Work",
+        ] {
+            fs::create_dir_all(fake_c.join(dir)).expect("mkdir fake C child");
+        }
+        let safe_c_dirs = collect_safe_system_drive_top_dirs(&fake_c, false);
+        assert_eq!(
+            safe_c_dirs,
+            vec![fake_c.join("Projects"), fake_c.join("Work")]
+        );
+
+        let _ = fs::remove_dir_all(&profile);
+        let _ = fs::remove_dir_all(&fake_c);
+    }
+
+    #[test]
+    fn nested_path_filter_blocks_credentials_and_system_while_allowing_project_dotfiles() {
+        // Blocked credential & system paths (including under D:\ and OneDrive).
+        for denied in [
+            r"C:\ProgramData\Velox\host_key.der",
+            r"D:\ProgramData\Velox",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows",
+            r"C:\Users\Cosmin\AppData\Roaming\Velox",
+            r"D:\Backup\AppData\Local\Google",
+            r"D:\.ssh\id_ed25519",
+            r"C:\Users\Cosmin\OneDrive\.aws\credentials",
+            r"D:\Dev\.gnupg\secring.gpg",
+            r"D:\Dev\.kube\config",
+            r"D:\Dev\.azure\accessTokens.json",
+            r"D:\Dev\.docker\config.json",
+            r"D:\Dev\.npmrc",
+            r"D:\Dev\.netrc",
+            r"D:\Dev\.pypirc",
+            r"D:\Dev\.git-credentials",
+            r"D:\Dev\.pki\nssdb",
+            r"D:\Dev\.password-store\bank.gpg",
+            r"D:\Dev\.mozilla\firefox",
+            r"D:\Dev\.thunderbird\profile",
+            r"D:\Dev\.config\gh\hosts.yml",
+            r"D:\Dev\.local\share",
+        ] {
+            assert!(
+                is_forbidden_nested_browse_or_pull_path(Path::new(denied)),
+                "expected nested path {denied:?} to be blocked"
+            );
+        }
+
+        // Allowed user project dotfiles (.git, .agent, .env, .gitignore, .vscode).
+        for allowed in [
+            r"C:\Projects\velox\.git\HEAD",
+            r"C:\Projects\velox\.agent\rules\protocollo-rigido.md",
+            r"D:\Work\app\.env",
+            r"D:\Work\app\.gitignore",
+            r"D:\Work\app\.vscode\settings.json",
+            r"C:\Users\Cosmin\Desktop\report.pdf",
+        ] {
+            assert!(
+                !is_forbidden_nested_browse_or_pull_path(Path::new(allowed)),
+                "expected project path {allowed:?} to be allowed"
+            );
+        }
+
+        // Anti-subst / DefineDosDevice guards.
+        assert!(is_real_fixed_volume_dos_target(r"\Device\HarddiskVolume3"));
+        assert!(is_real_fixed_volume_dos_target(
+            r"\Device\Volume{12345678-1234-1234-1234-123456789abc}"
+        ));
+        assert!(!is_real_fixed_volume_dos_target(r"\??\C:\ProgramData"));
+        assert!(!is_real_fixed_volume_dos_target(
+            r"\Device\LanmanRedirector\;Z:000000000001\server\share"
+        ));
+        assert!(!is_real_fixed_volume_dos_target(""));
+
+        #[cfg(windows)]
+        {
+            assert!(is_canonical_pure_drive_root(Path::new(r"\\?\D:\"), b'D'));
+            assert!(is_canonical_pure_drive_root(Path::new(r"D:\"), b'd'));
+            assert!(!is_canonical_pure_drive_root(
+                Path::new(r"\\?\C:\ProgramData"),
+                b'X'
+            ));
+            assert!(!is_canonical_pure_drive_root(
+                Path::new(r"\\?\D:\Subdir"),
+                b'D'
+            ));
+            assert!(!is_canonical_pure_drive_root(Path::new(r"\\?\C:\"), b'D'));
+        }
+    }
+
+    #[test]
+    fn clipboard_push_lexical_validator_rejects_unc_nt_device_ads_and_protected_paths() {
+        assert!(validate_clipboard_push_paths_lexical(&[PathBuf::from(
+            r"C:\Users\Cosmin\Desktop\notes.txt"
+        )])
+        .is_ok());
+
+        for bad in [
+            r"\\attacker\share\payload.txt",
+            r"//attacker/share/payload.txt",
+            r"\\.\pipe\velox",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows\win.ini",
+            r"C:\Users\Cosmin\Desktop\file.txt:Zone.Identifier",
+            r"C:\Users\Cosmin\..\Windows\win.ini",
+            r"C:\ProgramData\Velox\host_key.der",
+            r"C:\Windows\System32\drivers\etc\hosts",
+            r"C:\Users\Cosmin\AppData\Roaming\Velox\access.key",
+        ] {
+            assert!(
+                validate_clipboard_push_paths_lexical(&[PathBuf::from(bad)]).is_err(),
+                "expected clipboard push lexical validator to reject {bad:?}"
+            );
+        }
     }
 
     #[test]

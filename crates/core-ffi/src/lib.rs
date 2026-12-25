@@ -784,6 +784,7 @@ fn finish_client_session(
                         allow_push,
                         allow_browse_and_pull: false,
                         allowed_browse_roots: None,
+                        path_filter: None,
                         cancel: None,
                         on_progress: Some(Arc::new(move |p| {
                             update_tracked_progress(&state_prog, p);
@@ -1783,6 +1784,7 @@ impl VeloxPhoneHostHandle {
                             allow_push: has_dir,
                             allow_browse_and_pull: has_dir,
                             allowed_browse_roots: allowed_roots,
+                            path_filter: None,
                             cancel: Some(cancel_tok),
                             on_progress: Some(Arc::new(move |p| {
                                 update_tracked_progress(&state_prog, p);

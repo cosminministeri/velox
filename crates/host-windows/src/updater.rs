@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{is_allowed_discovery_source, is_tailscale_or_loopback_source};
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.9.1";
+pub const APP_VERSION: &str = "0.10.0";
 
 /// TCP port for the built-in local LAN / Tailscale peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -25,7 +25,7 @@ pub const UPDATE_HTTP_PORT: u16 = 47987;
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.9.1";
+const USER_AGENT: &str = "Velox-Updater/0.10.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -37,7 +37,7 @@ const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
 const MAX_JSON_DEPTH: usize = 32;
 #[cfg(windows)]
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_ANDROID_VERSION_CODE: u32 = 12;
+const DEFAULT_ANDROID_VERSION_CODE: u32 = 13;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_PARALLEL_PEER_PROBES: usize = 6;
@@ -45,6 +45,7 @@ const PEER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_ACCEPT_POLL: Duration = Duration::from_millis(100);
 const STAGED_EXE_FILENAME: &str = "Velox-staged.exe";
+const STAGED_INSTALLER_FILENAME: &str = "Velox-Setup-update.exe";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -57,6 +58,7 @@ pub struct AvailableUpdate {
     pub size: Option<u64>,
     pub source_label: String,
     pub use_github_auth: bool,
+    pub is_installer: bool,
 }
 
 /// Handle for the background peer-to-peer HTTP update server thread.
@@ -1633,6 +1635,7 @@ fn parse_peer_manifest_update(
         size,
         source_label: format!("Peer {peer_ip}"),
         use_github_auth: false,
+        is_installer: false,
     })
 }
 
@@ -1663,13 +1666,20 @@ fn parse_github_release_update(
         .filter(|v| parse_semver(v).is_some())
         .ok_or_else(|| "tag_name GitHub non valido".to_owned())?;
 
+    let mut fallback_exe: Option<AvailableUpdate> = None;
+
     for asset in json_get_array_objects(release_json, "assets") {
         let Some(name) = json_get_string(asset, "name") else {
             continue;
         };
-        if !name.eq_ignore_ascii_case("Velox.exe") {
+        let is_installer = if name.eq_ignore_ascii_case("Velox-Setup.exe") {
+            true
+        } else if name.eq_ignore_ascii_case("Velox.exe") {
+            false
+        } else {
             continue;
-        }
+        };
+
         let api_url = json_get_string(asset, "url");
         let browser_url = json_get_string(asset, "browser_download_url");
         let (download_url, use_github_auth) = if has_token {
@@ -1687,23 +1697,36 @@ fn parse_github_release_update(
             }
         };
 
-        let sha256 = json_get_string(asset, "digest").and_then(|d| normalize_sha256_hex(&d));
+        let sha256 = match json_get_string(asset, "digest") {
+            Some(raw_digest) => match normalize_sha256_hex(&raw_digest) {
+                Some(hex) => Some(hex),
+                None => return Err("digest SHA-256 asset GitHub malformato".to_owned()),
+            },
+            None => None,
+        };
         let size = json_get_u64(asset, "size");
         if size.is_some_and(|sz| !(MIN_UPDATE_EXE_BYTES..=MAX_UPDATE_EXE_BYTES).contains(&sz)) {
-            return Err("dimensione asset Velox.exe su GitHub non valida".to_owned());
+            return Err(format!("dimensione asset {name} su GitHub non valida"));
         }
 
-        return Ok(Some(AvailableUpdate {
-            version,
+        let candidate = AvailableUpdate {
+            version: version.clone(),
             download_url,
             sha256,
             size,
             source_label: "GitHub".to_owned(),
             use_github_auth,
-        }));
+            is_installer,
+        };
+        if is_installer {
+            return Ok(Some(candidate));
+        }
+        if fallback_exe.is_none() {
+            fallback_exe = Some(candidate);
+        }
     }
 
-    Ok(None)
+    Ok(fallback_exe)
 }
 
 #[cfg(windows)]
@@ -1882,15 +1905,37 @@ fn local_appdata_velox_dir() -> Option<PathBuf> {
         .map(|base| PathBuf::from(base).join("Velox"))
 }
 
-fn create_local_appdata_staging_file() -> Result<(PathBuf, File, bool), String> {
+fn create_local_appdata_staging_file_named(filename: &str) -> Result<(PathBuf, File, bool), String> {
     let fallback_dir = local_appdata_velox_dir()
         .ok_or_else(|| "Cartella %LOCALAPPDATA%\\Velox non disponibile.".to_owned())?;
     fs::create_dir_all(&fallback_dir)
         .map_err(|_| "Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.".to_owned())?;
-    let fallback_staged = fallback_dir.join(STAGED_EXE_FILENAME);
+    if !is_safe_non_reparse_dir(&fallback_dir) {
+        return Err(
+            "Cartella %LOCALAPPDATA%\\Velox non sicura (symlink o reparse point).".to_owned(),
+        );
+    }
+    let fallback_staged = fallback_dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&fallback_staged) {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if meta.file_type().is_symlink() || meta.is_dir() || is_reparse {
+            return Err("File temporaneo di aggiornamento non sicuro (symlink/reparse).".to_owned());
+        }
+    }
     let file = File::create(&fallback_staged)
         .map_err(|_| "Impossibile scrivere file temporaneo di aggiornamento.".to_owned())?;
     Ok((fallback_staged, file, true))
+}
+
+fn create_local_appdata_staging_file() -> Result<(PathBuf, File, bool), String> {
+    create_local_appdata_staging_file_named(STAGED_EXE_FILENAME)
 }
 
 fn create_staging_file(
@@ -2038,6 +2083,20 @@ pub fn download_and_launch_updater(
         .map_err(|e| format!("impossibile determinare percorso eseguibile: {e}"))?;
     let parsed_url = parse_url(&update.download_url)?;
 
+    if update.is_installer {
+        if !parsed_url.is_https {
+            return Err("download installer consentito solo via HTTPS".to_owned());
+        }
+        if update
+            .sha256
+            .as_deref()
+            .and_then(normalize_sha256_hex)
+            .is_none()
+        {
+            return Err("SHA-256 obbligatorio per l'installer Velox-Setup.exe".to_owned());
+        }
+    }
+
     if !parsed_url.is_https {
         let peer_ip: IpAddr = parsed_url
             .host
@@ -2061,10 +2120,14 @@ pub fn download_and_launch_updater(
 
     let service_installed = crate::service::is_velox_service_installed();
     let elevated = crate::input::win32::is_current_process_elevated();
-    // Always stage in `%LOCALAPPDATA%\Velox` when `VeloxService` is installed so secondary copies
-    // (e.g. Desktop\Velox.exe) never leave an orphaned `Velox-staged.exe` on the Desktop.
-    let (staged_path, mut file, used_local_fallback) =
-        create_staging_file(&current_exe, service_installed)?;
+    // Stage Inno Setup installer strictly in `%LOCALAPPDATA%\Velox\Velox-Setup-update.exe`
+    // (non-reparse dir) so Program Files and Desktop stay clean. For direct EXE updates, stage in
+    // `%LOCALAPPDATA%\Velox\Velox-staged.exe` whenever `VeloxService` is installed.
+    let (staged_path, mut file, used_local_fallback) = if update.is_installer {
+        create_local_appdata_staging_file_named(STAGED_INSTALLER_FILENAME)?
+    } else {
+        create_staging_file(&current_exe, service_installed)?
+    };
     let mut staged_guard = StagedFileGuard::new(staged_path.clone());
 
     let mut hasher = Sha256::new();
@@ -2154,6 +2217,34 @@ pub fn download_and_launch_updater(
         .is_some_and(|exp| !computed_sha256.eq_ignore_ascii_case(exp))
     {
         return Err("verifica SHA-256 fallita: file corrotto o alterato".to_owned());
+    }
+
+    if update.is_installer {
+        let installer_args: [OsString; 5] = [
+            OsString::from("/VERYSILENT"),
+            OsString::from("/SUPPRESSMSGBOXES"),
+            OsString::from("/NORESTART"),
+            OsString::from("/CLOSEAPPLICATIONS"),
+            OsString::from("/SP-"),
+        ];
+        if !elevated {
+            spawn_staged_updater_elevated(&staged_path, &installer_args)?;
+        } else {
+            let mut cmd = Command::new(&staged_path);
+            cmd.args(&installer_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("avvio installer aggiornamento fallito: {e}"))?;
+        }
+        staged_guard.disarm();
+        return Ok(());
     }
 
     let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -2610,12 +2701,39 @@ fn is_safe_staged_cleanup_path(staged: &Path, current_exe: &Path) -> bool {
     is_safe_staged_cleanup_path_with(staged, current_exe, fallback_dir.as_deref())
 }
 
+/// Best-effort anti-reparse cleanup of `%LOCALAPPDATA%\Velox\Velox-Setup-update.exe` after a
+/// silent Inno Setup self-update completes. If the old installer is still exiting, removal fails
+/// silently and will retry on the next launch.
+fn cleanup_staged_installer_best_effort(current_exe: &Path) {
+    let Some(velox_dir) = local_appdata_velox_dir() else {
+        return;
+    };
+    if !is_safe_non_reparse_dir(&velox_dir) {
+        return;
+    }
+    let candidate = velox_dir.join(STAGED_INSTALLER_FILENAME);
+    if !is_safe_non_reparse_file(&candidate) {
+        return;
+    }
+    let (Ok(canon_cand), Ok(canon_cur)) =
+        (fs::canonicalize(&candidate), fs::canonicalize(current_exe))
+    else {
+        return;
+    };
+    if canon_cand == canon_cur {
+        return;
+    }
+    let _ = fs::remove_file(&candidate);
+}
+
 /// Removes the temporary `Velox-staged.exe` file in the current executable's directory when
-/// launched with `--cleanup-staged <path>`.
+/// launched with `--cleanup-staged <path>`, and performs best-effort cleanup of any leftover
+/// `%LOCALAPPDATA%\Velox\Velox-Setup-update.exe`.
 pub fn cleanup_staged_updater_if_requested(args: &[OsString]) {
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };
+    cleanup_staged_installer_best_effort(&current_exe);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg.to_str() == Some("--cleanup-staged") {
@@ -2698,8 +2816,9 @@ mod tests {
         assert_eq!(peer_upd.sha256.as_deref(), Some(sha));
         assert_eq!(peer_upd.size, Some(2_097_152));
         assert!(!peer_upd.use_github_auth);
+        assert!(!peer_upd.is_installer);
 
-        // GitHub Releases JSON with nested author.url and multiple assets.
+        // GitHub Releases JSON with nested author.url and legacy Velox.exe fallback (no Velox-Setup.exe).
         let gh_json = format!(
             r#"{{
               "url": "https://api.github.com/repos/cosminministeri/velox/releases/99",
@@ -2735,6 +2854,7 @@ mod tests {
         assert_eq!(public_upd.sha256.as_deref(), Some(sha));
         assert_eq!(public_upd.size, Some(3_145_728));
         assert!(!public_upd.use_github_auth);
+        assert!(!public_upd.is_installer);
 
         let private_upd = parse_github_release_update(&gh_json, true)
             .expect("private github parse")
@@ -2744,6 +2864,90 @@ mod tests {
             "https://api.github.com/repos/cosminministeri/velox/releases/assets/2"
         );
         assert!(private_upd.use_github_auth);
+        assert!(!private_upd.is_installer);
+
+        // GitHub Releases JSON containing both Velox.exe (first) and Velox-Setup.exe (second):
+        // must prefer Velox-Setup.exe with `is_installer = true`.
+        let setup_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let gh_setup_json = format!(
+            r#"{{
+              "tag_name": "v0.10.0",
+              "assets": [
+                {{
+                  "url": "https://api.github.com/repos/cosminministeri/velox/releases/assets/10",
+                  "name": "Velox.exe",
+                  "size": 12000000,
+                  "digest": "sha256:{sha}",
+                  "browser_download_url": "https://github.com/cosminministeri/velox/releases/download/v0.10.0/Velox.exe"
+                }},
+                {{
+                  "url": "https://api.github.com/repos/cosminministeri/velox/releases/assets/11",
+                  "name": "Velox-Setup.exe",
+                  "size": 6500000,
+                  "digest": "sha256:{setup_sha}",
+                  "browser_download_url": "https://github.com/cosminministeri/velox/releases/download/v0.10.0/Velox-Setup.exe"
+                }}
+              ]
+            }}"#
+        );
+        let setup_public = parse_github_release_update(&gh_setup_json, false)
+            .expect("public setup parse")
+            .expect("setup asset found");
+        assert_eq!(setup_public.version, "v0.10.0");
+        assert_eq!(
+            setup_public.download_url,
+            "https://github.com/cosminministeri/velox/releases/download/v0.10.0/Velox-Setup.exe"
+        );
+        assert_eq!(setup_public.sha256.as_deref(), Some(setup_sha));
+        assert_eq!(setup_public.size, Some(6_500_000));
+        assert!(!setup_public.use_github_auth);
+        assert!(setup_public.is_installer);
+
+        let setup_private = parse_github_release_update(&gh_setup_json, true)
+            .expect("private setup parse")
+            .expect("setup asset found");
+        assert_eq!(
+            setup_private.download_url,
+            "https://api.github.com/repos/cosminministeri/velox/releases/assets/11"
+        );
+        assert!(setup_private.use_github_auth);
+        assert!(setup_private.is_installer);
+
+        // Malformed GitHub digest must fail closed instead of silently degrading to None.
+        let bad_digest_json = r#"{
+          "tag_name": "v0.10.1",
+          "assets": [
+            {
+              "name": "Velox-Setup.exe",
+              "size": 6500000,
+              "digest": "sha256:not-a-valid-hex-digest",
+              "browser_download_url": "https://github.com/cosminministeri/velox/releases/download/v0.10.1/Velox-Setup.exe"
+            }
+          ]
+        }"#;
+        assert!(parse_github_release_update(bad_digest_json, false).is_err());
+
+        // Missing or malformed SHA-256 on an installer update must fail closed before network/disk I/O.
+        let installer_missing_sha = AvailableUpdate {
+            version: "v0.10.1".to_owned(),
+            download_url: "https://github.com/cosminministeri/velox/releases/download/v0.10.1/Velox-Setup.exe".to_owned(),
+            sha256: None,
+            size: Some(6_500_000),
+            source_label: "GitHub".to_owned(),
+            use_github_auth: false,
+            is_installer: true,
+        };
+        let err_missing_sha = download_and_launch_updater(&installer_missing_sha, Path::new("."))
+            .expect_err("installer without SHA-256 must fail closed");
+        assert!(err_missing_sha.contains("SHA-256 obbligatorio"));
+
+        let installer_bad_sha = AvailableUpdate {
+            sha256: Some("short-bad-hash".to_owned()),
+            ..installer_missing_sha
+        };
+        let err_bad_sha = download_and_launch_updater(&installer_bad_sha, Path::new("."))
+            .expect_err("installer with malformed SHA-256 must fail closed");
+        assert!(err_bad_sha.contains("SHA-256 obbligatorio"));
 
         // Deeply nested JSON must fail safely without stack overflow.
         let deep = "[".repeat(128);
@@ -2999,12 +3203,13 @@ mod tests {
 
         // 5. Static manifest.json override advertises newer version cleanly to check_peer_addr_for_update.
         let override_manifest = format!(
-            r#"{{"version":"0.10.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
+            r#"{{"version":"0.11.0","windows_url":"/velox-update/Velox.exe","windows_sha256":"{expected_exe_sha}","windows_size":{}}}"#,
             fake_exe_bytes.len()
         );
         fs::write(updates_dir.join("manifest.json"), override_manifest).expect("write override");
         let detected = check_peer_addr_for_update(addr).expect("check loopback peer");
-        assert_eq!(detected.version, "0.10.0");
+        assert_eq!(detected.version, "0.11.0");
+        assert!(!detected.is_installer);
         assert!(is_newer_version(APP_VERSION, &detected.version));
 
         handle.stop();

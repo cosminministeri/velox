@@ -4426,6 +4426,7 @@ mod tests {
                         allow_push: true,
                         allow_browse_and_pull: true,
                         allowed_browse_roots: Some(vec![rx_dir]),
+                        path_filter: None,
                         cancel: None,
                         on_progress: None,
                         on_push_received: Some(Arc::new(move |res| {
@@ -4478,6 +4479,7 @@ mod tests {
                         allow_push: true,
                         allow_browse_and_pull: false,
                         allowed_browse_roots: None,
+                        path_filter: None,
                         cancel: None,
                         on_progress: None,
                         on_push_received: Some(Arc::new(move |res| {
@@ -5015,6 +5017,7 @@ mod tests {
                         allow_push: true,
                         allow_browse_and_pull: true,
                         allowed_browse_roots: Some(vec![root]),
+                        path_filter: None,
                         cancel: None,
                         on_progress: None,
                         on_push_received: None,

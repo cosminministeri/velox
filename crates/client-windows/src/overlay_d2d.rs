@@ -17,9 +17,21 @@ use velox_core::stats::SessionStats;
 use crate::input_map::{format_overlay_stats_line, HudTelemetry};
 
 /// Discreet collapsed `V` badge size in DIPs.
-pub const BADGE_SIZE_DIP: f32 = 28.0;
+pub const BADGE_SIZE_DIP: f32 = 34.0;
+/// Gap between the collapsed `V` badge and the adjacent quick-access / toast pill in DIPs.
+pub const BADGE_GAP_DIP: f32 = 6.0;
+/// Compact collapsed `⇄ File` 1-click quick-access pill width in DIPs.
+pub const BADGE_FILES_PILL_WIDTH_DIP: f32 = 62.0;
+/// Total collapsed idle toolbar width (`V` + gap + `⇄ File`) in DIPs (`102.0`).
+pub const BADGE_IDLE_TOTAL_WIDTH_DIP: f32 =
+    BADGE_SIZE_DIP + BADGE_GAP_DIP + BADGE_FILES_PILL_WIDTH_DIP;
 /// Collapsed compact transfer progress pill width when an Ag-Sync transfer is running.
 pub const BADGE_TRANSFER_WIDTH_DIP: f32 = 168.0;
+/// Collapsed compact toast pill width shown next to `V` when a notification toast is active.
+pub const BADGE_TOAST_WIDTH_DIP: f32 = 256.0;
+/// Total collapsed toast toolbar width (`V` + gap + toast pill) in DIPs (`296.0`).
+pub const BADGE_TOAST_TOTAL_WIDTH_DIP: f32 =
+    BADGE_SIZE_DIP + BADGE_GAP_DIP + BADGE_TOAST_WIDTH_DIP;
 /// Expanded Main Overlay Menu width in DIPs.
 pub const MENU_WIDTH_DIP: f32 = 304.0;
 /// Expanded `File & Progetti (Ag-Sync)` panel width in DIPs.
@@ -148,6 +160,14 @@ impl OverlayTransferStatus {
         } else {
             format!("{arrow} {pct}%")
         }
+    }
+
+    /// Returns the trimmed non-empty toast text when a transient overlay notification is active.
+    pub fn active_toast(&self) -> Option<&str> {
+        self.toast_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -388,6 +408,7 @@ pub struct FilesViewLayout {
     pub status_card_rect: DipRect,
     pub progress_track_rect: DipRect,
     pub browse_label_y: f32,
+    pub browse_hint_rect: DipRect,
     pub path_pill_rect: DipRect,
     pub list_box_rect: DipRect,
     pub list_start_y: f32,
@@ -416,19 +437,41 @@ pub struct OverlayLayout {
 }
 
 /// Computes single-source-of-truth DIP dimensions and hit regions for:
-/// - Collapsed `28×28` `V` badge (or `168×28` compact progress pill during active transfers)
+/// - Collapsed `102×34` idle bar (`V` `34×34` + `6 DIP` gap + `⇄ File` `62×34`),
+///   `168×34` live progress pill during active transfers, or `296×34` (`V` + toast pill)
+///   while a transient transfer toast is active
 /// - Expanded `Main` menu (`304 DIP` wide)
 /// - Expanded `Files` (`File & Progetti (Ag-Sync)`) view (`360 DIP` wide).
 pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     if !vm.menu_open {
-        let (w, action) = if vm.transfer.active {
-            (BADGE_TRANSFER_WIDTH_DIP, OverlayAction::OpenFilesView)
+        if vm.transfer.active {
+            let badge = DipRect::new(0.0, 0.0, BADGE_TRANSFER_WIDTH_DIP, BADGE_SIZE_DIP);
+            return OverlayLayout {
+                width_dip: BADGE_TRANSFER_WIDTH_DIP,
+                height_dip: BADGE_SIZE_DIP,
+                stats_rect: DipRect::default(),
+                quality_label_y: 0.0,
+                monitor_label_y: 0.0,
+                resolution_label_y: 0.0,
+                toggles_label_y: 0.0,
+                files_layout: FilesViewLayout::default(),
+                hits: vec![HitRegion {
+                    rect: badge,
+                    action: OverlayAction::OpenFilesView,
+                }],
+            };
+        }
+
+        let v_badge = DipRect::new(0.0, 0.0, BADGE_SIZE_DIP, BADGE_SIZE_DIP);
+        let right_x = BADGE_SIZE_DIP + BADGE_GAP_DIP;
+        let (right_w, total_w) = if vm.transfer.active_toast().is_some() {
+            (BADGE_TOAST_WIDTH_DIP, BADGE_TOAST_TOTAL_WIDTH_DIP)
         } else {
-            (BADGE_SIZE_DIP, OverlayAction::ToggleMenu)
+            (BADGE_FILES_PILL_WIDTH_DIP, BADGE_IDLE_TOTAL_WIDTH_DIP)
         };
-        let badge = DipRect::new(0.0, 0.0, w, BADGE_SIZE_DIP);
+        let right_pill = DipRect::new(right_x, 0.0, right_w, BADGE_SIZE_DIP);
         return OverlayLayout {
-            width_dip: w,
+            width_dip: total_w,
             height_dip: BADGE_SIZE_DIP,
             stats_rect: DipRect::default(),
             quality_label_y: 0.0,
@@ -436,10 +479,16 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             resolution_label_y: 0.0,
             toggles_label_y: 0.0,
             files_layout: FilesViewLayout::default(),
-            hits: vec![HitRegion {
-                rect: badge,
-                action,
-            }],
+            hits: vec![
+                HitRegion {
+                    rect: v_badge,
+                    action: OverlayAction::ToggleMenu,
+                },
+                HitRegion {
+                    rect: right_pill,
+                    action: OverlayAction::OpenFilesView,
+                },
+            ],
         };
     }
 
@@ -649,9 +698,11 @@ fn compute_files_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     }
     y += 26.0 + 10.0;
 
-    // Section 3: SCARICA DA HOST <-
+    // Section 3: SCARICA ← PC CONTROLLATO
     let browse_label_y = y;
     y += 15.0;
+    let browse_hint_rect = DipRect::new(pad, y, inner_w, 14.0);
+    y += browse_hint_rect.h + 4.0;
 
     // Toolbar: [Radici / Aggiorna] [↑ Su] [path pill] [▲] [▼]
     let btn_root_w = 114.0f32;
@@ -711,11 +762,17 @@ fn compute_files_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
                         rect: DipRect::new(row_inner_x, ry, main_w, row_height),
                         action: OverlayAction::BrowseOpenEntry(abs_u16),
                     });
+                    hits.push(HitRegion {
+                        rect: DipRect::new(pull_x, ry, pull_btn_w, row_height),
+                        action: OverlayAction::PullRemoteEntry(abs_u16),
+                    });
+                } else {
+                    // File rows trigger 1-click download across the entire row width.
+                    hits.push(HitRegion {
+                        rect: DipRect::new(row_inner_x, ry, row_inner_w, row_height),
+                        action: OverlayAction::PullRemoteEntry(abs_u16),
+                    });
                 }
-                hits.push(HitRegion {
-                    rect: DipRect::new(pull_x, ry, pull_btn_w, row_height),
-                    action: OverlayAction::PullRemoteEntry(abs_u16),
-                });
             }
         }
     }
@@ -737,6 +794,7 @@ fn compute_files_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             status_card_rect,
             progress_track_rect,
             browse_label_y,
+            browse_hint_rect,
             path_pill_rect,
             list_box_rect,
             list_start_y,
@@ -836,6 +894,9 @@ mod win_impl {
     const C_TRACK_BG: D2D1_COLOR_F = rgba(0x1A, 0x28, 0x42, 1.0);
     const C_CYAN: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 1.0);
     const C_EMERALD: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 1.0);
+    const C_TOAST_OK_BG: D2D1_COLOR_F = rgba(0x0A, 0x22, 0x1E, 0.94);
+    const C_TOAST_OK_HOVER: D2D1_COLOR_F = rgba(0x0E, 0x33, 0x2A, 0.98);
+    const C_TOAST_OK_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.84);
     const C_AMBER: D2D1_COLOR_F = rgba(0xFB, 0xBF, 0x24, 1.0);
     const C_ROSE: D2D1_COLOR_F = rgba(0xF8, 0x71, 0x71, 1.0);
     const C_ROSE_BG: D2D1_COLOR_F = rgba(0x31, 0x14, 0x1B, 0.92);
@@ -1192,38 +1253,101 @@ mod win_impl {
             hovered: Option<OverlayAction>,
             pressed: Option<OverlayAction>,
         ) {
-            let is_hot = hovered.is_some() || pressed.is_some();
-            let badge = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.fill_and_stroke_rounded(
-                badge,
-                7.0,
-                if is_hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                if is_hot { C_CYAN } else { C_BADGE_BORDER },
-                1.2,
-            );
             if vm.transfer.active {
-                self.draw_velox_mark(14.0, layout.height_dip * 0.48, 6.2, C_CYAN);
+                let is_hot = hovered == Some(OverlayAction::OpenFilesView)
+                    || pressed == Some(OverlayAction::OpenFilesView);
+                let badge = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
+                self.fill_and_stroke_rounded(
+                    badge,
+                    8.0,
+                    if is_hot { C_BADGE_HOVER } else { C_BADGE_BG },
+                    if is_hot { C_CYAN } else { C_BADGE_BORDER },
+                    1.2,
+                );
+                self.draw_velox_mark(15.0, layout.height_dip * 0.44, 6.5, C_CYAN);
                 let label = vm.transfer.compact_badge_text();
                 self.draw_text(
                     &label,
                     &self.formats.small_left,
-                    DipRect::new(26.0, 2.0, layout.width_dip - 32.0, 19.0),
+                    DipRect::new(28.0, 2.0, layout.width_dip - 34.0, 22.0),
                     C_TEXT_PRIMARY,
                 );
-                let track = DipRect::new(6.0, layout.height_dip - 5.0, layout.width_dip - 12.0, 3.0);
-                self.fill_and_stroke_rounded(track, 1.5, C_TRACK_BG, C_TRANSPARENT, 0.0);
+                let track = DipRect::new(7.0, layout.height_dip - 6.0, layout.width_dip - 14.0, 3.5);
+                self.fill_and_stroke_rounded(track, 1.75, C_TRACK_BG, C_TRANSPARENT, 0.0);
                 let frac = vm.transfer.progress_fraction();
                 if frac > 0.01 {
-                    let fill_r = DipRect::new(track.x, track.y, (track.w * frac).max(3.0), track.h);
-                    self.fill_and_stroke_rounded(fill_r, 1.5, C_CYAN, C_TRANSPARENT, 0.0);
+                    let fill_r = DipRect::new(track.x, track.y, (track.w * frac).max(3.5), track.h);
+                    self.fill_and_stroke_rounded(fill_r, 1.75, C_CYAN, C_TRANSPARENT, 0.0);
                 }
-            } else {
-                self.draw_velox_mark(
-                    layout.width_dip * 0.5,
-                    layout.height_dip * 0.5,
-                    7.5,
-                    C_CYAN,
+                return;
+            }
+
+            for region in &layout.hits {
+                let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                let pill = DipRect::new(
+                    region.rect.x + 0.5,
+                    region.rect.y + 0.5,
+                    region.rect.w - 1.0,
+                    region.rect.h - 1.0,
                 );
+                match region.action {
+                    OverlayAction::ToggleMenu => {
+                        self.fill_and_stroke_rounded(
+                            pill,
+                            8.0,
+                            if hot { C_BADGE_HOVER } else { C_BADGE_BG },
+                            if hot { C_CYAN } else { C_BADGE_BORDER },
+                            1.2,
+                        );
+                        self.draw_velox_mark(
+                            region.rect.x + region.rect.w * 0.5,
+                            region.rect.y + region.rect.h * 0.5,
+                            8.0,
+                            C_CYAN,
+                        );
+                    }
+                    OverlayAction::OpenFilesView => {
+                        if let Some(toast) = vm.transfer.active_toast() {
+                            let is_ok =
+                                (vm.transfer.finished && vm.transfer.success) || toast.starts_with('✓');
+                            let (bg, border, fg) = if is_ok {
+                                (
+                                    if hot { C_TOAST_OK_HOVER } else { C_TOAST_OK_BG },
+                                    if hot { C_EMERALD } else { C_TOAST_OK_BORDER },
+                                    C_EMERALD,
+                                )
+                            } else {
+                                (
+                                    if hot { C_BADGE_HOVER } else { C_BADGE_BG },
+                                    if hot { C_CYAN } else { C_BADGE_BORDER },
+                                    C_TEXT_PRIMARY,
+                                )
+                            };
+                            self.fill_and_stroke_rounded(pill, 8.0, bg, border, 1.2);
+                            self.draw_text(
+                                toast,
+                                &self.formats.small_left,
+                                DipRect::new(pill.x + 9.0, pill.y + 1.0, pill.w - 18.0, pill.h - 2.0),
+                                fg,
+                            );
+                        } else {
+                            self.fill_and_stroke_rounded(
+                                pill,
+                                8.0,
+                                if hot { C_BADGE_HOVER } else { C_BADGE_BG },
+                                if hot { C_CYAN } else { C_BADGE_BORDER },
+                                1.2,
+                            );
+                            self.draw_text(
+                                "⇄ File",
+                                &self.formats.pill,
+                                pill,
+                                if hot { C_CYAN } else { C_TEXT_PRIMARY },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1503,9 +1627,9 @@ mod win_impl {
                 DipRect::new(98.0, 10.0, layout.width_dip - 140.0, 24.0),
                 C_TEXT_PRIMARY,
             );
-            // Drag & Drop hint
+            // Drag & Drop + bidirectional transfer hint
             self.draw_text(
-                "Trascina file sulla finestra · Ctrl+Shift+F",
+                "Trascina qui, usa Ctrl+C/V o scegli file/progetto",
                 &self.formats.small_left,
                 fl.hint_rect,
                 C_TEXT_MUTED,
@@ -1513,7 +1637,7 @@ mod win_impl {
 
             // Section titles
             self.draw_text(
-                "INVIA A HOST (LOCALE → REMOTO)",
+                "INVIA → PC CONTROLLATO",
                 &self.formats.section,
                 DipRect::new(12.0, fl.send_label_y, 260.0, 14.0),
                 C_TEXT_SECONDARY,
@@ -1662,11 +1786,11 @@ mod win_impl {
             }
             self.draw_text(&subline, &self.formats.small_left, bottom_r, C_TEXT_SECONDARY);
 
-            // Browse section header + scroll range indicator
+            // Browse section header + scroll range indicator + 1-click download hint
             self.draw_text(
-                "SCARICA DA HOST ←",
+                "SCARICA ← PC CONTROLLATO",
                 &self.formats.section,
-                DipRect::new(12.0, fl.browse_label_y, 180.0, 14.0),
+                DipRect::new(12.0, fl.browse_label_y, 210.0, 14.0),
                 C_TEXT_SECONDARY,
             );
             if vm.remote_dir.entries.len() > REMOTE_LIST_VISIBLE_ROWS {
@@ -1676,10 +1800,21 @@ mod win_impl {
                 self.draw_text(
                     &counter,
                     &self.formats.small_right,
-                    DipRect::new(220.0, fl.browse_label_y, 128.0, 14.0),
+                    DipRect::new(226.0, fl.browse_label_y, 122.0, 14.0),
                     C_TEXT_MUTED,
                 );
             }
+            let browse_hint = if vm.remote_dir.current_path.is_empty() {
+                "Clicca una cartella per aprirla · clicca un file o ↓ per scaricare"
+            } else {
+                "Clicca un file per scaricarlo (Ctrl+V) · clicca cartella o ↓"
+            };
+            self.draw_text(
+                browse_hint,
+                &self.formats.small_left,
+                fl.browse_hint_rect,
+                C_TEXT_MUTED,
+            );
 
             // Current remote path pill
             self.fill_and_stroke_rounded(fl.path_pill_rect, 5.0, C_INSET_BG, C_INSET_BORDER, 1.0);
@@ -1724,43 +1859,45 @@ mod win_impl {
                 );
             } else if vm.remote_dir.entries.is_empty() {
                 self.draw_text(
-                    "Premi 'Radici / Aggiorna' per sfogliare l'Host",
+                    "Premi 'Radici / Aggiorna' per sfogliare il PC controllato",
                     &self.formats.stats,
                     fl.list_box_rect,
                     C_TEXT_MUTED,
                 );
             } else {
-                // Draw non-interactive file row backgrounds/labels first so interactive hit regions
-                // (directory open + `↓` pull buttons) paint crisply on top.
+                // Paint remote directory rows:
+                // - Directories: left main area opens folder (`BrowseOpenEntry`), right `↓` pulls folder (`PullRemoteEntry`).
+                // - Files: entire row is a single 1-click download button (`PullRemoteEntry`) with cyan hover highlight.
                 let (start_idx, visible) = vm.remote_dir.visible_slice();
                 let box_pad = 4.0f32;
                 let row_inner_x = fl.list_box_rect.x + box_pad;
                 let row_inner_w = fl.list_box_rect.w - box_pad * 2.0;
                 let pull_btn_w = 30.0f32;
                 let main_w = row_inner_w - pull_btn_w - 4.0;
+                let pull_x = row_inner_x + main_w + 4.0;
 
                 for (slot, entry) in visible.iter().enumerate() {
                     let abs_idx = start_idx + slot;
+                    let abs_u16 = u16::try_from(abs_idx).ok();
                     let ry = fl.list_start_y + (slot as f32) * (fl.row_height + fl.row_gap);
-                    let row_rect = DipRect::new(row_inner_x, ry, main_w, fl.row_height);
-                    let is_dir_hot = entry.is_dir
-                        && u16::try_from(abs_idx).ok().is_some_and(|i| {
+
+                    if entry.is_dir {
+                        let row_rect = DipRect::new(row_inner_x, ry, main_w, fl.row_height);
+                        let is_dir_hot = abs_u16.is_some_and(|i| {
                             hovered == Some(OverlayAction::BrowseOpenEntry(i))
                                 || pressed == Some(OverlayAction::BrowseOpenEntry(i))
                         });
-                    self.fill_and_stroke_rounded(
-                        row_rect,
-                        5.0,
-                        if is_dir_hot { C_PILL_HOVER } else { C_PILL_BG },
-                        if is_dir_hot {
-                            C_PILL_ACTIVE_BORDER
-                        } else {
-                            C_TRANSPARENT
-                        },
-                        if is_dir_hot { 1.0 } else { 0.0 },
-                    );
-
-                    if entry.is_dir {
+                        self.fill_and_stroke_rounded(
+                            row_rect,
+                            5.0,
+                            if is_dir_hot { C_PILL_HOVER } else { C_PILL_BG },
+                            if is_dir_hot {
+                                C_PILL_ACTIVE_BORDER
+                            } else {
+                                C_TRANSPARENT
+                            },
+                            if is_dir_hot { 1.0 } else { 0.0 },
+                        );
                         self.draw_text(
                             "DIR",
                             &self.formats.small_left,
@@ -1789,15 +1926,57 @@ mod win_impl {
                             ),
                             C_TEXT_MUTED,
                         );
+
+                        let pull_rect = DipRect::new(pull_x, ry, pull_btn_w, fl.row_height);
+                        let is_pull_hot = abs_u16.is_some_and(|i| {
+                            hovered == Some(OverlayAction::PullRemoteEntry(i))
+                                || pressed == Some(OverlayAction::PullRemoteEntry(i))
+                        });
+                        self.fill_and_stroke_rounded(
+                            pull_rect,
+                            5.0,
+                            if is_pull_hot {
+                                C_PILL_ACTIVE_HOVER
+                            } else {
+                                C_PILL_ACTIVE_BG
+                            },
+                            if is_pull_hot {
+                                C_PILL_ACTIVE_BORDER
+                            } else {
+                                C_INSET_BORDER
+                            },
+                            1.0,
+                        );
+                        self.draw_text("↓", &self.formats.pill, pull_rect, C_CYAN);
                     } else {
+                        let full_row_rect = DipRect::new(row_inner_x, ry, row_inner_w, fl.row_height);
+                        let is_file_hot = abs_u16.is_some_and(|i| {
+                            hovered == Some(OverlayAction::PullRemoteEntry(i))
+                                || pressed == Some(OverlayAction::PullRemoteEntry(i))
+                        });
+                        self.fill_and_stroke_rounded(
+                            full_row_rect,
+                            5.0,
+                            if is_file_hot {
+                                C_PILL_ACTIVE_BG
+                            } else {
+                                C_PILL_BG
+                            },
+                            if is_file_hot {
+                                C_PILL_ACTIVE_BORDER
+                            } else {
+                                C_TRANSPARENT
+                            },
+                            if is_file_hot { 1.0 } else { 0.0 },
+                        );
                         self.draw_text(
                             &entry.name,
                             &self.formats.row_label,
                             DipRect::new(
-                                row_rect.x + 8.0,
-                                row_rect.y,
-                                row_rect.w - 66.0,
-                                row_rect.h,
+                                row_inner_x + 8.0,
+                                ry,
+                                main_w - 64.0,
+                                fl.row_height,
                             ),
                             C_TEXT_PRIMARY,
                         );
@@ -1806,13 +1985,26 @@ mod win_impl {
                             &sz,
                             &self.formats.small_right,
                             DipRect::new(
-                                row_rect.x + row_rect.w - 56.0,
-                                row_rect.y,
+                                row_inner_x + main_w - 54.0,
+                                ry,
                                 50.0,
-                                row_rect.h,
+                                fl.row_height,
                             ),
-                            C_TEXT_MUTED,
+                            if is_file_hot { C_CYAN } else { C_TEXT_MUTED },
                         );
+                        let pull_badge = DipRect::new(pull_x, ry + 1.0, pull_btn_w - 1.0, fl.row_height - 2.0);
+                        self.fill_and_stroke_rounded(
+                            pull_badge,
+                            4.5,
+                            if is_file_hot {
+                                C_PILL_ACTIVE_HOVER
+                            } else {
+                                C_PILL_ACTIVE_BG
+                            },
+                            if is_file_hot { C_CYAN } else { C_INSET_BORDER },
+                            1.0,
+                        );
+                        self.draw_text("↓", &self.formats.pill, pull_badge, C_CYAN);
                     }
                 }
             }
@@ -2025,24 +2217,6 @@ mod win_impl {
                                 C_TEXT_MUTED
                             },
                         );
-                    }
-                    OverlayAction::PullRemoteEntry(_) => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            5.0,
-                            if hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            if hot {
-                                C_PILL_ACTIVE_BORDER
-                            } else {
-                                C_INSET_BORDER
-                            },
-                            1.0,
-                        );
-                        self.draw_text("↓", &self.formats.pill, region.rect, C_CYAN);
                     }
                     _ => {}
                 }
@@ -2512,8 +2686,11 @@ mod win_impl {
             let anchor = self.compute_anchor(dpi);
             let should_show = with_overlay_mut(self.hwnd, |st| {
                 st.last_anchor = anchor;
-                let want_visible =
-                    !owner_hidden && (st.vm.menu_open || st.vm.show_button || st.vm.transfer.active);
+                let want_visible = !owner_hidden
+                    && (st.vm.menu_open
+                        || st.vm.show_button
+                        || st.vm.transfer.active
+                        || st.vm.transfer.active_toast().is_some());
                 let prev = st.visible;
                 st.visible = want_visible;
                 (want_visible, prev)
@@ -2564,13 +2741,19 @@ mod win_impl {
                     needs_repaint = true;
                 }
                 if let Some(vm) = new_vm {
-                    // Skip repainting the collapsed 28x28 badge on periodic stats ticks when nothing
+                    // Skip repainting the collapsed toolbar on periodic stats ticks when nothing
                     // visible changed (0% CPU/GPU overhead during streaming!), while always
-                    // repainting when a transfer badge is active or menu is open.
+                    // repainting when menu/view/toast changes or an active transfer ticks.
+                    let prev_toast = st.vm.transfer.active_toast();
+                    let next_toast = vm.transfer.active_toast();
+                    let prev_ok = st.vm.transfer.finished && st.vm.transfer.success;
+                    let next_ok = vm.transfer.finished && vm.transfer.success;
                     let menu_or_view_changed = vm.menu_open != st.vm.menu_open
                         || vm.view != st.vm.view
                         || vm.show_button != st.vm.show_button
-                        || vm.transfer.active != st.vm.transfer.active;
+                        || vm.transfer.active != st.vm.transfer.active
+                        || prev_toast != next_toast
+                        || (next_toast.is_some() && prev_ok != next_ok);
                     let collapsed_transfer_tick = !vm.menu_open
                         && vm.transfer.active
                         && vm.transfer != st.vm.transfer;
@@ -2590,8 +2773,11 @@ mod win_impl {
                 }
                 st.last_anchor = anchor;
 
-                let want_visible =
-                    !owner_hidden && (st.vm.menu_open || st.vm.show_button || st.vm.transfer.active);
+                let want_visible = !owner_hidden
+                    && (st.vm.menu_open
+                        || st.vm.show_button
+                        || st.vm.transfer.active
+                        || st.vm.transfer.active_toast().is_some());
                 if !want_visible {
                     let was_visible = st.visible;
                     st.visible = false;
@@ -2795,13 +2981,40 @@ mod tests {
     #[test]
     fn overlay_layout_produces_compact_badge_and_complete_menu_hit_regions() {
         let collapsed = compute_overlay_layout(&sample_vm(false, 2));
-        assert_eq!(collapsed.width_dip, BADGE_SIZE_DIP);
+        assert_eq!(collapsed.width_dip, BADGE_IDLE_TOTAL_WIDTH_DIP);
+        assert_eq!(collapsed.width_dip, 102.0);
         assert_eq!(collapsed.height_dip, BADGE_SIZE_DIP);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&collapsed);
         assert_eq!(
-            hit_test_overlay(&collapsed.hits, 14.0, 14.0),
+            hit_test_overlay(&collapsed.hits, 17.0, 17.0),
             Some(OverlayAction::ToggleMenu)
         );
-        assert_eq!(hit_test_overlay(&collapsed.hits, 40.0, 14.0), None);
+        // 6 DIP transparent gap between `V` (0..34) and `⇄ File` (40..102).
+        assert_eq!(hit_test_overlay(&collapsed.hits, 37.0, 17.0), None);
+        assert_eq!(
+            hit_test_overlay(&collapsed.hits, 70.0, 17.0),
+            Some(OverlayAction::OpenFilesView)
+        );
+        assert_eq!(hit_test_overlay(&collapsed.hits, 110.0, 17.0), None);
+
+        // Collapsed bar shows `V` + readable toast pill when a transfer toast is active.
+        let mut toast_collapsed_vm = sample_vm(false, 2);
+        toast_collapsed_vm.transfer.finished = true;
+        toast_collapsed_vm.transfer.success = true;
+        toast_collapsed_vm.transfer.toast_text =
+            Some("✓ Scaricato dal PC remoto — pronto per Ctrl+V!".to_owned());
+        let toast_badge = compute_overlay_layout(&toast_collapsed_vm);
+        assert_eq!(toast_badge.width_dip, BADGE_TOAST_TOTAL_WIDTH_DIP);
+        assert_eq!(toast_badge.height_dip, BADGE_SIZE_DIP);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&toast_badge);
+        assert_eq!(
+            hit_test_overlay(&toast_badge.hits, 17.0, 17.0),
+            Some(OverlayAction::ToggleMenu)
+        );
+        assert_eq!(
+            hit_test_overlay(&toast_badge.hits, 160.0, 17.0),
+            Some(OverlayAction::OpenFilesView)
+        );
 
         // Collapsed badge expands to compact progress pill when transfer is active.
         let mut active_collapsed_vm = sample_vm(false, 2);
@@ -2810,8 +3023,9 @@ mod tests {
         active_collapsed_vm.transfer.total_bytes = 100;
         let active_badge = compute_overlay_layout(&active_collapsed_vm);
         assert_eq!(active_badge.width_dip, BADGE_TRANSFER_WIDTH_DIP);
+        assert_eq!(active_badge.height_dip, BADGE_SIZE_DIP);
         assert_eq!(
-            hit_test_overlay(&active_badge.hits, 80.0, 14.0),
+            hit_test_overlay(&active_badge.hits, 80.0, 17.0),
             Some(OverlayAction::OpenFilesView)
         );
 
@@ -2915,11 +3129,37 @@ mod tests {
                 "missing Files view hit region for {required:?}"
             );
         }
-        // Entry 3 is a file (not dir), so it must NOT have BrowseOpenEntry(3), only PullRemoteEntry(3).
+        // Entry 3 is a file (not dir), so it must NOT have BrowseOpenEntry(3), and its
+        // PullRemoteEntry(3) hit region must cover the entire row width for 1-click download.
         assert!(!layout
             .hits
             .iter()
             .any(|r| r.action == OverlayAction::BrowseOpenEntry(3)));
+        let dir_pull = layout
+            .hits
+            .iter()
+            .find(|r| r.action == OverlayAction::PullRemoteEntry(2))
+            .expect("directory pull button present");
+        let file_pull = layout
+            .hits
+            .iter()
+            .find(|r| r.action == OverlayAction::PullRemoteEntry(3))
+            .expect("file full-row pull button present");
+        assert!(
+            file_pull.rect.w > dir_pull.rect.w * 5.0,
+            "file row hit region should span the full row, got {} vs dir pull {}",
+            file_pull.rect.w,
+            dir_pull.rect.w
+        );
+        // Clicking the left side (filename) of file row 3 must directly trigger PullRemoteEntry(3).
+        assert_eq!(
+            hit_test_overlay(
+                &layout.hits,
+                file_pull.rect.x + 24.0,
+                file_pull.rect.y + file_pull.rect.h * 0.5
+            ),
+            Some(OverlayAction::PullRemoteEntry(3))
+        );
         // Entry 10 is outside visible window [2..10).
         assert!(!layout
             .hits

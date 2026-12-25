@@ -4,7 +4,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,6 +29,35 @@ use crate::overlay_d2d::{
 };
 
 const MAX_PENDING_REMOTE_CLIPBOARD: usize = 8;
+/// Duration before a collapsed Ag-Sync overlay notification toast auto-dismisses cleanly.
+const TOAST_AUTO_DISMISS_DURATION: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+struct TransferStatusSlot {
+    status: OverlayTransferStatus,
+    toast_expires_at: Option<Instant>,
+}
+
+impl TransferStatusSlot {
+    fn sync_toast_deadline(&mut self, now: Instant) {
+        if self.status.active_toast().is_some() {
+            self.toast_expires_at = Some(now + TOAST_AUTO_DISMISS_DURATION);
+        } else {
+            self.toast_expires_at = None;
+        }
+    }
+
+    /// Clears an expired notification toast, returning `true` only when a visible toast was dismissed.
+    fn expire_toast_if_needed(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.toast_expires_at {
+            if now >= deadline {
+                self.toast_expires_at = None;
+                return self.status.toast_text.take().is_some();
+            }
+        }
+        false
+    }
+}
 
 /// Asynchronous Ag-Sync command dispatched from the Win32 UI thread to the background Tokio worker.
 #[derive(Debug, Clone)]
@@ -126,7 +155,7 @@ struct SharedWindowState {
     latest_title: Mutex<Option<String>>,
     last_video_dims: Mutex<(u32, u32)>,
     last_stats: Mutex<Option<SessionStats>>,
-    transfer_status: Mutex<OverlayTransferStatus>,
+    transfer_status: Mutex<TransferStatusSlot>,
     remote_dir: Mutex<RemoteDirListing>,
     remote_dir_loaded_once: AtomicBool,
     pending_clipboard: Mutex<VecDeque<PreparedRemoteClipboard>>,
@@ -230,7 +259,7 @@ impl WindowHandle {
                     u32::from(initial_height),
                 )),
                 last_stats: Mutex::new(None),
-                transfer_status: Mutex::new(OverlayTransferStatus::default()),
+                transfer_status: Mutex::new(TransferStatusSlot::default()),
                 remote_dir: Mutex::new(RemoteDirListing::default()),
                 remote_dir_loaded_once: AtomicBool::new(false),
                 pending_clipboard: Mutex::new(VecDeque::new()),
@@ -412,7 +441,8 @@ impl WindowHandle {
     /// Publishes live Ag-Sync upload/download progress to the Direct2D Overlay.
     pub fn update_file_transfer_progress(&self, progress: FileTransferProgress) {
         if let Ok(mut slot) = self.shared.transfer_status.lock() {
-            *slot = OverlayTransferStatus::from_progress(progress);
+            slot.status = OverlayTransferStatus::from_progress(progress);
+            slot.toast_expires_at = None;
         }
         #[cfg(windows)]
         win_impl::post_to_hwnd(
@@ -421,14 +451,17 @@ impl WindowHandle {
         );
     }
 
-    /// Displays a lightweight informational toast inside the Ag-Sync Overlay status box.
+    /// Displays a lightweight informational toast inside the Ag-Sync Overlay status box and
+    /// collapsed toast pill (auto-dismissed cleanly after 6 seconds).
     pub fn set_file_transfer_toast(&self, message: impl Into<String>) {
         if let Ok(mut slot) = self.shared.transfer_status.lock() {
-            if !slot.active {
-                slot.finished = false;
-                slot.error = None;
+            if !slot.status.active {
+                slot.status.finished = false;
+                slot.status.success = false;
+                slot.status.error = None;
             }
-            slot.toast_text = Some(message.into());
+            slot.status.toast_text = Some(message.into());
+            slot.sync_toast_deadline(Instant::now());
         }
         #[cfg(windows)]
         win_impl::post_to_hwnd(
@@ -448,21 +481,22 @@ impl WindowHandle {
         toast: Option<String>,
     ) {
         if let Ok(mut slot) = self.shared.transfer_status.lock() {
-            slot.active = false;
-            slot.finished = true;
-            slot.success = true;
+            slot.status.active = false;
+            slot.status.finished = true;
+            slot.status.success = true;
             let root = root_name.into();
             if !root.is_empty() {
-                slot.root_name = root;
+                slot.status.root_name = root;
             }
-            slot.files_done = files_done;
-            slot.total_files = slot.total_files.max(files_done);
-            slot.bytes_done = total_bytes;
-            slot.total_bytes = total_bytes;
-            slot.excluded_dirs = excluded_dirs;
-            slot.saved_path = saved_path;
-            slot.error = None;
-            slot.toast_text = toast;
+            slot.status.files_done = files_done;
+            slot.status.total_files = slot.status.total_files.max(files_done);
+            slot.status.bytes_done = total_bytes;
+            slot.status.total_bytes = total_bytes;
+            slot.status.excluded_dirs = excluded_dirs;
+            slot.status.saved_path = saved_path;
+            slot.status.error = None;
+            slot.status.toast_text = toast;
+            slot.sync_toast_deadline(Instant::now());
         }
         #[cfg(windows)]
         win_impl::post_to_hwnd(
@@ -474,11 +508,12 @@ impl WindowHandle {
     /// Marks the latest Ag-Sync transfer as failed or cancelled with a human-readable reason.
     pub fn set_file_transfer_error(&self, message: impl Into<String>) {
         if let Ok(mut slot) = self.shared.transfer_status.lock() {
-            slot.active = false;
-            slot.finished = true;
-            slot.success = false;
-            slot.error = Some(message.into());
-            slot.toast_text = None;
+            slot.status.active = false;
+            slot.status.finished = true;
+            slot.status.success = false;
+            slot.status.error = Some(message.into());
+            slot.status.toast_text = None;
+            slot.toast_expires_at = None;
         }
         #[cfg(windows)]
         win_impl::post_to_hwnd(
@@ -504,9 +539,11 @@ impl WindowHandle {
 
     /// Updates the remote host directory listing received from `request_list_dir`.
     pub fn update_remote_dir(&self, resp: ListDirResp) {
+        let loaded = resp.error.is_none()
+            && (!resp.current_path.is_empty() || !resp.entries.is_empty());
         self.shared
             .remote_dir_loaded_once
-            .store(true, Ordering::Release);
+            .store(loaded, Ordering::Release);
         if let Ok(mut slot) = self.shared.remote_dir.lock() {
             slot.current_path = resp.current_path;
             slot.parent_path = resp.parent_path;
@@ -522,11 +559,12 @@ impl WindowHandle {
         );
     }
 
-    /// Displays an error state in the remote host directory browser.
+    /// Displays an error state in the remote host directory browser and clears `loaded_once` so
+    /// reopening `File & Progetti` retries automatically.
     pub fn set_remote_dir_error(&self, message: impl Into<String>) {
         self.shared
             .remote_dir_loaded_once
-            .store(true, Ordering::Release);
+            .store(false, Ordering::Release);
         if let Ok(mut slot) = self.shared.remote_dir.lock() {
             slot.loading = false;
             slot.error = Some(message.into());
@@ -1599,7 +1637,10 @@ mod win_impl {
             .shared
             .transfer_status
             .lock()
-            .map(|g| g.clone())
+            .map(|mut g| {
+                let _ = g.expire_toast_if_needed(std::time::Instant::now());
+                g.status.clone()
+            })
             .unwrap_or_default();
         let remote_dir = state
             .shared
@@ -1649,6 +1690,23 @@ mod win_impl {
                     state.overlay = Some(overlay);
                 }
             });
+        }
+    }
+
+    /// Checks whether the collapsed Ag-Sync toast has passed its 6-second TTL and repaints the
+    /// overlay only on the tick where it actually expires (zero work otherwise).
+    fn maybe_expire_overlay_toast(hwnd: HWND) {
+        let expired = with_state(hwnd, |state| {
+            state
+                .shared
+                .transfer_status
+                .lock()
+                .map(|mut slot| slot.expire_toast_if_needed(std::time::Instant::now()))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+        if expired {
+            sync_overlay(hwnd);
         }
     }
 
@@ -1789,9 +1847,13 @@ mod win_impl {
             }
             LocalClipboardChange::Files { paths, .. } => {
                 if let Ok(mut slot) = shared.transfer_status.lock() {
-                    if !slot.active {
-                        slot.toast_text =
+                    if !slot.status.active {
+                        slot.status.finished = false;
+                        slot.status.success = false;
+                        slot.status.error = None;
+                        slot.status.toast_text =
                             Some(format!("Invio {} file appunti verso Host...", paths.len()));
+                        slot.sync_toast_deadline(std::time::Instant::now());
                     }
                 }
                 let _ = file_tx.send(FileSyncCommand::PushPaths {
@@ -3562,6 +3624,7 @@ mod win_impl {
             WM_TIMER => {
                 if wparam.0 == TIMER_CLIPBOARD_ID {
                     let _ = flush_local_clipboard_now(hwnd, false);
+                    maybe_expire_overlay_toast(hwnd);
                 }
                 LRESULT(0)
             }
@@ -3845,7 +3908,10 @@ mod win_impl {
                 .shared
                 .transfer_status
                 .lock()
-                .map(|g| g.clone())
+                .map(|mut g| {
+                    let _ = g.expire_toast_if_needed(std::time::Instant::now());
+                    g.status.clone()
+                })
                 .unwrap_or_default(),
             remote_dir: handle
                 .shared
@@ -3943,9 +4009,9 @@ mod win_impl {
             .hwnd_raw
             .store(hwnd.0 as isize, Ordering::SeqCst);
 
-        if config.capabilities.supports_clipboard {
-            let _ = unsafe { SetTimer(hwnd, TIMER_CLIPBOARD_ID, TIMER_CLIPBOARD_MS, None) };
-        }
+        // Periodic 1 Hz timer powers both clipboard safety-net sync and 6-second overlay toast
+        // auto-dismiss (each check is a no-op when inactive).
+        let _ = unsafe { SetTimer(hwnd, TIMER_CLIPBOARD_ID, TIMER_CLIPBOARD_MS, None) };
 
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { UpdateWindow(hwnd) };
@@ -4068,5 +4134,105 @@ mod win_impl {
         }
         let _ = unsafe { UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), hinstance) };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velox_core::file_sync::RemoteDirEntry;
+
+    fn test_window_handle() -> WindowHandle {
+        WindowHandle::new(
+            PlatformKind::Windows,
+            1920,
+            1080,
+            CodecId::H264,
+            QualityProfile::Auto,
+            false,
+            true,
+            false,
+        )
+    }
+
+    #[test]
+    fn toast_slot_auto_dismisses_cleanly_after_six_seconds() {
+        let mut slot = TransferStatusSlot::default();
+        let t0 = Instant::now();
+        slot.status.toast_text =
+            Some("✓ Scaricato dal PC remoto — pronto per Ctrl+V!".to_owned());
+        slot.sync_toast_deadline(t0);
+
+        assert!(!slot.expire_toast_if_needed(t0 + Duration::from_secs(5)));
+        assert!(slot.status.active_toast().is_some());
+
+        assert!(slot.expire_toast_if_needed(t0 + TOAST_AUTO_DISMISS_DURATION));
+        assert!(slot.status.toast_text.is_none());
+        assert!(slot.toast_expires_at.is_none());
+
+        // Subsequent ticks return false so `sync_overlay` is never spammed.
+        assert!(!slot.expire_toast_if_needed(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn remote_dir_loaded_once_retries_after_error_or_empty_listing() {
+        let wh = test_window_handle();
+        assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        // Error must keep `remote_dir_loaded_once == false` so reopening retries automatically.
+        wh.set_remote_dir_error("timeout");
+        assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        // Empty response (or response with error) also keeps `remote_dir_loaded_once == false`.
+        wh.update_remote_dir(ListDirResp {
+            current_path: String::new(),
+            parent_path: None,
+            entries: Vec::new(),
+            error: None,
+        });
+        assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        wh.update_remote_dir(ListDirResp {
+            current_path: String::new(),
+            parent_path: None,
+            entries: vec![RemoteDirEntry {
+                name: "Desktop".to_owned(),
+                full_path: r"C:\Users\Demo\Desktop".to_owned(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+            }],
+            error: Some("partial error".to_owned()),
+        });
+        assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        // Non-empty error-free listing marks `remote_dir_loaded_once == true`.
+        wh.update_remote_dir(ListDirResp {
+            current_path: String::new(),
+            parent_path: None,
+            entries: vec![RemoteDirEntry {
+                name: "Desktop".to_owned(),
+                full_path: r"C:\Users\Demo\Desktop".to_owned(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+            }],
+            error: None,
+        });
+        assert!(wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        // Navigating into a legitimate empty subfolder keeps `remote_dir_loaded_once == true`
+        // so reopening the Files overlay does not reset the user back to roots.
+        wh.update_remote_dir(ListDirResp {
+            current_path: r"C:\Users\Test\Empty".to_owned(),
+            parent_path: Some(r"C:\Users\Test".to_owned()),
+            entries: Vec::new(),
+            error: None,
+        });
+        assert!(wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
+
+        // Subsequent error resets it back to false.
+        wh.set_remote_dir_error("stream closed");
+        assert!(!wh.shared.remote_dir_loaded_once.load(Ordering::Acquire));
     }
 }

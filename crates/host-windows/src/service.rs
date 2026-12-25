@@ -321,12 +321,47 @@ pub fn run_install_service_cli(rest_args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Executes the native `--uninstall-service` workflow (requires Admin/SYSTEM): closes Dashboard
+/// windows, stops & deletes `VeloxService`, removes the legacy `VeloxHost` scheduled task and
+/// Windows Firewall rules, and removes runtime state markers (`service.mode`, `live_status.json`,
+/// `live_pin.secret`) while preserving identity/config unless `--purge-config` is passed.
+pub fn run_uninstall_service_cli(rest_args: &[OsString]) -> ExitCode {
+    #[cfg(windows)]
+    {
+        win::run_uninstall_service_cli(rest_args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rest_args;
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UninstallServiceOptions {
+    silent: bool,
+    purge_config: bool,
+}
+
+fn parse_uninstall_service_options(args: &[OsString]) -> UninstallServiceOptions {
+    let mut opts = UninstallServiceOptions::default();
+    for arg in args {
+        match arg.to_str() {
+            Some("--silent") => opts.silent = true,
+            Some("--purge-config") => opts.purge_config = true,
+            _ => {}
+        }
+    }
+    opts
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InstallServiceOptions {
     caller_pid: Option<u32>,
     elevated_attempt: bool,
     no_relaunch: bool,
     silent: bool,
+    no_desktop_shortcut: bool,
     has_explicit_service_args: bool,
     service_args: Vec<OsString>,
     port: u16,
@@ -354,6 +389,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
     let mut elevated_attempt = false;
     let mut no_relaunch = false;
     let mut silent = false;
+    let mut no_desktop_shortcut = false;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -387,6 +423,10 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
                 silent = true;
                 idx += 1;
             }
+            "--no-desktop-shortcut" => {
+                no_desktop_shortcut = true;
+                idx += 1;
+            }
             _ => {
                 idx += 1;
             }
@@ -402,6 +442,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
         elevated_attempt,
         no_relaunch,
         silent,
+        no_desktop_shortcut,
         has_explicit_service_args,
         service_args: safe_args,
         port,
@@ -1138,10 +1179,11 @@ impl<'a> JsonParser<'a> {
 #[cfg(windows)]
 mod win {
     use super::{
-        fill_default_service_args, filter_safe_service_args, parse_install_service_options,
-        split_windows_command_line, ActiveUserImpersonationGuard, DesktopSyncResult,
-        InstallServiceOptions, SERVICE_MODE_MARKER, SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT,
-        SYSTEM_HOST_STOP_EVENT,
+        extract_flag_u16, fill_default_service_args, filter_safe_service_args,
+        parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
+        ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
+        UninstallServiceOptions, LIVE_STATUS_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
+        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -1204,15 +1246,15 @@ mod win {
     };
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-        CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
-        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-        SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
-        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+        QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+        StartServiceCtrlDispatcherW, StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION,
+        SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
         SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
         SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
         SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
@@ -2816,24 +2858,24 @@ mod win {
             .and_then(|s| s.code())
     }
 
-    fn configure_firewall_rules_native(dest_exe: &Path, port: u16) {
-        let exe_str = dest_exe.to_string_lossy().into_owned();
-        let main_rule = format!("Velox Service (UDP {port})");
-        let legacy_main_rule = format!("Velox Host (UDP {port})");
-        let old_rules = [
-            main_rule.as_str(),
-            "Velox Service Discovery LAN (UDP 47986)",
-            "Velox Service Discovery Tailscale (UDP 47986)",
-            "Velox Service Updates Tailscale (TCP 47987)",
-            "Velox Service Updates LAN (TCP 47987)",
-            legacy_main_rule.as_str(),
-            "Velox Host (UDP 47984)",
-            "Velox Host Discovery LAN (UDP 47986)",
-            "Velox Host Discovery Tailscale (UDP 47986)",
-            "Velox Host Updater LAN (TCP 47987)",
-            "Velox Host Updater Tailscale (TCP 47987)",
+    fn remove_velox_firewall_rules_native(dest_exe: Option<&Path>, port: Option<u16>) {
+        let mut rule_names: Vec<String> = vec![
+            "Velox Service (UDP 47984)".to_owned(),
+            "Velox Service Discovery LAN (UDP 47986)".to_owned(),
+            "Velox Service Discovery Tailscale (UDP 47986)".to_owned(),
+            "Velox Service Updates Tailscale (TCP 47987)".to_owned(),
+            "Velox Service Updates LAN (TCP 47987)".to_owned(),
+            "Velox Host (UDP 47984)".to_owned(),
+            "Velox Host Discovery LAN (UDP 47986)".to_owned(),
+            "Velox Host Discovery Tailscale (UDP 47986)".to_owned(),
+            "Velox Host Updater LAN (TCP 47987)".to_owned(),
+            "Velox Host Updater Tailscale (TCP 47987)".to_owned(),
         ];
-        for rule in old_rules {
+        if let Some(custom_port) = port.filter(|&p| p != velox_core::DEFAULT_PORT) {
+            rule_names.push(format!("Velox Service (UDP {custom_port})"));
+            rule_names.push(format!("Velox Host (UDP {custom_port})"));
+        }
+        for rule in &rule_names {
             let _ = run_system32_silent(
                 "netsh.exe",
                 &[
@@ -2845,6 +2887,34 @@ mod win {
                 ],
             );
         }
+        if let Some(exe) = dest_exe {
+            let is_velox_exe = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Velox.exe"));
+            if is_velox_exe {
+                let exe_str = exe.to_string_lossy().into_owned();
+                if !exe_str.is_empty() {
+                    let _ = run_system32_silent(
+                        "netsh.exe",
+                        &[
+                            "advfirewall".to_owned(),
+                            "firewall".to_owned(),
+                            "delete".to_owned(),
+                            "rule".to_owned(),
+                            "name=all".to_owned(),
+                            format!("program={exe_str}"),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    fn configure_firewall_rules_native(dest_exe: &Path, port: u16) {
+        let exe_str = dest_exe.to_string_lossy().into_owned();
+        let main_rule = format!("Velox Service (UDP {port})");
+        remove_velox_firewall_rules_native(Some(dest_exe), Some(port));
 
         let add_rule = |name: &str,
                         proto: &str,
@@ -3237,6 +3307,363 @@ mod win {
         }
     }
 
+    fn show_uninstall_error_dialog(message: &str) {
+        let title_w = to_wide_null("Velox — Disinstallazione Servizio");
+        let body_w = to_wide_null(message);
+        // SAFETY: Null-terminated UTF-16 buffers for standard Win32 MessageBoxW.
+        unsafe {
+            let _ = MessageBoxW(
+                HWND::default(),
+                PCWSTR::from_raw(body_w.as_ptr()),
+                PCWSTR::from_raw(title_w.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    pub(super) fn remove_user_desktop_shortcut_validated(
+        profile: &Path,
+        subdirs: &[&str],
+        file_name: &str,
+    ) -> bool {
+        if velox_core::file_sync::validate_single_name(file_name).is_err() {
+            return false;
+        }
+        if velox_core::file_sync::ensure_no_reparse_or_symlink(profile).is_err() {
+            tracing::warn!(
+                profile = %profile.display(),
+                "salto rimozione collegamento Desktop: profilo utente symlink/reparse"
+            );
+            return false;
+        }
+        let Ok(canon_profile) = fs::canonicalize(profile) else {
+            return false;
+        };
+
+        let mut cur_dir = profile.to_path_buf();
+        for seg in subdirs {
+            if velox_core::file_sync::validate_single_name(seg).is_err() {
+                return false;
+            }
+            cur_dir.push(seg);
+            if !cur_dir.exists() {
+                return false;
+            }
+            if velox_core::file_sync::ensure_no_reparse_or_symlink(&cur_dir).is_err() {
+                tracing::warn!(
+                    dir = %cur_dir.display(),
+                    "salto rimozione collegamento Desktop: directory intermedia symlink/reparse"
+                );
+                return false;
+            }
+            let Ok(dir_meta) = fs::symlink_metadata(&cur_dir) else {
+                return false;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return false;
+            }
+        }
+
+        let Ok(canon_dir) = fs::canonicalize(&cur_dir) else {
+            return false;
+        };
+        if !canon_dir.starts_with(&canon_profile) {
+            tracing::warn!(
+                dir = %cur_dir.display(),
+                "salto rimozione collegamento Desktop: directory esce dal profilo utente"
+            );
+            return false;
+        }
+
+        let shortcut_path = cur_dir.join(file_name);
+        let Ok(meta) = fs::symlink_metadata(&shortcut_path) else {
+            return false;
+        };
+        let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+        if meta.file_type().is_symlink() || is_reparse || meta.is_dir() {
+            tracing::warn!(
+                path = %shortcut_path.display(),
+                "salto rimozione collegamento Desktop: target symlink/reparse/dir"
+            );
+            return false;
+        }
+        if velox_core::file_sync::ensure_no_reparse_or_symlink(&shortcut_path).is_err() {
+            return false;
+        }
+        let Ok(canon_shortcut) = fs::canonicalize(&shortcut_path) else {
+            return false;
+        };
+        if !canon_shortcut.starts_with(&canon_dir) || !canon_shortcut.starts_with(&canon_profile) {
+            return false;
+        }
+
+        match fs::remove_file(&shortcut_path) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    path = %shortcut_path.display(),
+                    error = %err,
+                    "rimozione collegamento Desktop legacy fallita"
+                );
+                false
+            }
+        }
+    }
+
+    /// Safely removes a legacy per-user Desktop `.lnk` shortcut without following junctions or
+    /// symlinks, impersonating the active interactive console user whenever running as `SYSTEM`
+    /// (failing closed without deleting as Admin/SYSTEM if impersonation is unavailable).
+    fn remove_user_desktop_shortcut_safely(profile: &Path, subdirs: &[&str], file_name: &str) {
+        let Ok(_impersonation) = impersonate_active_console_user() else {
+            tracing::debug!(
+                "impersonazione utente console non disponibile: salto rimozione collegamento Desktop"
+            );
+            return;
+        };
+        let _ = remove_user_desktop_shortcut_validated(profile, subdirs, file_name);
+    }
+
+    fn remove_regular_file_if_present(path: &Path) {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                    if meta.file_type().is_symlink() || is_reparse {
+                        let _ = fs::remove_dir(path);
+                    }
+                    return;
+                }
+                if let Err(err) = fs::remove_file(path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "rimozione file runtime Velox fallita"
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "lettura metadata file runtime Velox fallita"
+                );
+            }
+        }
+    }
+
+    /// Recursively removes contents of a non-reparse directory without ever following NTFS
+    /// junctions or symlinks (safe when running elevated as Admin/SYSTEM).
+    fn remove_dir_contents_safely(dir: &Path, depth: usize) -> Result<(), String> {
+        const MAX_PURGE_DEPTH: usize = 8;
+        if depth > MAX_PURGE_DEPTH || !is_non_reparse_dir(dir) {
+            return Ok(());
+        }
+        let read_dir = fs::read_dir(dir)
+            .map_err(|e| format!("read_dir({}) fallita: {e}", dir.display()))?;
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            if is_reparse || meta.file_type().is_symlink() {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            } else if meta.is_dir() {
+                remove_dir_contents_safely(&path, depth + 1)?;
+                let _ = fs::remove_dir(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops `VeloxService` (waiting up to `timeout`) and deletes its SCM registration cleanly.
+    /// Returns `Ok(false)` when `VeloxService` is already absent.
+    fn stop_and_delete_velox_service(timeout: Duration) -> Result<bool, String> {
+        // Standard Win32 `DELETE` access right (`0x00010000`) for `DeleteService`.
+        const SERVICE_DELETE_RIGHT: u32 = 0x0001_0000;
+
+        // SAFETY: Connects to local SCM with `SC_MANAGER_CONNECT`.
+        let scm = ScHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                .map_err(|e| format!("OpenSCManagerW failed: {e}"))?,
+        );
+        let svc_name = to_wide_null(SERVICE_NAME);
+
+        // SAFETY: `scm` is valid and `svc_name` is null-terminated UTF-16.
+        let svc = match unsafe {
+            OpenServiceW(
+                scm.raw(),
+                PCWSTR::from_raw(svc_name.as_ptr()),
+                SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_DELETE_RIGHT,
+            )
+        } {
+            Ok(h) => ScHandleGuard(h),
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(format!("OpenServiceW({SERVICE_NAME}) failed: {err}"));
+            }
+        };
+
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: `svc` is a valid handle opened with `SERVICE_QUERY_STATUS`.
+        unsafe { QueryServiceStatus(svc.raw(), &mut status) }
+            .map_err(|e| format!("QueryServiceStatus({SERVICE_NAME}) failed: {e}"))?;
+
+        if status.dwCurrentState != SERVICE_STOPPED {
+            if status.dwCurrentState != SERVICE_STOP_PENDING {
+                // SAFETY: `svc` is opened with `SERVICE_STOP`.
+                match unsafe { ControlService(svc.raw(), SERVICE_CONTROL_STOP, &mut status) } {
+                    Ok(()) => {}
+                    Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_NOT_ACTIVE) => {
+                        status.dwCurrentState = SERVICE_STOPPED;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "ControlService({SERVICE_NAME}, STOP) failed: {err}"
+                        ));
+                    }
+                }
+            }
+
+            if status.dwCurrentState != SERVICE_STOPPED {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    // SAFETY: `svc` is a valid handle opened with `SERVICE_QUERY_STATUS`.
+                    unsafe { QueryServiceStatus(svc.raw(), &mut status) }
+                        .map_err(|e| format!("QueryServiceStatus({SERVICE_NAME}) failed: {e}"))?;
+                    if status.dwCurrentState == SERVICE_STOPPED {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(format!(
+                            "timed out waiting for {SERVICE_NAME} to stop after {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(SCM_POLL_INTERVAL.min(remaining));
+                }
+            }
+        }
+
+        // SAFETY: `svc` is opened with `DELETE` (`0x00010000`).
+        match unsafe { DeleteService(svc.raw()) } {
+            Ok(()) => {}
+            Err(err)
+                if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) => {}
+            Err(err) => {
+                return Err(format!("DeleteService({SERVICE_NAME}) failed: {err}"));
+            }
+        }
+
+        // Explicitly close SCM handles before returning so Windows purges the service entry immediately.
+        drop(svc);
+        drop(scm);
+
+        // Give any exiting `--system-host` child up to 3s to release its executable lock cleanly.
+        for _ in 0..30 {
+            if !is_system_host_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        Ok(true)
+    }
+
+    fn uninstall_velox_service_native(opts: &UninstallServiceOptions) -> Result<(), String> {
+        if !(is_running_as_admin() || is_running_as_system()) {
+            return Err(
+                "Privilegi Amministratore richiesti per disinstallare VeloxService.".to_owned(),
+            );
+        }
+
+        enable_admin_security_privileges();
+
+        // 1. Close existing Dashboard GUI windows cleanly before stopping the service.
+        crate::tray::close_all_existing_dashboard_windows();
+
+        // 2. Capture any custom port configured in SCM before deleting the service entry.
+        let existing_port =
+            query_existing_service_args().and_then(|args| extract_flag_u16(&args, "--port"));
+
+        // 3. Stop (up to 10s) and delete `VeloxService` (succeeds cleanly if already absent).
+        let deleted_service = stop_and_delete_velox_service(Duration::from_secs(10))?;
+
+        // 4. Remove legacy `VeloxHost` scheduled task and all Velox Windows Firewall rules.
+        remove_legacy_scheduled_task();
+        let dest_exe = installed_service_exe_path();
+        remove_velox_firewall_rules_native(Some(&dest_exe), existing_port);
+
+        // 5. Remove runtime markers (`service.mode`, `live_status.json`, `live_pin.secret`),
+        //    preserving user identity/config unless `--purge-config` was explicitly requested.
+        let program_data_dir = program_data_velox_dir();
+        if is_non_reparse_dir(&program_data_dir) {
+            if opts.purge_config {
+                // Re-harden DACL (SYSTEM + Administrators only) before recursive purge to close
+                // any TOCTOU window where a non-Admin could plant a junction during deletion.
+                let _ = ensure_safe_dir_with_dacl(
+                    &program_data_dir,
+                    PROGRAM_DATA_VELOX_DIR_SDDL,
+                    Some(FILE_SYSTEM_AND_ADMINS_ONLY_SDDL),
+                    None,
+                );
+                if let Err(err) = remove_dir_contents_safely(&program_data_dir, 0) {
+                    tracing::warn!(error = %err, "pulizia parziale di ProgramData\\Velox");
+                }
+                let _ = fs::remove_dir(&program_data_dir);
+            } else {
+                for runtime_file in [SERVICE_MODE_MARKER, LIVE_STATUS_FILENAME, "live_pin.secret"] {
+                    remove_regular_file_if_present(&program_data_dir.join(runtime_file));
+                }
+            }
+        }
+
+        tracing::info!(
+            deleted_service,
+            purge_config = opts.purge_config,
+            "VeloxService disinstallato nativamente"
+        );
+        Ok(())
+    }
+
+    pub(super) fn run_uninstall_service_cli(rest_args: &[OsString]) -> ExitCode {
+        let opts = parse_uninstall_service_options(rest_args);
+        if !(is_running_as_admin() || is_running_as_system()) {
+            let msg = "Privilegi di Amministratore richiesti per disinstallare VeloxService.";
+            tracing::error!("{msg}");
+            if !opts.silent {
+                show_uninstall_error_dialog(msg);
+            }
+            return ExitCode::FAILURE;
+        }
+
+        match uninstall_velox_service_native(&opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(error = %err, "disinstallazione nativa VeloxService fallita");
+                if !opts.silent {
+                    show_uninstall_error_dialog(&format!(
+                        "Disinstallazione del servizio Velox non riuscita:\n\n{err}"
+                    ));
+                }
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn install_velox_service_native(
         opts: &InstallServiceOptions,
     ) -> Result<(PathBuf, u16), (String, bool, Option<PathBuf>)> {
@@ -3323,7 +3750,25 @@ mod win {
                 ));
             }
 
-            update_desktop_shortcut_best_effort(&dest_exe);
+            if opts.no_desktop_shortcut {
+                // Remove legacy per-user Desktop shortcut when Inno Setup manages `{autodesktop}\Velox.lnk`
+                // so the user never ends up with duplicate Desktop icons (anti-junction + impersonated).
+                let profile_opt = resolve_active_user_profile_dir().or_else(|| {
+                    (!is_running_as_system())
+                        .then(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                        .flatten()
+                });
+                if let Some(profile) = profile_opt {
+                    remove_user_desktop_shortcut_safely(&profile, &["Desktop"], "Velox.lnk");
+                    remove_user_desktop_shortcut_safely(
+                        &profile,
+                        &["OneDrive", "Desktop"],
+                        "Velox.lnk",
+                    );
+                }
+            } else {
+                update_desktop_shortcut_best_effort(&dest_exe);
+            }
             Ok((dest_exe, effective_port))
         })();
 
@@ -4330,5 +4775,82 @@ mod tests {
                 OsString::from("--no-audio"),
             ]
         );
+    }
+
+    #[test]
+    fn uninstall_service_option_parser_handles_silent_and_purge_flags() {
+        let defaults = parse_uninstall_service_options(&[]);
+        assert!(!defaults.silent);
+        assert!(!defaults.purge_config);
+
+        let silent_only = parse_uninstall_service_options(&[OsString::from("--silent")]);
+        assert!(silent_only.silent);
+        assert!(!silent_only.purge_config);
+
+        let purge_only = parse_uninstall_service_options(&[OsString::from("--purge-config")]);
+        assert!(!purge_only.silent);
+        assert!(purge_only.purge_config);
+
+        let both = parse_uninstall_service_options(&[
+            OsString::from("--unknown-flag"),
+            OsString::from("--purge-config"),
+            OsString::from("--silent"),
+        ]);
+        assert!(both.silent);
+        assert!(both.purge_config);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_user_desktop_shortcut_validated_removes_regular_file_and_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-shortcut-safe-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let desktop = base.join("Desktop");
+        let od_desktop = base.join("OneDrive").join("Desktop");
+        std::fs::create_dir_all(&desktop).expect("mkdir Desktop");
+        std::fs::create_dir_all(&od_desktop).expect("mkdir OneDrive/Desktop");
+        let lnk1 = desktop.join("Velox.lnk");
+        let lnk2 = od_desktop.join("Velox.lnk");
+        let dir_lnk = desktop.join("Folder.lnk");
+        std::fs::write(&lnk1, b"lnk1").expect("write lnk1");
+        std::fs::write(&lnk2, b"lnk2").expect("write lnk2");
+        std::fs::create_dir_all(&dir_lnk).expect("mkdir Folder.lnk");
+
+        assert!(win::remove_user_desktop_shortcut_validated(
+            &base,
+            &["Desktop"],
+            "Velox.lnk"
+        ));
+        assert!(!lnk1.exists());
+
+        assert!(win::remove_user_desktop_shortcut_validated(
+            &base,
+            &["OneDrive", "Desktop"],
+            "Velox.lnk"
+        ));
+        assert!(!lnk2.exists());
+
+        // Rejects directories and traversal segments.
+        assert!(!win::remove_user_desktop_shortcut_validated(
+            &base,
+            &["Desktop"],
+            "Folder.lnk"
+        ));
+        assert!(dir_lnk.exists());
+        assert!(!win::remove_user_desktop_shortcut_validated(
+            &base,
+            &[".."],
+            "Velox.lnk"
+        ));
+        assert!(!win::remove_user_desktop_shortcut_validated(
+            &base,
+            &["Desktop"],
+            r"..\Velox.lnk"
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

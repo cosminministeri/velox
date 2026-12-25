@@ -79,27 +79,171 @@ fn enter_fs_scope(
     }
 }
 
-fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+/// Returns `true` ONLY for known-benign, non-surrogate Windows NTFS reparse tags
+/// (Cloud Files API `IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`, legacy OneDrive,
+/// and WOF compact/overlay). Fails closed (`false`) for symlinks, NTFS junctions/mount
+/// points, AppExecLinks, WSL symlinks, zero, and any unknown tag.
+pub fn is_allowed_windows_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_INV_MASK: u32 = 0xFFFF_0FFF;
+    const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+    const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
+    (tag & IO_REPARSE_TAG_CLOUD_INV_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+        || tag == IO_REPARSE_TAG_ONEDRIVE
+        || tag == IO_REPARSE_TAG_WOF
+}
+
+#[cfg(windows)]
+mod win_reparse {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const MAX_PATH: usize = 260;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    /// Full Win32 `WIN32_FIND_DATAW` ABI layout required by `kernel32::FindFirstFileW`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct Win32FindDataW {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        dw_reserved0: u32,
+        dw_reserved1: u32,
+        c_file_name: [u16; MAX_PATH],
+        c_alternate_file_name: [u16; 14],
+    }
+
+    const _: () = assert!(std::mem::size_of::<Win32FindDataW>() == 592);
+    const _: () = assert!(std::mem::offset_of!(Win32FindDataW, dw_reserved0) == 36);
+
+    impl Win32FindDataW {
+        const fn zeroed() -> Self {
+            Self {
+                dw_file_attributes: 0,
+                ft_creation_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                ft_last_access_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                ft_last_write_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                n_file_size_high: 0,
+                n_file_size_low: 0,
+                dw_reserved0: 0,
+                dw_reserved1: 0,
+                c_file_name: [0u16; MAX_PATH],
+                c_alternate_file_name: [0u16; 14],
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> isize;
+        fn FindClose(h_find_file: isize) -> i32;
+    }
+
+    /// Normalizes a Windows path into a NUL-terminated UTF-16 buffer suitable for
+    /// `FindFirstFileW`: strips trailing separators (`\`/`/`) unless they belong to a
+    /// drive root (`C:\`, `\\?\C:\`), and rejects interior NULs or wildcards (`*`, `?`).
+    pub(super) fn normalize_find_first_wide(path: &Path) -> Option<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return None;
+        }
+        while wide.len() > 1 && matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+            if wide.len() >= 2 && wide[wide.len() - 2] == b':' as u16 {
+                break;
+            }
+            wide.pop();
+        }
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        let scan_start = if wide.starts_with(&VERBATIM_PREFIX) {
+            VERBATIM_PREFIX.len()
+        } else {
+            0
+        };
+        if wide[scan_start..]
+            .iter()
+            .any(|&u| u == b'*' as u16 || u == b'?' as u16)
+        {
+            return None;
+        }
+        wide.push(0);
+        Some(wide)
+    }
+
+    /// Queries the NTFS reparse tag (`WIN32_FIND_DATAW.dwReserved0`) via `FindFirstFileW`.
+    /// Returns `None` on any query failure or if the entry does not carry `FILE_ATTRIBUTE_REPARSE_POINT`
+    /// so callers fail closed.
+    pub(super) fn query_reparse_tag(path: &Path) -> Option<u32> {
+        let wide = normalize_find_first_wide(path)?;
+        let mut data = Win32FindDataW::zeroed();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` matches the Win32 `WIN32_FIND_DATAW` ABI.
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            return None;
+        }
+        // SAFETY: `handle` is a valid search handle returned by `FindFirstFileW`.
+        unsafe {
+            FindClose(handle);
+        }
+        if (data.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return None;
+        }
+        Some(data.dw_reserved0)
+    }
+}
+
+fn is_disallowed_reparse_or_symlink(path: &Path, meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
+        if (meta.file_attributes() & win_reparse::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return !win_reparse::query_reparse_tag(path)
+                .is_some_and(is_allowed_windows_reparse_tag);
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
     }
     false
 }
 
-/// Rejects symlinks and Windows NTFS reparse points / junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
-/// Returns `Ok(())` if `path` does not exist yet or is a regular file/directory.
+/// Rejects symlinks and disallowed Windows NTFS reparse points / junctions fail-closed,
+/// while allowing known-benign Cloud Files / OneDrive / WOF reparse tags.
+/// Returns `Ok(())` if `path` does not exist yet or is a regular/allowed file or directory.
 pub fn ensure_no_reparse_or_symlink(path: &Path) -> Result<(), FileSyncError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) {
+            if is_disallowed_reparse_or_symlink(path, &meta) {
                 Err(FileSyncError::InvalidPath {
                     path: path.to_string_lossy().into_owned(),
                     reason: "reparse point or symlink disallowed",
@@ -287,16 +431,24 @@ fn normalized_lexical_components(path: &Path) -> Option<Vec<String>> {
     }
 }
 
-fn is_lexically_within_allowed_roots(target: &Path, allowed_roots: &[PathBuf]) -> bool {
+fn matching_lexical_roots<'a>(target: &Path, allowed_roots: &'a [PathBuf]) -> Vec<&'a PathBuf> {
     let Some(target_comps) = normalized_lexical_components(target) else {
-        return false;
+        return Vec::new();
     };
-    allowed_roots.iter().any(|root| {
-        let Some(root_comps) = normalized_lexical_components(root) else {
-            return false;
-        };
-        target_comps.len() >= root_comps.len() && target_comps[..root_comps.len()] == root_comps[..]
-    })
+    allowed_roots
+        .iter()
+        .filter(|root| {
+            normalized_lexical_components(root).is_some_and(|root_comps| {
+                target_comps.len() >= root_comps.len()
+                    && target_comps[..root_comps.len()] == root_comps[..]
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn is_lexically_within_allowed_roots(target: &Path, allowed_roots: &[PathBuf]) -> bool {
+    !matching_lexical_roots(target, allowed_roots).is_empty()
 }
 
 #[derive(Debug, Error)]
@@ -510,10 +662,12 @@ fn disambiguate_name(base: &str, used_lower: &HashSet<String>) -> Result<String,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir_iterative(
     root_dir: &Path,
     initial_rel_prefix: &str,
     smart_exclude: bool,
+    path_filter: Option<&PathAllowFilter>,
     files: &mut Vec<ScannedFile>,
     seen_lower: &mut HashSet<String>,
     total_bytes: &mut u64,
@@ -537,6 +691,10 @@ fn walk_dir_iterative(
             };
 
             if file_type.is_dir() {
+                let entry_path = entry.path();
+                if !is_path_allowed_by_filter(&entry_path, path_filter) {
+                    continue;
+                }
                 if is_reserved_velox_internal_name(name_str) {
                     continue;
                 }
@@ -544,7 +702,7 @@ fn walk_dir_iterative(
                     *excluded_dirs_count = excluded_dirs_count.saturating_add(1);
                     continue;
                 }
-                if ensure_no_reparse_or_symlink(&entry.path()).is_err() {
+                if ensure_no_reparse_or_symlink(&entry_path).is_err() {
                     continue;
                 }
                 let valid_seg = validate_single_name(name_str)?;
@@ -559,8 +717,12 @@ fn walk_dir_iterative(
                         reason: "relative path exceeds max length",
                     });
                 }
-                child_dirs.push((entry.path(), child_rel));
+                child_dirs.push((entry_path, child_rel));
             } else if file_type.is_file() {
+                let entry_path = entry.path();
+                if !is_path_allowed_by_filter(&entry_path, path_filter) {
+                    continue;
+                }
                 let valid_seg = validate_single_name(name_str)?;
                 let rel_path = if rel_prefix.is_empty() {
                     valid_seg
@@ -582,8 +744,8 @@ fn walk_dir_iterative(
                         "file count exceeds limit of {MAX_TRANSFER_FILES}"
                     )));
                 }
-                let meta = fs::symlink_metadata(entry.path())?;
-                if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                let meta = fs::symlink_metadata(&entry_path)?;
+                if is_disallowed_reparse_or_symlink(&entry_path, &meta) || !meta.is_file() {
                     continue;
                 }
                 let size = meta.len();
@@ -597,7 +759,7 @@ fn walk_dir_iterative(
                 }
 
                 files.push(ScannedFile {
-                    abs_path: entry.path(),
+                    abs_path: entry_path,
                     rel_path,
                     size,
                 });
@@ -618,6 +780,17 @@ pub fn scan_paths_for_transfer(
     paths: &[PathBuf],
     smart_exclude: bool,
 ) -> Result<ScannedBundle, FileSyncError> {
+    scan_paths_for_transfer_with_filter(paths, smart_exclude, None)
+}
+
+/// Variant of [`scan_paths_for_transfer`] enforcing an optional [`PathAllowFilter`] on every
+/// explicit input path (before and after `fs::canonicalize`) and on every directory/file
+/// visited during traversal.
+pub fn scan_paths_for_transfer_with_filter(
+    paths: &[PathBuf],
+    smart_exclude: bool,
+    path_filter: Option<&PathAllowFilter>,
+) -> Result<ScannedBundle, FileSyncError> {
     if paths.is_empty() {
         return Err(FileSyncError::InvalidPath {
             path: String::new(),
@@ -632,13 +805,31 @@ pub fn scan_paths_for_transfer(
 
     if paths.len() == 1 {
         let single = &paths[0];
+        if !is_path_allowed_by_filter(single, path_filter) {
+            return Err(FileSyncError::InvalidPath {
+                path: single.to_string_lossy().into_owned(),
+                reason: "sensitive path denied",
+            });
+        }
         let meta = fs::symlink_metadata(single)?;
-        if is_reparse_or_symlink_meta(&meta) {
+        if is_disallowed_reparse_or_symlink(single, &meta) {
             return Err(FileSyncError::InvalidPath {
                 path: single.to_string_lossy().into_owned(),
                 reason: "symlinks and reparse points are not allowed in transfer",
             });
         }
+        let walk_root = if path_filter.is_some() {
+            let canon = fs::canonicalize(single)?;
+            if !is_path_allowed_by_filter(&canon, path_filter) {
+                return Err(FileSyncError::InvalidPath {
+                    path: single.to_string_lossy().into_owned(),
+                    reason: "sensitive path denied",
+                });
+            }
+            canonical_walk_path(&canon)
+        } else {
+            single.clone()
+        };
         let raw_name = single
             .file_name()
             .and_then(|n| n.to_str())
@@ -650,9 +841,10 @@ pub fn scan_paths_for_transfer(
 
         if meta.is_dir() {
             walk_dir_iterative(
-                single,
+                &walk_root,
                 "",
                 smart_exclude,
+                path_filter,
                 &mut files,
                 &mut seen_lower,
                 &mut total_bytes,
@@ -698,10 +890,28 @@ pub fn scan_paths_for_transfer(
     let mut first_top_name: Option<String> = None;
 
     for path in paths {
+        if !is_path_allowed_by_filter(path, path_filter) {
+            return Err(FileSyncError::InvalidPath {
+                path: path.to_string_lossy().into_owned(),
+                reason: "sensitive path denied",
+            });
+        }
         let meta = fs::symlink_metadata(path)?;
-        if is_reparse_or_symlink_meta(&meta) {
+        if is_disallowed_reparse_or_symlink(path, &meta) {
             continue;
         }
+        let walk_root = if path_filter.is_some() {
+            let canon = fs::canonicalize(path)?;
+            if !is_path_allowed_by_filter(&canon, path_filter) {
+                return Err(FileSyncError::InvalidPath {
+                    path: path.to_string_lossy().into_owned(),
+                    reason: "sensitive path denied",
+                });
+            }
+            canonical_walk_path(&canon)
+        } else {
+            path.clone()
+        };
         let raw_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -717,9 +927,10 @@ pub fn scan_paths_for_transfer(
 
         if meta.is_dir() {
             walk_dir_iterative(
-                path,
+                &walk_root,
                 &top_name,
                 smart_exclude,
+                path_filter,
                 &mut files,
                 &mut seen_lower,
                 &mut total_bytes,
@@ -777,7 +988,7 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), FileSync
             let entry = entry_res?;
             let child_src = entry.path();
             let meta = fs::symlink_metadata(&child_src)?;
-            if is_reparse_or_symlink_meta(&meta) {
+            if is_disallowed_reparse_or_symlink(&child_src, &meta) {
                 continue;
             }
             let target_child = cur_dst.join(entry.file_name());
@@ -801,7 +1012,7 @@ fn move_path_with_fallback(src: &Path, dst: &Path) -> Result<(), FileSyncError> 
         Ok(()) => Ok(()),
         Err(rename_err) if is_cross_device_error(&rename_err) => {
             let meta = fs::symlink_metadata(src)?;
-            if is_reparse_or_symlink_meta(&meta) {
+            if is_disallowed_reparse_or_symlink(src, &meta) {
                 return Err(FileSyncError::InvalidPath {
                     path: src.to_string_lossy().into_owned(),
                     reason: "reparse point or symlink disallowed",
@@ -854,7 +1065,7 @@ pub fn backup_existing_target(
     let target = dest_root.join(target_rel);
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) {
+            if is_disallowed_reparse_or_symlink(&target, &meta) {
                 return Err(FileSyncError::InvalidPath {
                     path: target.to_string_lossy().into_owned(),
                     reason: "reparse point or symlink disallowed",
@@ -1161,6 +1372,9 @@ pub struct FileTransferProgress {
 
 pub type FileTransferCancelToken = Arc<AtomicBool>;
 pub type ProgressCallback = Arc<dyn Fn(FileTransferProgress) + Send + Sync>;
+/// Optional allow/deny filter predicate for remote browsing and pull transfers.
+/// Returns `true` if `path` is allowed, `false` if access must be denied.
+pub type PathAllowFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedPushResult {
@@ -1325,7 +1539,7 @@ pub async fn send_scanned_on_stream_with_scope(
                 return Err(FileSyncError::Cancelled);
             }
             let meta = fs::symlink_metadata(&entry.abs_path)?;
-            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            if is_disallowed_reparse_or_symlink(&entry.abs_path, &meta) || !meta.is_file() {
                 let err = FileSyncError::InvalidPath {
                     path: entry.rel_path.clone(),
                     reason: "file became symlink, reparse point, or non-regular before read",
@@ -2348,6 +2562,53 @@ pub fn default_browse_roots() -> Vec<(String, PathBuf)> {
     roots
 }
 
+fn is_path_allowed_by_filter(path: &Path, filter: Option<&PathAllowFilter>) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    if !f(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !f(Path::new(raw)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn canonical_walk_path(canon: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with("UNC\\") && raw.len() < 248 {
+            return PathBuf::from(raw);
+        }
+    }
+    canon.to_path_buf()
+}
+
+fn ensure_no_reparse_or_symlink_from_root(root: &Path, target: &Path) -> Result<(), FileSyncError> {
+    let root_comp_count = root.components().count();
+    let mut cur = root.to_path_buf();
+    ensure_no_reparse_or_symlink(&cur)?;
+    for comp in target.components().skip(root_comp_count) {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                ensure_no_reparse_or_symlink(&cur)?;
+            }
+            _ => {
+                return Err(FileSyncError::InvalidPath {
+                    path: target.to_string_lossy().into_owned(),
+                    reason: "unexpected non-normal path component",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_path_within_allowed_roots(target: &Path, allowed_roots: &[PathBuf]) -> bool {
     let Some(target_str) = target.to_str() else {
         return false;
@@ -2355,20 +2616,44 @@ fn is_path_within_allowed_roots(target: &Path, allowed_roots: &[PathBuf]) -> boo
     if validate_host_browse_path_lexical(target_str).is_err() {
         return false;
     }
-    if !is_lexically_within_allowed_roots(target, allowed_roots) {
+    let matching_roots = matching_lexical_roots(target, allowed_roots);
+    if matching_roots.is_empty() {
         return false;
     }
-    if ensure_no_reparse_or_symlink(target).is_err() {
+
+    // Verify EVERY ancestor component from the matching allowed root down to `target` (inclusive)
+    // is free of symlinks and disallowed NTFS reparse points before canonicalizing, blocking
+    // intra-root junction tricks such as `D:\junc -> D:\.ssh`.
+    let clean_roots: Vec<&PathBuf> = matching_roots
+        .into_iter()
+        .filter(|root| ensure_no_reparse_or_symlink_from_root(root, target).is_ok())
+        .collect();
+    if clean_roots.is_empty() {
         return false;
     }
+
     let Ok(canon_target) = fs::canonicalize(target) else {
         return false;
     };
-    allowed_roots.iter().any(|root| {
+    clean_roots.into_iter().any(|root| {
         fs::canonicalize(root)
             .map(|canon_root| canon_target.starts_with(&canon_root))
             .unwrap_or(false)
     })
+}
+
+fn is_os_volume_clutter_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "$recycle.bin"
+            | "system volume information"
+            | "pagefile.sys"
+            | "hiberfil.sys"
+            | "swapfile.sys"
+            | "dumpstack.log.tmp"
+            | "config.msi"
+            | "recovery"
+    )
 }
 
 fn modified_unix_secs(meta: &fs::Metadata) -> u64 {
@@ -2378,23 +2663,69 @@ fn modified_unix_secs(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn format_browse_root_label(root: &Path) -> String {
+    if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+        if !name.is_empty() {
+            if let Some(parent_name) = root
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                if parent_name.eq_ignore_ascii_case("OneDrive") {
+                    return format!("OneDrive / {name}");
+                }
+            }
+            return name.to_owned();
+        }
+    }
+    let mut comps = root.components();
+    if let Some(Component::Prefix(prefix_comp)) = comps.next() {
+        let drive_letter = match prefix_comp.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+            _ => None,
+        };
+        if let Some(letter) = drive_letter {
+            if matches!(comps.next(), Some(Component::RootDir)) && comps.next().is_none() {
+                return format!("Disco ({}:)", (letter as char).to_ascii_uppercase());
+            }
+        }
+    }
+    root.to_string_lossy().into_owned()
+}
+
 /// Lists a local directory for `FileStreamHeader::ListDir`.
 /// When `path` is empty, lists standard user roots (or `allowed_roots` when restricted).
 pub fn list_local_dir(path: &str, allowed_roots: Option<&[PathBuf]>) -> ListDirResp {
+    list_local_dir_with_filter(path, allowed_roots, None)
+}
+
+/// Variant of [`list_local_dir`] enforcing an optional [`PathAllowFilter`] on browse roots,
+/// the requested target (before and after `fs::canonicalize`), and every listed child entry.
+pub fn list_local_dir_with_filter(
+    path: &str,
+    allowed_roots: Option<&[PathBuf]>,
+    path_filter: Option<&PathAllowFilter>,
+) -> ListDirResp {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         let mut entries = Vec::new();
         if let Some(roots) = allowed_roots {
             for root in roots {
-                if let Ok(meta) = fs::metadata(root) {
-                    if meta.is_dir() {
-                        let name = root
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+                if !is_path_allowed_by_filter(root, path_filter) {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(root) {
+                    if !is_disallowed_reparse_or_symlink(root, &meta) && meta.is_dir() {
+                        if path_filter.is_some() {
+                            let Ok(canon_root) = fs::canonicalize(root) else {
+                                continue;
+                            };
+                            if !is_path_allowed_by_filter(&canon_root, path_filter) {
+                                continue;
+                            }
+                        }
                         entries.push(RemoteDirEntry {
-                            name,
+                            name: format_browse_root_label(root),
                             full_path: root.to_string_lossy().into_owned(),
                             is_dir: true,
                             size: 0,
@@ -2405,6 +2736,17 @@ pub fn list_local_dir(path: &str, allowed_roots: Option<&[PathBuf]>) -> ListDirR
             }
         } else {
             for (label, root) in default_browse_roots() {
+                if !is_path_allowed_by_filter(&root, path_filter) {
+                    continue;
+                }
+                if path_filter.is_some() {
+                    let Ok(canon_root) = fs::canonicalize(&root) else {
+                        continue;
+                    };
+                    if !is_path_allowed_by_filter(&canon_root, path_filter) {
+                        continue;
+                    }
+                }
                 let modified_unix = fs::metadata(&root)
                     .map(|m| modified_unix_secs(&m))
                     .unwrap_or(0);
@@ -2436,6 +2778,14 @@ pub fn list_local_dir(path: &str, allowed_roots: Option<&[PathBuf]>) -> ListDirR
             };
         }
     };
+    if !is_path_allowed_by_filter(&target, path_filter) {
+        return ListDirResp {
+            current_path: trimmed.to_owned(),
+            parent_path: Some(String::new()),
+            entries: Vec::new(),
+            error: Some("access to sensitive path denied".to_owned()),
+        };
+    }
     if let Some(roots) = allowed_roots {
         if !is_path_within_allowed_roots(&target, roots) {
             return ListDirResp {
@@ -2453,6 +2803,30 @@ pub fn list_local_dir(path: &str, allowed_roots: Option<&[PathBuf]>) -> ListDirR
             error: Some(err.to_string()),
         };
     }
+    let canon_target_for_filter = if path_filter.is_some() {
+        let canon_target = match fs::canonicalize(&target) {
+            Ok(p) => p,
+            Err(err) => {
+                return ListDirResp {
+                    current_path: trimmed.to_owned(),
+                    parent_path: Some(String::new()),
+                    entries: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+        if !is_path_allowed_by_filter(&canon_target, path_filter) {
+            return ListDirResp {
+                current_path: trimmed.to_owned(),
+                parent_path: Some(String::new()),
+                entries: Vec::new(),
+                error: Some("access to sensitive path denied".to_owned()),
+            };
+        }
+        Some(canon_target)
+    } else {
+        None
+    };
 
     let read_dir = match fs::read_dir(&target) {
         Ok(rd) => rd,
@@ -2484,20 +2858,30 @@ pub fn list_local_dir(path: &str, allowed_roots: Option<&[PathBuf]>) -> ListDirR
         let Some(name) = raw_name.to_str() else {
             continue;
         };
-        if name.starts_with(VELOX_STAGING_PREFIX) {
+        if name.starts_with(VELOX_STAGING_PREFIX) || is_os_volume_clutter_name(name) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        let entry_path = entry.path();
+        if !is_path_allowed_by_filter(&entry_path, path_filter) {
+            continue;
+        }
+        if let Some(ref canon_dir) = canon_target_for_filter {
+            let canon_entry = canon_dir.join(&raw_name);
+            if !is_path_allowed_by_filter(&canon_entry, path_filter) {
+                continue;
+            }
+        }
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
-        if is_reparse_or_symlink_meta(&meta) {
+        if is_disallowed_reparse_or_symlink(&entry_path, &meta) {
             continue;
         }
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { meta.len() };
         entries.push(RemoteDirEntry {
             name: name.to_owned(),
-            full_path: entry.path().to_string_lossy().into_owned(),
+            full_path: entry_path.to_string_lossy().into_owned(),
             is_dir,
             size,
             modified_unix: modified_unix_secs(&meta),
@@ -2548,6 +2932,7 @@ pub struct IncomingFileSyncConfig {
     pub allow_push: bool,
     pub allow_browse_and_pull: bool,
     pub allowed_browse_roots: Option<Vec<PathBuf>>,
+    pub path_filter: Option<PathAllowFilter>,
     pub cancel: Option<FileTransferCancelToken>,
     pub on_progress: Option<ProgressCallback>,
     pub on_push_received: Option<Arc<dyn Fn(ReceivedPushResult) + Send + Sync>>,
@@ -2629,6 +3014,7 @@ pub async fn handle_incoming_file_sync_stream(
                 }
             } else {
                 let allowed = cfg.allowed_browse_roots;
+                let path_filter = cfg.path_filter;
                 let fs_scope = cfg.fs_scope;
                 tokio::task::spawn_blocking(move || {
                     let _scope_guard = match enter_fs_scope(&fs_scope) {
@@ -2642,7 +3028,7 @@ pub async fn handle_incoming_file_sync_stream(
                             };
                         }
                     };
-                    list_local_dir(&path, allowed.as_deref())
+                    list_local_dir_with_filter(&path, allowed.as_deref(), path_filter.as_ref())
                 })
                 .await
                 .unwrap_or_else(|e| ListDirResp {
@@ -2710,9 +3096,16 @@ pub async fn handle_incoming_file_sync_stream(
                 }
             };
             let allowed = cfg.allowed_browse_roots;
+            let path_filter = cfg.path_filter;
             let fs_scope_scan = cfg.fs_scope.clone();
             let scan_res = tokio::task::spawn_blocking(move || -> Result<ScannedBundle, FileSyncError> {
                 let _scope_guard = enter_fs_scope(&fs_scope_scan)?;
+                if !is_path_allowed_by_filter(&target, path_filter.as_ref()) {
+                    return Err(FileSyncError::InvalidPath {
+                        path: target.to_string_lossy().into_owned(),
+                        reason: "sensitive path denied",
+                    });
+                }
                 if let Some(ref roots) = allowed {
                     if !is_path_within_allowed_roots(&target, roots) {
                         return Err(FileSyncError::InvalidPath {
@@ -2723,7 +3116,16 @@ pub async fn handle_incoming_file_sync_stream(
                 } else {
                     ensure_no_reparse_or_symlink(&target)?;
                 }
-                scan_paths_for_transfer(&[target], smart_exclude)
+                if path_filter.is_some() {
+                    let canon_target = fs::canonicalize(&target)?;
+                    if !is_path_allowed_by_filter(&canon_target, path_filter.as_ref()) {
+                        return Err(FileSyncError::InvalidPath {
+                            path: target.to_string_lossy().into_owned(),
+                            reason: "sensitive path denied",
+                        });
+                    }
+                }
+                scan_paths_for_transfer_with_filter(&[target], smart_exclude, path_filter.as_ref())
             })
             .await
             .map_err(|e| FileSyncError::Protocol(format!("scan task failed: {e}")))?;
@@ -3243,6 +3645,452 @@ mod tests {
             let _ = fs::remove_dir(&link_dir);
             let _ = fs::remove_dir(&fake_backups);
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_reparse_tag_whitelist_allows_cloud_and_blocks_symlinks_and_junctions() {
+        // Cloud Files API family: IO_REPARSE_TAG_CLOUD (0x9000_001A) .. IO_REPARSE_TAG_CLOUD_F (0x9000_F01A)
+        for nibble in 0u32..=0xF {
+            let tag = 0x9000_001A | (nibble << 12);
+            assert!(
+                is_allowed_windows_reparse_tag(tag),
+                "expected Cloud Files tag {tag:#010X} to be allowed"
+            );
+        }
+
+        // Legacy OneDrive & WOF compact/overlay
+        assert!(is_allowed_windows_reparse_tag(0x8000_0021)); // IO_REPARSE_TAG_ONEDRIVE
+        assert!(is_allowed_windows_reparse_tag(0x8000_0017)); // IO_REPARSE_TAG_WOF
+
+        // Disallowed tags: symlinks, junctions/mount points, AppExecLink, WSL symlinks, zero, unknown
+        for blocked in [
+            0x0000_0000u32, // invalid/zero
+            0xA000_000C,    // IO_REPARSE_TAG_SYMLINK
+            0xA000_0003,    // IO_REPARSE_TAG_MOUNT_POINT (NTFS junction)
+            0x8000_001B,    // IO_REPARSE_TAG_APPEXECLINK
+            0xA000_001D,    // IO_REPARSE_TAG_LX_SYMLINK
+            0xA000_0010,    // IO_REPARSE_TAG_WCI_LINK
+            0x9000_001B,    // adjacent unknown tag (low byte mismatch)
+            0x9001_001A,    // adjacent unknown tag (bit 16 set)
+            0xB000_001A,    // name-surrogate bit set on cloud tag
+            0xFFFF_FFFF,    // unknown
+        ] {
+            assert!(
+                !is_allowed_windows_reparse_tag(blocked),
+                "expected tag {blocked:#010X} to be rejected fail-closed"
+            );
+        }
+
+        // Verify live Win32 `FindFirstFileW` reparse-tag query + trailing slash normalization
+        // against a real NTFS junction (IO_REPARSE_TAG_MOUNT_POINT = 0xA000_0003).
+        #[cfg(windows)]
+        {
+            let root = unique_temp_dir("win_reparse_ffi");
+            let real_dir = root.join("real_dir");
+            let junction_dir = root.join("junction_dir");
+            fs::create_dir_all(&real_dir).expect("real_dir");
+
+            let created = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &real_dir.to_string_lossy(),
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(created, "must create NTFS junction for FFI test");
+
+            // Normal directory has no reparse point -> query returns None and is allowed.
+            assert_eq!(win_reparse::query_reparse_tag(&real_dir), None);
+            let real_meta = fs::symlink_metadata(&real_dir).expect("real meta");
+            assert!(!is_disallowed_reparse_or_symlink(&real_dir, &real_meta));
+
+            // NTFS junction returns IO_REPARSE_TAG_MOUNT_POINT both with and without trailing `\`.
+            assert_eq!(
+                win_reparse::query_reparse_tag(&junction_dir),
+                Some(0xA000_0003)
+            );
+            let with_trailing_slash = PathBuf::from(format!("{}\\", junction_dir.display()));
+            assert_eq!(
+                win_reparse::query_reparse_tag(&with_trailing_slash),
+                Some(0xA000_0003)
+            );
+            let junc_meta = fs::symlink_metadata(&junction_dir).expect("junction meta");
+            assert!(is_disallowed_reparse_or_symlink(&junction_dir, &junc_meta));
+
+            // Non-existent path or wildcard path must fail closed (None).
+            assert_eq!(win_reparse::query_reparse_tag(&root.join("missing")), None);
+            assert_eq!(
+                win_reparse::query_reparse_tag(Path::new(&format!("{}\\*", root.display()))),
+                None
+            );
+
+            // Trailing slash normalization preserves drive root (`C:\`) and strips dir slash.
+            let drive_wide = win_reparse::normalize_find_first_wide(Path::new(r"C:\"))
+                .expect("drive wide");
+            assert_eq!(drive_wide, vec![b'C' as u16, b':' as u16, b'\\' as u16, 0]);
+            let dir_wide = win_reparse::normalize_find_first_wide(Path::new(
+                r"C:\Users\Foo\OneDrive\Desktop\",
+            ))
+            .expect("dir wide");
+            let expected: Vec<u16> = r"C:\Users\Foo\OneDrive\Desktop"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            assert_eq!(dir_wide, expected);
+
+            let _ = fs::remove_dir(&junction_dir);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn validate_and_browse_windows_drive_root_allowed_roots() {
+        #[cfg(windows)]
+        {
+            // 1. Lexical validation & containment for Windows drive root `D:\`.
+            assert_eq!(
+                validate_host_browse_path_lexical(r"D:\").expect("D:\\ valid"),
+                PathBuf::from(r"D:\")
+            );
+            assert_eq!(
+                validate_host_browse_path_lexical(r"D:\Progetti").expect("D:\\Progetti valid"),
+                PathBuf::from(r"D:\Progetti")
+            );
+            assert_eq!(
+                validate_host_browse_path_lexical(r"D:\Progetti\foo.txt")
+                    .expect("D:\\Progetti\\foo.txt valid"),
+                PathBuf::from(r"D:\Progetti\foo.txt")
+            );
+            assert!(validate_host_browse_path_lexical("D:").is_err());
+            assert!(validate_host_browse_path_lexical(r"D:\Progetti\..\secret").is_err());
+
+            let d_root = vec![PathBuf::from(r"D:\")];
+            assert!(is_lexically_within_allowed_roots(Path::new(r"D:\"), &d_root));
+            assert!(is_lexically_within_allowed_roots(
+                Path::new(r"D:\Progetti"),
+                &d_root
+            ));
+            assert!(is_lexically_within_allowed_roots(
+                Path::new(r"D:\Progetti\foo.txt"),
+                &d_root
+            ));
+            assert!(is_lexically_within_allowed_roots(
+                Path::new(r"d:\progetti\foo.txt"),
+                &d_root
+            ));
+            assert!(!is_lexically_within_allowed_roots(
+                Path::new(r"C:\Progetti"),
+                &d_root
+            ));
+
+            // 2. Drive root label formatting produces `Disco (D:)` while preserving raw full_path.
+            assert_eq!(format_browse_root_label(Path::new(r"D:\")), "Disco (D:)");
+            assert_eq!(format_browse_root_label(Path::new(r"d:\")), "Disco (D:)");
+            assert_eq!(format_browse_root_label(Path::new("D:/")), "Disco (D:)");
+            assert_eq!(
+                format_browse_root_label(Path::new(r"D:\Progetti")),
+                "Progetti"
+            );
+
+            // 3. Live filesystem verification using the drive hosting our temp dir (and D:\ if mounted).
+            let temp_work = unique_temp_dir("drive_root_browse");
+            let proj_dir = temp_work.join("Progetti");
+            fs::create_dir_all(&proj_dir).expect("create Progetti");
+            let foo_file = proj_dir.join("foo.txt");
+            fs::write(&foo_file, b"velox").expect("write foo.txt");
+
+            let drive_letter = match temp_work.components().next() {
+                Some(Component::Prefix(p)) => match p.kind() {
+                    Prefix::Disk(ch) | Prefix::VerbatimDisk(ch) => (ch as char).to_ascii_uppercase(),
+                    other => panic!("unexpected Windows prefix {other:?}"),
+                },
+                other => panic!("expected Windows disk prefix, got {other:?}"),
+            };
+            let drive_root = PathBuf::from(format!("{drive_letter}:\\"));
+            let drive_root_str = drive_root.to_string_lossy().into_owned();
+            let allowed = vec![drive_root.clone()];
+
+            // Root listing labels the drive root `Disco (<X>:)` and preserves `full_path = "<X>:\\"`.
+            let roots_resp = list_local_dir("", Some(&allowed));
+            assert!(roots_resp.error.is_none());
+            assert_eq!(roots_resp.entries.len(), 1);
+            assert_eq!(roots_resp.entries[0].name, format!("Disco ({drive_letter}:)"));
+            assert_eq!(roots_resp.entries[0].full_path, drive_root_str);
+            assert!(roots_resp.entries[0].is_dir);
+
+            // Containment & browsing at the drive root itself (`parent_path` returns to root list `""`).
+            assert!(is_path_within_allowed_roots(&drive_root, &allowed));
+            assert!(is_path_within_allowed_roots(&proj_dir, &allowed));
+            assert!(is_path_within_allowed_roots(&foo_file, &allowed));
+
+            let at_drive = list_local_dir(&drive_root_str, Some(&allowed));
+            assert!(
+                at_drive.error.is_none(),
+                "listing drive root failed: {:?}",
+                at_drive.error
+            );
+            assert_eq!(at_drive.current_path, drive_root_str);
+            assert_eq!(at_drive.parent_path.as_deref(), Some(""));
+
+            // Browsing a subdirectory inside the drive root keeps valid `parent_path` and lists files.
+            let proj_listing = list_local_dir(&proj_dir.to_string_lossy(), Some(&allowed));
+            assert!(proj_listing.error.is_none());
+            assert_eq!(
+                proj_listing.parent_path.as_deref(),
+                Some(temp_work.to_string_lossy().as_ref())
+            );
+            assert!(proj_listing.entries.iter().any(|e| e.name == "foo.txt" && !e.is_dir));
+
+            // If `D:\` exists on this host, verify live listing & label for `D:\` directly too.
+            let d_path = PathBuf::from(r"D:\");
+            if d_path.is_dir() {
+                let d_allowed = vec![d_path.clone()];
+                let d_roots = list_local_dir("", Some(&d_allowed));
+                assert!(d_roots.error.is_none());
+                assert_eq!(d_roots.entries.len(), 1);
+                assert_eq!(d_roots.entries[0].name, "Disco (D:)");
+                assert_eq!(d_roots.entries[0].full_path, r"D:\");
+                assert!(is_path_within_allowed_roots(&d_path, &d_allowed));
+                let d_listing = list_local_dir(r"D:\", Some(&d_allowed));
+                assert!(d_listing.error.is_none());
+                assert_eq!(d_listing.parent_path.as_deref(), Some(""));
+            }
+
+            let _ = fs::remove_dir_all(&temp_work);
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(format_browse_root_label(Path::new("/")), "/");
+            assert_eq!(format_browse_root_label(Path::new("/tmp/Shared")), "Shared");
+        }
+    }
+
+    #[test]
+    fn intra_root_ntfs_junction_ancestor_is_rejected_by_list_dir_and_pull() {
+        let root = unique_temp_dir("intra_root_junction");
+        let safe_dir = root.join("safe_dir");
+        let secret_dir = root.join("secret_target");
+        let secret_nested = secret_dir.join("nested");
+        let junc_dir = root.join("junc_dir");
+
+        fs::create_dir_all(&safe_dir).expect("safe_dir");
+        fs::create_dir_all(&secret_nested).expect("secret_nested");
+        let safe_file = safe_dir.join("hello.txt");
+        fs::write(&safe_file, b"ok").expect("write safe_file");
+        fs::write(secret_dir.join("id_rsa"), b"PRIVATE KEY").expect("write id_rsa");
+        fs::write(secret_nested.join("key.pem"), b"PEM").expect("write key.pem");
+
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &secret_dir.to_string_lossy(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&secret_dir, &junc_dir).is_ok();
+
+        #[cfg(not(any(windows, unix)))]
+        let created = false;
+
+        assert!(created, "test must create intra-root junction/symlink");
+        let allowed = vec![root.clone()];
+
+        // Normal file inside the root is allowed.
+        assert!(is_path_within_allowed_roots(&safe_file, &allowed));
+
+        // Intra-root junction itself AND any descendant path accessed through the junction
+        // (even though canonicalize() resolves inside `root`!) MUST be rejected.
+        let file_via_junc = junc_dir.join("id_rsa");
+        let nested_via_junc = junc_dir.join("nested");
+        let deep_file_via_junc = nested_via_junc.join("key.pem");
+        assert!(!is_path_within_allowed_roots(&junc_dir, &allowed));
+        assert!(!is_path_within_allowed_roots(&file_via_junc, &allowed));
+        assert!(!is_path_within_allowed_roots(&nested_via_junc, &allowed));
+        assert!(!is_path_within_allowed_roots(&deep_file_via_junc, &allowed));
+
+        // `list_local_dir` must deny both the junction dir and nested dirs under it,
+        // and hide `junc_dir` when listing `root`.
+        let root_listing = list_local_dir(&root.to_string_lossy(), Some(&allowed));
+        assert!(root_listing.error.is_none());
+        assert!(
+            !root_listing.entries.iter().any(|e| e.name == "junc_dir"),
+            "junction entry must be hidden from directory listing"
+        );
+
+        let junc_listing = list_local_dir(&junc_dir.to_string_lossy(), Some(&allowed));
+        assert!(junc_listing.error.is_some());
+        assert!(junc_listing.entries.is_empty());
+
+        let nested_listing = list_local_dir(&nested_via_junc.to_string_lossy(), Some(&allowed));
+        assert!(nested_listing.error.is_some());
+        assert!(nested_listing.entries.is_empty());
+
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(&junc_dir);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_filter_blocks_sensitive_nested_dirs_in_list_dir_and_scan() {
+        let root = unique_temp_dir("path_filter");
+        let ssh_dir = root.join(".ssh");
+        let progdata_velox = root.join("ProgramData").join("Velox");
+        let proj = root.join("Project");
+
+        fs::create_dir_all(&ssh_dir).expect(".ssh");
+        fs::create_dir_all(&progdata_velox).expect("ProgramData/Velox");
+        fs::create_dir_all(proj.join(".git")).expect(".git");
+        fs::create_dir_all(proj.join(".agent/rules")).expect(".agent");
+        fs::create_dir_all(proj.join(".ssh")).expect("proj/.ssh");
+        fs::create_dir_all(proj.join("src")).expect("src");
+
+        fs::write(ssh_dir.join("id_ed25519"), b"SECRET_SSH").expect("ssh key");
+        fs::write(progdata_velox.join("host_identity.key"), b"VELOX_KEY").expect("velox key");
+        fs::write(proj.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        fs::write(proj.join(".agent/rules/protocollo.md"), b"# Rules").expect("rules");
+        fs::write(proj.join(".env"), b"APP_ENV=dev").expect(".env");
+        fs::write(proj.join(".ssh/nested_key"), b"NESTED_SECRET").expect("nested ssh");
+        fs::write(proj.join("src/main.rs"), b"fn main() {}").expect("main.rs");
+
+        // Block `.ssh` anywhere and `ProgramData/Velox`, while preserving `.git`, `.agent`, `.env`.
+        let filter: PathAllowFilter = Arc::new(|p: &Path| {
+            let comps: Vec<String> = p
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str().map(|t| t.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            if comps.iter().any(|c| c == ".ssh") {
+                return false;
+            }
+            if comps
+                .windows(2)
+                .any(|w| w[0] == "programdata" && w[1] == "velox")
+            {
+                return false;
+            }
+            true
+        });
+
+        let allowed = vec![root.clone()];
+
+        // 1. Root listing filters out disallowed roots.
+        let roots_resp = list_local_dir_with_filter(
+            "",
+            Some(&[root.clone(), ssh_dir.clone()]),
+            Some(&filter),
+        );
+        assert!(roots_resp.error.is_none());
+        assert_eq!(roots_resp.entries.len(), 1);
+        assert_eq!(roots_resp.entries[0].full_path, root.to_string_lossy());
+
+        // 2. Listing `root` hides `.ssh`, while listing `ProgramData` hides `Velox`.
+        let root_listing =
+            list_local_dir_with_filter(&root.to_string_lossy(), Some(&allowed), Some(&filter));
+        assert!(root_listing.error.is_none());
+        let root_names: Vec<&str> = root_listing
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(!root_names.contains(&".ssh"));
+        assert!(root_names.contains(&"Project"));
+        assert!(root_names.contains(&"ProgramData"));
+
+        let progdata_listing = list_local_dir_with_filter(
+            &root.join("ProgramData").to_string_lossy(),
+            Some(&allowed),
+            Some(&filter),
+        );
+        assert!(progdata_listing.error.is_none());
+        assert!(
+            !progdata_listing
+                .entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case("Velox"))
+        );
+
+        // 3. Direct browse of `.ssh` or `ProgramData/Velox` is explicitly denied.
+        let ssh_listing =
+            list_local_dir_with_filter(&ssh_dir.to_string_lossy(), Some(&allowed), Some(&filter));
+        assert_eq!(
+            ssh_listing.error.as_deref(),
+            Some("access to sensitive path denied")
+        );
+        assert!(ssh_listing.entries.is_empty());
+
+        let velox_listing = list_local_dir_with_filter(
+            &progdata_velox.to_string_lossy(),
+            Some(&allowed),
+            Some(&filter),
+        );
+        assert_eq!(
+            velox_listing.error.as_deref(),
+            Some("access to sensitive path denied")
+        );
+        assert!(velox_listing.entries.is_empty());
+
+        // 4. Explicit scan/pull of sensitive root paths returns `Err(InvalidPath)`.
+        assert!(matches!(
+            scan_paths_for_transfer_with_filter(std::slice::from_ref(&ssh_dir), true, Some(&filter)),
+            Err(FileSyncError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            scan_paths_for_transfer_with_filter(
+                &[progdata_velox.join("host_identity.key")],
+                true,
+                Some(&filter),
+            ),
+            Err(FileSyncError::InvalidPath { .. })
+        ));
+
+        // 5. Scanning `Project` skips nested `.ssh` while preserving `.git`, `.agent`, `.env`, `src`.
+        let proj_bundle =
+            scan_paths_for_transfer_with_filter(std::slice::from_ref(&proj), true, Some(&filter))
+                .expect("scan Project with filter");
+        let rels: HashSet<&str> = proj_bundle
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert!(rels.contains(".git/HEAD"));
+        assert!(rels.contains(".agent/rules/protocollo.md"));
+        assert!(rels.contains(".env"));
+        assert!(rels.contains("src/main.rs"));
+        assert!(!rels.iter().any(|p| p.contains(".ssh")));
+
+        // 6. Scanning the entire `root` (even with smart_exclude=false) skips `.ssh` & `ProgramData/Velox`.
+        let full_bundle =
+            scan_paths_for_transfer_with_filter(std::slice::from_ref(&root), false, Some(&filter))
+                .expect("scan root with filter");
+        let full_rels: HashSet<&str> = full_bundle
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert!(full_rels.contains("Project/.git/HEAD"));
+        assert!(full_rels.contains("Project/.agent/rules/protocollo.md"));
+        assert!(full_rels.contains("Project/.env"));
+        assert!(full_rels.contains("Project/src/main.rs"));
+        assert!(!full_rels.iter().any(|p| p.contains(".ssh")));
+        assert!(!full_rels.iter().any(|p| p.contains("ProgramData/Velox")));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

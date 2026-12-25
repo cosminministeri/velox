@@ -1551,6 +1551,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                     allow_push: true,
                     allow_browse_and_pull: false,
                     allowed_browse_roots: None,
+                    path_filter: None,
                     cancel: Some(cancel_token),
                     on_progress: Some(Arc::new(move |prog: FileTransferProgress| {
                         wh_prog.update_file_transfer_progress(prog);
@@ -1959,13 +1960,28 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     .await
                                     {
                                         Ok(res) => {
+                                            let saved_first = res.saved_paths.first().cloned();
+                                            let toast = if !res.saved_paths.is_empty() {
+                                                let paths: Vec<PathBuf> = res
+                                                    .saved_paths
+                                                    .iter()
+                                                    .map(PathBuf::from)
+                                                    .collect();
+                                                wh.apply_remote_clipboard_files(paths);
+                                                Some(
+                                                    "✓ Scaricato dal PC remoto — pronto per Ctrl+V!"
+                                                        .to_owned(),
+                                                )
+                                            } else {
+                                                None
+                                            };
                                             wh.set_file_transfer_success(
                                                 res.root_name,
-                                                res.saved_paths.first().cloned(),
+                                                saved_first,
                                                 res.files_count,
                                                 res.total_bytes,
                                                 res.excluded_dirs_count,
-                                                None,
+                                                toast,
                                             );
                                         }
                                         Err(FileSyncError::Cancelled) => {
