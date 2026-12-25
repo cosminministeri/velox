@@ -375,6 +375,8 @@ fun ConnectScreen(
         if (manual) {
             updateCheckNotice = null
             updateCheckIsError = false
+            updateBannerError = null
+            updateBannerStatus = null
         }
         val candidateIps = collectUpdatePeerIps(peerList, extraHostIp)
         updateCheckJob = scope.launch {
@@ -430,6 +432,8 @@ fun ConnectScreen(
     fun triggerUpdateInstall() {
         val update = availableUpdate ?: return
         if (updateDownloading) return
+        updateCheckNotice = null
+        updateCheckIsError = false
         val cacheKey = "${update.downloadUrl}|${update.sha256.orEmpty()}|${update.versionName}"
         val cachedFile = downloadedApkFile?.takeIf {
             downloadedApkKey == cacheKey && it.isFile && it.length() >= 4L
@@ -443,7 +447,7 @@ fun ConnectScreen(
 
                 InstallResult.NeedsInstallPermission -> {
                     updateBannerError = null
-                    updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca Aggiorna"
+                    updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca ⬆ v${update.versionName}"
                 }
 
                 is InstallResult.Error -> {
@@ -488,7 +492,7 @@ fun ConnectScreen(
                         downloadedApkFile = apkFile
                         downloadedApkKey = cacheKey
                         updateBannerError = null
-                        updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca Aggiorna"
+                        updateBannerStatus = "Abilita 'Origini sconosciute' e ritocca ⬆ v${update.versionName}"
                     }
 
                     is InstallResult.Error -> {
@@ -1505,12 +1509,16 @@ fun ConnectScreen(
                         .widthIn(max = 520.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Flagship brand header with Canvas emblem, version tag and always-visible Update CTA
+                    // Flagship brand header with Canvas emblem, version tag and SINGLE Update CTA
                     val activeUpdate = availableUpdate
+                    val activeIsMajor = activeUpdate?.let {
+                        AppUpdater.isMajorUpdate(installedVersion, it.versionName)
+                    } == true
                     MinimalHeader(
                         diagState = diagState,
                         installedVersion = installedVersion,
                         availableUpdateVersion = activeUpdate?.versionName,
+                        isMajorUpdate = activeIsMajor,
                         updateChecking = updateChecking,
                         updateDownloading = updateDownloading,
                         updateDownloadProgress = updateDownloadProgress,
@@ -1524,25 +1532,19 @@ fun ConnectScreen(
                         },
                     )
 
-                    if (activeUpdate != null) {
-                        UpdateBannerCard(
-                            update = activeUpdate,
-                            isMajor = AppUpdater.isMajorUpdate(installedVersion, activeUpdate.versionName),
-                            isDownloading = updateDownloading,
-                            progress = updateDownloadProgress,
-                            statusText = updateBannerStatus,
-                            errorText = updateBannerError,
-                            onUpdateClick = { triggerUpdateInstall() },
+                    val bannerMessage = updateBannerError ?: updateBannerStatus ?: updateCheckNotice
+                    val bannerIsError = updateBannerError != null ||
+                        (updateBannerStatus == null && updateCheckIsError)
+                    if (bannerMessage != null && !updateDownloading) {
+                        UpdateNoticePill(
+                            message = bannerMessage,
+                            isError = bannerIsError,
+                            onDismiss = {
+                                updateBannerError = null
+                                updateBannerStatus = null
+                                updateCheckNotice = null
+                            },
                         )
-                    } else {
-                        val notice = updateCheckNotice
-                        if (notice != null) {
-                            UpdateNoticePill(
-                                message = notice,
-                                isError = updateCheckIsError,
-                                onDismiss = { updateCheckNotice = null },
-                            )
-                        }
                     }
 
                     // Modern segmented 2-tab switch
@@ -1670,12 +1672,6 @@ fun ConnectScreen(
                                 tailscaleKeyNotice = null
                             },
                             onSaveTailscaleApiKey = saveTailscaleApiKey,
-                            installedVersion = installedVersion,
-                            updateChecking = updateChecking,
-                            updateDownloading = updateDownloading,
-                            updateCheckNotice = updateCheckNotice,
-                            updateCheckIsError = updateCheckIsError,
-                            onCheckUpdates = { checkForAppUpdates(manual = true) },
                             githubTokenInput = githubTokenInput,
                             githubTokenSaved = githubTokenSaved != null,
                             githubTokenNotice = githubTokenNotice,
@@ -1832,6 +1828,7 @@ private fun MinimalHeader(
     diagState: DiagnosticsState,
     installedVersion: String,
     availableUpdateVersion: String?,
+    isMajorUpdate: Boolean,
     updateChecking: Boolean,
     updateDownloading: Boolean,
     updateDownloadProgress: Int,
@@ -1957,7 +1954,10 @@ private fun MinimalHeader(
                 else -> "↻ Aggiorna"
             }
             val pillDesc = when {
-                availableUpdateVersion != null -> "Installa aggiornamento Velox $availableUpdateVersion"
+                availableUpdateVersion != null && isMajorUpdate ->
+                    "Installa major update Velox $availableUpdateVersion"
+                availableUpdateVersion != null ->
+                    "Installa aggiornamento Velox $availableUpdateVersion"
                 else -> "Controlla aggiornamenti app Velox"
             }
 
@@ -2049,104 +2049,6 @@ private fun UpdateNoticePill(
                     style = MaterialTheme.typography.titleSmall,
                     color = accentColor,
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun UpdateBannerCard(
-    update: AvailableAppUpdate,
-    isMajor: Boolean,
-    isDownloading: Boolean,
-    progress: Int,
-    statusText: String?,
-    errorText: String?,
-    onUpdateClick: () -> Unit,
-) {
-    val subtitleText = when {
-        isDownloading -> "Download $progress%..."
-        errorText != null -> errorText
-        statusText != null -> statusText
-        else -> "via ${update.sourceLabel}"
-    }
-    val subtitleColor = when {
-        isDownloading -> VeloxColors.Cyan
-        errorText != null -> VeloxColors.RoseOnContainer
-        statusText != null -> VeloxColors.Amber
-        else -> VeloxColors.Emerald
-    }
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = VeloxColors.EmeraldContainer,
-        border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = if (isMajor) {
-                        "MAJOR UPDATE v${update.versionName} disponibile"
-                    } else {
-                        "Aggiornamento v${update.versionName} disponibile"
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    color = VeloxColors.EmeraldOnContainer,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subtitleText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = subtitleColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Button(
-                onClick = onUpdateClick,
-                enabled = !isDownloading,
-                modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VeloxColors.Emerald,
-                    contentColor = VeloxColors.Obsidian,
-                    disabledContainerColor = VeloxColors.SlateElevated,
-                    disabledContentColor = VeloxColors.TextMuted,
-                ),
-            ) {
-                if (isDownloading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = VeloxColors.Cyan,
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "$progress%",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                } else {
-                    Text(
-                        text = "Aggiorna",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
             }
         }
     }
@@ -2382,12 +2284,6 @@ private fun ConnectCard(
     tailscaleKeyError: String?,
     onTailscaleApiKeyChange: (String) -> Unit,
     onSaveTailscaleApiKey: () -> Unit,
-    installedVersion: String,
-    updateChecking: Boolean,
-    updateDownloading: Boolean,
-    updateCheckNotice: String?,
-    updateCheckIsError: Boolean,
-    onCheckUpdates: () -> Unit,
     githubTokenInput: String,
     githubTokenSaved: Boolean,
     githubTokenNotice: String?,
@@ -3033,36 +2929,6 @@ private fun ConnectCard(
                             text = tailscaleKeyNotice,
                             style = MaterialTheme.typography.bodySmall,
                             color = VeloxColors.Emerald,
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onCheckUpdates,
-                        enabled = !updateChecking && !updateDownloading,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                    ) {
-                        Text(
-                            text = if (updateChecking) {
-                                "Controllo aggiornamenti..."
-                            } else {
-                                "Controlla aggiornamenti (v$installedVersion)"
-                            },
-                            color = VeloxColors.Cyan,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    if (updateCheckNotice != null) {
-                        Text(
-                            text = updateCheckNotice,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (updateCheckIsError) VeloxColors.Rose else VeloxColors.Emerald,
                         )
                     }
 
