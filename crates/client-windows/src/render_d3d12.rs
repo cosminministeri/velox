@@ -1239,10 +1239,11 @@ float4 ps_main(VSOut inp) : SV_Target {
                     .Close()
                     .map_err(|e| RenderError::D3d11(format!("D3D12 CmdList.Close failed: {e}")))?;
 
-                // Pace frame submission right before Execute+Present (capped at 16ms so an
-                // occluded/minimized window never stalls the Win32 message pump).
+                // Pace frame submission right before Execute+Present (capped at <= 8ms for 120 FPS
+                // Ultra120 pacing so an occluded/minimized window never stalls the Win32 message pump).
+                const FRAME_LATENCY_WAIT_MS: u32 = 8;
                 if let Some(ref waitable) = self.frame_latency_waitable {
-                    let _ = WaitForSingleObjectEx(waitable.raw(), 16, false);
+                    let _ = WaitForSingleObjectEx(waitable.raw(), FRAME_LATENCY_WAIT_MS, false);
                 }
 
                 let cmd_list_base: windows::Win32::Graphics::Direct3D12::ID3D12CommandList =

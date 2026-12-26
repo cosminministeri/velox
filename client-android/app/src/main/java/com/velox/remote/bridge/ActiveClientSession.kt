@@ -19,12 +19,17 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.velox.remote.audio.AudioPlayer
+import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
+import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiFileTransferStatus
+import com.velox.remote.ffi.FfiGamepadRumble
+import com.velox.remote.ffi.FfiGamepadState
 import com.velox.remote.ffi.FfiHostTelemetry
+import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteDirListing
 import com.velox.remote.ffi.FfiRemoteMediaAction
@@ -33,8 +38,10 @@ import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
+import com.velox.remote.ffi.GamepadRumbleCallback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
+import com.velox.remote.ffi.deriveRelayTokenHexFfi
 import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.ffi.validateHttpUrlFfi
 import com.velox.remote.tile.VeloxTileBridge
@@ -425,6 +432,7 @@ class ActiveClientSession private constructor(
     private val stagingCancelled = AtomicBoolean(false)
     private val listDirRequestSeq = AtomicLong(0L)
     private val sinkLock = Any()
+    private val micLock = Any()
     private val ptsLock = Any()
     private val muteLock = Any()
     private val hostVolumeLock = Any()
@@ -453,6 +461,12 @@ class ActiveClientSession private constructor(
 
     @Volatile
     private var clipboardSync: ClipboardSync? = null
+
+    @Volatile
+    private var micCapture: MicCapture? = null
+
+    @Volatile
+    private var gamepadRumbleCallback: GamepadRumbleCallback? = null
 
     @Volatile
     private var listDirJob: Job? = null
@@ -497,6 +511,15 @@ class ActiveClientSession private constructor(
 
     private val _audioMuted = MutableStateFlow(false)
     val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
+
+    private val _privacyModeEnabled = MutableStateFlow(false)
+    val privacyModeEnabled: StateFlow<Boolean> = _privacyModeEnabled.asStateFlow()
+
+    private val _chromaMode = MutableStateFlow(FfiChromaMode.STANDARD420)
+    val chromaMode: StateFlow<FfiChromaMode> = _chromaMode.asStateFlow()
+
+    private val _micEnabled = MutableStateFlow(false)
+    val micEnabled: StateFlow<Boolean> = _micEnabled.asStateFlow()
 
     private val _hostVolumePercent = MutableStateFlow(80)
     val hostVolumePercent: StateFlow<Int> = _hostVolumePercent.asStateFlow()
@@ -601,6 +624,8 @@ class ActiveClientSession private constructor(
         override fun onDisconnected(reason: String) {
             val cleaned = reason.trim().ifEmpty { "Connection closed by host" }
             _disconnectReason.value = cleaned
+            stopMicCapture()
+            silenceAndDetachRumbleCallback()
             clearSessionRuntimeState()
         }
     }
@@ -1556,6 +1581,197 @@ class ActiveClientSession private constructor(
         }
     }
 
+    /**
+     * Toggles Host Privacy Mode ("Schermo Nero PC") off the main thread (`Dispatchers.IO`).
+     */
+    fun setPrivacyMode(enabled: Boolean) {
+        if (closed.get() || !::handle.isInitialized) return
+        val previous = _privacyModeEnabled.value
+        _privacyModeEnabled.value = enabled
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.setPrivacyMode(enabled)
+                    if (!closed.get()) {
+                        postTransferNotice(
+                            if (enabled) "Schermo nero PC attivato" else "Schermo nero PC disattivato",
+                        )
+                    }
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        _privacyModeEnabled.value = previous
+                        postTransferNotice("Modalità schermo nero non disponibile sull'host")
+                    }
+                } catch (_: IllegalStateException) {
+                    _privacyModeEnabled.value = previous
+                }
+            }
+        }
+    }
+
+    /**
+     * Switches between Standard 4:2:0 and Sharp 4:4:4 chroma subsampling off the main thread.
+     */
+    fun setChromaMode(mode: FfiChromaMode, showNotice: Boolean = true) {
+        if (closed.get() || !::handle.isInitialized) return
+        val previous = _chromaMode.value
+        _chromaMode.value = mode
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.setChromaMode(mode)
+                    if (showNotice && !closed.get()) {
+                        postTransferNotice(
+                            if (mode == FfiChromaMode.SHARP444) {
+                                "Nitidezza 4:4:4 attivata"
+                            } else {
+                                "Modalità colore Standard 4:2:0"
+                            },
+                        )
+                    }
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        _chromaMode.value = previous
+                        if (showNotice) {
+                            postTransferNotice("Cambio chroma 4:4:4 non supportato dall'host")
+                        }
+                    }
+                } catch (_: IllegalStateException) {
+                    _chromaMode.value = previous
+                }
+            }
+        }
+    }
+
+    /**
+     * Sends an XInput-compatible gamepad state snapshot as a zero-HoL `0x47` QUIC datagram.
+     */
+    fun sendGamepadState(state: FfiGamepadState) {
+        if (closed.get() || !::handle.isInitialized) return
+        try {
+            handle.sendGamepadState(state)
+        } catch (_: FfiException) {
+            // Best-effort low-latency datagram drop on disconnect/congestion.
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    /**
+     * Attaches or clears the native [GamepadRumbleCallback] delivering host force-feedback packets.
+     */
+    fun setGamepadRumbleCallback(callback: GamepadRumbleCallback?) {
+        synchronized(sinkLock) {
+            gamepadRumbleCallback = if (closed.get()) null else callback
+        }
+        if (!::handle.isInitialized) return
+        try {
+            handle.setGamepadRumbleCallback(if (closed.get()) null else callback)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    /**
+     * Encodes and sends a single 20 ms 48 kHz mono PCM frame (`1920` bytes) via Opus over QUIC.
+     */
+    fun sendMicPcm(pcmI16Le: ByteArray) {
+        if (closed.get() || !_micEnabled.value || !::handle.isInitialized) return
+        if (pcmI16Le.size != MicCapture.FRAME_BYTES) return
+        try {
+            handle.sendMicPcm(pcmI16Le)
+        } catch (_: FfiException) {
+            // Best-effort mic datagram send.
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    /**
+     * Starts bidirectional microphone capture (opt-in only, requires granted `RECORD_AUDIO`).
+     */
+    fun startMicCapture(context: Context): Boolean = synchronized(micLock) {
+        if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) {
+            _micEnabled.value = false
+            return false
+        }
+        val existing = micCapture
+        if (existing != null && existing.isRunning) {
+            _micEnabled.value = true
+            return true
+        }
+        val capture = MicCapture(
+            onPcmFrame = { pcm -> sendMicPcm(pcm) },
+            onStoppedUnexpectedly = {
+                _micEnabled.value = false
+                postTransferNotice("Microfono interrotto")
+            },
+        )
+        _micEnabled.value = true
+        val started = capture.start(context)
+        if (!started) {
+            _micEnabled.value = false
+            micCapture = null
+            postTransferNotice("Impossibile avviare il microfono")
+            return false
+        }
+        micCapture = capture
+        postTransferNotice("Microfono attivo")
+        true
+    }
+
+    /**
+     * Immediately stops and releases [MicCapture]. Idempotent and privacy-safe.
+     */
+    fun stopMicCapture(notifyUser: Boolean = false) {
+        val wasEnabled: Boolean
+        synchronized(micLock) {
+            wasEnabled = _micEnabled.value
+            _micEnabled.value = false
+            val captureToStop = micCapture
+            micCapture = null
+            captureToStop?.stop()
+        }
+        if (notifyUser && wasEnabled && !closed.get()) {
+            postTransferNotice("Microfono disattivato")
+        }
+    }
+
+    private fun silenceAndDetachRumbleCallback() {
+        val prevCallback = synchronized(sinkLock) {
+            val current = gamepadRumbleCallback
+            gamepadRumbleCallback = null
+            current
+        }
+        silenceRumbleCallbackForAllSlots(prevCallback)
+        if (::handle.isInitialized) {
+            try {
+                handle.setGamepadRumbleCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already destroyed.
+            }
+        }
+    }
+
+    private fun silenceRumbleCallbackForAllSlots(callback: GamepadRumbleCallback?) {
+        if (callback == null) return
+        for (idx in 0 until MAX_GAMEPAD_SLOTS) {
+            try {
+                callback.onGamepadRumble(
+                    FfiGamepadRumble(
+                        controllerIdx = idx.toUByte(),
+                        largeMotor = 0u,
+                        smallMotor = 0u,
+                    ),
+                )
+            } catch (_: RuntimeException) {
+                // Best-effort rumble stop on disconnect/close.
+            }
+        }
+    }
+
     private fun startTelemetryPolling() {
         sessionScope.launch {
             // Quick initial fetch so multi-monitor list & telemetry appear promptly on join.
@@ -1897,15 +2113,20 @@ class ActiveClientSession private constructor(
         val decoderToRelease: HardwareDecoder?
         val audioToRelease: AudioPlayer?
         val clipToStop: ClipboardSync?
+        val rumbleToSilence: GamepadRumbleCallback?
         synchronized(sinkLock) {
             firstClose = closed.compareAndSet(false, true)
             decoderToRelease = decoder
             audioToRelease = audioPlayer
             clipToStop = clipboardSync
+            rumbleToSilence = gamepadRumbleCallback
             decoder = null
             audioPlayer = null
             clipboardSync = null
+            gamepadRumbleCallback = null
         }
+        stopMicCapture()
+        _privacyModeEnabled.value = false
         stagingCancelled.set(true)
         sessionScope.cancel()
         val stageToDelete = synchronized(stageLock) {
@@ -1914,12 +2135,18 @@ class ActiveClientSession private constructor(
             captured
         }
         stageToDelete?.deleteRecursively()
+        silenceRumbleCallbackForAllSlots(rumbleToSilence)
         decoderToRelease?.release()
         audioToRelease?.release()
         clipToStop?.stop()
         if (!firstClose) return
         clearSessionRuntimeState()
         if (::handle.isInitialized) {
+            try {
+                handle.setGamepadRumbleCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            }
             try {
                 handle.cancelFileTransfer()
             } catch (_: IllegalStateException) {
@@ -1974,6 +2201,7 @@ class ActiveClientSession private constructor(
     companion object {
         /** Sentinel matching `velox_core::protocol::HOST_VOLUME_KEEP_LEVEL` (toggle mute without altering volume scalar). */
         const val HOST_VOLUME_KEEP_LEVEL = 255
+        private const val MAX_GAMEPAD_SLOTS = 4
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
         private const val INITIAL_TELEMETRY_POLL_DELAY_MS = 250L
         private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L
@@ -2065,6 +2293,69 @@ class ActiveClientSession private constructor(
                 maxWidth = 2560,
                 maxHeight = 1440,
                 maxFps = 60,
+            )
+            FfiQualityProfile.ULTRA120 -> VideoProfileTarget(
+                maxWidth = 2560,
+                maxHeight = 1440,
+                maxFps = 120,
+            )
+        }
+
+        /**
+         * Deterministically derives a 32-char hex `RLY1` session token from [secret] using Rust FFI.
+         */
+        fun deriveRelayTokenHexSafe(secret: String): String? {
+            val trimmed = secret.trim()
+            if (trimmed.isEmpty()) return null
+            return try {
+                deriveRelayTokenHexFfi(trimmed).trim().takeIf { it.length == 32 }
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+
+        /**
+         * Connects synchronously to a Velox host via an E2E-encrypted UDP Relay (`RLY1`).
+         * Must be invoked off the main thread (`Dispatchers.IO`).
+         */
+        @Throws(FfiException::class)
+        fun connectViaRelay(
+            relayAddr: String,
+            sessionTokenHex: String,
+            certSha256: String?,
+            pairingCode: String?,
+            clientName: String,
+            preferredCodec: FfiCodec,
+            profile: FfiQualityProfile,
+            hostLabel: String? = null,
+            context: Context? = null,
+        ): ActiveClientSession {
+            val resolvedAppCtx = (context ?: defaultAppContext)?.applicationContext
+            val preResolvedReceiveDir = resolvedAppCtx?.let { FileSyncStorage.resolveReceiveDir(it) }
+            val cleanRelay = relayAddr.trim()
+            val label = hostLabel?.trim()?.takeIf { it.isNotEmpty() } ?: cleanRelay
+            val session = ActiveClientSession(
+                hostLabel = label,
+                initialProfile = profile,
+            )
+            val clientHandle = VeloxClientHandle.connectViaRelay(
+                relayAddr = cleanRelay,
+                sessionTokenHex = sessionTokenHex.trim(),
+                certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
+                pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                clientName = clientName.trim().ifEmpty { "Velox Android" },
+                preferredCodec = preferredCodec,
+                profile = profile,
+                callback = session.callback,
+            )
+            return finalizeConnectedSession(
+                session = session,
+                clientHandle = clientHandle,
+                target = profileTarget(profile),
+                appCtx = resolvedAppCtx,
+                preResolvedReceiveDir = preResolvedReceiveDir,
             )
         }
 
@@ -2254,6 +2545,11 @@ class ActiveClientSession private constructor(
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight
             session.updateVideoSize(w, h)
             if (appCtx != null) {
+                if (welcomeInfo.hostPlatform != FfiPlatform.ANDROID &&
+                    VeloxPrefs.isSharpChroma444Enabled(appCtx)
+                ) {
+                    session.setChromaMode(FfiChromaMode.SHARP444, showNotice = false)
+                }
                 session.sessionScope.launch {
                     FileSyncStorage.cleanupStaleUploadStages(appCtx.cacheDir)
                 }

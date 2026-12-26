@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use velox_core::abr::QualityProfile;
 use velox_core::clipboard_history::ClipboardHistory;
 use velox_core::file_sync::{FileTransferProgress, ListDirResp};
-use velox_core::protocol::{CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
+use velox_core::protocol::{ChromaMode, CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
 
@@ -82,6 +82,8 @@ pub enum FileSyncCommand {
         smart_exclude: bool,
     },
     CancelActiveTransfer,
+    SetPrivacyMode(bool),
+    SetChromaMode(ChromaMode),
 }
 
 #[derive(Debug, Error)]
@@ -113,7 +115,12 @@ pub struct ViewerWindowConfig {
     pub show_stats_hud: bool,
     pub initial_relative_mouse: bool,
     pub initial_resolution_choice: OverlayResolutionChoice,
+    pub initial_chroma_mode: ChromaMode,
+    pub initial_privacy_mode: bool,
     pub audio_mute_flag: Option<Arc<AtomicBool>>,
+    pub mic_enabled_flag: Option<Arc<AtomicBool>>,
+    pub mic_wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub window_focus_flag: Arc<AtomicBool>,
     pub session: Arc<QuicClientSession>,
     pub file_sync_tx: UnboundedSender<FileSyncCommand>,
 }
@@ -151,6 +158,7 @@ struct SharedWindowState {
     client_zero_copy: AtomicBool,
     dx12_active: AtomicBool,
     fec_active: AtomicBool,
+    chroma_444: AtomicBool,
     active_display: AtomicU8,
     display_count: AtomicU8,
     displays: Mutex<Vec<DisplayInfo>>,
@@ -250,6 +258,9 @@ impl SharedWindowState {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn telemetry_snapshot(&self) -> HudTelemetry {
+        let active_profile =
+            quality_profile_from_wparam(self.active_profile.load(Ordering::Acquire))
+                .unwrap_or(QualityProfile::Auto);
         HudTelemetry {
             encode_us: self.encode_us.load(Ordering::Relaxed),
             decode_us: self.decode_us.load(Ordering::Relaxed),
@@ -257,6 +268,8 @@ impl SharedWindowState {
                 || self.client_zero_copy.load(Ordering::Relaxed),
             dx12_active: self.dx12_active.load(Ordering::Relaxed),
             fec_active: self.fec_active.load(Ordering::Relaxed),
+            chroma_444: self.chroma_444.load(Ordering::Relaxed),
+            target_120hz: active_profile == QualityProfile::Ultra120,
             relative_mouse: self.relative_mouse_active.load(Ordering::Relaxed),
             show_stats_hud: self.show_stats_hud.load(Ordering::Relaxed),
         }
@@ -332,6 +345,7 @@ impl WindowHandle {
                 client_zero_copy: AtomicBool::new(false),
                 dx12_active: AtomicBool::new(false),
                 fec_active: AtomicBool::new(fec_enabled),
+                chroma_444: AtomicBool::new(false),
                 active_display: AtomicU8::new(0),
                 display_count: AtomicU8::new(1),
                 displays: Mutex::new(Vec::new()),
@@ -397,6 +411,19 @@ impl WindowHandle {
     pub fn set_codec(&self, codec: CodecId) {
         let prev = self.shared.active_codec.swap(codec as u8, Ordering::AcqRel);
         if prev != codec as u8 {
+            #[cfg(windows)]
+            win_impl::post_to_hwnd(
+                self.shared.hwnd_raw.load(Ordering::SeqCst),
+                win_impl::WM_APP_UPDATE_TITLE,
+            );
+        }
+    }
+
+    /// Updates the active chroma subsampling HUD indicator (`4:4:4` badge).
+    pub fn set_chroma_mode(&self, mode: ChromaMode) {
+        let is_444 = mode == ChromaMode::Sharp444;
+        let prev = self.shared.chroma_444.swap(is_444, Ordering::AcqRel);
+        if prev != is_444 {
             #[cfg(windows)]
             win_impl::post_to_hwnd(
                 self.shared.hwnd_raw.load(Ordering::SeqCst),
@@ -731,8 +758,8 @@ mod win_impl {
     use tokio::sync::mpsc::UnboundedSender;
     use velox_core::abr::QualityProfile;
     use velox_core::protocol::{
-        CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind, ResolutionRequestMode,
-        SystemCommand, TouchPhase,
+        ChromaMode, CodecId, DeviceCapabilities, InputEvent, MouseButton, PlatformKind,
+        ResolutionRequestMode, SystemCommand, TouchPhase,
     };
     use velox_core::transport::QuicClientSession;
     use windows::core::PCWSTR;
@@ -797,8 +824,8 @@ mod win_impl {
         translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
         RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
         MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
-        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_D_CODE, VK_END_CODE, VK_F_CODE, VK_G_CODE, VK_I_CODE,
-        VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
+        VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_4_CODE, VK_D_CODE, VK_END_CODE, VK_F_CODE, VK_G_CODE,
+        VK_I_CODE, VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
     };
     use crate::overlay_d2d::{
         decode_overlay_action, NativeOverlay, OverlayAction, OverlayRenderVm,
@@ -832,6 +859,7 @@ mod win_impl {
     const SHORTCUT_BIT_REL_MOUSE: u16 = 1 << 8;
     const SHORTCUT_BIT_IMMERSIVE_I: u16 = 1 << 9;
     const SHORTCUT_BIT_FILES_OVERLAY: u16 = 1 << 10;
+    const SHORTCUT_BIT_PROFILE_4: u16 = 1 << 11;
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -1000,16 +1028,18 @@ mod win_impl {
         }
     }
 
-    /// Stack RAII guard guaranteeing `ACTIVE_GRAB_*` globals, `ClipCursor`, and D3D11 readiness
-    /// are ALWAYS released cleanly even on early return or panic.
+    /// Stack RAII guard guaranteeing `ACTIVE_GRAB_*` globals, `ClipCursor`, focus flag, and D3D11
+    /// readiness are ALWAYS released cleanly even on early return or panic.
     struct ViewerSessionCleanupGuard {
         hwnd_raw: isize,
         shared: Arc<SharedWindowState>,
+        window_focus_flag: Arc<AtomicBool>,
     }
 
     impl Drop for ViewerSessionCleanupGuard {
         fn drop(&mut self) {
             clear_grab_globals_if_owner(self.hwnd_raw);
+            self.window_focus_flag.store(false, Ordering::Release);
             self.shared.ensure_d3d11_ready_signaled();
             // SAFETY: `ClipCursor(None)` is idempotent and guarantees the user can never be trapped.
             let _ = unsafe { ClipCursor(None) };
@@ -1073,6 +1103,7 @@ mod win_impl {
                 VK_1_CODE => SHORTCUT_BIT_PROFILE_1,
                 VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
                 VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
+                VK_4_CODE => SHORTCUT_BIT_PROFILE_4,
                 VK_M_CODE => SHORTCUT_BIT_OVERLAY,
                 VK_F_CODE => SHORTCUT_BIT_FILES_OVERLAY,
                 VK_D_CODE => SHORTCUT_BIT_CYCLE_DISPLAY,
@@ -1213,6 +1244,7 @@ mod win_impl {
                     VK_1_CODE => SHORTCUT_BIT_PROFILE_1,
                     VK_2_CODE => SHORTCUT_BIT_PROFILE_2,
                     VK_3_CODE => SHORTCUT_BIT_PROFILE_3,
+                    VK_4_CODE => SHORTCUT_BIT_PROFILE_4,
                     _ => 0,
                 };
                 if pressed
@@ -1420,6 +1452,9 @@ mod win_impl {
         dialog_open: Arc<AtomicBool>,
         shared: Arc<SharedWindowState>,
         audio_mute_flag: Option<Arc<AtomicBool>>,
+        mic_enabled_flag: Option<Arc<AtomicBool>>,
+        mic_wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+        window_focus_flag: Arc<AtomicBool>,
         hinstance: HINSTANCE,
         current_frame: Option<Rc<DecodedFrame>>,
         video_w: u16,
@@ -1444,6 +1479,8 @@ mod win_impl {
         cursor_hidden: bool,
         raw_mouse_registered: bool,
         audio_muted: bool,
+        privacy_mode_enabled: bool,
+        chroma_mode: ChromaMode,
         resolution_choice: OverlayResolutionChoice,
         has_focus: bool,
         keyboard_hook: Option<KeyboardHookGuard>,
@@ -1756,6 +1793,12 @@ mod win_impl {
             relative_mouse_enabled: state.relative_mouse_requested,
             immersive_keys_enabled: state.system_key_grab_enabled,
             audio_muted: state.audio_muted,
+            mic_enabled: state
+                .mic_enabled_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire)),
+            privacy_mode_enabled: state.privacy_mode_enabled,
+            chroma_mode: state.chroma_mode,
             is_fullscreen: state.is_fullscreen,
             smart_exclude: state.smart_exclude.load(Ordering::Acquire),
             transfer,
@@ -2376,6 +2419,74 @@ mod win_impl {
         }
     }
 
+    fn toggle_microphone(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            let Some(ref flag) = state.mic_enabled_flag else {
+                state.shared.set_toast("Microfono non disponibile");
+                return None;
+            };
+            let next = !flag.load(Ordering::Acquire);
+            flag.store(next, Ordering::Release);
+            let wake = state.mic_wake_fn.clone();
+            Some((next, wake))
+        })
+        .flatten();
+        if let Some((enabled, wake)) = toggled {
+            if let Some(wake_fn) = wake {
+                wake_fn();
+            }
+            tracing::info!(mic_enabled = enabled, "toggled client microphone capture");
+        }
+        sync_overlay(hwnd);
+    }
+
+    fn toggle_privacy_mode(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            if state.host_platform != PlatformKind::Windows {
+                return None;
+            }
+            state.privacy_mode_enabled = !state.privacy_mode_enabled;
+            let enabled = state.privacy_mode_enabled;
+            let _ = state
+                .file_sync_tx
+                .send(FileSyncCommand::SetPrivacyMode(enabled));
+            Some(enabled)
+        })
+        .flatten();
+        if let Some(enabled) = toggled {
+            tracing::info!(privacy_mode = enabled, "toggled Windows host privacy mode");
+            sync_overlay(hwnd);
+        }
+    }
+
+    fn toggle_chroma_444(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            let next = match state.chroma_mode {
+                ChromaMode::Standard420 => ChromaMode::Sharp444,
+                ChromaMode::Sharp444 => ChromaMode::Standard420,
+            };
+            state.chroma_mode = next;
+            state
+                .shared
+                .chroma_444
+                .store(next == ChromaMode::Sharp444, Ordering::Release);
+            let _ = state
+                .file_sync_tx
+                .send(FileSyncCommand::SetChromaMode(next));
+            if let Ok(mut pending) = state.shared.latest_title.lock() {
+                *pending = None;
+            }
+            let title = format_title_from_state(state);
+            (next, title)
+        });
+        if let Some((mode, title)) = toggled {
+            tracing::info!(chroma_mode = ?mode, "toggled live chroma subsampling mode");
+            let wide = to_wide_nul(&title);
+            let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
+            sync_overlay(hwnd);
+        }
+    }
+
     /// Applies a live quality profile switch (`Ctrl+Alt+1`/`2`/`3`, `WM_APP_SET_PROFILE`, or
     /// Overlay pill click), releases remote modifiers held prior to the local hotkey, and
     /// immediately updates both the HUD titlebar and Overlay Menu.
@@ -2429,6 +2540,9 @@ mod win_impl {
             OverlayAction::ToggleRelativeMouse => toggle_relative_mouse(hwnd),
             OverlayAction::ToggleImmersiveKeys => toggle_system_key_grab(hwnd),
             OverlayAction::ToggleAudioMute => toggle_audio_mute(hwnd),
+            OverlayAction::ToggleMicrophone => toggle_microphone(hwnd),
+            OverlayAction::ToggleChroma444 => toggle_chroma_444(hwnd),
+            OverlayAction::TogglePrivacyMode => toggle_privacy_mode(hwnd),
             OverlayAction::ToggleFullscreen => toggle_fullscreen(hwnd),
             OverlayAction::SendCtrlAltDel => {
                 let _ = unsafe {
@@ -3279,6 +3393,7 @@ mod win_impl {
                     VK_1_CODE => Some(QualityProfile::CellularLow),
                     VK_2_CODE => Some(QualityProfile::Auto),
                     VK_3_CODE => Some(QualityProfile::LanUltra),
+                    VK_4_CODE => Some(QualityProfile::Ultra120),
                     _ => None,
                 };
                 if let Some(profile) = target_profile {
@@ -3491,6 +3606,7 @@ mod win_impl {
             WM_APP_SHUTDOWN => {
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
+                    state.window_focus_flag.store(false, Ordering::Release);
                     let _ = release_held_modifiers(state);
                 });
                 sync_relative_mouse(hwnd);
@@ -3945,6 +4061,7 @@ mod win_impl {
                 let is_active = active_state != WA_INACTIVE && !minimized;
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = is_active;
+                    state.window_focus_flag.store(is_active, Ordering::Release);
                     if !is_active {
                         let _ = release_held_modifiers(state);
                     }
@@ -3960,6 +4077,7 @@ mod win_impl {
             WM_SETFOCUS => {
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = true;
+                    state.window_focus_flag.store(true, Ordering::Release);
                 });
                 sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
@@ -3969,6 +4087,7 @@ mod win_impl {
             WM_KILLFOCUS => {
                 let cancel_ctx = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
+                    state.window_focus_flag.store(false, Ordering::Release);
                     let _ = release_held_modifiers(state);
                     if state.left_button_down {
                         state.left_button_down = false;
@@ -4011,6 +4130,7 @@ mod win_impl {
             WM_CLOSE => {
                 let released_count = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
+                    state.window_focus_flag.store(false, Ordering::Release);
                     release_held_modifiers(state)
                 })
                 .unwrap_or(0);
@@ -4029,6 +4149,7 @@ mod win_impl {
                     as *mut RefCell<WindowState>;
                 if !owned_ptr.is_null() {
                     if let Ok(state) = unsafe { &*owned_ptr }.try_borrow() {
+                        state.window_focus_flag.store(false, Ordering::Release);
                         state.shared.hwnd_raw.store(0, Ordering::SeqCst);
                         if let Ok(mut slot) = state.shared.latest_frame.lock() {
                             *slot = None;
@@ -4099,6 +4220,7 @@ mod win_impl {
         let mut cleanup_guard = ViewerSessionCleanupGuard {
             hwnd_raw: 0,
             shared: Arc::clone(&handle.shared),
+            window_focus_flag: Arc::clone(&config.window_focus_flag),
         };
 
         let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|err| {
@@ -4272,6 +4394,8 @@ mod win_impl {
             }
         };
 
+        let initial_privacy_mode =
+            config.initial_privacy_mode && config.host_platform == PlatformKind::Windows;
         let initial_overlay_vm = OverlayRenderVm {
             host_platform: config.host_platform,
             show_button: config.show_overlay_button,
@@ -4290,6 +4414,12 @@ mod win_impl {
             relative_mouse_enabled: config.initial_relative_mouse,
             immersive_keys_enabled: config.initial_immersive,
             audio_muted: false,
+            mic_enabled: config
+                .mic_enabled_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire)),
+            privacy_mode_enabled: initial_privacy_mode,
+            chroma_mode: config.initial_chroma_mode,
             is_fullscreen: false,
             smart_exclude: true,
             transfer: handle
@@ -4355,6 +4485,9 @@ mod win_impl {
             dialog_open: Arc::new(AtomicBool::new(false)),
             shared: Arc::clone(&handle.shared),
             audio_mute_flag: config.audio_mute_flag,
+            mic_enabled_flag: config.mic_enabled_flag,
+            mic_wake_fn: config.mic_wake_fn,
+            window_focus_flag: Arc::clone(&config.window_focus_flag),
             hinstance,
             current_frame: None,
             video_w: config.initial_video_width,
@@ -4379,6 +4512,8 @@ mod win_impl {
             cursor_hidden: false,
             raw_mouse_registered: false,
             audio_muted: false,
+            privacy_mode_enabled: initial_privacy_mode,
+            chroma_mode: config.initial_chroma_mode,
             resolution_choice: config.initial_resolution_choice,
             has_focus: false,
             keyboard_hook: None,
@@ -4413,6 +4548,7 @@ mod win_impl {
         if unsafe { GetForegroundWindow() } == hwnd {
             let _ = with_state_mut(hwnd, |state| {
                 state.has_focus = true;
+                state.window_focus_flag.store(true, Ordering::Release);
             });
             sync_relative_mouse(hwnd);
             sync_keyboard_hook(hwnd);

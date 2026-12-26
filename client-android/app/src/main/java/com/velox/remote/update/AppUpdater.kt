@@ -82,10 +82,13 @@ data class Semver(
 }
 
 /**
- * Dual-source 1-tap in-app updater for Velox Android:
+ * Triple-source 1-tap in-app updater for Velox Android:
  * - Source 1: Local Tailscale/LAN Windows Velox PC (`http://<private-ip>:47987/velox-update/manifest.json`),
  *   strictly restricted to RFC1918 and Tailscale CGNAT (`100.64.0.0/10`) IPv4 literals.
- * - Source 2: GitHub Releases API (`https://api.github.com/repos/cosminministeri/velox/releases/latest`),
+ * - Source 2: Global zero-token Velox Cloud release proxy
+ *   (`https://velox-signaling.vercel.app/api/v1/latest-release`), rate-limit-free with mandatory
+ *   GitHub Releases URL prefix + 64-hex SHA-256 verification.
+ * - Source 3: GitHub Releases API (`https://api.github.com/repos/cosminministeri/velox/releases/latest`),
  *   supporting anonymous public releases and optional personal token with redirect header stripping.
  */
 object AppUpdater {
@@ -95,6 +98,15 @@ object AppUpdater {
     private const val PC_CONNECT_TIMEOUT_MS = 2_500
     private const val PC_READ_TIMEOUT_MS = 3_000
     private const val MAX_PEER_PROBES = 8
+
+    private const val CLOUD_LATEST_RELEASE_URL =
+        "https://velox-signaling.vercel.app/api/v1/latest-release"
+    private const val ALLOWED_CLOUD_APK_URL_PREFIX =
+        "https://github.com/cosminministeri/velox/releases/download/"
+    private const val CLOUD_CONNECT_TIMEOUT_MS = 3_500
+    private const val CLOUD_READ_TIMEOUT_MS = 3_500
+    private const val MAX_CLOUD_JSON_BYTES = 128 * 1024
+    private const val SOURCE_VELOX_CLOUD = "Velox Cloud"
 
     private const val GITHUB_LATEST_RELEASE_URL =
         "https://api.github.com/repos/cosminministeri/velox/releases/latest"
@@ -127,6 +139,9 @@ object AppUpdater {
     @Volatile
     private var pendingInstallExpectedVersion: String? = null
 
+    @Volatile
+    private var pendingInstallExpectedSha256: String? = null
+
     fun hasPendingInstall(): Boolean = pendingInstallApkPath != null
 
     fun getPendingInstallApkPath(): String? = pendingInstallApkPath
@@ -135,6 +150,7 @@ object AppUpdater {
         synchronized(pendingInstallLock) {
             pendingInstallApkPath = null
             pendingInstallExpectedVersion = null
+            pendingInstallExpectedSha256 = null
         }
     }
 
@@ -145,23 +161,31 @@ object AppUpdater {
     fun resumePendingInstallIfPermitted(context: Context): InstallResult? {
         if (installCommitInProgress.get()) return null
         val appContext = context.applicationContext ?: context
-        val (apkPath, expectedVer) = synchronized(pendingInstallLock) {
+        val pending = synchronized(pendingInstallLock) {
             val path = pendingInstallApkPath ?: return null
             val file = File(path)
             if (!file.isFile || file.length() < 4L) {
                 pendingInstallApkPath = null
                 pendingInstallExpectedVersion = null
+                pendingInstallExpectedSha256 = null
                 return null
             }
             if (!appContext.packageManager.canRequestPackageInstalls()) {
                 return null
             }
-            val exp = pendingInstallExpectedVersion
+            val expVer = pendingInstallExpectedVersion
+            val expSha = pendingInstallExpectedSha256
             pendingInstallApkPath = null
             pendingInstallExpectedVersion = null
-            path to exp
+            pendingInstallExpectedSha256 = null
+            Triple(path, expVer, expSha)
         }
-        val result = launchApkInstall(context, File(apkPath), expectedVersionName = expectedVer)
+        val result = launchApkInstall(
+            context = context,
+            apkFile = File(pending.first),
+            expectedVersionName = pending.second,
+            expectedSha256 = pending.third,
+        )
         if (result is InstallResult.Error) {
             UpdateInstallBus.publish(UpdateInstallEvent.Failed(result.message))
         }
@@ -269,19 +293,21 @@ object AppUpdater {
             validPeers.add(ip)
         }
 
-        val (peerResults, githubResult) = coroutineScope {
+        val (peerResults, cloudResult, githubResult) = coroutineScope {
             val peerDeferreds = validPeers.map { ip ->
                 async { probePcUpdateServer(ip) }
             }
+            val cloudDeferred = async { fetchCloudLatestRelease(currentVer, currentCode) }
             val githubDeferred = async { fetchGitHubLatestRelease(normalizedToken) }
-            peerDeferreds.awaitAll() to githubDeferred.await()
+            Triple(peerDeferreds.awaitAll(), cloudDeferred.await(), githubDeferred.await())
         }
 
         currentCoroutineContext().ensureActive()
 
         val anyPeerSucceeded = peerResults.any { it is SourceProbeResult.Ok }
+        val cloudSucceeded = cloudResult is SourceProbeResult.Ok
         val githubSucceeded = githubResult is SourceProbeResult.Ok
-        val anySourceSucceeded = anyPeerSucceeded || githubSucceeded
+        val anySourceSucceeded = anyPeerSucceeded || cloudSucceeded || githubSucceeded
 
         val peerCandidates = peerResults.mapNotNull { (it as? SourceProbeResult.Ok)?.candidate }
         val bestPeer = pickBestNewerCandidate(
@@ -290,15 +316,20 @@ object AppUpdater {
             currentCode = currentCode,
         )
 
+        val validCloud = (cloudResult as? SourceProbeResult.Ok)?.candidate?.takeIf {
+            isNewerUpdate(currentVer, currentCode, it.versionName, it.versionCode)
+        }
+
         val validGithub = (githubResult as? SourceProbeResult.Ok)?.candidate?.takeIf {
             isNewerUpdate(currentVer, currentCode, it.versionName, it.versionCode)
         }
 
-        val best = when {
-            bestPeer == null -> validGithub
-            validGithub == null -> bestPeer
-            isStrictlyNewerCandidate(validGithub, bestPeer) -> validGithub
-            else -> bestPeer
+        var best: AvailableAppUpdate? = bestPeer
+        if (validCloud != null && (best == null || isStrictlyNewerCandidate(validCloud, best))) {
+            best = validCloud
+        }
+        if (validGithub != null && (best == null || isStrictlyNewerCandidate(validGithub, best))) {
+            best = validGithub
         }
 
         if (best != null) {
@@ -346,6 +377,11 @@ object AppUpdater {
         )
         if (initialUrl.protocol.equals("http", ignoreCase = true) && expectedSha256 == null) {
             throw IOException("Checksum SHA-256 obbligatorio per aggiornamenti HTTP locali.")
+        }
+        if (update.sourceLabel == SOURCE_VELOX_CLOUD &&
+            (!update.downloadUrl.startsWith(ALLOWED_CLOUD_APK_URL_PREFIX) || expectedSha256 == null)
+        ) {
+            throw IOException("Manifest Cloud non valido: URL o SHA-256 mancanti.")
         }
         val allowRedirects = initialUrl.protocol.equals("https", ignoreCase = true)
 
@@ -547,10 +583,19 @@ object AppUpdater {
         context: Context,
         apkFile: File,
         expectedVersionName: String? = null,
+        expectedSha256: String? = null,
     ): InstallResult {
         if (!apkFile.isFile || apkFile.length() < 4L) {
             clearPendingInstall()
             return InstallResult.Error("Pacchetto APK non trovato.")
+        }
+        val cleanExpectedSha = if (expectedSha256 != null) {
+            normalizeSha256Hex(expectedSha256) ?: run {
+                clearPendingInstall()
+                return InstallResult.Error("Checksum SHA-256 atteso non valido.")
+            }
+        } else {
+            null
         }
         val appContext = context.applicationContext ?: context
         val pm = appContext.packageManager
@@ -608,6 +653,7 @@ object AppUpdater {
             synchronized(pendingInstallLock) {
                 pendingInstallApkPath = apkFile.absolutePath
                 pendingInstallExpectedVersion = expectedClean
+                pendingInstallExpectedSha256 = cleanExpectedSha
             }
             val settingsIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -638,7 +684,11 @@ object AppUpdater {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             installScope.launch {
                 try {
-                    val outcome = commitPackageInstallerOrFallback(appContext, apkFile)
+                    val outcome = commitPackageInstallerOrFallback(
+                        appContext = appContext,
+                        apkFile = apkFile,
+                        expectedSha256 = cleanExpectedSha,
+                    )
                     if (outcome is InstallResult.Error) {
                         UpdateInstallBus.publish(UpdateInstallEvent.Failed(outcome.message))
                     }
@@ -650,7 +700,11 @@ object AppUpdater {
         }
 
         return try {
-            val outcome = commitPackageInstallerOrFallback(appContext, apkFile)
+            val outcome = commitPackageInstallerOrFallback(
+                appContext = appContext,
+                apkFile = apkFile,
+                expectedSha256 = cleanExpectedSha,
+            )
             if (outcome is InstallResult.Error) {
                 UpdateInstallBus.publish(UpdateInstallEvent.Failed(outcome.message))
             }
@@ -660,14 +714,44 @@ object AppUpdater {
         }
     }
 
+    private fun verifyFileSha256(file: File, expectedSha256LowerHex: String): Boolean {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) {
+                        digest.update(buffer, 0, read)
+                    }
+                }
+            }
+            val actualHex = toLowerHex(digest.digest())
+            MessageDigest.isEqual(
+                actualHex.toByteArray(Charsets.US_ASCII),
+                expectedSha256LowerHex.toByteArray(Charsets.US_ASCII),
+            )
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     private fun commitPackageInstallerOrFallback(
         appContext: Context,
         apkFile: File,
+        expectedSha256: String?,
     ): InstallResult {
         val installer = appContext.packageManager.packageInstaller
         val apkSize = apkFile.length()
         if (!apkFile.isFile || apkSize < 4L) {
             return InstallResult.Error("Pacchetto APK non trovato.")
+        }
+        if (expectedSha256 != null && !verifyFileSha256(apkFile, expectedSha256)) {
+            cleanupUpdateCache(appContext)
+            return InstallResult.Error("Verifica integrità SHA-256 dell'APK fallita prima dell'installazione.")
         }
 
         val params = PackageInstaller.SessionParams(
@@ -956,6 +1040,136 @@ object AppUpdater {
                 useGitHubAuth = false,
             ),
         )
+    }
+
+    private suspend fun fetchCloudLatestRelease(
+        currentVer: String,
+        currentCode: Long,
+    ): SourceProbeResult {
+        val body = when (
+            val fetch = fetchJsonText(
+                urlStr = CLOUD_LATEST_RELEASE_URL,
+                connectTimeoutMs = CLOUD_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = CLOUD_READ_TIMEOUT_MS,
+                maxBytes = MAX_CLOUD_JSON_BYTES,
+                accept = "application/json",
+                bearerToken = null,
+            )
+        ) {
+            is JsonFetchResult.Ok -> fetch.body
+            is JsonFetchResult.HttpError -> return SourceProbeResult.Failed(fetch.code)
+            JsonFetchResult.NetworkError -> return SourceProbeResult.Failed(null)
+        }
+        return parseCloudLatestReleaseBody(body, currentVer, currentCode)
+    }
+
+    private fun parseCloudLatestReleaseBody(
+        body: String,
+        currentVer: String,
+        currentCode: Long,
+    ): SourceProbeResult {
+        val root = try {
+            JSONObject(body)
+        } catch (_: JSONException) {
+            return SourceProbeResult.Failed(null)
+        }
+        if (!root.optBoolean("ok", false)) {
+            return SourceProbeResult.Failed(null)
+        }
+
+        val androidUrl = root.optNonNullString("android_url")
+            ?: return SourceProbeResult.Ok(null)
+        if (!isValidCloudApkDownloadUrl(androidUrl)) {
+            return SourceProbeResult.Failed(null)
+        }
+
+        val rawSha = root.optNonNullString("android_sha256")
+            ?: return SourceProbeResult.Failed(null)
+        val sha256 = normalizeStrictHex64(rawSha)
+            ?: return SourceProbeResult.Failed(null)
+
+        val rawVersion = root.optNonNullString("android_version")
+            ?: root.optNonNullString("version")
+            ?: root.optNonNullString("tag")
+            ?: return SourceProbeResult.Failed(null)
+        val versionName = normalizeVersionLabel(rawVersion)
+            ?: return SourceProbeResult.Failed(null)
+
+        val rawCode = if (root.has("android_version_code") && !root.isNull("android_version_code")) {
+            root.optLong("android_version_code", -1L)
+        } else {
+            0L
+        }
+        if (rawCode < 0L) {
+            return SourceProbeResult.Failed(null)
+        }
+
+        val versionCode: Long?
+        if (rawCode > 0L) {
+            if (rawCode <= currentCode) {
+                return SourceProbeResult.Ok(null)
+            }
+            if (!isNewerUpdate(currentVer, currentCode, versionName, rawCode)) {
+                return SourceProbeResult.Ok(null)
+            }
+            versionCode = rawCode
+        } else {
+            if (!isNewerUpdate(currentVer, currentCode, versionName, null)) {
+                return SourceProbeResult.Ok(null)
+            }
+            versionCode = null
+        }
+
+        val rawSize = root.optPositiveLong("android_size")
+        if (rawSize != null && rawSize > MAX_APK_BYTES) {
+            return SourceProbeResult.Failed(null)
+        }
+
+        return SourceProbeResult.Ok(
+            AvailableAppUpdate(
+                versionName = versionName,
+                versionCode = versionCode,
+                downloadUrl = androidUrl,
+                sha256 = sha256,
+                sizeBytes = rawSize,
+                sourceLabel = SOURCE_VELOX_CLOUD,
+                useGitHubAuth = false,
+            ),
+        )
+    }
+
+    private fun isValidCloudApkDownloadUrl(rawUrl: String): Boolean {
+        if (!rawUrl.startsWith(ALLOWED_CLOUD_APK_URL_PREFIX)) return false
+        if (rawUrl.length <= ALLOWED_CLOUD_APK_URL_PREFIX.length || rawUrl.length > 512) return false
+        if (rawUrl.any {
+                it.isISOControl() || it.isWhitespace() || it == '\\' || it == '@' || it == '?' || it == '#'
+            }
+        ) {
+            return false
+        }
+        if (".." in rawUrl) return false
+        val parsed = try {
+            URL(rawUrl)
+        } catch (_: IOException) {
+            return false
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return parsed.protocol.equals("https", ignoreCase = true) &&
+            parsed.host.equals("github.com", ignoreCase = true) &&
+            parsed.port == -1 &&
+            parsed.userInfo == null &&
+            parsed.path.startsWith("/cosminministeri/velox/releases/download/")
+    }
+
+    private fun normalizeStrictHex64(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.length != 64) return null
+        val lower = trimmed.lowercase(Locale.US)
+        for (ch in lower) {
+            if (ch !in '0'..'9' && ch !in 'a'..'f') return null
+        }
+        return lower
     }
 
     private suspend fun fetchGitHubLatestRelease(token: String?): SourceProbeResult {

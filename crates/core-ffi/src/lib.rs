@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -10,7 +10,10 @@ use thiserror::Error;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use velox_core::abr::QualityProfile;
-use velox_core::audio::{clipboard_hash, OpusAudioDecoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use velox_core::audio::{
+    clipboard_hash, OpusAudioDecoder, OpusMonoEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+    MIC_DEFAULT_BITRATE_BPS, MIC_FRAME_PCM_LE_BYTES,
+};
 use velox_core::cloud_signaling::{
     decrypt_with_inbox_privkey, decrypt_with_shared_secret, derive_mutual_security_code,
     encrypt_to_inbox_pubkey, encrypt_with_shared_secret, generate_inbox_keypair,
@@ -36,9 +39,9 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
-    validate_safe_http_url, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
-    DeviceCapabilities, InputEvent, MediaKind, MouseButton, PlatformKind, RemoteMediaAction,
-    RemotePowerAction, SystemCommand, TouchPhase,
+    validate_safe_http_url, AndroidAction, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
+    DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind,
+    RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{
@@ -46,8 +49,9 @@ use velox_core::security::{
 };
 use velox_core::settings::sanitize_device_name;
 use velox_core::transport::{
-    is_trusted_local_or_tailscale_ip, ClientEvent, FriendRequestDecision, HostAuthDecision,
-    HostEvent, HostSessionConfig, OutgoingFriendRequest, QuicClientSession, QuicHostServer,
+    derive_relay_session_token, generate_relay_session_token, is_trusted_local_or_tailscale_ip,
+    ClientEvent, FriendRequestDecision, HostAuthDecision, HostEvent, HostSessionConfig,
+    OutgoingFriendRequest, QuicClientSession, QuicHostServer, RELAY_TOKEN_LEN,
 };
 use velox_core::wol::{normalize_mac_address, send_wake_on_lan};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
@@ -55,7 +59,7 @@ use velox_signaling::client::{lookup_peer_by_tag, punch_and_lookup_by_tag_on_soc
 use velox_signaling::protocol::validate_user_tag as validate_signaling_user_tag;
 use velox_signaling::{
     generate_auth_token, punch_and_lookup_on_socket, register_peer, validate_peer_id,
-    DEFAULT_SIGNALING_PORT,
+    DEFAULT_RELAY_PORT, DEFAULT_SIGNALING_PORT,
 };
 
 uniffi::setup_scaffolding!();
@@ -99,6 +103,7 @@ enum ClientCallbackMsg {
         files_count: u32,
     },
     Stats(FfiSessionStats),
+    GamepadRumble(FfiGamepadRumble),
     Disconnected(String),
 }
 
@@ -303,6 +308,7 @@ pub enum FfiError {
 pub enum FfiCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl From<FfiCodec> for CodecId {
@@ -310,6 +316,7 @@ impl From<FfiCodec> for CodecId {
         match value {
             FfiCodec::H264 => CodecId::H264,
             FfiCodec::Hevc => CodecId::Hevc,
+            FfiCodec::Av1 => CodecId::Av1,
         }
     }
 }
@@ -318,9 +325,68 @@ impl From<CodecId> for FfiCodec {
     fn from(value: CodecId) -> Self {
         match value {
             CodecId::Hevc => FfiCodec::Hevc,
+            CodecId::Av1 => FfiCodec::Av1,
             CodecId::H264 | CodecId::Opus => FfiCodec::H264,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiChromaMode {
+    Standard420,
+    Sharp444,
+}
+
+impl From<FfiChromaMode> for ChromaMode {
+    fn from(value: FfiChromaMode) -> Self {
+        match value {
+            FfiChromaMode::Standard420 => ChromaMode::Standard420,
+            FfiChromaMode::Sharp444 => ChromaMode::Sharp444,
+        }
+    }
+}
+
+impl From<ChromaMode> for FfiChromaMode {
+    fn from(value: ChromaMode) -> Self {
+        match value {
+            ChromaMode::Standard420 => FfiChromaMode::Standard420,
+            ChromaMode::Sharp444 => FfiChromaMode::Sharp444,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGamepadState {
+    pub controller_idx: u8,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+impl From<FfiGamepadState> for GamepadState {
+    fn from(value: FfiGamepadState) -> Self {
+        Self {
+            controller_idx: value.controller_idx,
+            buttons: value.buttons,
+            left_trigger: value.left_trigger,
+            right_trigger: value.right_trigger,
+            thumb_lx: value.thumb_lx,
+            thumb_ly: value.thumb_ly,
+            thumb_rx: value.thumb_rx,
+            thumb_ry: value.thumb_ry,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGamepadRumble {
+    pub controller_idx: u8,
+    pub large_motor: u8,
+    pub small_motor: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -344,6 +410,7 @@ pub enum FfiQualityProfile {
     CellularLow,
     Balanced,
     LanUltra,
+    Ultra120,
 }
 
 impl From<FfiQualityProfile> for QualityProfile {
@@ -353,6 +420,7 @@ impl From<FfiQualityProfile> for QualityProfile {
             FfiQualityProfile::CellularLow => Self::CellularLow,
             FfiQualityProfile::Balanced => Self::Balanced,
             FfiQualityProfile::LanUltra => Self::LanUltra,
+            FfiQualityProfile::Ultra120 => Self::Ultra120,
         }
     }
 }
@@ -767,6 +835,13 @@ pub enum FfiRemoteInput {
     },
 }
 
+/// Optional callback interface for receiving Host -> Client gamepad rumble feedback without
+/// modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait GamepadRumbleCallback: Send + Sync {
+    fn on_gamepad_rumble(&self, rumble: FfiGamepadRumble);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -925,7 +1000,50 @@ pub struct VeloxClientHandle {
     host_telemetry: Arc<RwLock<FfiHostTelemetry>>,
     file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
     transfer_state: Arc<Mutex<TransferState>>,
+    mic_encoder: Arc<Mutex<Option<OpusMonoEncoder>>>,
+    mic_seq: AtomicU16,
+    latest_rumble: Arc<Mutex<Option<FfiGamepadRumble>>>,
+    rumble_callback: Arc<Mutex<Option<Arc<dyn GamepadRumbleCallback>>>>,
     cb_tx: SyncSender<ClientCallbackMsg>,
+}
+
+fn decode_hex_relay_token(raw: &str) -> Result<[u8; RELAY_TOKEN_LEN], FfiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != RELAY_TOKEN_LEN * 2 {
+        return Err(FfiError::InvalidAddress {
+            detail: format!(
+                "relay session token must be {} hex characters",
+                RELAY_TOKEN_LEN * 2
+            ),
+        });
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; RELAY_TOKEN_LEN];
+    for i in 0..RELAY_TOKEN_LEN {
+        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).map_err(|_| {
+            FfiError::InvalidAddress {
+                detail: "invalid UTF-8 in relay token".to_owned(),
+            }
+        })?;
+        out[i] = u8::from_str_radix(pair, 16).map_err(|_| FfiError::InvalidAddress {
+            detail: "relay session token must be valid hexadecimal".to_owned(),
+        })?;
+    }
+    if out.iter().all(|&b| b == 0) {
+        return Err(FfiError::InvalidAddress {
+            detail: "relay session token must not be all zeros".to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn encode_hex_relay_token(token: &[u8; RELAY_TOKEN_LEN]) -> String {
+    let mut s = String::with_capacity(RELAY_TOKEN_LEN * 2);
+    for b in token {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, FfiError> {
@@ -1009,6 +1127,11 @@ fn finish_client_session(
         Arc::new(RwLock::new(FfiHostTelemetry::default()));
     let file_receive_dir: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
     let transfer_state: Arc<Mutex<TransferState>> = Arc::new(Mutex::new(TransferState::default()));
+    let latest_rumble: Arc<Mutex<Option<FfiGamepadRumble>>> = Arc::new(Mutex::new(None));
+    let rumble_callback: Arc<Mutex<Option<Arc<dyn GamepadRumbleCallback>>>> =
+        Arc::new(Mutex::new(None));
+    let rumble_cb_thread = Arc::clone(&rumble_callback);
+    let latest_rumble_evt = Arc::clone(&latest_rumble);
     let displays_rx = Arc::clone(&displays);
     let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
@@ -1045,6 +1168,12 @@ fn finish_client_session(
                         files_count,
                     } => cb.on_file_received(root_name, saved_path, files_count),
                     ClientCallbackMsg::Stats(stats) => cb.on_stats(stats),
+                    ClientCallbackMsg::GamepadRumble(rumble) => {
+                        let maybe_cb = rumble_cb_thread.lock().ok().and_then(|g| g.clone());
+                        if let Some(rcb) = maybe_cb {
+                            rcb.on_gamepad_rumble(rumble);
+                        }
+                    }
                     ClientCallbackMsg::Disconnected(reason) => {
                         cb.on_disconnected(reason);
                         break;
@@ -1199,6 +1328,21 @@ fn finish_client_session(
                         };
                     }
                 }
+                ClientEvent::GamepadRumble {
+                    controller_idx,
+                    large_motor,
+                    small_motor,
+                } => {
+                    let rumble = FfiGamepadRumble {
+                        controller_idx,
+                        large_motor,
+                        small_motor,
+                    };
+                    if let Ok(mut guard) = latest_rumble_evt.lock() {
+                        *guard = Some(rumble);
+                    }
+                    let _ = cb_tx.try_send(ClientCallbackMsg::GamepadRumble(rumble));
+                }
                 ClientEvent::Disconnected { reason } => {
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
                     break;
@@ -1214,6 +1358,10 @@ fn finish_client_session(
         host_telemetry,
         file_receive_dir,
         transfer_state,
+        mic_encoder: Arc::new(Mutex::new(None)),
+        mic_seq: AtomicU16::new(0),
+        latest_rumble,
+        rumble_callback,
         cb_tx: cb_tx_handle,
     }))
 }
@@ -1260,6 +1408,61 @@ impl VeloxClientHandle {
         let (session, events) = rt
             .block_on(QuicClientSession::connect(
                 server_addr,
+                cert_sha256.as_deref(),
+                hello,
+                prof,
+            ))
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })?;
+
+        finish_client_session(rt, session, events, callback)
+    }
+
+    /// Connects a QUIC session through an E2E zero-knowledge `RLY1` UDP relay server
+    /// (`relay_addr` as `host:port`, `session_token_hex` as 32-char hex representing 16 bytes).
+    #[uniffi::constructor]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_via_relay(
+        relay_addr: String,
+        session_token_hex: String,
+        cert_sha256: Option<String>,
+        pairing_code: Option<String>,
+        client_name: String,
+        preferred_codec: FfiCodec,
+        profile: FfiQualityProfile,
+        callback: Box<dyn ClientSessionCallback>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let rt = shared_runtime()?;
+        let relay_sock_addr = resolve_host_port_addr(&relay_addr, DEFAULT_RELAY_PORT)?;
+        let token = decode_hex_relay_token(&session_token_hex)?;
+        let prof: QualityProfile = profile.into();
+        let params = prof.params();
+
+        let sanitized_name = if client_name.trim().is_empty() {
+            "Android-Client".to_owned()
+        } else {
+            client_name.trim().chars().take(64).collect()
+        };
+        let clean_pin = pairing_code
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: sanitized_name,
+            preferred_codec: preferred_codec.into(),
+            max_width: params.target_width,
+            max_height: params.target_height,
+            max_fps: params.target_fps,
+            pairing_code: clean_pin,
+        };
+
+        let (session, events) = rt
+            .block_on(QuicClientSession::connect_via_udp_relay(
+                relay_sock_addr,
+                token,
                 cert_sha256.as_deref(),
                 hello,
                 prof,
@@ -2100,6 +2303,99 @@ impl VeloxClientHandle {
             })
     }
 
+    pub fn set_privacy_mode(&self, enabled: bool) -> Result<(), FfiError> {
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.set_privacy_mode(enabled),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "set_privacy_mode timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn set_chroma_mode(&self, mode: FfiChromaMode) -> Result<(), FfiError> {
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.set_chroma_mode(mode.into()),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "set_chroma_mode timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn send_gamepad_state(&self, state: FfiGamepadState) -> Result<(), FfiError> {
+        self.session
+            .send_gamepad_state(state.into())
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    /// Encodes a 20 ms 48 kHz mono PCM frame (960 `i16` LE samples = 1920 bytes) via pure-Rust
+    /// Opus (`mousiki`) and transmits it as a `0x4D` microphone QUIC datagram to the Host.
+    pub fn send_mic_pcm(&self, pcm_i16_le: Vec<u8>) -> Result<(), FfiError> {
+        if pcm_i16_le.len() != MIC_FRAME_PCM_LE_BYTES {
+            return Err(FfiError::ConnectionFailed {
+                detail: format!(
+                    "invalid mic PCM frame length: expected {} bytes (960 mono i16 LE samples @ 48kHz), got {}",
+                    MIC_FRAME_PCM_LE_BYTES,
+                    pcm_i16_le.len()
+                ),
+            });
+        }
+        let opus_bytes = {
+            let mut guard = self.mic_encoder.lock().map_err(|_| FfiError::ConnectionFailed {
+                detail: "mic encoder lock poisoned".to_owned(),
+            })?;
+            if guard.is_none() {
+                *guard = Some(
+                    OpusMonoEncoder::new(MIC_DEFAULT_BITRATE_BPS).map_err(|e| {
+                        FfiError::ConnectionFailed {
+                            detail: e.to_string(),
+                        }
+                    })?,
+                );
+            }
+            let enc = guard.as_mut().ok_or_else(|| FfiError::ConnectionFailed {
+                detail: "mic encoder unavailable".to_owned(),
+            })?;
+            enc.encode_pcm_le(&pcm_i16_le)
+                .map_err(|e| FfiError::ConnectionFailed {
+                    detail: e.to_string(),
+                })?
+        };
+        let seq = self.mic_seq.fetch_add(1, Ordering::Relaxed);
+        self.session
+            .send_mic_audio(seq, &opus_bytes)
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn set_gamepad_rumble_callback(&self, callback: Option<Box<dyn GamepadRumbleCallback>>) {
+        if let Ok(mut guard) = self.rumble_callback.lock() {
+            *guard = callback.map(Arc::from);
+        }
+    }
+
+    pub fn poll_gamepad_rumble(&self) -> Option<FfiGamepadRumble> {
+        self.latest_rumble.lock().ok().and_then(|mut g| g.take())
+    }
+
     pub fn get_displays(&self) -> Vec<FfiDisplayInfo> {
         self.displays
             .read()
@@ -2503,7 +2799,11 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::SetHostVolume { .. }
                     | HostEvent::MediaAction(_)
                     | HostEvent::OpenUrl(_)
-                    | HostEvent::SessionModeChanged { .. } => {}
+                    | HostEvent::SessionModeChanged { .. }
+                    | HostEvent::PrivacyModeChanged { .. }
+                    | HostEvent::ChromaModeChanged { .. }
+                    | HostEvent::GamepadState(_)
+                    | HostEvent::MicAudioPacket { .. } => {}
                 }
             }
         });
@@ -2942,6 +3242,25 @@ pub fn max_datagram_payload() -> u16 {
 #[uniffi::export]
 pub fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+#[uniffi::export]
+pub fn default_relay_port() -> u16 {
+    DEFAULT_RELAY_PORT
+}
+
+#[uniffi::export]
+pub fn generate_relay_token_hex_ffi() -> Result<String, FfiError> {
+    let token = generate_relay_session_token().map_err(|e| FfiError::CryptoError {
+        detail: e.to_string(),
+    })?;
+    Ok(encode_hex_relay_token(&token))
+}
+
+#[uniffi::export]
+pub fn derive_relay_token_hex_ffi(secret: String) -> String {
+    let token = derive_relay_session_token(&secret);
+    encode_hex_relay_token(&token)
 }
 
 #[uniffi::export]
@@ -4992,5 +5311,199 @@ mod tests {
 
         client.disconnect();
         server.shutdown_nonblocking();
+    }
+
+    #[test]
+    fn wave1_ffi_relay_av1_ultra120_privacy_chroma_gamepad_mic_and_rumble_roundtrip() {
+        use velox_core::audio::OpusMonoDecoder;
+        use velox_signaling::{RelayServerConfig, VeloxSignalingRelay};
+
+        let rt = shared_runtime().expect("shared runtime");
+        let token_hex = generate_relay_token_hex_ffi().expect("relay token hex");
+        assert_eq!(token_hex.len(), RELAY_TOKEN_LEN * 2);
+        let token_bytes = decode_hex_relay_token(&token_hex).expect("decode relay token");
+        assert_eq!(
+            derive_relay_token_hex_ffi("room-secret".to_owned()),
+            derive_relay_token_hex_ffi("room-secret".to_owned())
+        );
+        assert_eq!(default_relay_port(), 47988);
+
+        let (relay_addr, relay_sd_tx, relay_task, server, mut host_events, fp, pin) =
+            rt.block_on(async {
+                let relay = VeloxSignalingRelay::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    RelayServerConfig::default(),
+                )
+                .await
+                .expect("relay bind");
+                let relay_addr = relay.local_addr();
+                let (relay_sd_tx, relay_sd_rx) = watch::channel(false);
+                let relay_task = tokio::spawn(relay.run(relay_sd_rx));
+
+                let identity =
+                    HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+                let fp = identity.cert_sha256.clone();
+                let (server, host_events) = QuicHostServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    identity,
+                    HostSessionConfig {
+                        host_platform: PlatformKind::Windows,
+                        capabilities: DeviceCapabilities {
+                            supports_touch: false,
+                            supports_mouse_keyboard: true,
+                            supports_clipboard: true,
+                        },
+                        default_codec: CodecId::Av1,
+                        width: 2560,
+                        height: 1440,
+                        fps: 120,
+                        require_pairing_code: true,
+                    },
+                )
+                .expect("host bind");
+                server.set_host_av1_encode_supported(true);
+                server
+                    .enable_udp_relay(relay_addr, token_bytes)
+                    .await
+                    .expect("enable host relay");
+                let pin = server.pairing_code().to_owned();
+                (relay_addr, relay_sd_tx, relay_task, server, host_events, fp, pin)
+            });
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let client = VeloxClientHandle::connect_via_relay(
+            relay_addr.to_string(),
+            token_hex,
+            Some(fp),
+            Some(pin),
+            "Android-Warp".to_owned(),
+            FfiCodec::Av1,
+            FfiQualityProfile::Ultra120,
+            Box::new(NoopCb),
+        )
+        .expect("FFI connect_via_relay succeeds");
+
+        assert_eq!(client.welcome().selected_codec, FfiCodec::Av1);
+        assert_eq!(client.welcome().fps, 120);
+
+        let rumble_seen: Arc<Mutex<Option<FfiGamepadRumble>>> = Arc::new(Mutex::new(None));
+        struct CaptureRumble(Arc<Mutex<Option<FfiGamepadRumble>>>);
+        impl GamepadRumbleCallback for CaptureRumble {
+            fn on_gamepad_rumble(&self, rumble: FfiGamepadRumble) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = Some(rumble);
+                }
+            }
+        }
+        client.set_gamepad_rumble_callback(Some(Box::new(CaptureRumble(Arc::clone(&rumble_seen)))));
+
+        // Privacy + Chroma + Gamepad + 48kHz mono PCM mic (1920B) -> Opus -> 0x4D datagram!
+        client.set_privacy_mode(true).expect("set_privacy_mode");
+        client
+            .set_chroma_mode(FfiChromaMode::Sharp444)
+            .expect("set_chroma_mode");
+        let ffi_gp = FfiGamepadState {
+            controller_idx: 0,
+            buttons: 0x1234,
+            left_trigger: 180,
+            right_trigger: 90,
+            thumb_lx: 15_000,
+            thumb_ly: -15_000,
+            thumb_rx: 2_000,
+            thumb_ry: -2_000,
+        };
+        client.send_gamepad_state(ffi_gp).expect("send_gamepad_state");
+
+        // Invalid PCM length MUST fail cleanly.
+        assert!(client.send_mic_pcm(vec![0u8; 64]).is_err());
+
+        // Real 20ms 48kHz mono sine wave (960 i16 LE = 1920 bytes).
+        let mut pcm_le = Vec::with_capacity(MIC_FRAME_PCM_LE_BYTES);
+        for i in 0..960usize {
+            let t = i as f32 / AUDIO_SAMPLE_RATE as f32;
+            let sample = ((2.0 * std::f32::consts::PI * 520.0 * t).sin() * 11_000.0) as i16;
+            pcm_le.extend_from_slice(&sample.to_le_bytes());
+        }
+        client.send_mic_pcm(pcm_le).expect("send_mic_pcm");
+
+        rt.block_on(async {
+            let mut got_privacy = false;
+            let mut got_chroma = false;
+            let mut got_gp = false;
+            let mut got_mic_opus: Option<Vec<u8>> = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !(got_privacy && got_chroma && got_gp && got_mic_opus.is_some())
+                && Instant::now() < deadline
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::PrivacyModeChanged { enabled: true })) => {
+                        got_privacy = true;
+                    }
+                    Ok(Some(HostEvent::ChromaModeChanged {
+                        mode: ChromaMode::Sharp444,
+                    })) => {
+                        got_chroma = true;
+                    }
+                    Ok(Some(HostEvent::GamepadState(s))) if s == GamepadState::from(ffi_gp) => {
+                        got_gp = true;
+                    }
+                    Ok(Some(HostEvent::MicAudioPacket { seq: 0, opus_data })) => {
+                        got_mic_opus = Some(opus_data);
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            assert!(got_privacy && got_chroma && got_gp);
+            let opus_data = got_mic_opus.expect("host must receive encoded mono Opus mic packet");
+            let mut mono_dec = OpusMonoDecoder::new().expect("mono dec");
+            let decoded = mono_dec.decode_i16(&opus_data).expect("decode mic opus");
+            assert_eq!(decoded.len(), 960);
+            let peak = decoded.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 1000, "decoded mic PCM must carry audible energy, got peak={peak}");
+
+            // Host -> Client rumble feedback verified via both callback and poll_gamepad_rumble.
+            server
+                .send_gamepad_rumble(0, 240, 110)
+                .await
+                .expect("send rumble");
+            let r_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < r_deadline {
+                if rumble_seen.lock().ok().and_then(|g| *g).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let expected_rumble = FfiGamepadRumble {
+            controller_idx: 0,
+            large_motor: 240,
+            small_motor: 110,
+        };
+        assert_eq!(
+            rumble_seen.lock().ok().and_then(|g| *g),
+            Some(expected_rumble)
+        );
+        assert_eq!(client.poll_gamepad_rumble(), Some(expected_rumble));
+        assert_eq!(client.poll_gamepad_rumble(), None);
+
+        client.disconnect();
+        rt.block_on(async {
+            server.shutdown().await;
+            let _ = relay_sd_tx.send(true);
+            let _ = relay_task.await;
+        });
     }
 }

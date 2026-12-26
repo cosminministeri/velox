@@ -16,6 +16,20 @@ pub mod stats;
 pub mod transport;
 pub mod wol;
 
+pub use abr::QualityProfile;
+pub use audio::{OpusAudioDecoder, OpusAudioEncoder, OpusMonoDecoder, OpusMonoEncoder};
+pub use protocol::{
+    decode_gamepad_datagram, decode_mic_datagram, encode_gamepad_datagram, encode_mic_datagram,
+    ChromaMode, CodecId, GamepadState, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC,
+    MAX_GAMEPAD_CONTROLLERS, MAX_MIC_DATAGRAM_LEN, MAX_MIC_OPUS_BYTES, MIC_DATAGRAM_HEADER_LEN,
+    MIC_DATAGRAM_MAGIC,
+};
+pub use transport::{
+    derive_relay_session_token, resolve_canonical_relay_token, AccessLevel, ConnectedClientInfo,
+    RelayUdpBridge, RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_MAX_PACKET_BYTES,
+    RELAY_MAX_PAYLOAD_BYTES, RELAY_TOKEN_LEN,
+};
+
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const VIDEO_HEADER_LEN: usize = 16;

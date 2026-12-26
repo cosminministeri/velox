@@ -12,7 +12,7 @@
 use velox_core::abr::QualityProfile;
 use velox_core::clipboard_history::ClipboardHistoryEntry;
 use velox_core::file_sync::{FileTransferDirection, FileTransferProgress, RemoteDirEntry};
-use velox_core::protocol::{validate_safe_http_url, DisplayInfo, PlatformKind};
+use velox_core::protocol::{validate_safe_http_url, ChromaMode, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 
 use crate::input_map::{format_overlay_stats_line, HudTelemetry};
@@ -307,6 +307,10 @@ pub enum OverlayAction {
     ClearClipboardHistory,
     ClipboardScrollUp,
     ClipboardScrollDown,
+    // Parsec Warp + TwinDesk Killer v0.20.0 actions
+    TogglePrivacyMode,
+    ToggleMicrophone,
+    ToggleChroma444,
 }
 
 /// Encodes an [`OverlayAction`] into `(WPARAM, LPARAM)` for lock-free `PostMessageW` delivery.
@@ -318,6 +322,7 @@ pub const fn encode_overlay_action(action: OverlayAction) -> (usize, isize) {
         OverlayAction::SetProfile(QualityProfile::Auto) => (3, 2),
         OverlayAction::SetProfile(QualityProfile::Balanced) => (3, 3),
         OverlayAction::SetProfile(QualityProfile::LanUltra) => (3, 4),
+        OverlayAction::SetProfile(QualityProfile::Ultra120) => (3, 5),
         OverlayAction::SwitchDisplay(idx) => (4, idx as isize),
         OverlayAction::SetResolution(OverlayResolutionChoice::KeepHost) => (5, 0),
         OverlayAction::SetResolution(OverlayResolutionChoice::MatchClient) => (5, 1),
@@ -348,6 +353,9 @@ pub const fn encode_overlay_action(action: OverlayAction) -> (usize, isize) {
         OverlayAction::ClearClipboardHistory => (29, 0),
         OverlayAction::ClipboardScrollUp => (30, 0),
         OverlayAction::ClipboardScrollDown => (31, 0),
+        OverlayAction::TogglePrivacyMode => (32, 0),
+        OverlayAction::ToggleMicrophone => (33, 0),
+        OverlayAction::ToggleChroma444 => (34, 0),
     }
 }
 
@@ -361,6 +369,7 @@ pub const fn decode_overlay_action(wparam: usize, lparam: isize) -> Option<Overl
             2 => Some(OverlayAction::SetProfile(QualityProfile::Auto)),
             3 => Some(OverlayAction::SetProfile(QualityProfile::Balanced)),
             4 => Some(OverlayAction::SetProfile(QualityProfile::LanUltra)),
+            5 => Some(OverlayAction::SetProfile(QualityProfile::Ultra120)),
             _ => None,
         },
         4 => {
@@ -432,6 +441,9 @@ pub const fn decode_overlay_action(wparam: usize, lparam: isize) -> Option<Overl
         29 => Some(OverlayAction::ClearClipboardHistory),
         30 => Some(OverlayAction::ClipboardScrollUp),
         31 => Some(OverlayAction::ClipboardScrollDown),
+        32 => Some(OverlayAction::TogglePrivacyMode),
+        33 => Some(OverlayAction::ToggleMicrophone),
+        34 => Some(OverlayAction::ToggleChroma444),
         _ => None,
     }
 }
@@ -451,6 +463,9 @@ pub struct OverlayRenderVm {
     pub relative_mouse_enabled: bool,
     pub immersive_keys_enabled: bool,
     pub audio_muted: bool,
+    pub mic_enabled: bool,
+    pub privacy_mode_enabled: bool,
+    pub chroma_mode: ChromaMode,
     pub is_fullscreen: bool,
     pub smart_exclude: bool,
     pub transfer: OverlayTransferStatus,
@@ -607,19 +622,22 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     let stats_rect = DipRect::new(pad, 42.0, inner_w, 34.0);
     let mut y = stats_rect.y + stats_rect.h + 10.0;
 
-    // 1. Quality segmented pills: [4G] [Auto] [Ultra]
+    // 1. Quality segmented pills: [4G] [Auto] [Ultra] [Ultra 120]
     let quality_label_y = y;
     y += 16.0;
     let gap = 6.0f32;
+    let gap_q = 4.0f32;
+    let seg4_w = (inner_w - gap_q * 3.0) / 4.0;
     let seg3_w = (inner_w - gap * 2.0) / 3.0;
     let profiles = [
         QualityProfile::CellularLow,
         QualityProfile::Auto,
         QualityProfile::LanUltra,
+        QualityProfile::Ultra120,
     ];
     for (idx, prof) in profiles.into_iter().enumerate() {
         hits.push(HitRegion {
-            rect: DipRect::new(pad + (idx as f32) * (seg3_w + gap), y, seg3_w, 26.0),
+            rect: DipRect::new(pad + (idx as f32) * (seg4_w + gap_q), y, seg4_w, 26.0),
             action: OverlayAction::SetProfile(prof),
         });
     }
@@ -666,18 +684,22 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     }
     y += 26.0 + 10.0;
 
-    // 4. Quick toggles (5 compact rows).
+    // 4. Quick toggles (compact rows; Privacy Mode hidden on Android hosts).
     let toggles_label_y = y;
     y += 16.0;
-    let toggle_actions = [
-        OverlayAction::ToggleVsync,
-        OverlayAction::ToggleRelativeMouse,
-        OverlayAction::ToggleImmersiveKeys,
-        OverlayAction::ToggleAudioMute,
-        OverlayAction::ToggleFullscreen,
-    ];
-    let row_h = 24.0f32;
-    let row_gap = 4.0f32;
+    let mut toggle_actions: Vec<OverlayAction> = Vec::with_capacity(8);
+    toggle_actions.push(OverlayAction::ToggleVsync);
+    toggle_actions.push(OverlayAction::ToggleRelativeMouse);
+    toggle_actions.push(OverlayAction::ToggleImmersiveKeys);
+    toggle_actions.push(OverlayAction::ToggleAudioMute);
+    toggle_actions.push(OverlayAction::ToggleMicrophone);
+    toggle_actions.push(OverlayAction::ToggleChroma444);
+    if vm.host_platform == PlatformKind::Windows {
+        toggle_actions.push(OverlayAction::TogglePrivacyMode);
+    }
+    toggle_actions.push(OverlayAction::ToggleFullscreen);
+    let row_h = 23.0f32;
+    let row_gap = 3.5f32;
     for action in toggle_actions {
         hits.push(HitRegion {
             rect: DipRect::new(pad, y, inner_w, row_h),
@@ -1664,6 +1686,7 @@ mod win_impl {
                             QualityProfile::Auto => "Auto",
                             QualityProfile::Balanced => "Balanced",
                             QualityProfile::LanUltra => "Ultra",
+                            QualityProfile::Ultra120 => "Ultra 120",
                         };
                         self.draw_segmented_pill(
                             region.rect,
@@ -1733,6 +1756,34 @@ mod win_impl {
                             "Audio",
                             if vm.audio_muted { "Muto" } else { "ON" },
                             !vm.audio_muted,
+                            is_hover || is_press,
+                        );
+                    }
+                    OverlayAction::ToggleMicrophone => {
+                        self.draw_toggle_row(
+                            region.rect,
+                            "Microfono",
+                            if vm.mic_enabled { "ON" } else { "OFF" },
+                            vm.mic_enabled,
+                            is_hover || is_press,
+                        );
+                    }
+                    OverlayAction::ToggleChroma444 => {
+                        let is_444 = vm.chroma_mode == super::ChromaMode::Sharp444;
+                        self.draw_toggle_row(
+                            region.rect,
+                            "Nitidezza 4:4:4",
+                            if is_444 { "4:4:4" } else { "4:2:0" },
+                            is_444,
+                            is_hover || is_press,
+                        );
+                    }
+                    OverlayAction::TogglePrivacyMode => {
+                        self.draw_toggle_row(
+                            region.rect,
+                            "Schermo Nero PC (Privacy)",
+                            if vm.privacy_mode_enabled { "ON" } else { "OFF" },
+                            vm.privacy_mode_enabled,
                             is_hover || is_press,
                         );
                     }
@@ -3439,6 +3490,9 @@ mod tests {
             relative_mouse_enabled: false,
             immersive_keys_enabled: true,
             audio_muted: false,
+            mic_enabled: false,
+            privacy_mode_enabled: false,
+            chroma_mode: ChromaMode::Standard420,
             is_fullscreen: false,
             smart_exclude: true,
             transfer: OverlayTransferStatus::default(),
@@ -3456,6 +3510,8 @@ mod tests {
                 zero_copy: true,
                 dx12_active: false,
                 fec_active: true,
+                chroma_444: false,
+                target_120hz: false,
                 relative_mouse: false,
                 show_stats_hud: true,
             },
@@ -3502,6 +3558,7 @@ mod tests {
             OverlayAction::SetProfile(QualityProfile::Auto),
             OverlayAction::SetProfile(QualityProfile::Balanced),
             OverlayAction::SetProfile(QualityProfile::LanUltra),
+            OverlayAction::SetProfile(QualityProfile::Ultra120),
             OverlayAction::SwitchDisplay(0),
             OverlayAction::SwitchDisplay(3),
             OverlayAction::SetResolution(OverlayResolutionChoice::KeepHost),
@@ -3538,6 +3595,9 @@ mod tests {
             OverlayAction::ClearClipboardHistory,
             OverlayAction::ClipboardScrollUp,
             OverlayAction::ClipboardScrollDown,
+            OverlayAction::TogglePrivacyMode,
+            OverlayAction::ToggleMicrophone,
+            OverlayAction::ToggleChroma444,
         ];
         for action in actions {
             let (wp, lp) = encode_overlay_action(action);
@@ -3608,7 +3668,7 @@ mod tests {
 
         let expanded = compute_overlay_layout(&sample_vm(true, 2));
         assert_eq!(expanded.width_dip, MENU_WIDTH_DIP);
-        assert!(expanded.height_dip >= 380.0 && expanded.height_dip <= 510.0);
+        assert!(expanded.height_dip >= 440.0 && expanded.height_dip <= 600.0);
         assert_all_hit_regions_in_bounds_and_non_overlapping(&expanded);
 
         // Verify all key interactive controls are present and inside bounds without overlap.
@@ -3617,6 +3677,7 @@ mod tests {
             OverlayAction::SetProfile(QualityProfile::CellularLow),
             OverlayAction::SetProfile(QualityProfile::Auto),
             OverlayAction::SetProfile(QualityProfile::LanUltra),
+            OverlayAction::SetProfile(QualityProfile::Ultra120),
             OverlayAction::SwitchDisplay(0),
             OverlayAction::SwitchDisplay(1),
             OverlayAction::SetResolution(OverlayResolutionChoice::KeepHost),
@@ -3626,6 +3687,9 @@ mod tests {
             OverlayAction::ToggleRelativeMouse,
             OverlayAction::ToggleImmersiveKeys,
             OverlayAction::ToggleAudioMute,
+            OverlayAction::ToggleMicrophone,
+            OverlayAction::ToggleChroma444,
+            OverlayAction::TogglePrivacyMode,
             OverlayAction::ToggleFullscreen,
             OverlayAction::OpenFilesView,
             OverlayAction::OpenClipboardView,
@@ -3638,6 +3702,28 @@ mod tests {
                 "missing overlay hit region for {action:?}"
             );
         }
+
+        // On Android hosts, Privacy Mode and Ctrl+Alt+Del must be hidden while Mic & 4:4:4 stay visible.
+        let mut android_vm = sample_vm(true, 1);
+        android_vm.host_platform = PlatformKind::Android;
+        let android_expanded = compute_overlay_layout(&android_vm);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&android_expanded);
+        assert!(!android_expanded
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::TogglePrivacyMode));
+        assert!(android_expanded
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::ToggleMicrophone));
+        assert!(android_expanded
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::ToggleChroma444));
+        assert!(android_expanded
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::SetProfile(QualityProfile::Ultra120)));
 
         // Verify multi-row monitor layout grows cleanly when 4 monitors are connected.
         let four_monitors = compute_overlay_layout(&sample_vm(true, 4));

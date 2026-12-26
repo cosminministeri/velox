@@ -92,6 +92,9 @@ const PREFIX_TTL_SEC = 24 * 3600;
 const INBOX_REQ_TTL_SEC = 24 * 3600;
 const PUNCH_TTL_SEC = 60;
 const CODE_TTL_SEC = 600;
+const RELEASE_CACHE_TTL_SEC = 180;
+const GITHUB_RELEASE_API = 'https://api.github.com/repos/cosminministeri/velox/releases/latest';
+const GITHUB_DOWNLOAD_PREFIX = 'https://github.com/cosminministeri/velox/releases/download/';
 const MAX_PREFIX_ENTRIES = 64;
 const MAX_INBOX_ITEMS = 16;
 const MAX_PUNCH_ITEMS = 8;
@@ -284,7 +287,61 @@ async function updatePrefixIndex(store, peer, now) {
   }
 }
 
-export async function handleSignalingRequest(request, customStore = null) {
+function parseLatestReleasePayload(gh) {
+  if (!gh || typeof gh !== 'object') return null;
+  const rawTag = typeof gh.tag_name === 'string' ? gh.tag_name.trim() : '';
+  const version = rawTag.replace(/^[vV]/, '');
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) return null;
+
+  const assets = Array.isArray(gh.assets) ? gh.assets : [];
+  const body = typeof gh.body === 'string' ? gh.body : '';
+
+  const pickAsset = (exactName) => {
+    const a = assets.find((item) => item && typeof item.name === 'string' && item.name.toLowerCase() === exactName.toLowerCase());
+    if (!a) return null;
+    const dlUrl = typeof a.browser_download_url === 'string' ? a.browser_download_url.trim() : '';
+    if (!dlUrl.startsWith(GITHUB_DOWNLOAD_PREFIX)) return null;
+    let sha = '';
+    if (typeof a.digest === 'string' && a.digest.toLowerCase().startsWith('sha256:')) {
+      sha = a.digest.slice(7).trim().toLowerCase();
+    }
+    if (!RE_CERT_SHA.test(sha)) {
+      const escaped = exactName.replace(/\./g, '\\.');
+      const m = body.match(new RegExp(`${escaped}[^\\n]*?([0-9a-fA-F]{64})`));
+      if (m) sha = m[1].toLowerCase();
+    }
+    if (!RE_CERT_SHA.test(sha)) return null;
+    const size = Number.isFinite(Number(a.size)) && Number(a.size) > 0 ? Math.floor(Number(a.size)) : 0;
+    return { url: dlUrl, sha256: sha, size };
+  };
+
+  const win = pickAsset('Velox-Setup.exe');
+  const apk = pickAsset('Velox-Android.apk');
+  if (!win && !apk) return null;
+
+  let androidVersionCode = 0;
+  const vcMatch = body.match(/versionCode\s*=\s*([0-9]{1,6})/i);
+  if (vcMatch) {
+    androidVersionCode = Number(vcMatch[1]) || 0;
+  }
+
+  return {
+    version,
+    tag: rawTag,
+    published_at: typeof gh.published_at === 'string' ? gh.published_at : '',
+    windows_url: win ? win.url : '',
+    windows_sha256: win ? win.sha256 : '',
+    windows_size: win ? win.size : 0,
+    windows_is_installer: Boolean(win),
+    android_version: apk ? version : '',
+    android_version_code: apk ? androidVersionCode : 0,
+    android_url: apk ? apk.url : '',
+    android_sha256: apk ? apk.sha256 : '',
+    android_size: apk ? apk.size : 0,
+  };
+}
+
+export async function handleSignalingRequest(request, customStore = null, customFetch = fetch) {
   const store = createStore(customStore);
   const url = new URL(request.url);
   const routeParam = (url.searchParams.get('__route') || '').replace(/^\/+|\/+$/g, '');
@@ -302,6 +359,53 @@ export async function handleSignalingRequest(request, customStore = null) {
       region: process.env.VERCEL_REGION || 'fra1',
       now,
     });
+  }
+
+  // 1b. Cached Global Latest Release Manifest (rate-limit-free in-app auto-updater for PC & Android)
+  if (method === 'GET' && path === '/api/v1/latest-release') {
+    if (!(await checkRateLimit(store, 'rel', ip, 60))) {
+      return jsonResponse({ ok: false, error: 'rate_limited' }, 429);
+    }
+    const cacheKey = 'meta:latest_release_v1';
+    const forceRefresh = url.searchParams.get('fresh') === '1';
+    const cached = await store.get(cacheKey);
+    if (cached && typeof cached === 'object' && typeof cached.version === 'string') {
+      const age = now - Number(cached.fetched_at || 0);
+      // Enforce a 90s global upstream cooldown even on `?fresh=1` (<=40 req/hr < GitHub 60/hr unauth quota).
+      if (!forceRefresh || age < 90) {
+        return jsonResponse({ ok: true, cached: true, ...cached, now });
+      }
+    }
+    try {
+      const headers = {
+        accept: 'application/vnd.github+json',
+        'user-agent': 'Velox-Signaling-ReleaseProxy/1.0',
+      };
+      if (process.env.GITHUB_RELEASE_TOKEN) {
+        headers.authorization = `Bearer ${process.env.GITHUB_RELEASE_TOKEN}`;
+      }
+      const ghRes = await customFetch(GITHUB_RELEASE_API, { headers });
+      if (!ghRes.ok) {
+        if (cached && typeof cached === 'object' && typeof cached.version === 'string') {
+          return jsonResponse({ ok: true, cached: true, stale: true, ...cached, now });
+        }
+        return jsonResponse({ ok: false, error: `upstream_${ghRes.status}` }, 502);
+      }
+      const ghJson = await ghRes.json();
+      const parsed = parseLatestReleasePayload(ghJson);
+      if (!parsed) {
+        return jsonResponse({ ok: false, error: 'invalid_release_payload' }, 502);
+      }
+      const record = { ...parsed, fetched_at: now };
+      await store.set(cacheKey, record, RELEASE_CACHE_TTL_SEC);
+      return jsonResponse({ ok: true, cached: false, ...record, now });
+    } catch (err) {
+      console.error('[velox-signaling] latest-release fetch failed:', err?.message || err);
+      if (cached && typeof cached === 'object' && typeof cached.version === 'string') {
+        return jsonResponse({ ok: true, cached: true, stale: true, ...cached, now });
+      }
+      return jsonResponse({ ok: false, error: 'upstream_unreachable' }, 502);
+    }
   }
 
   // 2. Register / Heartbeat

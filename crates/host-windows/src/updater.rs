@@ -16,19 +16,27 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.19.1";
+pub const APP_VERSION: &str = "0.20.0";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.19.1` -> `28`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 28;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.20.0` -> `29`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 29;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
+
+/// Global zero-token Cloud release metadata endpoint (HTTPS, no GitHub token required).
+#[cfg(windows)]
+const CLOUD_LATEST_RELEASE_URL: &str = "https://velox-signaling.vercel.app/api/v1/latest-release";
+/// Strictly allowed official GitHub Releases download prefix for Cloud-advertised Windows binaries.
+#[cfg(any(windows, test))]
+const ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX: &str =
+    "https://github.com/cosminministeri/velox/releases/download/";
 
 #[cfg(windows)]
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.19.1";
+const USER_AGENT: &str = "Velox-Updater/0.20.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -2015,6 +2023,95 @@ fn parse_github_release_update(
     Ok(fallback_exe)
 }
 
+#[cfg(any(windows, test))]
+fn is_valid_cloud_windows_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with(ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX) {
+        return false;
+    }
+    let tail = &trimmed[ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX.len()..];
+    if tail.is_empty() || tail.contains("..") {
+        return false;
+    }
+    !trimmed.bytes().any(|b| {
+        b < 0x21 || b == 0x7F || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'"' | b'<' | b'>')
+    })
+}
+
+#[cfg(any(windows, test))]
+fn parse_cloud_latest_release_update(json: &str) -> Result<Option<AvailableUpdate>, String> {
+    if find_json_field(json, "ok").map(str::trim) != Some("true") {
+        return Err("risposta cloud latest-release non valida (ok != true)".to_owned());
+    }
+    let version = json_get_string(json, "version")
+        .or_else(|| json_get_string(json, "tag"))
+        .filter(|v| parse_semver(v).is_some())
+        .ok_or_else(|| "versione cloud latest-release non valida".to_owned())?;
+
+    let Some(windows_url) = json_get_string(json, "windows_url")
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    if !is_valid_cloud_windows_release_url(&windows_url) {
+        return Err(
+            "URL download cloud rifiutato: prefisso GitHub Releases ufficiale non valido".to_owned(),
+        );
+    }
+
+    let sha256_raw = json_get_string(json, "windows_sha256")
+        .ok_or_else(|| "windows_sha256 mancante nella risposta cloud".to_owned())?;
+    let sha256 = normalize_sha256_hex(&sha256_raw)
+        .ok_or_else(|| "windows_sha256 non valido (richiesti 64 caratteri hex)".to_owned())?;
+
+    let size = json_get_u64(json, "windows_size");
+    if size.is_some_and(|sz| !(MIN_UPDATE_EXE_BYTES..=MAX_UPDATE_EXE_BYTES).contains(&sz)) {
+        return Err("dimensione windows_size nella risposta cloud fuori limiti".to_owned());
+    }
+
+    let is_installer = match find_json_field(json, "windows_is_installer").map(str::trim) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => windows_url
+            .to_ascii_lowercase()
+            .ends_with("/velox-setup.exe"),
+    };
+
+    Ok(Some(AvailableUpdate {
+        version,
+        download_url: windows_url,
+        sha256: Some(sha256),
+        size,
+        source_label: "Velox Cloud".to_owned(),
+        use_github_auth: false,
+        is_installer,
+    }))
+}
+
+#[cfg(windows)]
+fn check_cloud_release_for_update() -> Result<Option<AvailableUpdate>, String> {
+    let mut body = Vec::with_capacity(2048);
+    https_get_to_sink(
+        CLOUD_LATEST_RELEASE_URL,
+        &[],
+        None,
+        MAX_MANIFEST_BYTES as u64,
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .map_err(|err| format!("Velox Cloud non raggiungibile: {}", err.into_message()))?;
+    let text = String::from_utf8(body)
+        .map_err(|_| "risposta Velox Cloud latest-release non UTF-8".to_owned())?;
+    parse_cloud_latest_release_update(&text)
+}
+
+#[cfg(not(windows))]
+fn check_cloud_release_for_update() -> Result<Option<AvailableUpdate>, String> {
+    Err("controllo Velox Cloud disponibile solo su Windows".to_owned())
+}
+
 #[cfg(windows)]
 fn check_github_for_update(config_dir: &Path) -> Result<Option<AvailableUpdate>, String> {
     let token = read_optional_github_token(config_dir);
@@ -2124,7 +2221,28 @@ pub fn check_for_update(
         }
     }
 
-    // Source 2: GitHub Releases API via Win32 WinHTTP TLS 1.3.
+    // Source 2: Global Zero-Token Cloud HTTPS release endpoint (`velox-signaling.vercel.app`).
+    match check_cloud_release_for_update() {
+        Ok(Some(candidate)) => {
+            any_source_ok = true;
+            if is_newer_version(APP_VERSION, &candidate.version)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| is_newer_version(&b.version, &candidate.version))
+            {
+                best = Some(candidate);
+            }
+        }
+        Ok(None) => {
+            any_source_ok = true;
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "Cloud zero-token release check unavailable");
+            last_err = Some(err);
+        }
+    }
+
+    // Source 3: GitHub Releases API via Win32 WinHTTP TLS 1.3.
     match check_github_for_update(config_dir) {
         Ok(Some(candidate)) => {
             any_source_ok = true;
@@ -3848,5 +3966,66 @@ mod tests {
         assert!(!base_dir.join("Velox.exe.new").exists());
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn cloud_latest_release_parser_enforces_strict_url_prefix_and_sha256() {
+        let valid_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let valid_json = format!(
+            r#"{{
+                "ok": true,
+                "version": "0.21.0",
+                "tag": "v0.21.0",
+                "windows_url": "https://github.com/cosminministeri/velox/releases/download/v0.21.0/Velox-Setup.exe",
+                "windows_sha256": "{valid_sha}",
+                "windows_size": 5242880,
+                "windows_is_installer": true
+            }}"#
+        );
+        let parsed = parse_cloud_latest_release_update(&valid_json)
+            .expect("valid cloud release must parse")
+            .expect("windows update present");
+        assert_eq!(parsed.version, "0.21.0");
+        assert_eq!(parsed.sha256.as_deref(), Some(valid_sha));
+        assert_eq!(parsed.size, Some(5_242_880));
+        assert!(parsed.is_installer);
+        assert!(!parsed.use_github_auth);
+        assert_eq!(parsed.source_label, "Velox Cloud");
+
+        // Reject untrusted download host/prefix.
+        let evil_host = valid_json.replace(
+            "https://github.com/cosminministeri/velox/releases/download/",
+            "https://evil.example.com/velox/releases/download/",
+        );
+        assert!(parse_cloud_latest_release_update(&evil_host).is_err());
+
+        // Reject path traversal inside allowed prefix.
+        let traversal = valid_json.replace("v0.21.0/Velox-Setup.exe", "../evil/Velox-Setup.exe");
+        assert!(parse_cloud_latest_release_update(&traversal).is_err());
+
+        // Reject non-64-hex SHA-256.
+        let bad_sha = valid_json.replace(valid_sha, "deadbeef");
+        assert!(parse_cloud_latest_release_update(&bad_sha).is_err());
+
+        // Reject ok != true.
+        let not_ok = valid_json.replace("\"ok\": true", "\"ok\": false");
+        assert!(parse_cloud_latest_release_update(&not_ok).is_err());
+
+        // Android-only release (empty/whitespace windows_url) must return Ok(None), not Err.
+        let android_only_empty = r#"{
+            "ok": true,
+            "version": "0.21.0",
+            "tag": "v0.21.0",
+            "windows_url": "",
+            "android_url": "https://github.com/cosminministeri/velox/releases/download/v0.21.0/Velox-Android.apk"
+        }"#;
+        assert!(parse_cloud_latest_release_update(android_only_empty)
+            .expect("empty windows_url must return Ok(None)")
+            .is_none());
+
+        let android_only_ws = android_only_empty.replace("\"windows_url\": \"\"", "\"windows_url\": \"   \"");
+        assert!(parse_cloud_latest_release_update(&android_only_ws)
+            .expect("whitespace windows_url must return Ok(None)")
+            .is_none());
     }
 }

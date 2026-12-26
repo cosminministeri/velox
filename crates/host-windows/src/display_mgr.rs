@@ -42,6 +42,34 @@ pub struct DisplayModeCandidate {
     pub bpp: u32,
 }
 
+/// Detailed display descriptor exposing both protocol [`velox_core::protocol::DisplayInfo`]
+/// and whether the monitor is backed by a Windows Virtual Display Driver (VDD / IDD).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedDisplayInfo {
+    pub info: velox_core::protocol::DisplayInfo,
+    pub is_virtual: bool,
+}
+
+const VIRTUAL_DISPLAY_DRIVER_MARKERS: &[&str] = &[
+    "iddsampledriver",
+    "mttvdd",
+    "virtual display driver",
+    "parsec virtual display",
+    "indirect display",
+    "usbmmidd",
+    "virtualdisplay",
+];
+
+/// Returns `true` when a Windows display adapter/monitor string or hardware ID belongs to a known
+/// Virtual Display Driver (IddSampleDriver, MttVDD, Parsec Virtual Display, Indirect Display, etc.).
+pub fn is_virtual_display_driver_name(device_string: &str, device_id: &str) -> bool {
+    let s_lower = device_string.to_ascii_lowercase();
+    let id_lower = device_id.to_ascii_lowercase();
+    VIRTUAL_DISPLAY_DRIVER_MARKERS
+        .iter()
+        .any(|marker| s_lower.contains(marker) || id_lower.contains(marker))
+}
+
 const MIN_VALID_RES_W: u16 = 640;
 const MIN_VALID_RES_H: u16 = 480;
 const MAX_VALID_RES_W: u16 = 7_680;
@@ -58,6 +86,19 @@ pub fn select_best_display_mode(
     req_height: u16,
     preferred_bpp: u32,
 ) -> Option<DisplayModeCandidate> {
+    select_best_display_mode_with_fps(candidates, req_width, req_height, preferred_bpp, 0)
+}
+
+/// Selects the best supported display mode matching `(req_width, req_height)` and honoring
+/// `preferred_fps` (e.g. `120` for 120Hz Warp / Virtual Display Driver modes) as well as
+/// smartphone ultrawide aspect ratios (`20:9`, e.g. `2400x1080`, `2560x1152`) when exposed.
+pub fn select_best_display_mode_with_fps(
+    candidates: &[DisplayModeCandidate],
+    req_width: u16,
+    req_height: u16,
+    preferred_bpp: u32,
+    preferred_fps: u32,
+) -> Option<DisplayModeCandidate> {
     if !(MIN_VALID_RES_W..=MAX_VALID_RES_W).contains(&req_width)
         || !(MIN_VALID_RES_H..=MAX_VALID_RES_H).contains(&req_height)
     {
@@ -66,7 +107,7 @@ pub fn select_best_display_mode(
 
     let rw = u64::from(req_width);
     let rh = u64::from(req_height);
-    // Reject absurd aspect ratios (> 4:1 or < 1:4).
+    // Reject absurd aspect ratios (> 4:1 or < 1:4); smartphone 20:9 (~2.22:1) is well within bounds.
     if rw > rh.saturating_mul(4) || rh > rw.saturating_mul(4) {
         return None;
     }
@@ -100,20 +141,47 @@ pub fn select_best_display_mode(
         &bpp_pool
     };
 
-    // 1. Exact resolution match: choose highest supported refresh rate >= 60 Hz.
+    let refresh_rank = |hz: u32| -> (u8, u8, u32) {
+        if preferred_fps >= 100 {
+            let meets_target = u8::from(hz >= preferred_fps);
+            // Exact target (e.g. 120Hz) or integer multiple (240Hz) eliminates frame-pacing judder.
+            let exact_or_mult =
+                u8::from(hz == preferred_fps || (hz > preferred_fps && hz.is_multiple_of(preferred_fps)));
+            (meets_target, exact_or_mult, hz)
+        } else {
+            (0, 0, hz)
+        }
+    };
+
+    // 1. Exact resolution match: choose best refresh rate >= 60 Hz (honoring preferred_fps >= 100).
     if let Some(exact) = pool
         .iter()
         .copied()
         .filter(|m| m.width == req_width && m.height == req_height)
-        .max_by_key(|m| (m.refresh_hz, m.bpp))
+        .max_by_key(|m| (refresh_rank(m.refresh_hz), m.bpp))
     {
         return Some(exact);
     }
 
-    // 2. Closest supported mode: minimize L1 pixel distance, then aspect ratio delta,
-    //    then prefer higher refresh rate >= 60 Hz.
+    // 2. Closest supported mode: if the client requests a smartphone/ultrawide aspect ratio
+    //    (e.g. 20:9 like 2400x1080) and a Virtual Display Driver exposes a matching aspect mode
+    //    (aspect delta <= 0.06, >= 70% scale), prefer the aspect-matched mode over 16:9 letterbox.
     let req_aspect = f64::from(req_width) / f64::from(req_height);
+    let is_ultrawide_or_phone = req_aspect >= 2.0 || req_aspect <= 0.5;
+    let is_aspect_matched_phone_mode = |m: DisplayModeCandidate| -> bool {
+        if !is_ultrawide_or_phone {
+            return false;
+        }
+        let cand_aspect = f64::from(m.width) / f64::from(m.height);
+        let aspect_delta = (cand_aspect - req_aspect).abs();
+        let min_w = (u32::from(req_width) * 7) / 10;
+        let min_h = (u32::from(req_height) * 7) / 10;
+        aspect_delta <= 0.06 && u32::from(m.width) >= min_w && u32::from(m.height) >= min_h
+    };
+
     pool.iter().copied().min_by(|a, b| {
+        let phone_a = is_aspect_matched_phone_mode(*a);
+        let phone_b = is_aspect_matched_phone_mode(*b);
         let dist_a = u32::from(a.width.abs_diff(req_width))
             + u32::from(a.height.abs_diff(req_height));
         let dist_b = u32::from(b.width.abs_diff(req_width))
@@ -124,10 +192,11 @@ pub fn select_best_display_mode(
         let aspect_qa = (aspect_a * 1_000.0).round() as u32;
         let aspect_qb = (aspect_b * 1_000.0).round() as u32;
 
-        dist_a
-            .cmp(&dist_b)
+        phone_b
+            .cmp(&phone_a)
+            .then_with(|| dist_a.cmp(&dist_b))
             .then_with(|| aspect_qa.cmp(&aspect_qb))
-            .then_with(|| b.refresh_hz.cmp(&a.refresh_hz))
+            .then_with(|| refresh_rank(b.refresh_hz).cmp(&refresh_rank(a.refresh_hz)))
             .then_with(|| b.bpp.cmp(&a.bpp))
     })
 }
@@ -155,7 +224,8 @@ mod platform {
     };
 
     use super::{
-        format_display_name, select_best_display_mode, DisplayModeCandidate, DisplayRect,
+        format_display_name, is_virtual_display_driver_name, select_best_display_mode_with_fps,
+        DetailedDisplayInfo, DisplayModeCandidate, DisplayRect,
     };
     use velox_core::protocol::{DisplayInfo, MAX_DISPLAYS, MAX_VIDEO_DIMENSION};
 
@@ -167,10 +237,110 @@ mod platform {
     pub(crate) struct EnumeratedDisplay {
         pub index: u8,
         pub info: DisplayInfo,
+        pub is_virtual: bool,
         pub rect: DisplayRect,
         pub device_name: [u16; 32],
         pub adapter: Option<IDXGIAdapter1>,
         pub output: Option<IDXGIOutput>,
+    }
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn is_gdi_display_virtual(device_name: &[u16; 32]) -> bool {
+        let target_name = utf16_z_to_string(device_name);
+        for dev_idx in 0..64u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Valid `DISPLAY_DEVICEW` with exact `cb` size.
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool() {
+                break;
+            }
+            if !utf16_z_to_string(&dd.DeviceName).eq_ignore_ascii_case(&target_name) {
+                continue;
+            }
+            if is_virtual_display_driver_name(
+                &utf16_z_to_string(&dd.DeviceString),
+                &utf16_z_to_string(&dd.DeviceID),
+            ) {
+                return true;
+            }
+            // Check attached monitor entry as well (IDD/VDD drivers often identify themselves here).
+            for mon_idx in 0..4u32 {
+                let mut mon = DISPLAY_DEVICEW {
+                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !unsafe {
+                    EnumDisplayDevicesW(
+                        PCWSTR::from_raw(device_name.as_ptr()),
+                        mon_idx,
+                        &mut mon,
+                        0,
+                    )
+                }
+                .as_bool()
+                {
+                    break;
+                }
+                if is_virtual_display_driver_name(
+                    &utf16_z_to_string(&mon.DeviceString),
+                    &utf16_z_to_string(&mon.DeviceID),
+                ) {
+                    return true;
+                }
+            }
+            break;
+        }
+        false
+    }
+
+    /// Scans Windows display devices (including inactive/indirect adapters) to detect whether a
+    /// Virtual Display Driver (`IddSampleDriver`, `MttVDD`, `Parsec Virtual Display`,
+    /// `Virtual Display Driver`, `Indirect Display`) is installed on this host.
+    pub fn has_virtual_display_driver() -> bool {
+        for dev_idx in 0..64u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Valid `DISPLAY_DEVICEW` with exact `cb` size.
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool() {
+                break;
+            }
+            if is_virtual_display_driver_name(
+                &utf16_z_to_string(&dd.DeviceString),
+                &utf16_z_to_string(&dd.DeviceID),
+            ) {
+                return true;
+            }
+            let mut dev_name = dd.DeviceName;
+            dev_name[31] = 0;
+            for mon_idx in 0..4u32 {
+                let mut mon = DISPLAY_DEVICEW {
+                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !unsafe {
+                    EnumDisplayDevicesW(PCWSTR::from_raw(dev_name.as_ptr()), mon_idx, &mut mon, 0)
+                }
+                .as_bool()
+                {
+                    break;
+                }
+                if is_virtual_display_driver_name(
+                    &utf16_z_to_string(&mon.DeviceString),
+                    &utf16_z_to_string(&mon.DeviceID),
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn query_current_devmode(device_name: &[u16; 32]) -> Option<DEVMODEW> {
@@ -291,9 +461,11 @@ mod platform {
                     height: item.height,
                     is_primary: item.is_primary,
                 };
+                let is_virtual = is_gdi_display_virtual(&item.device_name);
                 EnumeratedDisplay {
                     index,
                     info,
+                    is_virtual,
                     rect: item.rect,
                     device_name: item.device_name,
                     adapter: Some(item.adapter),
@@ -374,9 +546,11 @@ mod platform {
                     height: item.height,
                     is_primary: item.is_primary,
                 };
+                let is_virtual = is_gdi_display_virtual(&item.device_name);
                 EnumeratedDisplay {
                     index,
                     info,
+                    is_virtual,
                     rect: item.rect,
                     device_name: item.device_name,
                     adapter: None,
@@ -399,6 +573,16 @@ mod platform {
         enumerate_displays_internal()
             .into_iter()
             .map(|d| d.info)
+            .collect()
+    }
+
+    pub fn enumerate_displays_detailed() -> Vec<DetailedDisplayInfo> {
+        enumerate_displays_internal()
+            .into_iter()
+            .map(|d| DetailedDisplayInfo {
+                info: d.info,
+                is_virtual: d.is_virtual,
+            })
             .collect()
     }
 
@@ -437,6 +621,17 @@ mod platform {
             req_width: u16,
             req_height: u16,
         ) -> Result<Self, String> {
+            Self::apply_resolution_with_fps(display_index, req_width, req_height, 0)
+        }
+
+        /// Applies a driver-verified display mode matching `(req_width, req_height)` while
+        /// preferring `preferred_fps` (e.g. `120` Hz on 120 FPS Warp / Virtual Display Drivers).
+        pub fn apply_resolution_with_fps(
+            display_index: u8,
+            req_width: u16,
+            req_height: u16,
+            preferred_fps: u32,
+        ) -> Result<Self, String> {
             let displays = enumerate_displays_internal();
             let target = displays
                 .into_iter()
@@ -449,8 +644,12 @@ mod platform {
 
             let orig_w = u16::try_from(original_mode.dmPelsWidth).unwrap_or(0);
             let orig_h = u16::try_from(original_mode.dmPelsHeight).unwrap_or(0);
+            let orig_hz = original_mode.dmDisplayFrequency;
 
-            if orig_w == req_width && orig_h == req_height {
+            if orig_w == req_width
+                && orig_h == req_height
+                && (preferred_fps < 100 || orig_hz >= preferred_fps)
+            {
                 return Ok(Self {
                     device_name: target.device_name,
                     original_mode,
@@ -494,11 +693,12 @@ mod platform {
                 mode_records.push((cand, dm));
             }
 
-            let chosen = select_best_display_mode(
+            let chosen = select_best_display_mode_with_fps(
                 &candidates,
                 req_width,
                 req_height,
                 original_mode.dmBitsPerPel,
+                preferred_fps,
             )
             .ok_or_else(|| {
                 format!(
@@ -507,7 +707,10 @@ mod platform {
             })?;
 
             // If the best supported mode is already active, avoid an unnecessary mode flicker.
-            if chosen.width == orig_w && chosen.height == orig_h {
+            if chosen.width == orig_w
+                && chosen.height == orig_h
+                && chosen.refresh_hz == orig_hz
+            {
                 return Ok(Self {
                     device_name: target.device_name,
                     original_mode,
@@ -638,10 +841,18 @@ mod platform {
 mod platform {
     use velox_core::protocol::DisplayInfo;
 
-    use super::DisplayRect;
+    use super::{DetailedDisplayInfo, DisplayRect};
 
     pub fn enumerate_displays() -> Vec<DisplayInfo> {
         Vec::new()
+    }
+
+    pub fn enumerate_displays_detailed() -> Vec<DetailedDisplayInfo> {
+        Vec::new()
+    }
+
+    pub fn has_virtual_display_driver() -> bool {
+        false
     }
 
     pub fn display_rect_for_index(_display_index: u8) -> Option<DisplayRect> {
@@ -659,6 +870,15 @@ mod platform {
             _display_index: u8,
             _req_width: u16,
             _req_height: u16,
+        ) -> Result<Self, String> {
+            Err("display resolution switching is only supported on Windows".to_owned())
+        }
+
+        pub fn apply_resolution_with_fps(
+            _display_index: u8,
+            _req_width: u16,
+            _req_height: u16,
+            _preferred_fps: u32,
         ) -> Result<Self, String> {
             Err("display resolution switching is only supported on Windows".to_owned())
         }
@@ -693,7 +913,10 @@ mod platform {
     }
 }
 
-pub use platform::{display_rect_for_index, enumerate_displays, DisplayResolutionGuard};
+pub use platform::{
+    display_rect_for_index, enumerate_displays, enumerate_displays_detailed,
+    has_virtual_display_driver, DisplayResolutionGuard,
+};
 #[cfg(windows)]
 pub(crate) use platform::resolve_dxgi_output;
 
@@ -816,6 +1039,70 @@ mod tests {
         drop(guard);
     }
 
+    #[test]
+    fn detects_virtual_display_driver_markers_and_matches_120hz_smartphone_20_9() {
+        assert!(is_virtual_display_driver_name("IddSampleDriver Device", ""));
+        assert!(is_virtual_display_driver_name("MttVDD Virtual Monitor", ""));
+        assert!(is_virtual_display_driver_name("Virtual Display Driver", ""));
+        assert!(is_virtual_display_driver_name("Parsec Virtual Display Adapter", ""));
+        assert!(is_virtual_display_driver_name("", "ROOT\\DISPLAY\\Indirect Display"));
+        assert!(!is_virtual_display_driver_name("NVIDIA GeForce RTX 3090", "PCI\\VEN_10DE"));
+
+        let vdd_modes = vec![
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                bpp: 32,
+            },
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 120,
+                bpp: 32,
+            },
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 144,
+                bpp: 32,
+            },
+            DisplayModeCandidate {
+                width: 2400,
+                height: 1080,
+                refresh_hz: 60,
+                bpp: 32,
+            },
+            DisplayModeCandidate {
+                width: 2400,
+                height: 1080,
+                refresh_hz: 120,
+                bpp: 32,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1152,
+                refresh_hz: 120,
+                bpp: 32,
+            },
+        ];
+
+        // Exact 20:9 smartphone @ 120Hz.
+        let phone = select_best_display_mode_with_fps(&vdd_modes, 2400, 1080, 32, 120)
+            .expect("20:9 120Hz mode");
+        assert_eq!((phone.width, phone.height, phone.refresh_hz), (2400, 1080, 120));
+
+        // Exact 120Hz preferred over 144Hz when target_fps == 120 (zero judder pacing).
+        let exact_120 = select_best_display_mode_with_fps(&vdd_modes, 1920, 1080, 32, 120)
+            .expect("1080p 120Hz");
+        assert_eq!(exact_120.refresh_hz, 120);
+
+        // Close 20:9 request (2340x1053) picks 20:9 mode (2400x1080) over 16:9 1920x1080.
+        let near_phone = select_best_display_mode_with_fps(&vdd_modes, 2340, 1053, 32, 120)
+            .expect("near 20:9 mode");
+        assert_eq!((near_phone.width, near_phone.height), (2400, 1080));
+    }
+
     #[cfg(windows)]
     #[test]
     fn enumerate_displays_returns_valid_protocol_entries() {
@@ -825,5 +1112,8 @@ mod tests {
             assert_eq!(usize::from(disp.index), idx);
             disp.validate().expect("enumerated DisplayInfo must pass protocol validate()");
         }
+        let detailed = enumerate_displays_detailed();
+        assert_eq!(detailed.len(), displays.len());
+        let _has_vdd = has_virtual_display_driver();
     }
 }

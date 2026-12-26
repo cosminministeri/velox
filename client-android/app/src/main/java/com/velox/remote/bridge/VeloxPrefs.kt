@@ -6,6 +6,7 @@ import androidx.core.content.edit
 import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiInboxKeypair
 import com.velox.remote.ffi.defaultCloudSignalingUrlFfi
+import com.velox.remote.ffi.defaultRelayPort
 import com.velox.remote.ffi.ensureHostIdentityCertSha256Ffi
 import com.velox.remote.ffi.generateInboxKeypairFfi
 import com.velox.remote.ffi.generateOwnerTokenFfi
@@ -121,6 +122,8 @@ object VeloxPrefs {
     private const val KEY_SAVED_FRIENDS = "saved_friends"
     private const val KEY_INBOUND_FRIEND_SECRETS = "inbound_friend_secrets"
     private const val KEY_SIGNALING_SERVER = "signaling_server"
+    private const val KEY_RELAY_SERVER = "relay_server"
+    private const val KEY_SHARP_CHROMA_444 = "sharp_chroma_444"
     private const val KEY_CLOUD_SIGNALING_ENABLED = "cloud_signaling_enabled"
     private const val KEY_CLOUD_SIGNALING_URL = "cloud_signaling_url"
     private const val KEY_CLOUD_INBOX_PRIVKEY = "cloud_inbox_privkey"
@@ -158,14 +161,64 @@ object VeloxPrefs {
     const val MAX_DEVICE_NAME_CHARS = 32
     const val PHONE_HOST_IDENTITY_DIR_NAME = "velox_phone_host"
     const val DEFAULT_SIGNALING_PORT = 47985
+    const val DEFAULT_RELAY_PORT = 47988
     const val CODEC_H264 = "h264"
     const val CODEC_HEVC = "hevc"
+    const val CODEC_AV1 = "av1"
 
     fun normalizePreferredCodec(raw: String?): String =
         when (raw?.trim()?.lowercase(Locale.US)) {
             CODEC_HEVC, "h265", "h.265" -> CODEC_HEVC
+            CODEC_AV1, "av01" -> CODEC_AV1
             else -> CODEC_H264
         }
+
+    fun isSharpChroma444Enabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SHARP_CHROMA_444, false)
+    }
+
+    fun setSharpChroma444Enabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_SHARP_CHROMA_444, enabled) }
+    }
+
+    fun defaultRelayPortSafe(): Int = try {
+        defaultRelayPort().toInt().takeIf { it in 1..65_535 } ?: DEFAULT_RELAY_PORT
+    } catch (_: LinkageError) {
+        DEFAULT_RELAY_PORT
+    } catch (_: RuntimeException) {
+        DEFAULT_RELAY_PORT
+    }
+
+    /**
+     * Validates and normalizes an optional E2E UDP relay server address to `host:port`
+     * (or `[ipv6]:port`), defaulting to [defaultRelayPortSafe] (`47988`) if port is omitted.
+     */
+    fun normalizeRelayServer(raw: String?): String? =
+        normalizeHostPortEndpoint(raw, defaultPort = defaultRelayPortSafe())
+
+    fun getRelayServer(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeRelayServer(prefs.getString(KEY_RELAY_SERVER, null)).orEmpty()
+    }
+
+    fun saveRelayServer(context: Context, addr: String): String {
+        val normalized = normalizeRelayServer(addr)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit {
+            if (normalized != null) {
+                putString(KEY_RELAY_SERVER, normalized)
+            } else {
+                remove(KEY_RELAY_SERVER)
+            }
+        }
+        return normalized.orEmpty()
+    }
 
     fun getPreferredCodec(context: Context): String {
         val prefs = (context.applicationContext ?: context)
@@ -276,11 +329,15 @@ object VeloxPrefs {
      * Validates and normalizes a P2P signaling server address to `host:port` (or `[ipv6]:port`).
      * Returns `null` if blank or malformed (whitespace, control chars, URI delimiters, invalid port).
      */
-    fun normalizeSignalingServer(raw: String?): String? {
+    fun normalizeSignalingServer(raw: String?): String? =
+        normalizeHostPortEndpoint(raw, defaultPort = DEFAULT_SIGNALING_PORT)
+
+    private fun normalizeHostPortEndpoint(raw: String?, defaultPort: Int): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed.length > 256) return null
         if (trimmed.any {
-                it.isISOControl() || it.isWhitespace() || it == '/' || it == '?' || it == '#' || it == '@'
+                it.isISOControl() || it.isWhitespace() || it == '/' || it == '?' || it == '#' ||
+                    it == '@' || it == '\\' || it == '"'
             }
         ) {
             return null
@@ -293,7 +350,7 @@ object VeloxPrefs {
             if (host.isEmpty() || !host.contains(':')) return null
             val tail = trimmed.substring(close + 1)
             val port = when {
-                tail.isEmpty() -> DEFAULT_SIGNALING_PORT
+                tail.isEmpty() -> defaultPort
                 tail.startsWith(':') -> {
                     val portStr = tail.drop(1)
                     if (portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
@@ -311,11 +368,16 @@ object VeloxPrefs {
             val idx = trimmed.indexOf(':')
             val host = trimmed.substring(0, idx)
             val portStr = trimmed.substring(idx + 1)
-            if (host.isEmpty() || portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
+            if (host.isEmpty() || host.startsWith('.') || host.endsWith('.') || ".." in host ||
+                portStr.isEmpty() || !portStr.all { it in '0'..'9' }
+            ) {
+                return null
+            }
             val port = portStr.toIntOrNull()?.takeIf { it in 1..65_535 } ?: return null
             return "$host:$port"
         }
-        return "$trimmed:$DEFAULT_SIGNALING_PORT"
+        if (trimmed.startsWith('.') || trimmed.endsWith('.') || ".." in trimmed) return null
+        return "$trimmed:$defaultPort"
     }
 
     fun getSignalingServer(context: Context): String {

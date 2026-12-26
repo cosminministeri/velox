@@ -154,6 +154,8 @@ pub struct ServiceLiveStatus {
     pub active_client_view_only: bool,
     pub active_client_location: Option<String>,
     pub active_client_since_unix: Option<u64>,
+    pub active_client_count: u8,
+    pub active_client_names: Vec<String>,
 }
 
 impl Default for ServiceLiveStatus {
@@ -179,6 +181,8 @@ impl Default for ServiceLiveStatus {
             active_client_view_only: false,
             active_client_location: None,
             active_client_since_unix: None,
+            active_client_count: 0,
+            active_client_names: Vec::new(),
         }
     }
 }
@@ -1235,6 +1239,19 @@ fn serialize_live_status_json(status: &ServiceLiveStatus) -> String {
         None => out.push_str("null"),
     }
 
+    push_json_key(&mut out, "active_client_count", false);
+    out.push_str(&status.active_client_count.to_string());
+
+    push_json_key(&mut out, "active_client_names", false);
+    out.push('[');
+    for (idx, name) in status.active_client_names.iter().take(8).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, name);
+    }
+    out.push(']');
+
     out.push('}');
     out
 }
@@ -1333,6 +1350,13 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
                 } else {
                     status.active_client_since_unix = Some(parser.parse_u64()?);
                 }
+            }
+            "active_client_count" => {
+                let n = parser.parse_u64()?;
+                status.active_client_count = u8::try_from(n.min(16)).unwrap_or(0);
+            }
+            "active_client_names" => {
+                status.active_client_names = parser.parse_string_array()?;
             }
             _ => parser.skip_value(0)?,
         }
@@ -2466,6 +2490,38 @@ impl<'a> JsonParser<'a> {
         } else {
             self.parse_string().map(Some)
         }
+    }
+
+    fn parse_string_array(&mut self) -> Option<Vec<String>> {
+        if self.consume_literal(b"null") {
+            return Some(Vec::new());
+        }
+        self.expect_byte(b'[')?;
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.peek_byte() == Some(b']') {
+            self.pos += 1;
+            return Some(out);
+        }
+        loop {
+            self.skip_ws();
+            let item = self.parse_string()?;
+            if out.len() < 16 {
+                out.push(item);
+            }
+            self.skip_ws();
+            match self.peek_byte()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
     }
 
     fn parse_bool(&mut self) -> Option<bool> {
@@ -7104,6 +7160,8 @@ mod tests {
             active_client_view_only: true,
             active_client_location: Some("Rete privata Tailscale".to_owned()),
             active_client_since_unix: Some(1_735_130_000),
+            active_client_count: 2,
+            active_client_names: vec!["LAPTOP-ALICE".to_owned(), "PIXEL-BOB".to_owned()],
         };
 
         let json = serialize_live_status_json(&original);
@@ -7169,6 +7227,8 @@ mod tests {
             active_client_view_only: false,
             active_client_location: None,
             active_client_since_unix: None,
+            active_client_count: 0,
+            active_client_names: Vec::new(),
         };
 
         write_live_status(&dir, &status);

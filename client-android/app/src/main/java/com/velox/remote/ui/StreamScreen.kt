@@ -1,15 +1,19 @@
 package com.velox.remote.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -108,10 +112,15 @@ import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardSync
 import com.velox.remote.bridge.FileSyncStorage
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiGamepadRumble
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiPlatform
+import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiSessionStats
+import com.velox.remote.ffi.GamepadRumbleCallback
+import com.velox.remote.input.GamepadController
 import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.TouchControllerState
@@ -136,6 +145,7 @@ fun StreamScreen(
     session: ActiveClientSession,
     onExitStream: () -> Unit,
     modifier: Modifier = Modifier,
+    gamepadController: GamepadController? = null,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -152,6 +162,9 @@ fun StreamScreen(
     val activeDisplayIndex by session.activeDisplayIndex.collectAsState()
     val hostTelemetry by session.hostTelemetry.collectAsState()
     val audioMuted by session.audioMuted.collectAsState()
+    val privacyModeEnabled by session.privacyModeEnabled.collectAsState()
+    val chromaMode by session.chromaMode.collectAsState()
+    val micEnabled by session.micEnabled.collectAsState()
     val hostVolumePercent by session.hostVolumePercent.collectAsState()
     val hostVolumeMuted by session.hostVolumeMuted.collectAsState()
     val decodeMs by session.decodeMs.collectAsState()
@@ -200,10 +213,34 @@ fun StreamScreen(
         }
     }
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            session.startMicCapture(context)
+        } else {
+            session.showNotice("Permesso microfono negato")
+        }
+    }
+
+    val toggleMicrophone: () -> Unit = {
+        if (micEnabled) {
+            session.stopMicCapture(notifyUser = true)
+        } else if (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            session.startMicCapture(context)
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val recoveryState = remember(session) { DecoderRecoveryState() }
     val surfaceHolder = remember(session) { arrayOfNulls<AndroidSurface>(1) }
     val currentVideoSize by rememberUpdatedState(videoSize)
+    val latestQualityProfile by rememberUpdatedState(qualityProfile)
 
     val releaseStickyModifiers: () -> Unit = {
         if (ctrlSticky) {
@@ -382,15 +419,48 @@ fun StreamScreen(
         }
     }
 
-    // Lifecycle cleanup: release decoder, audio, sticky keys, and clipboard on ON_STOP and restore on ON_START.
-    DisposableEffect(lifecycleOwner, session) {
+    // Apply 120Hz display refresh rate hint on API 30+ whenever Ultra120 is toggled mid-stream.
+    LaunchedEffect(session, qualityProfile) {
+        applySurfaceFrameRate(surfaceHolder[0], qualityProfile)
+    }
+
+    // Stop microphone and controller vibration immediately when remote disconnect arrives.
+    LaunchedEffect(disconnectReason) {
+        if (disconnectReason != null) {
+            session.stopMicCapture()
+            gamepadController?.stopAllRumble()
+        }
+    }
+
+    // Lifecycle cleanup: release mic/rumble on ON_PAUSE and decoder/audio/clipboard on ON_STOP.
+    DisposableEffect(lifecycleOwner, session, gamepadController) {
         var mediaActive = false
+        val attachRumble: () -> Unit = {
+            val gc = gamepadController
+            if (gc != null && !session.isClosed && session.disconnectReason.value == null) {
+                session.setGamepadRumbleCallback(
+                    object : GamepadRumbleCallback {
+                        override fun onGamepadRumble(rumble: FfiGamepadRumble) {
+                            gc.applyRumble(rumble)
+                        }
+                    },
+                )
+            }
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    session.stopMicCapture()
+                    gamepadController?.resetAllStates(session)
+                }
+
                 Lifecycle.Event.ON_STOP -> {
                     mediaActive = false
                     recoveryState.cancel(mainHandler)
                     latestReleaseStickyModifiers()
+                    session.stopMicCapture()
+                    session.setGamepadRumbleCallback(null)
+                    gamepadController?.stopAllRumble()
                     session.detachDecoder()
                     session.detachAudioPlayer()
                     session.detachClipboardSync()
@@ -401,9 +471,11 @@ fun StreamScreen(
                         mediaActive = true
                         recoveryState.reset(mainHandler)
                         startAudioAndClipboard()
+                        attachRumble()
                         if (!session.hasDecoder) {
                             surfaceHolder[0]?.let { surface ->
                                 if (surface.isValid) {
+                                    applySurfaceFrameRate(surface, latestQualityProfile)
                                     latestAttachDecoder(surface)
                                 }
                             }
@@ -419,6 +491,9 @@ fun StreamScreen(
             lifecycleOwner.lifecycle.removeObserver(observer)
             mediaActive = false
             recoveryState.cancel(mainHandler)
+            session.stopMicCapture()
+            session.setGamepadRumbleCallback(null)
+            gamepadController?.stopAllRumble()
             session.detachDecoder()
             session.detachAudioPlayer()
             session.detachClipboardSync()
@@ -512,6 +587,7 @@ fun StreamScreen(
                                     }
                                     val surface = AndroidSurface(surfaceTexture)
                                     surfaceHolder[0] = surface
+                                    applySurfaceFrameRate(surface, latestQualityProfile)
                                     latestAttachDecoder(surface)
                                 }
 
@@ -599,7 +675,8 @@ fun StreamScreen(
                 dockedRight = handleDockedRight,
                 verticalFraction = handleVerticalFraction,
                 panelOpen = effectiveShowControlsPanel,
-                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted,
+                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled,
+                micActive = micEnabled,
                 isZoomed = touchState.isZoomed,
                 zoomScale = touchState.scale,
                 onDockChanged = { right, fraction ->
@@ -680,6 +757,12 @@ fun StreamScreen(
                             displays = displays,
                             activeDisplayIndex = activeDisplayIndex,
                             audioMuted = audioMuted,
+                            privacyModeEnabled = privacyModeEnabled,
+                            onTogglePrivacyMode = { enabled -> session.setPrivacyMode(enabled) },
+                            micEnabled = micEnabled,
+                            onToggleMic = toggleMicrophone,
+                            chromaMode = chromaMode,
+                            onToggleChromaMode = { mode -> session.setChromaMode(mode) },
                             onSwitchDisplay = { displayIndex -> session.switchDisplay(displayIndex) },
                             onToggleAudioMute = { session.toggleAudioMute() },
                             fileTransferActive = fileTransferStatus.active,
@@ -851,6 +934,7 @@ private fun FloatingVeloxHandleLayer(
     verticalFraction: Float,
     panelOpen: Boolean,
     hasActiveBadge: Boolean,
+    micActive: Boolean,
     isZoomed: Boolean,
     zoomScale: Float,
     onDockChanged: (dockedRight: Boolean, verticalFraction: Float) -> Unit,
@@ -1070,10 +1154,29 @@ private fun FloatingVeloxHandleLayer(
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
                             .size(7.dp)
-                            .background(VeloxColors.Cyan, CircleShape),
+                            .background(if (micActive) VeloxColors.Rose else VeloxColors.Cyan, CircleShape),
                     )
                 }
             }
+        }
+    }
+}
+
+private fun applySurfaceFrameRate(surface: AndroidSurface?, profile: FfiQualityProfile) {
+    if (surface == null || !surface.isValid) return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val targetFps = if (profile == FfiQualityProfile.ULTRA120) 120f else 60f
+        try {
+            surface.setFrameRate(
+                targetFps,
+                AndroidSurface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+            )
+        } catch (_: IllegalArgumentException) {
+            // Best-effort refresh rate hint.
+        } catch (_: IllegalStateException) {
+            // Surface already released.
+        } catch (_: RuntimeException) {
+            // OEM surface compositor fallback.
         }
     }
 }
@@ -1149,8 +1252,13 @@ private fun StatsHudBadge(
     val codecLabel = when (codec) {
         FfiCodec.H264 -> "H.264"
         FfiCodec.HEVC -> "HEVC"
+        FfiCodec.AV1 -> "AV1"
     }
-    val codecColor = if (codec == FfiCodec.HEVC) VeloxColors.Cyan else VeloxColors.TextMuted
+    val codecColor = when (codec) {
+        FfiCodec.AV1 -> VeloxColors.Emerald
+        FfiCodec.HEVC -> VeloxColors.Cyan
+        FfiCodec.H264 -> VeloxColors.TextMuted
+    }
     val shortSide = minOf(videoWidth, videoHeight)
     val resLabel = if (shortSide > 0) "${shortSide}p" else "--"
 

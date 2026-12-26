@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::stats::SessionStats;
 
-/// Quality/resolution profiles tailored for 4G/5G cellular vs high-speed LAN.
+/// Quality/resolution profiles tailored for 4G/5G cellular vs high-speed LAN & 120 FPS Warp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityProfile {
     #[default]
@@ -12,6 +12,7 @@ pub enum QualityProfile {
     CellularLow,
     Balanced,
     LanUltra,
+    Ultra120,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +72,48 @@ impl QualityProfile {
                 min_kbps: 14_000,
                 max_kbps: 50_000,
             },
+            Self::Ultra120 => ProfileParams {
+                target_width: 2560,
+                target_height: 1440,
+                target_fps: 120,
+                initial_kbps: 35_000,
+                min_kbps: 16_000,
+                max_kbps: 80_000,
+            },
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CellularLow => "cellular_low",
+            Self::Balanced => "balanced",
+            Self::LanUltra => "lan_ultra",
+            Self::Ultra120 => "ultra120",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cellular_low" | "cellularlow" | "cellular" | "4g" => Some(Self::CellularLow),
+            "balanced" => Some(Self::Balanced),
+            "lan_ultra" | "lanultra" | "ultra" => Some(Self::LanUltra),
+            "ultra120" | "ultra_120" | "120" | "120fps" | "warp" => Some(Self::Ultra120),
+            _ => None,
+        }
+    }
+
+    pub const fn target_fps(self) -> u8 {
+        self.params().target_fps
+    }
+}
+
+impl std::str::FromStr for QualityProfile {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s).ok_or("unknown quality profile")
     }
 }
 
@@ -464,5 +506,40 @@ mod tests {
             abr.current_kbps(),
             QualityProfile::CellularLow.params().min_kbps
         );
+    }
+
+    #[test]
+    fn ultra120_profile_params_parsing_and_target_fps() {
+        let p = QualityProfile::Ultra120.params();
+        assert_eq!(p.target_width, 2560);
+        assert_eq!(p.target_height, 1440);
+        assert_eq!(p.target_fps, 120);
+        assert_eq!(QualityProfile::Ultra120.target_fps(), 120);
+        assert_eq!(p.initial_kbps, 35_000);
+        assert_eq!(p.min_kbps, 16_000);
+        assert_eq!(p.max_kbps, 80_000);
+        assert_eq!(QualityProfile::Ultra120.as_str(), "ultra120");
+        assert_eq!(
+            "ultra120".parse::<QualityProfile>(),
+            Ok(QualityProfile::Ultra120)
+        );
+        assert_eq!(
+            QualityProfile::parse_str("ULTRA120"),
+            Some(QualityProfile::Ultra120)
+        );
+        assert_eq!(QualityProfile::parse_str("auto"), Some(QualityProfile::Auto));
+        assert_eq!(QualityProfile::parse_str("bogus"), None);
+
+        let mut abr = AbrController::new(QualityProfile::Ultra120);
+        assert_eq!(abr.current_kbps(), 35_000);
+        for _ in 0..50 {
+            let _ = abr.update(SessionStats {
+                rtt_ms: 4.0,
+                fps: 120.0,
+                bitrate_kbps: abr.current_kbps(),
+                packet_loss_pct: 0.0,
+            });
+        }
+        assert_eq!(abr.current_kbps(), 80_000);
     }
 }

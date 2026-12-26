@@ -127,7 +127,7 @@ pub enum DecodeError {
     #[error("Media Foundation error in {stage}: {detail}")]
     MediaFoundation { stage: &'static str, detail: String },
     #[cfg(windows)]
-    #[error("no Media Foundation decoder MFT found for {0:?}")]
+    #[error("no Media Foundation decoder MFT found for {0:?} (hardware decoder or OS codec extension unavailable)")]
     NoDecoderFound(CodecId),
     #[cfg(windows)]
     #[error("zero-copy D3D11 NV12 texture cannot be converted on CPU GDI fallback")]
@@ -328,6 +328,9 @@ mod win_impl {
     use super::{validate_nv12_layout, DecodeError, DecodedFrame, DecodedNv12Frame};
 
     const MAX_OUTPUT_DRAIN_ITERS: usize = 16;
+    /// Media Foundation AV1 video subtype (`MFVideoFormat_AV1`, FourCC `'AV01'`).
+    pub(super) const MF_VIDEO_FORMAT_AV1: GUID =
+        GUID::from_u128(0x3130_5641_0000_0010_8000_00aa_0038_9b71);
 
     struct ComGuard {
         should_uninit: bool,
@@ -427,10 +430,11 @@ mod win_impl {
         }
     }
 
-    fn codec_to_mf_subtype(codec: CodecId) -> Result<GUID, DecodeError> {
+    pub(super) fn codec_to_mf_subtype(codec: CodecId) -> Result<GUID, DecodeError> {
         match codec {
             CodecId::H264 => Ok(MFVideoFormat_H264),
             CodecId::Hevc => Ok(MFVideoFormat_HEVC),
+            CodecId::Av1 => Ok(MF_VIDEO_FORMAT_AV1),
             CodecId::Opus => Err(DecodeError::UnsupportedCodec(codec)),
         }
     }
@@ -543,7 +547,7 @@ mod win_impl {
     }
 
     /// Hardware-accelerated (with zero-copy D3D11 DXVA & CPU NV12 fallback) Windows Media
-    /// Foundation H.264/HEVC decoder.
+    /// Foundation H.264/HEVC/AV1 decoder.
     pub struct MfVideoDecoder {
         codec: CodecId,
         mft: Option<IMFTransform>,
@@ -1429,6 +1433,20 @@ mod tests {
         assert!(matches!(
             nv12_to_bgra(&[0u8; 4], 4, 4, 4),
             Err(DecodeError::BufferTooSmall { .. })
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mf_subtype_maps_h264_hevc_av1_and_rejects_opus() {
+        let av1 = win_impl::codec_to_mf_subtype(CodecId::Av1).expect("AV1 MF subtype");
+        assert_eq!(av1, win_impl::MF_VIDEO_FORMAT_AV1);
+        assert_eq!(av1.data1, 0x3130_5641); // FourCC 'AV01'
+        assert!(win_impl::codec_to_mf_subtype(CodecId::H264).is_ok());
+        assert!(win_impl::codec_to_mf_subtype(CodecId::Hevc).is_ok());
+        assert!(matches!(
+            win_impl::codec_to_mf_subtype(CodecId::Opus),
+            Err(DecodeError::UnsupportedCodec(CodecId::Opus))
         ));
     }
 }

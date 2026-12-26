@@ -74,7 +74,7 @@ mod win_impl {
     use std::mem::ManuallyDrop;
 
     use windows::core::Interface;
-    use windows::Win32::Foundation::{BOOL, HMODULE, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HMODULE, HWND, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -99,13 +99,15 @@ mod win_impl {
         DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1,
+        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2,
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL,
         DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
         DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_DISCARD,
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
+    use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
     use super::{align_nv12_dim, clamp_video_rect, pack_vp_color_space, RenderError};
     use crate::decode::mf_hw::{DecodedFrame, DecodedNv12Frame};
@@ -113,6 +115,33 @@ mod win_impl {
 
     /// Velox Obsidian `#0B111E` letterbox clear color (linearized sRGB 8-bit normalized).
     const VELOX_BG_RGBA: [f32; 4] = [11.0 / 255.0, 17.0 / 255.0, 30.0 / 255.0, 1.0];
+    /// Maximum frame latency wait timeout in milliseconds (`<= 8 ms` for 120 FPS Ultra120 pacing).
+    pub(crate) const FRAME_LATENCY_WAIT_MS: u32 = 8;
+
+    struct WaitableHandleGuard(HANDLE);
+
+    impl WaitableHandleGuard {
+        fn new(handle: HANDLE) -> Option<Self> {
+            if handle.is_invalid() || handle.0.is_null() {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        const fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for WaitableHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 handle returned by `GetFrameLatencyWaitableObject`.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
 
     /// RAII guard guaranteeing `ID3D11DeviceContext::Unmap` on every exit path.
     struct MapGuard<'a> {
@@ -182,6 +211,7 @@ mod win_impl {
         nv12_default_tex: Option<ID3D11Texture2D>,
         nv12_staging_tex: Option<ID3D11Texture2D>,
         // Core DXGI / D3D11 objects drop LAST.
+        frame_latency_waitable: Option<WaitableHandleGuard>,
         swap_chain: IDXGISwapChain1,
         video_context: ID3D11VideoContext,
         video_device: ID3D11VideoDevice,
@@ -241,9 +271,20 @@ mod win_impl {
             })?;
 
             let tearing_supported = check_allow_tearing(&factory);
-            let (swap_chain, allow_tearing, swap_chain_flags) =
+            let (swap_chain, allow_tearing, swap_chain_flags, is_waitable) =
                 create_swap_chain(&factory, &device, hwnd, width, height, tearing_supported)
                     .map_err(RenderError::D3d11)?;
+
+            let frame_latency_waitable = if is_waitable {
+                swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                    // SAFETY: `sc2` was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+                    let _ = unsafe { sc2.SetMaximumFrameLatency(1) };
+                    let raw = unsafe { sc2.GetFrameLatencyWaitableObject() };
+                    WaitableHandleGuard::new(raw)
+                })
+            } else {
+                None
+            };
 
             // Disable DXGI Alt+Enter exclusive fullscreen hijack; Velox manages F11 borderless.
             // SAFETY: `hwnd` is a valid top-level viewer window on this thread.
@@ -257,6 +298,7 @@ mod win_impl {
                 rtv: None,
                 nv12_default_tex: None,
                 nv12_staging_tex: None,
+                frame_latency_waitable,
                 swap_chain,
                 video_context,
                 video_device,
@@ -428,6 +470,12 @@ mod win_impl {
         }
 
         fn present_swap_chain(&mut self) -> Result<(), RenderError> {
+            // Pace frame submission right before Present (capped at <= 8 ms for 120 FPS Ultra120
+            // so occluded/minimized windows never stall the Win32 message pump).
+            if let Some(ref waitable) = self.frame_latency_waitable {
+                // SAFETY: `waitable.raw()` is a live DXGI frame latency waitable handle.
+                let _ = unsafe { WaitForSingleObjectEx(waitable.raw(), FRAME_LATENCY_WAIT_MS, false) };
+            }
             let (sync_interval, present_flags) = if self.vsync {
                 (1u32, DXGI_PRESENT(0))
             } else if self.allow_tearing {
@@ -1152,23 +1200,32 @@ mod win_impl {
         width: u32,
         height: u32,
         tearing_supported: bool,
-    ) -> Result<(IDXGISwapChain1, bool, u32), String> {
+    ) -> Result<(IDXGISwapChain1, bool, u32, bool), String> {
         let tearing_flag = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
-        let attempts: Vec<(windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, u32, bool)> =
+        let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+        let attempts: Vec<(windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, u32, bool, bool)> =
             if tearing_supported {
                 vec![
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, tearing_flag, true),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, false),
-                    (DXGI_SWAP_EFFECT_DISCARD, 0, false),
+                    (
+                        DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        waitable_flag | tearing_flag,
+                        true,
+                        true,
+                    ),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, tearing_flag, true, false),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, waitable_flag, false, true),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, false, false),
+                    (DXGI_SWAP_EFFECT_DISCARD, 0, false, false),
                 ]
             } else {
                 vec![
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, false),
-                    (DXGI_SWAP_EFFECT_DISCARD, 0, false),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, waitable_flag, false, true),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, false, false),
+                    (DXGI_SWAP_EFFECT_DISCARD, 0, false, false),
                 ]
             };
         let mut last_err = String::new();
-        for (swap_effect, flags, allow_tearing) in attempts {
+        for (swap_effect, flags, allow_tearing, is_waitable) in attempts {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -1187,7 +1244,7 @@ mod win_impl {
             };
             // SAFETY: `device` and `hwnd` are valid; `desc` is fully initialized.
             match unsafe { factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) } {
-                Ok(sc) => return Ok((sc, allow_tearing, flags)),
+                Ok(sc) => return Ok((sc, allow_tearing, flags, is_waitable)),
                 Err(err) => last_err = err.to_string(),
             }
         }

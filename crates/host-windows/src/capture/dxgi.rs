@@ -367,13 +367,13 @@ mod platform {
             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: 120,
                     Denominator: 1,
                 },
                 InputWidth: src_w,
                 InputHeight: src_h,
                 OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: 120,
                     Denominator: 1,
                 },
                 OutputWidth: dst_w,

@@ -77,6 +77,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
 import com.velox.remote.ffi.FfiAndroidAction
+import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
@@ -132,6 +133,12 @@ fun QuickControlsPanel(
     displays: List<FfiDisplayInfo> = emptyList(),
     activeDisplayIndex: Int = 0,
     audioMuted: Boolean = false,
+    privacyModeEnabled: Boolean = false,
+    onTogglePrivacyMode: (Boolean) -> Unit = {},
+    micEnabled: Boolean = false,
+    onToggleMic: () -> Unit = {},
+    chromaMode: FfiChromaMode = FfiChromaMode.STANDARD420,
+    onToggleChromaMode: (FfiChromaMode) -> Unit = {},
     onSwitchDisplay: (Int) -> Unit = {},
     onToggleAudioMute: () -> Unit = {},
     fileTransferActive: Boolean = false,
@@ -214,6 +221,10 @@ fun QuickControlsPanel(
                         if (ctrlSticky) append(" · Ctrl")
                         if (altSticky) append(" · Alt")
                         if (audioMuted) append(" · Muto")
+                        if (micEnabled) append(" · Mic")
+                        if (privacyModeEnabled && hostPlatform != FfiPlatform.ANDROID) {
+                            append(" · Schermo nero")
+                        }
                     }
                     Text(
                         text = "$modeDesc$statusSuffix",
@@ -325,7 +336,47 @@ fun QuickControlsPanel(
                     modifier = Modifier.weight(1f),
                 )
 
-                if (displays.size > 1) {
+                QuickActionTile(
+                    title = "Microfono",
+                    subtitle = if (micEnabled) "In trasmissione" else "Spento",
+                    active = micEnabled,
+                    isLiveDanger = micEnabled,
+                    showIndicatorDot = micEnabled,
+                    trailingBadgeText = if (micEnabled) "LIVE" else null,
+                    onClick = onToggleMic,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            val isSharp444 = chromaMode == FfiChromaMode.SHARP444
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (hostPlatform != FfiPlatform.ANDROID) {
+                    QuickActionTile(
+                        title = "Schermo Nero PC",
+                        subtitle = if (privacyModeEnabled) "Privacy attiva" else "Monitor visibile",
+                        active = privacyModeEnabled,
+                        showIndicatorDot = privacyModeEnabled,
+                        onClick = { onTogglePrivacyMode(!privacyModeEnabled) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                QuickActionTile(
+                    title = "4:4:4 Testo",
+                    subtitle = if (isSharp444) "4:4:4 Testo" else "Standard 4:2:0",
+                    active = isSharp444,
+                    onClick = {
+                        onToggleChromaMode(
+                            if (isSharp444) FfiChromaMode.STANDARD420 else FfiChromaMode.SHARP444,
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
+                if (hostPlatform == FfiPlatform.ANDROID && displays.size > 1) {
                     val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
                     val displayNumber = if (currentPos >= 0) {
                         currentPos + 1
@@ -345,6 +396,27 @@ fun QuickControlsPanel(
                         modifier = Modifier.weight(1f),
                     )
                 }
+            }
+
+            if (hostPlatform != FfiPlatform.ANDROID && displays.size > 1) {
+                val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
+                val displayNumber = if (currentPos >= 0) {
+                    currentPos + 1
+                } else {
+                    (activeDisplayIndex + 1).coerceIn(1, displays.size)
+                }
+                val nextDisplay = if (currentPos >= 0) {
+                    displays[(currentPos + 1) % displays.size]
+                } else {
+                    displays.first()
+                }
+                QuickActionTile(
+                    title = "Monitor $displayNumber/${displays.size}",
+                    subtitle = "Cambia schermo attivo",
+                    active = true,
+                    onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             // Collapsible PC / Android quick keys section
@@ -1107,6 +1179,7 @@ fun QuickControlsPanel(
                             FfiQualityProfile.CELLULAR_LOW,
                             FfiQualityProfile.BALANCED,
                             FfiQualityProfile.LAN_ULTRA,
+                            FfiQualityProfile.ULTRA120,
                         )
                         profiles.forEach { profile ->
                             QuickKeyChip(
@@ -2172,18 +2245,30 @@ private fun QuickActionTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     isWarning: Boolean = false,
+    isLiveDanger: Boolean = false,
     showIndicatorDot: Boolean = false,
+    trailingBadgeText: String? = null,
 ) {
     val containerColor: Color
     val borderColor: Color
     val titleColor: Color
     val subtitleColor: Color
+    val dotColor: Color
     when {
+        isLiveDanger -> {
+            containerColor = VeloxColors.RoseContainer
+            borderColor = VeloxColors.RoseBorder
+            titleColor = VeloxColors.RoseOnContainer
+            subtitleColor = VeloxColors.Rose.copy(alpha = 0.90f)
+            dotColor = VeloxColors.Rose
+        }
+
         isWarning -> {
             containerColor = VeloxColors.AmberContainer
             borderColor = VeloxColors.AmberBorder
             titleColor = VeloxColors.Amber
             subtitleColor = VeloxColors.Amber.copy(alpha = 0.82f)
+            dotColor = VeloxColors.Amber
         }
 
         active -> {
@@ -2191,6 +2276,7 @@ private fun QuickActionTile(
             borderColor = VeloxColors.CyanBorder
             titleColor = VeloxColors.CyanOnContainer
             subtitleColor = VeloxColors.CyanOnContainer.copy(alpha = 0.78f)
+            dotColor = VeloxColors.Cyan
         }
 
         else -> {
@@ -2198,6 +2284,7 @@ private fun QuickActionTile(
             borderColor = VeloxColors.SlateBorder
             titleColor = VeloxColors.TextPrimary
             subtitleColor = VeloxColors.TextSecondary
+            dotColor = VeloxColors.Cyan
         }
     }
 
@@ -2215,6 +2302,7 @@ private fun QuickActionTile(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -2222,7 +2310,7 @@ private fun QuickActionTile(
                     Box(
                         modifier = Modifier
                             .size(7.dp)
-                            .background(VeloxColors.Cyan, CircleShape),
+                            .background(dotColor, CircleShape),
                     )
                 }
                 Text(
@@ -2231,7 +2319,22 @@ private fun QuickActionTile(
                     color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (!trailingBadgeText.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isLiveDanger) VeloxColors.Rose else VeloxColors.Cyan,
+                    ) {
+                        Text(
+                            text = trailingBadgeText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = VeloxColors.Obsidian,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
             Text(
                 text = subtitle,
@@ -2359,4 +2462,5 @@ private fun qualityProfileShortLabel(profile: FfiQualityProfile): String = when 
     FfiQualityProfile.CELLULAR_LOW -> "4G"
     FfiQualityProfile.BALANCED -> "1080p"
     FfiQualityProfile.LAN_ULTRA -> "Ultra"
+    FfiQualityProfile.ULTRA120 -> "120 FPS"
 }

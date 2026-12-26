@@ -10,6 +10,7 @@ use crate::friends::{
     format_user_tag, generate_unique_discriminator, parse_user_tag, sanitize_username,
     validate_username, USER_TAG_DIGITS,
 };
+use crate::protocol::ChromaMode;
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
@@ -17,10 +18,23 @@ pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
 pub const MAX_DEVICE_NAME_CHARS: usize = 32;
 pub const MAX_KVM_TARGET_ID_BYTES: usize = 32;
 pub const MAX_CLOUD_SIGNALING_URL_BYTES: usize = 256;
+pub const MAX_RELAY_SERVER_BYTES: usize = 256;
 pub const MAX_RETIRED_TAGS: usize = 32;
+pub const MIN_HOST_MAX_CLIENTS: u8 = 1;
+pub const MAX_HOST_MAX_CLIENTS: u8 = 4;
+pub const DEFAULT_HOST_MAX_CLIENTS: u8 = 4;
+pub const DEFAULT_CLIENT_TARGET_FPS: u16 = 60;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_host_max_clients() -> u8 {
+    DEFAULT_HOST_MAX_CLIENTS
+}
+
+fn default_client_target_fps() -> u16 {
+    DEFAULT_CLIENT_TARGET_FPS
 }
 
 const MAX_JSON_DEPTH: usize = 16;
@@ -180,6 +194,18 @@ pub struct VeloxSettings {
     pub cloud_signaling_enabled: bool,
     #[serde(default)]
     pub cloud_signaling_url: Option<String>,
+
+    // Wave 1 (v0.20.0): Multi-client, Privacy Mode, 4:4:4 Chroma, 120 FPS & E2E UDP Relay
+    #[serde(default = "default_host_max_clients")]
+    pub host_max_clients: u8,
+    #[serde(default)]
+    pub host_privacy_mode_default: bool,
+    #[serde(default)]
+    pub client_chroma_mode: ChromaMode,
+    #[serde(default = "default_client_target_fps")]
+    pub client_target_fps: u16,
+    #[serde(default)]
+    pub relay_server: Option<String>,
 }
 
 impl Default for VeloxSettings {
@@ -213,6 +239,11 @@ impl Default for VeloxSettings {
             kvm_target_velox_id: None,
             cloud_signaling_enabled: true,
             cloud_signaling_url: None,
+            host_max_clients: DEFAULT_HOST_MAX_CLIENTS,
+            host_privacy_mode_default: false,
+            client_chroma_mode: ChromaMode::Standard420,
+            client_target_fps: DEFAULT_CLIENT_TARGET_FPS,
+            relay_server: None,
         }
     }
 }
@@ -370,6 +401,60 @@ fn is_valid_cloud_url_rest(rest: &str) -> bool {
     !authority.is_empty() && !authority.starts_with('.') && !authority.starts_with(':')
 }
 
+/// Validates and sanitizes an optional `host:port` E2E UDP relay server endpoint.
+/// Accepts IPv4 (`1.2.3.4:47988`), bracketed IPv6 (`[::1]:47988`), or DNS hostname
+/// (`relay.example.com:47988`) with non-zero port and zero control/whitespace/URI chars.
+pub fn sanitize_relay_server(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || trimmed.len() > MAX_RELAY_SERVER_BYTES {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| {
+        (0x21..=0x7E).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\' | b'"')
+    }) {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return (sock.port() > 0).then(|| trimmed.to_owned());
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || host.contains(':')
+        || host.contains('[')
+        || host.contains(']')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || !host.bytes().any(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// Normalizes `client_target_fps` to the supported discrete values (`60` or `120`).
+pub const fn sanitize_client_target_fps(fps: u16) -> u16 {
+    if fps == 120 {
+        120
+    } else {
+        60
+    }
+}
+
 impl VeloxSettings {
     /// Clamps numeric fields to safe bounds and sanitizes optional string fields in place.
     pub fn sanitize(&mut self) {
@@ -391,6 +476,11 @@ impl VeloxSettings {
             sanitize_kvm_target_velox_id(self.kvm_target_velox_id.as_deref());
         self.cloud_signaling_url =
             sanitize_cloud_signaling_url(self.cloud_signaling_url.as_deref());
+        self.host_max_clients = self
+            .host_max_clients
+            .clamp(MIN_HOST_MAX_CLIENTS, MAX_HOST_MAX_CLIENTS);
+        self.client_target_fps = sanitize_client_target_fps(self.client_target_fps);
+        self.relay_server = sanitize_relay_server(self.relay_server.as_deref());
     }
 
     /// Returns the effective Cloud Signaling HTTPS base URL, or `None` when disabled.
@@ -855,6 +945,26 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         Some(url) => push_json_escaped(&mut out, url),
         None => out.push_str("null"),
     }
+    out.push_str(",\n");
+    let _ = writeln!(&mut out, "  \"host_max_clients\": {},", s.host_max_clients);
+    let _ = writeln!(
+        &mut out,
+        "  \"host_privacy_mode_default\": {},",
+        s.host_privacy_mode_default
+    );
+    out.push_str("  \"client_chroma_mode\": ");
+    push_json_escaped(&mut out, s.client_chroma_mode.as_str());
+    out.push_str(",\n");
+    let _ = writeln!(
+        &mut out,
+        "  \"client_target_fps\": {},",
+        s.client_target_fps
+    );
+    out.push_str("  \"relay_server\": ");
+    match s.relay_server.as_deref() {
+        Some(relay) => push_json_escaped(&mut out, relay),
+        None => out.push_str("null"),
+    }
     out.push('\n');
     out.push_str("}\n");
     out
@@ -1208,6 +1318,30 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             ("cloud_signaling_url", JsonValue::Null) => {
                 out.cloud_signaling_url = None;
             }
+            ("host_max_clients", JsonValue::Int(n)) => {
+                out.host_max_clients = n.clamp(
+                    i64::from(MIN_HOST_MAX_CLIENTS),
+                    i64::from(MAX_HOST_MAX_CLIENTS),
+                ) as u8;
+            }
+            ("host_privacy_mode_default", JsonValue::Bool(b)) => {
+                out.host_privacy_mode_default = b;
+            }
+            ("client_chroma_mode", JsonValue::Str(s)) => {
+                if let Some(mode) = ChromaMode::parse_str(&s) {
+                    out.client_chroma_mode = mode;
+                }
+            }
+            ("client_target_fps", JsonValue::Int(n)) => {
+                let raw = n.clamp(0, i64::from(u16::MAX)) as u16;
+                out.client_target_fps = sanitize_client_target_fps(raw);
+            }
+            ("relay_server", JsonValue::Str(s)) => {
+                out.relay_server = Some(s);
+            }
+            ("relay_server", JsonValue::Null) => {
+                out.relay_server = None;
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -1292,6 +1426,11 @@ mod tests {
             kvm_target_velox_id: Some("VLX-A1B2-C3D4".to_owned()),
             cloud_signaling_enabled: false,
             cloud_signaling_url: Some("https://sig.custom.example".to_owned()),
+            host_max_clients: 3,
+            host_privacy_mode_default: true,
+            client_chroma_mode: ChromaMode::Sharp444,
+            client_target_fps: 120,
+            relay_server: Some("relay.velox.example:47988".to_owned()),
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
@@ -1576,5 +1715,63 @@ mod tests {
             legacy.effective_cloud_signaling_url(),
             Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
         );
+        assert_eq!(legacy.host_max_clients, 4);
+        assert!(!legacy.host_privacy_mode_default);
+        assert_eq!(legacy.client_chroma_mode, ChromaMode::Standard420);
+        assert_eq!(legacy.client_target_fps, 60);
+        assert_eq!(legacy.relay_server, None);
+    }
+
+    #[test]
+    fn v020_settings_validation_clamping_and_relay_sanitization() {
+        let parsed = VeloxSettings::from_json_str(
+            r#"{
+                "host_max_clients": 99,
+                "host_privacy_mode_default": true,
+                "client_chroma_mode": "4:4:4",
+                "client_target_fps": 120,
+                "relay_server": "  relay.velox.net:47988  "
+            }"#,
+        )
+        .expect("parse v020 settings");
+        assert_eq!(parsed.host_max_clients, 4);
+        assert!(parsed.host_privacy_mode_default);
+        assert_eq!(parsed.client_chroma_mode, ChromaMode::Sharp444);
+        assert_eq!(parsed.client_target_fps, 120);
+        assert_eq!(parsed.relay_server.as_deref(), Some("relay.velox.net:47988"));
+
+        let clamped_low = VeloxSettings::from_json_str(
+            r#"{"host_max_clients": 0, "client_target_fps": 90}"#,
+        )
+        .expect("parse clamped settings");
+        assert_eq!(clamped_low.host_max_clients, 1);
+        assert_eq!(clamped_low.client_target_fps, 60);
+
+        // Valid IPv4, IPv6, hostname relay endpoints
+        for ok in [
+            "127.0.0.1:47988",
+            "[::1]:47988",
+            "relay-eu1.velox.app:47988",
+        ] {
+            assert_eq!(sanitize_relay_server(Some(ok)).as_deref(), Some(ok));
+        }
+        // Invalid relay endpoints rejected cleanly
+        for bad in [
+            "",
+            "relay.velox.app",
+            "relay.velox.app:0",
+            "relay.velox.app:99999",
+            "relay.velox.app:47988\n",
+            "https://relay.velox.app:47988",
+            "user@relay.velox.app:47988",
+            "bad host:47988",
+            "..evil.com:47988",
+        ] {
+            assert_eq!(
+                sanitize_relay_server(Some(bad)),
+                None,
+                "expected rejection for relay_server {bad:?}"
+            );
+        }
     }
 }

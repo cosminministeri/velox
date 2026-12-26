@@ -11,7 +11,30 @@ pub const MAX_PRESENCE_QUERY_PEERS: usize = 32;
 pub const SIGNAL_AUTH_TOKEN_LEN: usize = 16;
 pub const USER_TAG_DIGITS: usize = 5;
 pub const DEFAULT_SIGNALING_PORT: u16 = 47985;
+pub const DEFAULT_RELAY_PORT: u16 = 47988;
 pub const PUNCH_DATAGRAM_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
+
+/// Zero-knowledge E2E UDP relay framing (`[b'R', b'L', b'Y', b'1', session_token(16B), opaque_quic...]`).
+pub const RELAY_MAGIC: &[u8; 4] = b"RLY1";
+pub const RELAY_TOKEN_LEN: usize = 16;
+pub const RELAY_HEADER_LEN: usize = 20;
+pub const MAX_RELAY_PACKET_BYTES: usize = 1500;
+
+/// Parses and validates an `RLY1` relay datagram header (`<= 1500B`, non-zero 16-byte token).
+/// Returns `(session_token, opaque_payload)` where `opaque_payload` may be empty for keepalive/registration packets.
+pub fn parse_relay_header(data: &[u8]) -> Option<([u8; RELAY_TOKEN_LEN], &[u8])> {
+    if !(RELAY_HEADER_LEN..=MAX_RELAY_PACKET_BYTES).contains(&data.len())
+        || &data[..4] != RELAY_MAGIC
+    {
+        return None;
+    }
+    let mut token = [0u8; RELAY_TOKEN_LEN];
+    token.copy_from_slice(&data[4..RELAY_HEADER_LEN]);
+    if token.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some((token, &data[RELAY_HEADER_LEN..]))
+}
 
 #[derive(Debug, Error)]
 pub enum SignalingError {

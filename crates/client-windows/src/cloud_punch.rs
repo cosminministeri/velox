@@ -38,7 +38,7 @@ const POLL_DEADLINE: Duration = Duration::from_millis(5_500);
 const PUNCH_BURST_COUNT: usize = 5;
 const PUNCH_BURST_INTERVAL: Duration = Duration::from_millis(25);
 #[cfg(windows)]
-const USER_AGENT: &str = "Velox-Client/0.19.0";
+const USER_AGENT: &str = "Velox-Client/0.20.0";
 
 const PUNCH_ENC_CONTEXT: &str = "velox-punch-v1";
 const PUNCH_ACK_ENC_CONTEXT: &str = "velox-punch-ack-v1";

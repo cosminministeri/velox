@@ -18,10 +18,28 @@ pub struct RemoteSessionBadgeInfo {
     pub client_platform: String,
     pub view_only: bool,
     pub location: String,
+    /// Total simultaneous connected clients (`1..=4`). `0` or `1` renders single-client wording.
+    pub connected_count: u8,
+    /// Names of all connected clients (populated in multi-client sessions).
+    pub client_names: Vec<String>,
 }
 
 impl RemoteSessionBadgeInfo {
     pub fn pill_text(&self) -> String {
+        if self.connected_count > 1 {
+            let names: Vec<String> = self
+                .client_names
+                .iter()
+                .take(3)
+                .map(|n| sanitize_badge_label(n, 14))
+                .collect();
+            let list = if names.is_empty() {
+                sanitize_badge_label(&self.client_name, 16)
+            } else {
+                names.join(", ")
+            };
+            return format!("{} connessi ({list})", self.connected_count);
+        }
         let name = sanitize_badge_label(&self.client_name, 24);
         if self.view_only {
             format!("Osservato da {name}")
@@ -31,6 +49,15 @@ impl RemoteSessionBadgeInfo {
     }
 
     pub fn device_display(&self) -> String {
+        if self.connected_count > 1 && !self.client_names.is_empty() {
+            let list: Vec<String> = self
+                .client_names
+                .iter()
+                .take(4)
+                .map(|n| sanitize_badge_label(n, 14))
+                .collect();
+            return format!("{} ospiti: {}", self.connected_count, list.join(", "));
+        }
         let name = sanitize_badge_label(&self.client_name, 30);
         let plat = sanitize_badge_label(&self.client_platform, 14);
         if plat.is_empty() {
@@ -1040,14 +1067,28 @@ mod tests {
             client_platform: "Windows".to_owned(),
             view_only: false,
             location: "Rete privata Tailscale".to_owned(),
+            connected_count: 1,
+            client_names: vec!["LAPTOP-ALICE".to_owned()],
         };
         assert_eq!(info.pill_text(), "Controllato da LAPTOP-ALICE");
         assert_eq!(info.device_display(), "LAPTOP-ALICE (Windows)");
 
         let viewer = RemoteSessionBadgeInfo {
             view_only: true,
-            ..info
+            ..info.clone()
         };
         assert_eq!(viewer.pill_text(), "Osservato da LAPTOP-ALICE");
+
+        let multi = RemoteSessionBadgeInfo {
+            connected_count: 3,
+            client_names: vec![
+                "Alice".to_owned(),
+                "Bob".to_owned(),
+                "Pixel".to_owned(),
+            ],
+            ..info
+        };
+        assert_eq!(multi.pill_text(), "3 connessi (Alice, Bob, Pixel)");
+        assert_eq!(multi.device_display(), "3 ospiti: Alice, Bob, Pixel");
     }
 }

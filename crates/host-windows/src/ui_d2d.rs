@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 
+use velox_core::protocol::ChromaMode;
 use velox_core::qr::QrCode;
 use velox_core::settings::{GraphicsEngine, KvmEdge, ResolutionMode, VeloxSettings};
 use windows::core::PCWSTR;
@@ -204,11 +205,11 @@ const SETTINGS_ADV_TOGGLE_Y: f32 = 308.0;
 const SETTINGS_ADV_TOGGLE_H: f32 = 48.0;
 const SETTINGS_VIDEO_CARD_Y: f32 = 368.0;
 const SETTINGS_VIDEO_ROW_H: f32 = 46.0;
-const SETTINGS_VIDEO_ROW_COUNT: usize = 14;
+const SETTINGS_VIDEO_ROW_COUNT: usize = 17;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
-const SETTINGS_NET_BASE_H: f32 = 38.0 + 7.0 * SETTINGS_NET_ROW_H;
+const SETTINGS_NET_BASE_H: f32 = 38.0 + 10.0 * SETTINGS_NET_ROW_H;
 const SETTINGS_GUEST_EXTRA_H: f32 = 64.0;
 const SETTINGS_RESET_GAP_H: f32 = 52.0;
 
@@ -473,9 +474,12 @@ pub enum DashboardHit {
     SettingHostAudio(bool),
     // Settings — Advanced (Video & Performance)
     QualityProfile(usize), // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
-    CodecSelect(usize),    // 0 = H.264, 1 = HEVC
+    CodecSelect(usize),    // 0 = H.264, 1 = HEVC, 2 = AV1
     SettingClientGraphicsEngine(GraphicsEngine),
     SettingHostFps(u8),
+    SettingClientTargetFps(u16),
+    SettingClientChromaMode(ChromaMode),
+    SettingHostPrivacyModeDefault(bool),
     SettingHostBitrate(u32),
     SettingHostResolution(ResolutionMode),
     SettingClientVsync(bool),
@@ -497,6 +501,8 @@ pub enum DashboardHit {
     ConfigureGitHubToken,
     CycleKvmEdge,
     CycleKvmTarget,
+    CycleHostMaxClients,
+    ConfigureRelayServer,
     SettingsResetDefaults,
     ExitApp,
 }
@@ -664,7 +670,7 @@ pub struct DashboardRenderVm {
     pub show_advanced_settings: bool,
     pub settings_scroll_y: f32,
     pub selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
-    pub selected_codec: usize,   // 0 = H.264, 1 = HEVC
+    pub selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
     pub settings: VeloxSettings,
     pub settings_feedback: String,
     pub settings_feedback_is_err: bool,
@@ -674,6 +680,9 @@ pub struct DashboardRenderVm {
     pub has_github_token: bool,
     pub kvm_target_label: String,
     pub kvm_status_subtitle: String,
+    pub relay_display: String,
+    pub has_relay_server: bool,
+    pub optional_drivers_status: String,
     pub hovered: Option<DashboardHit>,
     pub pressed: Option<DashboardHit>,
 }
@@ -792,8 +801,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Codec video",
-            subtitle: "Compressione hardware NVENC / MF".to_owned(),
+            title: "Codec Video",
+            subtitle: "Compressione hardware NVENC / MF (AV1 fallback auto)".to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "H.264",
@@ -806,6 +815,12 @@ fn advanced_video_rows_spec(
                     weight: 1.0,
                     hit: DashboardHit::CodecSelect(1),
                     active: selected_codec == 1,
+                },
+                SettingOptionSpec {
+                    label: "AV1",
+                    weight: 1.0,
+                    hit: DashboardHit::CodecSelect(2),
+                    active: selected_codec == 2,
                 },
             ],
         },
@@ -848,6 +863,60 @@ fn advanced_video_rows_spec(
                     weight: 1.0,
                     hit: DashboardHit::SettingHostFps(120),
                     active: settings.host_fps == 120,
+                },
+            ],
+        },
+        SettingRowSpec {
+            title: "FPS Target",
+            subtitle: "Fluidità richiesta dal viewer (120 FPS = Ultra120)".to_owned(),
+            options: vec![
+                SettingOptionSpec {
+                    label: "60 FPS",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingClientTargetFps(60),
+                    active: settings.client_target_fps != 120,
+                },
+                SettingOptionSpec {
+                    label: "120 FPS",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingClientTargetFps(120),
+                    active: settings.client_target_fps == 120,
+                },
+            ],
+        },
+        SettingRowSpec {
+            title: "Nitidezza Testo",
+            subtitle: "Sottocampionamento croma per codice / UI (fallback auto)".to_owned(),
+            options: vec![
+                SettingOptionSpec {
+                    label: "Standard 4:2:0",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingClientChromaMode(ChromaMode::Standard420),
+                    active: settings.client_chroma_mode == ChromaMode::Standard420,
+                },
+                SettingOptionSpec {
+                    label: "4:4:4 Testo",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingClientChromaMode(ChromaMode::Sharp444),
+                    active: settings.client_chroma_mode == ChromaMode::Sharp444,
+                },
+            ],
+        },
+        SettingRowSpec {
+            title: "Privacy Mode (Schermo Nero PC)",
+            subtitle: "Oscura il monitor locale in sessione (Ctrl+Alt+P per uscire)".to_owned(),
+            options: vec![
+                SettingOptionSpec {
+                    label: "Disattivo",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingHostPrivacyModeDefault(false),
+                    active: !settings.host_privacy_mode_default,
+                },
+                SettingOptionSpec {
+                    label: "Attivo",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingHostPrivacyModeDefault(true),
+                    active: settings.host_privacy_mode_default,
                 },
             ],
         },
@@ -3503,9 +3572,109 @@ impl D2dUiRenderer {
                 });
             }
 
+            // Net Row 7: Max Client Simultanei (1..4, click cycles)
+            self.draw_settings_row_header(
+                vp.x,
+                net_row_y(7),
+                SETTINGS_NET_ROW_H,
+                true,
+                &div_brush,
+                "Max Client Simultanei",
+                "Multi-client fan-out contemporaneo (clicca per ciclare 1–4)",
+            );
+            let max_cli_label = if vm.settings.host_max_clients <= 1 {
+                "1 client".to_owned()
+            } else {
+                format!("{} client", vm.settings.host_max_clients)
+            };
+            let max_cli_btn =
+                DipRect::new(vp.x + vp.w - 176.0, net_row_y(7) + 11.0, 160.0, 32.0);
+            if vm.settings.host_max_clients > 1 {
+                self.draw_accent_outline_button(
+                    max_cli_btn,
+                    &max_cli_label,
+                    vm.hovered == Some(DashboardHit::CycleHostMaxClients),
+                    vm.pressed == Some(DashboardHit::CycleHostMaxClients),
+                );
+            } else {
+                self.draw_secondary_button(
+                    max_cli_btn,
+                    &max_cli_label,
+                    vm.hovered == Some(DashboardHit::CycleHostMaxClients),
+                    vm.pressed == Some(DashboardHit::CycleHostMaxClients),
+                    false,
+                );
+            }
+            if let Some(c) = intersect_rects(max_cli_btn, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::CycleHostMaxClients,
+                });
+            }
+
+            // Net Row 8: Server Relay UDP (opzionale, imposta/cancella da appunti)
+            self.draw_settings_row_header(
+                vp.x,
+                net_row_y(8),
+                SETTINGS_NET_ROW_H,
+                true,
+                &div_brush,
+                "Server Relay UDP",
+                &vm.relay_display,
+            );
+            let relay_btn =
+                DipRect::new(vp.x + vp.w - 176.0, net_row_y(8) + 11.0, 160.0, 32.0);
+            self.draw_secondary_button(
+                relay_btn,
+                if vm.has_relay_server {
+                    "Relay attivo (rimuovi)"
+                } else {
+                    "Imposta da appunti"
+                },
+                vm.hovered == Some(DashboardHit::ConfigureRelayServer),
+                vm.pressed == Some(DashboardHit::ConfigureRelayServer),
+                false,
+            );
+            if let Some(c) = intersect_rects(relay_btn, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::ConfigureRelayServer,
+                });
+            }
+
+            // Net Row 9: Stato Driver Opzionali (Virtual Display & ViGEm Gamepad)
+            let drv_y = net_row_y(9);
+            if let Some(ref db) = div_brush {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: vp.x + 18.0,
+                        y: drv_y,
+                    },
+                    D2D_POINT_2F {
+                        x: vp.x + vp.w - 18.0,
+                        y: drv_y,
+                    },
+                    db,
+                    1.0,
+                    None,
+                );
+            }
+            self.draw_text(
+                "Driver opzionali",
+                &self.formats.setting_label,
+                DipRect::new(vp.x + 18.0, drv_y + 8.0, 220.0, 18.0),
+                C_TEXT_PRIMARY,
+            );
+            self.draw_text(
+                &vm.optional_drivers_status,
+                &self.formats.small,
+                DipRect::new(vp.x + 18.0, drv_y + 28.0, vp.w - 36.0, 18.0),
+                C_TEXT_SECONDARY,
+            );
+
             // Optional active guest invites strip inside Net Card (revocable with ×)
             if has_guests {
-                let gy = net_row_y(7) + 4.0;
+                let gy = net_row_y(10) + 4.0;
                 if let Some(ref db) = div_brush {
                     rt.DrawLine(
                         D2D_POINT_2F {
@@ -5274,11 +5443,18 @@ mod tests {
             DashboardHit::QualityProfile(2),
             DashboardHit::CodecSelect(0),
             DashboardHit::CodecSelect(1),
+            DashboardHit::CodecSelect(2),
             DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX11),
             DashboardHit::SettingClientGraphicsEngine(GraphicsEngine::DirectX12),
             DashboardHit::SettingHostFps(30),
             DashboardHit::SettingHostFps(60),
             DashboardHit::SettingHostFps(120),
+            DashboardHit::SettingClientTargetFps(60),
+            DashboardHit::SettingClientTargetFps(120),
+            DashboardHit::SettingClientChromaMode(ChromaMode::Standard420),
+            DashboardHit::SettingClientChromaMode(ChromaMode::Sharp444),
+            DashboardHit::SettingHostPrivacyModeDefault(false),
+            DashboardHit::SettingHostPrivacyModeDefault(true),
             DashboardHit::SettingHostBitrate(25_000),
             DashboardHit::SettingHostResolution(ResolutionMode::MatchClient),
             DashboardHit::SettingClientVsync(true),

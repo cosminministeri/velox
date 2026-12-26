@@ -1,6 +1,16 @@
 use thiserror::Error;
 use velox_core::protocol::CodecId;
 
+/// Guaranteed hardware/codec fallback order (`AV1 -> HEVC -> H.264`, `HEVC -> H.264`, `H.264`).
+pub const fn codec_fallback_chain(requested: CodecId) -> &'static [CodecId] {
+    match requested {
+        CodecId::Av1 => &[CodecId::Av1, CodecId::Hevc, CodecId::H264],
+        CodecId::Hevc => &[CodecId::Hevc, CodecId::H264],
+        CodecId::H264 => &[CodecId::H264],
+        CodecId::Opus => &[],
+    }
+}
+
 /// Single encoded H.264/HEVC Annex-B access unit emitted by Media Foundation.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
@@ -154,8 +164,94 @@ pub fn bgra_to_nv12(
     Ok((even_w as u32, even_h as u32))
 }
 
-/// Scans an Annex-B bitstream (`00 00 01` / `00 00 00 01`) for H.264 IDR/SPS or HEVC IDR/VPS NALs.
+/// Parses AV1 Open Bitstream Units (OBU) to detect keyframes (`OBU_SEQUENCE_HEADER` or
+/// `OBU_FRAME_HEADER` / `OBU_FRAME` with `show_existing_frame == 0` and `frame_type == KEY_FRAME`).
+pub fn detect_av1_keyframe(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    let len = data.len();
+    let mut steps = 0usize;
+    while i < len && steps < 64 {
+        steps += 1;
+        let header = data[i];
+        i += 1;
+        // Forbidden bit (bit 7) must be 0 in valid OBUs.
+        if (header & 0x80) != 0 {
+            return false;
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let has_extension = (header & 0x04) != 0;
+        let has_size = (header & 0x02) != 0;
+
+        if has_extension {
+            if i >= len {
+                return false;
+            }
+            i += 1;
+        }
+
+        let obu_size = if has_size {
+            // LEB128 unsigned integer (up to 8 bytes per AV1 spec).
+            let mut value: usize = 0;
+            let mut shift = 0u32;
+            let mut ok = false;
+            for _ in 0..8 {
+                if i >= len {
+                    return false;
+                }
+                let byte = data[i];
+                i += 1;
+                value |= usize::from(byte & 0x7F) << shift;
+                if (byte & 0x80) == 0 {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+                if shift >= usize::BITS {
+                    return false;
+                }
+            }
+            if !ok {
+                return false;
+            }
+            Some(value)
+        } else {
+            None
+        };
+
+        // OBU_SEQUENCE_HEADER (1) always precedes a random-access keyframe.
+        if obu_type == 1 {
+            return true;
+        }
+        // OBU_FRAME_HEADER (3) or OBU_FRAME (6): inspect uncompressed header first 3 bits
+        // (`show_existing_frame` = bit 7, `frame_type` = bits 6..5, `00` = KEY_FRAME).
+        if (obu_type == 3 || obu_type == 6) && i < len {
+            let first = data[i];
+            let show_existing_frame = (first & 0x80) != 0;
+            let frame_type = (first >> 5) & 0x03;
+            if !show_existing_frame && frame_type == 0 {
+                return true;
+            }
+        }
+
+        match obu_size {
+            Some(sz) => {
+                let Some(next) = i.checked_add(sz) else {
+                    break;
+                };
+                i = next;
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+/// Scans an Annex-B bitstream (`00 00 01` / `00 00 00 01`) for H.264 IDR/SPS or HEVC IDR/VPS NALs,
+/// or parses AV1 OBUs for `CodecId::Av1`.
 pub fn detect_annexb_keyframe(codec: CodecId, data: &[u8]) -> bool {
+    if codec == CodecId::Av1 {
+        return detect_av1_keyframe(data);
+    }
     let mut i = 0usize;
     let len = data.len();
     while i + 3 < len {
@@ -182,7 +278,7 @@ pub fn detect_annexb_keyframe(codec: CodecId, data: &[u8]) -> bool {
                     let nal_type = (header >> 1) & 0x3F;
                     matches!(nal_type, 19 | 20 | 32)
                 }
-                CodecId::Opus => false,
+                CodecId::Av1 | CodecId::Opus => false,
             };
             if is_kf {
                 return true;
@@ -199,7 +295,7 @@ pub fn detect_annexb_keyframe(codec: CodecId, data: &[u8]) -> bool {
 mod platform {
     use std::mem::ManuallyDrop;
 
-    use velox_core::protocol::CodecId;
+    use velox_core::protocol::{ChromaMode, CodecId};
     use windows::core::{IUnknown, GUID, Interface, VARIANT};
     use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Graphics::Direct3D11::{
@@ -237,12 +333,94 @@ mod platform {
     };
 
     use super::{
-        align_even_dimensions, bgra_to_nv12, detect_annexb_keyframe, EncodeError, EncodedPacket,
+        align_even_dimensions, bgra_to_nv12, codec_fallback_chain, detect_annexb_keyframe,
+        EncodeError, EncodedPacket,
     };
+
+    /// Official Windows SDK `MFVideoFormat_AV1` GUID (`DEFINE_MEDIATYPE_GUID(..., FCC('AV01'))`).
+    const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
 
     const MIN_BITRATE_KBPS: u32 = 300;
     const MAX_BITRATE_KBPS: u32 = 150_000;
     const MAX_EVENT_LOOP_STEPS: usize = 64;
+
+    /// Returns the universally compatible 4:2:0 output profile IDC for H.264/HEVC.
+    ///
+    /// Because the capture/render pipeline uses NV12 (4:2:0), we NEVER request H.264 High 4:4:4
+    /// Predictive (244) or HEVC Main 4:4:4 (11), which cause hardware decode failures on Android
+    /// `MediaCodec` and Windows DXVA NV12 decoders. `ChromaMode::Sharp444` instead applies
+    /// high-sharpness CBR tuning (`QualityVsSpeed = 80`, VBV `/10`) within standard High/Main.
+    pub(super) fn output_profile_idc_for_codec(codec: CodecId, _chroma: ChromaMode) -> u32 {
+        match codec {
+            CodecId::H264 => eAVEncH264VProfile_High.0 as u32,
+            CodecId::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+            // AV1 Main profile is negotiated natively by the HW AV1 MFT.
+            CodecId::Av1 | CodecId::Opus => 0,
+        }
+    }
+
+    /// Returns `(vbv_divisor, quality_vs_speed)` tuning for the requested chroma sharpness mode.
+    pub(super) const fn chroma_sharpness_tuning(chroma_mode: ChromaMode) -> (u32, u32) {
+        match chroma_mode {
+            ChromaMode::Sharp444 => (10, 80),
+            ChromaMode::Standard420 => (16, 50),
+        }
+    }
+
+    fn has_hardware_mft_for_codec(codec: CodecId) -> bool {
+        let Ok(subtype) = codec_guid(codec) else {
+            return false;
+        };
+        let output_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+        let mut pp_activate: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+
+        // SAFETY: `output_info`, `pp_activate`, and `count` are valid pointers.
+        let res = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                None,
+                Some(&output_info),
+                &mut pp_activate,
+                &mut count,
+            )
+        };
+
+        let mut found = false;
+        if !pp_activate.is_null() {
+            // SAFETY: Move every COM pointer out to release refcounts cleanly, then free array.
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(pp_activate, count as usize);
+                for slot in slice {
+                    if slot.take().is_some() {
+                        found = true;
+                    }
+                }
+                CoTaskMemFree(Some(pp_activate.cast()));
+            }
+        }
+        res.is_ok() && found
+    }
+
+    /// Lightweight Media Foundation hardware encoder probe (`MFT_ENUM_FLAG_HARDWARE`) that checks
+    /// `(av1_supported, hevc_supported)` without activating heavy GPU encoder sessions.
+    pub fn probe_hw_encoder_support() -> (bool, bool) {
+        let Ok(_com) = ComGuard::init_multithreaded() else {
+            return (false, false);
+        };
+        let Ok(_mf) = MfGuard::startup() else {
+            return (false, false);
+        };
+        (
+            has_hardware_mft_for_codec(CodecId::Av1),
+            has_hardware_mft_for_codec(CodecId::Hevc),
+        )
+    }
 
     #[inline]
     fn pack_u64(high: u32, low: u32) -> u64 {
@@ -316,6 +494,7 @@ mod platform {
         event_gen: Option<IMFMediaEventGenerator>,
         dxgi_manager: Option<IMFDXGIDeviceManager>,
         zero_copy: bool,
+        native_444_active: bool,
         input_stream_id: u32,
         output_stream_id: u32,
         output_stream_info: MFT_OUTPUT_STREAM_INFO,
@@ -339,6 +518,7 @@ mod platform {
         match codec {
             CodecId::H264 => Ok(MFVideoFormat_H264),
             CodecId::Hevc => Ok(MFVideoFormat_HEVC),
+            CodecId::Av1 => Ok(MF_VIDEO_FORMAT_AV1),
             CodecId::Opus => Err(EncodeError::UnsupportedCodec(codec)),
         }
     }
@@ -349,6 +529,7 @@ mod platform {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        chroma_mode: ChromaMode,
         include_profile: bool,
     ) -> Result<IMFMediaType, EncodeError> {
         let subtype = codec_guid(codec)?;
@@ -380,11 +561,7 @@ mod platform {
             let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
 
             if include_profile {
-                let profile = match codec {
-                    CodecId::H264 => eAVEncH264VProfile_High.0 as u32,
-                    CodecId::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-                    CodecId::Opus => 0,
-                };
+                let profile = output_profile_idc_for_codec(codec, chroma_mode);
                 if profile != 0 {
                     let _ = mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
                 }
@@ -426,7 +603,12 @@ mod platform {
         }
     }
 
-    fn configure_low_latency(codec_api: &ICodecAPI, fps: u32, bitrate_kbps: u32) {
+    fn configure_low_latency(
+        codec_api: &ICodecAPI,
+        fps: u32,
+        bitrate_kbps: u32,
+        chroma_mode: ChromaMode,
+    ) {
         let low_latency = VARIANT::from(true);
         let zero_b_frames = VARIANT::from(0u32);
         let rate_control_cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
@@ -436,12 +618,11 @@ mod platform {
             .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
             .saturating_mul(1_000);
         let mean_bitrate = VARIANT::from(bitrate_bps);
-        // 500ms VBV buffer window in bytes (`bitrate_bps / 8 / 2`, min 128 KiB) to prevent
-        // sharpness drops / QP pumping during scrolling and window motion while keeping latency low.
-        let vbv_buffer_size = VARIANT::from((bitrate_bps / 16).max(131_072));
-        // Balanced low-latency preset (50/100): < 0.5 ms extra GPU time on RTX with markedly
-        // sharper desktop text and UI edges than speed=0.
-        let quality_vs_speed = VARIANT::from(50u32);
+        // Larger VBV headroom & higher quality preset in `Sharp444` mode keeps colored code/UI
+        // text crisp while keeping 100% NV12 4:2:0 decoder compatibility (Android MediaCodec & DXVA).
+        let (vbv_div, quality_vs_speed_val) = chroma_sharpness_tuning(chroma_mode);
+        let vbv_buffer_size = VARIANT::from((bitrate_bps / vbv_div).max(131_072));
+        let quality_vs_speed = VARIANT::from(quality_vs_speed_val);
 
         // SAFETY: Best-effort low-latency CBR tuning via standard `ICodecAPI` GUIDs.
         unsafe {
@@ -455,6 +636,7 @@ mod platform {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enumerate_and_activate(
         codec: CodecId,
         flags: MFT_ENUM_FLAG,
@@ -462,6 +644,7 @@ mod platform {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        chroma_mode: ChromaMode,
         d3d11_device: Option<&ID3D11Device>,
     ) -> Result<ActivatedMft, EncodeError> {
         let subtype = codec_guid(codec)?;
@@ -519,6 +702,7 @@ mod platform {
                 height,
                 fps,
                 bitrate_kbps,
+                chroma_mode,
                 d3d11_device,
             ) {
                 Ok(mft) => return Ok(mft),
@@ -534,6 +718,7 @@ mod platform {
         Err(EncodeError::NoEncoderAvailable(last_err))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_configure_candidate(
         activate: IMFActivate,
         codec: CodecId,
@@ -541,6 +726,7 @@ mod platform {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        chroma_mode: ChromaMode,
         d3d11_device: Option<&ID3D11Device>,
     ) -> Result<ActivatedMft, (IMFActivate, String)> {
         // SAFETY: Activates the candidate video encoder MFT.
@@ -634,57 +820,67 @@ mod platform {
 
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(ref api) = codec_api {
-            configure_low_latency(api, fps, bitrate_kbps);
+            configure_low_latency(api, fps, bitrate_kbps, chroma_mode);
         }
 
-        let out_with_profile =
-            match build_output_media_type(codec, width, height, fps, bitrate_kbps, true) {
-                Ok(mt) => mt,
-                Err(e) => return Err((activate, e.to_string())),
-            };
+        // Configure universally compatible 4:2:0 High (H.264) / Main (HEVC) output type + NV12
+        // input type so Android MediaCodec and Windows DXVA NV12 decoders never reject the stream.
+        // High-sharpness text tuning for `ChromaMode::Sharp444` is applied via `configure_low_latency`.
+        let try_set_types = || -> Result<(), String> {
+            let out_with_profile = build_output_media_type(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                chroma_mode,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
 
-        // SAFETY: Configures output type first (standard Media Foundation encoder order).
-        if let Err(first_err) = unsafe { transform.SetOutputType(output_stream_id, &out_with_profile, 0) } {
-            let out_no_profile =
-                match build_output_media_type(codec, width, height, fps, bitrate_kbps, false) {
-                    Ok(mt) => mt,
-                    Err(e) => return Err((activate, e.to_string())),
-                };
-            if let Err(second_err) =
-                unsafe { transform.SetOutputType(output_stream_id, &out_no_profile, 0) }
+            // SAFETY: Configures output type first (standard Media Foundation encoder order).
+            if let Err(first_err) =
+                unsafe { transform.SetOutputType(output_stream_id, &out_with_profile, 0) }
             {
-                return Err((
-                    activate,
-                    format!("SetOutputType failed: {first_err} / {second_err}"),
-                ));
+                let out_no_profile = build_output_media_type(
+                    codec,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    chroma_mode,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                unsafe { transform.SetOutputType(output_stream_id, &out_no_profile, 0) }.map_err(
+                    |second_err| format!("SetOutputType failed: {first_err} / {second_err}"),
+                )?;
             }
-        }
 
-        let in_type = match build_nv12_input_media_type(width, height, fps, true) {
-            Ok(mt) => mt,
-            Err(e) => return Err((activate, e.to_string())),
+            let in_type =
+                build_nv12_input_media_type(width, height, fps, true).map_err(|e| e.to_string())?;
+
+            // SAFETY: Configures NV12 input media type after output type (retrying without
+            // `MF_MT_YUV_MATRIX` if an encoder MFT rejects optional color-space metadata).
+            if let Err(first_err) = unsafe { transform.SetInputType(input_stream_id, &in_type, 0) }
+            {
+                let in_fallback = build_nv12_input_media_type(width, height, fps, false)
+                    .map_err(|e| e.to_string())?;
+                unsafe { transform.SetInputType(input_stream_id, &in_fallback, 0) }.map_err(
+                    |second_err| format!("SetInputType(NV12) failed: {first_err} / {second_err}"),
+                )?;
+            }
+            Ok(())
         };
 
-        // SAFETY: Configures NV12 input media type after output type (retrying without
-        // `MF_MT_YUV_MATRIX` if an encoder MFT rejects optional color-space metadata).
-        if let Err(first_err) = unsafe { transform.SetInputType(input_stream_id, &in_type, 0) } {
-            let in_fallback = match build_nv12_input_media_type(width, height, fps, false) {
-                Ok(mt) => mt,
-                Err(e) => return Err((activate, e.to_string())),
-            };
-            if let Err(second_err) =
-                unsafe { transform.SetInputType(input_stream_id, &in_fallback, 0) }
-            {
-                return Err((
-                    activate,
-                    format!("SetInputType(NV12) failed: {first_err} / {second_err}"),
-                ));
-            }
+        if let Err(err_420) = try_set_types() {
+            return Err((activate, err_420));
         }
+        let native_444_active = false;
 
-        // Re-apply low-latency parameters after media types in case MFT resets defaults on type set.
+        // Re-apply low-latency & sharpness parameters after media types in case MFT resets defaults.
         if let Some(ref api) = codec_api {
-            configure_low_latency(api, fps, bitrate_kbps);
+            configure_low_latency(api, fps, bitrate_kbps, chroma_mode);
         }
 
         // SAFETY: Queries whether MFT provides output samples or requires caller allocation.
@@ -729,14 +925,16 @@ mod platform {
             event_gen,
             dxgi_manager,
             zero_copy,
+            native_444_active,
             input_stream_id,
             output_stream_id,
             output_stream_info,
         })
     }
 
-    /// Windows Media Foundation hardware-accelerated H.264/HEVC encoder (NVIDIA NVENC MFT
-    /// on RTX GPUs with Zero-Copy D3D11 VRAM input and automatic CPU/software MFT fallback).
+    /// Windows Media Foundation hardware-accelerated H.264/HEVC/AV1 encoder (NVIDIA NVENC MFT
+    /// on RTX GPUs with Zero-Copy D3D11 VRAM input, `AV1 -> HEVC -> H.264` hardware fallback,
+    /// `ChromaMode::Sharp444` high-sharpness profile with silent 4:2:0 fallback, and CPU fallback).
     pub struct MfHardwareEncoder {
         // NOTE: Field drop order matters! All COM interfaces drop BEFORE `dxgi_manager`,
         // `_mf_guard` (`MFShutdown`), and `_com_guard` (`CoUninitialize`).
@@ -749,6 +947,8 @@ mod platform {
         _com_guard: ComGuard,
 
         codec: CodecId,
+        requested_chroma: ChromaMode,
+        native_444_active: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -769,7 +969,15 @@ mod platform {
             fps: u8,
             bitrate_kbps: u32,
         ) -> Result<Self, EncodeError> {
-            Self::new_with_d3d11(codec, width, height, fps, bitrate_kbps, None)
+            Self::new_with_options(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                ChromaMode::Standard420,
+                None,
+            )
         }
 
         pub fn new_with_d3d11(
@@ -780,7 +988,33 @@ mod platform {
             bitrate_kbps: u32,
             d3d11_device: Option<&ID3D11Device>,
         ) -> Result<Self, EncodeError> {
-            let _ = codec_guid(codec)?;
+            Self::new_with_options(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                ChromaMode::Standard420,
+                d3d11_device,
+            )
+        }
+
+        /// Creates a Media Foundation video encoder honoring `chroma_mode` and automatic codec
+        /// fallback (`AV1 [HW-only] -> HEVC -> H.264`) so GPUs without HW AV1 (e.g. RTX 3090)
+        /// transparently fall back to HW HEVC or H.264 without breaking the stream.
+        pub fn new_with_options(
+            codec: CodecId,
+            width: u32,
+            height: u32,
+            fps: u8,
+            bitrate_kbps: u32,
+            chroma_mode: ChromaMode,
+            d3d11_device: Option<&ID3D11Device>,
+        ) -> Result<Self, EncodeError> {
+            let chain = codec_fallback_chain(codec);
+            if chain.is_empty() {
+                return Err(EncodeError::UnsupportedCodec(codec));
+            }
             let (even_w, even_h) = align_even_dimensions(width, height)?;
             let y_len = (even_w as usize)
                 .checked_mul(even_h as usize)
@@ -794,56 +1028,111 @@ mod platform {
             let mf_guard = MfGuard::startup()?;
 
             let hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-            let hw_attempt = match enumerate_and_activate(
-                codec,
-                hw_flags,
-                even_w,
-                even_h,
-                fps_u32,
-                bitrate_kbps,
-                d3d11_device,
-            ) {
-                Ok(mft) => Ok(mft),
-                Err(zc_err) if d3d11_device.is_some() => {
-                    tracing::warn!(
-                        codec = ?codec,
-                        error = %zc_err,
-                        "hardware MFT init with D3D11 device manager failed; retrying hardware MFT in CPU NV12 mode"
-                    );
-                    enumerate_and_activate(
-                        codec,
-                        hw_flags,
-                        even_w,
-                        even_h,
-                        fps_u32,
-                        bitrate_kbps,
-                        None,
-                    )
-                }
-                Err(err) => Err(err),
-            };
+            let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
-            let (activated, is_hardware) = match hw_attempt {
-                Ok(mft) => (mft, true),
-                Err(hw_err) => {
-                    tracing::warn!(
-                        codec = ?codec,
-                        error = %hw_err,
-                        "hardware Media Foundation encoder unavailable; falling back to software MFT"
-                    );
-                    let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-                    let mft = enumerate_and_activate(
-                        codec,
-                        sw_flags,
-                        even_w,
-                        even_h,
-                        fps_u32,
-                        bitrate_kbps,
-                        None,
-                    )?;
-                    (mft, false)
+            let mut selected: Option<(CodecId, ActivatedMft, bool)> = None;
+            let mut last_err: Option<EncodeError> = None;
+
+            for &candidate_codec in chain {
+                let hw_attempt = match enumerate_and_activate(
+                    candidate_codec,
+                    hw_flags,
+                    even_w,
+                    even_h,
+                    fps_u32,
+                    bitrate_kbps,
+                    chroma_mode,
+                    d3d11_device,
+                ) {
+                    Ok(mft) => Ok(mft),
+                    Err(zc_err) if d3d11_device.is_some() => {
+                        tracing::warn!(
+                            codec = ?candidate_codec,
+                            error = %zc_err,
+                            "hardware MFT init with D3D11 device manager failed; retrying hardware MFT in CPU NV12 mode"
+                        );
+                        enumerate_and_activate(
+                            candidate_codec,
+                            hw_flags,
+                            even_w,
+                            even_h,
+                            fps_u32,
+                            bitrate_kbps,
+                            chroma_mode,
+                            None,
+                        )
+                    }
+                    Err(err) => Err(err),
+                };
+
+                if let Ok(mft) = hw_attempt {
+                    if candidate_codec != codec {
+                        tracing::info!(
+                            requested = ?codec,
+                            selected = ?candidate_codec,
+                            "hardware encoder fallback succeeded"
+                        );
+                    }
+                    selected = Some((candidate_codec, mft, true));
+                    break;
                 }
-            };
+
+                let hw_err = hw_attempt.err().unwrap_or_else(|| {
+                    EncodeError::NoEncoderAvailable("hardware MFT unavailable".to_owned())
+                });
+                // Never fall back to software AV1 encoding (too slow for 60/120fps); advance the
+                // hardware fallback chain (`AV1 -> HEVC -> H.264`) first.
+                if candidate_codec == CodecId::Av1 {
+                    tracing::warn!(
+                        error = %hw_err,
+                        "hardware AV1 Media Foundation encoder unavailable; falling back along AV1 -> HEVC -> H.264"
+                    );
+                    last_err = Some(hw_err);
+                    continue;
+                }
+
+                // For HEVC, try HW H.264 before dropping to software encoding.
+                if candidate_codec == CodecId::Hevc && chain.contains(&CodecId::H264) {
+                    tracing::warn!(
+                        error = %hw_err,
+                        "hardware HEVC Media Foundation encoder unavailable; trying H.264"
+                    );
+                    last_err = Some(hw_err);
+                    continue;
+                }
+
+                tracing::warn!(
+                    codec = ?candidate_codec,
+                    error = %hw_err,
+                    "hardware Media Foundation encoder unavailable; falling back to software MFT"
+                );
+                match enumerate_and_activate(
+                    candidate_codec,
+                    sw_flags,
+                    even_w,
+                    even_h,
+                    fps_u32,
+                    bitrate_kbps,
+                    chroma_mode,
+                    None,
+                ) {
+                    Ok(mft) => {
+                        selected = Some((candidate_codec, mft, false));
+                        break;
+                    }
+                    Err(sw_err) => {
+                        last_err = Some(sw_err);
+                    }
+                }
+            }
+
+            let (actual_codec, activated, is_hardware) = selected.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    EncodeError::NoEncoderAvailable(format!(
+                        "no encoder available for {codec:?} or fallbacks"
+                    ))
+                })
+            })?;
 
             let zero_copy = is_hardware && activated.zero_copy;
 
@@ -855,7 +1144,9 @@ mod platform {
                 dxgi_manager: activated.dxgi_manager,
                 _mf_guard: mf_guard,
                 _com_guard: com_guard,
-                codec,
+                codec: actual_codec,
+                requested_chroma: chroma_mode,
+                native_444_active: activated.native_444_active,
                 width: even_w,
                 height: even_h,
                 fps: fps_u32,
@@ -881,6 +1172,14 @@ mod platform {
             self.codec
         }
 
+        pub const fn requested_chroma(&self) -> ChromaMode {
+            self.requested_chroma
+        }
+
+        pub const fn native_444_active(&self) -> bool {
+            self.native_444_active
+        }
+
         pub const fn dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
         }
@@ -895,7 +1194,11 @@ mod platform {
                 .saturating_mul(1_000);
             if let Some(ref api) = self.codec_api {
                 let val = VARIANT::from(bps);
-                let vbv_bytes = VARIANT::from((bps / 16).max(131_072));
+                let vbv_div = match self.requested_chroma {
+                    ChromaMode::Sharp444 => 10,
+                    ChromaMode::Standard420 => 16,
+                };
+                let vbv_bytes = VARIANT::from((bps / vbv_div).max(131_072));
                 // SAFETY: Valid `ICodecAPI` interface and `VT_UI4` VARIANTs.
                 if let Err(err) = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &val) } {
                     tracing::debug!(kbps, error = %err, "dynamic bitrate update rejected by MFT");
@@ -1447,7 +1750,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use velox_core::protocol::CodecId;
+    use velox_core::protocol::{ChromaMode, CodecId};
 
     use super::{EncodeError, EncodedPacket};
 
@@ -1464,6 +1767,18 @@ mod platform {
             Err(EncodeError::UnsupportedPlatform)
         }
 
+        pub fn new_with_options(
+            _codec: CodecId,
+            _width: u32,
+            _height: u32,
+            _fps: u8,
+            _bitrate_kbps: u32,
+            _chroma_mode: ChromaMode,
+            _d3d11_device: Option<&()>,
+        ) -> Result<Self, EncodeError> {
+            Err(EncodeError::UnsupportedPlatform)
+        }
+
         pub const fn is_hardware(&self) -> bool {
             false
         }
@@ -1474,6 +1789,14 @@ mod platform {
 
         pub const fn codec(&self) -> CodecId {
             CodecId::H264
+        }
+
+        pub const fn requested_chroma(&self) -> ChromaMode {
+            ChromaMode::Standard420
+        }
+
+        pub const fn native_444_active(&self) -> bool {
+            false
         }
 
         pub const fn dimensions(&self) -> (u32, u32) {
@@ -1513,9 +1836,13 @@ mod platform {
             Err(EncodeError::UnsupportedPlatform)
         }
     }
+
+    pub fn probe_hw_encoder_support() -> (bool, bool) {
+        (false, false)
+    }
 }
 
-pub use platform::MfHardwareEncoder;
+pub use platform::{probe_hw_encoder_support, MfHardwareEncoder};
 
 #[cfg(test)]
 mod tests {
@@ -1643,5 +1970,47 @@ mod tests {
         assert!(detect_annexb_keyframe(CodecId::Hevc, &hevc_idr_n));
         assert!(!detect_annexb_keyframe(CodecId::Hevc, &hevc_trail));
         assert!(!detect_annexb_keyframe(CodecId::Opus, &h264_idr));
+
+        // AV1 OBU_SEQUENCE_HEADER (type=1 -> (1<<3)|2 = 0x0A, size=2)
+        let av1_seq_hdr = [0x0A, 0x02, 0x00, 0x00];
+        // AV1 OBU_FRAME (type=6 -> (6<<3)|2 = 0x32, size=2, keyframe bits=000xxxxx)
+        let av1_kf = [0x32, 0x02, 0x10, 0x00];
+        // AV1 OBU_FRAME (type=6 -> 0x32, size=2, inter frame: show_existing=0, frame_type=1 -> 0x20)
+        let av1_inter = [0x32, 0x02, 0x20, 0x00];
+        assert!(detect_annexb_keyframe(CodecId::Av1, &av1_seq_hdr));
+        assert!(detect_annexb_keyframe(CodecId::Av1, &av1_kf));
+        assert!(!detect_annexb_keyframe(CodecId::Av1, &av1_inter));
+
+        assert_eq!(
+            codec_fallback_chain(CodecId::Av1),
+            &[CodecId::Av1, CodecId::Hevc, CodecId::H264]
+        );
+        assert_eq!(
+            codec_fallback_chain(CodecId::Hevc),
+            &[CodecId::Hevc, CodecId::H264]
+        );
+        assert_eq!(codec_fallback_chain(CodecId::H264), &[CodecId::H264]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharp444_uses_compatible_420_profiles_and_high_sharpness_tuning() {
+        use velox_core::protocol::ChromaMode;
+
+        let h264_std = platform::output_profile_idc_for_codec(CodecId::H264, ChromaMode::Standard420);
+        let h264_sharp = platform::output_profile_idc_for_codec(CodecId::H264, ChromaMode::Sharp444);
+        assert_eq!(h264_std, h264_sharp);
+        assert_ne!(h264_sharp, 244, "must never emit H.264 High 4:4:4 profile 244 on NV12 pipeline");
+
+        let hevc_std = platform::output_profile_idc_for_codec(CodecId::Hevc, ChromaMode::Standard420);
+        let hevc_sharp = platform::output_profile_idc_for_codec(CodecId::Hevc, ChromaMode::Sharp444);
+        assert_eq!(hevc_std, hevc_sharp);
+        assert_ne!(hevc_sharp, 11, "must never emit HEVC Main 4:4:4 profile 11 on NV12 pipeline");
+
+        assert_eq!(platform::chroma_sharpness_tuning(ChromaMode::Sharp444), (10, 80));
+        assert_eq!(platform::chroma_sharpness_tuning(ChromaMode::Standard420), (16, 50));
+
+        // Lightweight HW encoder probe must complete cleanly without panicking.
+        let _ = probe_hw_encoder_support();
     }
 }

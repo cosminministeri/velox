@@ -1,6 +1,8 @@
 package com.velox.remote.video
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -9,6 +11,7 @@ import android.os.SystemClock
 import android.view.Surface
 import com.velox.remote.ffi.FfiCodec
 import java.io.IOException
+import java.util.Locale
 
 /**
  * Low-latency hardware MediaCodec video decoder bound directly to a [Surface].
@@ -223,6 +226,7 @@ class HardwareDecoder(
         val mime = when (codec) {
             FfiCodec.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
             FfiCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            FfiCodec.AV1 -> MIME_VIDEO_AV1
         }
 
         if (!surface.isValid) {
@@ -232,18 +236,57 @@ class HardwareDecoder(
             return false
         }
 
-        val firstAttempt = tryCreateAndConfigure(
-            mime = mime,
-            width = width,
-            height = height,
-            includeOperatingRate = true,
-        )
-        val activeCodec = firstAttempt ?: tryCreateAndConfigure(
-            mime = mime,
-            width = width,
-            height = height,
-            includeOperatingRate = false,
-        )
+        var activeCodec: MediaCodec? = null
+        val (hwNames, swNames) = findCandidateDecoderNames(mime)
+
+        // 1. Prefer hardware-accelerated decoders first (especially critical for AV1 / 120fps).
+        for (name in hwNames) {
+            activeCodec = tryCreateAndConfigure(
+                mime = mime,
+                decoderName = name,
+                width = width,
+                height = height,
+                includeOperatingRate = true,
+            ) ?: tryCreateAndConfigure(
+                mime = mime,
+                decoderName = name,
+                width = width,
+                height = height,
+                includeOperatingRate = false,
+            )
+            if (activeCodec != null) break
+        }
+
+        // 2. Fallback to system default decoder for MIME type.
+        if (activeCodec == null) {
+            activeCodec = tryCreateAndConfigure(
+                mime = mime,
+                decoderName = null,
+                width = width,
+                height = height,
+                includeOperatingRate = true,
+            ) ?: tryCreateAndConfigure(
+                mime = mime,
+                decoderName = null,
+                width = width,
+                height = height,
+                includeOperatingRate = false,
+            )
+        }
+
+        // 3. Final fallback to explicit software decoders (e.g., dav1d / c2.android.av1.decoder).
+        if (activeCodec == null) {
+            for (name in swNames) {
+                activeCodec = tryCreateAndConfigure(
+                    mime = mime,
+                    decoderName = name,
+                    width = width,
+                    height = height,
+                    includeOperatingRate = false,
+                )
+                if (activeCodec != null) break
+            }
+        }
 
         synchronized(lock) {
             if (released || activeCodec == null) {
@@ -258,15 +301,51 @@ class HardwareDecoder(
         }
     }
 
+    private fun findCandidateDecoderNames(mime: String): Pair<List<String>, List<String>> {
+        val hw = ArrayList<String>()
+        val sw = ArrayList<String>()
+        val infos = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        } catch (_: RuntimeException) {
+            return hw to sw
+        }
+        for (info in infos) {
+            if (info.isEncoder) continue
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) continue
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            if (isHardwareAcceleratedDecoder(info)) {
+                hw.add(info.name)
+            } else {
+                sw.add(info.name)
+            }
+        }
+        return hw to sw
+    }
+
+    private fun isHardwareAcceleratedDecoder(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return info.isHardwareAccelerated && !info.isSoftwareOnly
+        }
+        val lower = info.name.lowercase(Locale.US)
+        return !lower.startsWith("omx.google.") &&
+            !lower.startsWith("c2.android.") &&
+            !lower.contains(".sw.")
+    }
+
     private fun tryCreateAndConfigure(
         mime: String,
+        decoderName: String?,
         width: Int,
         height: Int,
         includeOperatingRate: Boolean,
     ): MediaCodec? {
         var created: MediaCodec? = null
         return try {
-            created = MediaCodec.createDecoderByType(mime)
+            created = if (decoderName != null) {
+                MediaCodec.createByCodecName(decoderName)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BUFFER_BYTES)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -578,5 +657,6 @@ class HardwareDecoder(
         private const val KEY_CROP_RIGHT = "crop-right"
         private const val KEY_CROP_TOP = "crop-top"
         private const val KEY_CROP_BOTTOM = "crop-bottom"
+        private const val MIME_VIDEO_AV1 = "video/av01"
     }
 }

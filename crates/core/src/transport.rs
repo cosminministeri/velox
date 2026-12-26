@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::IoSliceMut;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
@@ -21,12 +23,15 @@ use crate::fec::{
 use crate::friends::{derive_security_check_code, derive_velox_id, FriendAccess};
 use crate::packetizer::{packetize_frame_with_mtu, AssembledFrame, FrameReassembler};
 use crate::protocol::{
-    decode_message, decode_message_with_limit, decode_mouse_move_datagram, encode_message,
-    encode_message_with_limit, encode_mouse_move_datagram, validate_safe_http_url,
-    ClipboardPayload, CodecId, ControlMessage, DeviceCapabilities, DisplayInfo, InputEvent,
-    MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
-    ResolutionRequestMode, INPUT_DATAGRAM_LEN, MAX_CLIPBOARD_MESSAGE_BYTES,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
+    decode_gamepad_datagram, decode_message, decode_message_with_limit, decode_mic_datagram,
+    decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
+    encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
+    validate_safe_http_url, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
+    DeviceCapabilities, DisplayInfo, GamepadState, InputEvent, MediaKind, PairingPayload,
+    PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
+    GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN, INPUT_DATAGRAM_MAGIC,
+    MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
+    MIC_DATAGRAM_MAGIC,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -79,6 +84,23 @@ const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
 const MAX_PENDING_PINGS: usize = 32;
+pub const DEFAULT_MAX_CLIENTS: usize = 4;
+pub const MAX_SUPPORTED_CLIENTS: usize = 4;
+const PER_CLIENT_VIDEO_QUEUE_CAP: usize = 8;
+const SLOW_CLIENT_EVICT_DROPS: u32 = 30;
+const SLOW_CLIENT_EVICT_WRITE_TIMEOUTS: u32 = 8;
+
+/// Zero-knowledge E2E UDP relay packet framing magic (`"RLY1"`).
+pub const RELAY_MAGIC: &[u8; 4] = b"RLY1";
+/// Length of the 128-bit relay session token (`[u8; 16]`).
+pub const RELAY_TOKEN_LEN: usize = 16;
+/// Fixed 20-byte `RLY1` header (`4B magic + 16B session_token`).
+pub const RELAY_HEADER_LEN: usize = 20;
+/// Maximum UDP packet size forwarded through the E2E relay (fits within standard 1500B MTU).
+pub const RELAY_MAX_PACKET_BYTES: usize = 1500;
+/// Maximum opaque QUIC payload carried inside a single `RLY1` datagram (`1480B`).
+pub const RELAY_MAX_PAYLOAD_BYTES: usize = RELAY_MAX_PACKET_BYTES - RELAY_HEADER_LEN;
+const RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const PAIRING_MAX_FAILURES: u32 = 5;
 const PAIRING_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
 const PAIRING_GLOBAL_WINDOW: Duration = Duration::from_secs(300);
@@ -304,7 +326,7 @@ struct VeloxMuxUdpSocket {
     allow_public_wan: Arc<AtomicBool>,
     punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     stun_servers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
-    authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
+    authenticated_wan_ips: Arc<Mutex<HashMap<u64, IpAddr>>>,
     wan_dropped_packets: Arc<AtomicU64>,
     raw_rx_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     // MUST remain the final field so its Drop fires strictly after `inner` and `raw_send_socket`.
@@ -331,10 +353,10 @@ impl VeloxMuxUdpSocket {
     fn is_punched_or_authenticated_wan_ip(&self, ip: IpAddr, now: Instant) -> bool {
         let canon = canonical_ip(ip);
         if self
-            .authenticated_wan_ip
+            .authenticated_wan_ips
             .lock()
             .ok()
-            .is_some_and(|g| *g == Some(canon))
+            .is_some_and(|g| g.values().any(|&v| v == canon))
         {
             return true;
         }
@@ -535,6 +557,396 @@ pub enum TransportError {
     NotConnected,
     #[error("channel closed")]
     ChannelClosed,
+}
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+    ) || matches!(err.raw_os_error(), Some(10040 | 10054))
+}
+
+/// Generates a CSPRNG non-zero 128-bit `RLY1` session token.
+pub fn generate_relay_session_token() -> Result<[u8; RELAY_TOKEN_LEN], TransportError> {
+    let mut token = [0u8; RELAY_TOKEN_LEN];
+    for _ in 0..4 {
+        getrandom::getrandom(&mut token)
+            .map_err(|e| TransportError::Connection(format!("relay token RNG failed: {e}")))?;
+        if token.iter().any(|&b| b != 0) {
+            return Ok(token);
+        }
+    }
+    Err(TransportError::Connection(
+        "relay token RNG produced all-zero token".to_owned(),
+    ))
+}
+
+/// Deterministically derives a non-zero 128-bit `RLY1` session token from a shared secret string.
+pub fn derive_relay_session_token(secret: &str) -> [u8; RELAY_TOKEN_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VELOX_RLY1_TOKEN_V1:");
+    hasher.update(secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut token = [0u8; RELAY_TOKEN_LEN];
+    token.copy_from_slice(&digest[..RELAY_TOKEN_LEN]);
+    if token.iter().all(|&b| b == 0) {
+        token[0] = 1;
+    }
+    token
+}
+
+fn decode_hex_relay_token(hex_str: &str) -> Option<[u8; RELAY_TOKEN_LEN]> {
+    if hex_str.len() != RELAY_TOKEN_LEN * 2 || !hex_str.is_ascii() {
+        return None;
+    }
+    let bytes = hex_str.as_bytes();
+    let mut token = [0u8; RELAY_TOKEN_LEN];
+    for (idx, slot) in token.iter_mut().enumerate() {
+        let hi = (bytes[idx * 2] as char).to_digit(16)?;
+        let lo = (bytes[idx * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    if token.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(token)
+}
+
+/// Canonical relay token resolver shared across Host, Windows Client, Tray, and Android:
+/// 1) If `explicit_token_or_passphrase` is non-empty (trimmed): decodes 32-char valid non-zero
+///    hex directly into `[u8; 16]`, otherwise derives via [`derive_relay_session_token`].
+/// 2) Else if `cert_sha256` is non-empty (trimmed): normalizes to ASCII lowercase and derives
+///    via [`derive_relay_session_token`].
+/// 3) Else if `fallback_secret` is non-empty (trimmed): derives via [`derive_relay_session_token`].
+/// 4) Else returns `None`.
+pub fn resolve_canonical_relay_token(
+    explicit_token_or_passphrase: Option<&str>,
+    cert_sha256: Option<&str>,
+    fallback_secret: Option<&str>,
+) -> Option<[u8; RELAY_TOKEN_LEN]> {
+    if let Some(trimmed) = explicit_token_or_passphrase
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(decoded) = decode_hex_relay_token(trimmed) {
+            return Some(decoded);
+        }
+        return Some(derive_relay_session_token(trimmed));
+    }
+    if let Some(trimmed) = cert_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = trimmed.to_ascii_lowercase();
+        return Some(derive_relay_session_token(&normalized));
+    }
+    if let Some(trimmed) = fallback_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(derive_relay_session_token(trimmed));
+    }
+    None
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn relay_block_expiry_secs(duration: Duration) -> u64 {
+    let clamped = duration.min(Duration::from_secs(86_400));
+    let secs = clamped
+        .as_secs()
+        .max(u64::from(clamped.subsec_nanos() > 0));
+    current_unix_secs().saturating_add(secs)
+}
+
+/// Encodes a 20-byte `RLY1` keepalive/registration packet (`[b'R', b'L', b'Y', b'1', token(16B)]`).
+pub fn encode_relay_keepalive(
+    token: &[u8; RELAY_TOKEN_LEN],
+) -> Result<[u8; RELAY_HEADER_LEN], TransportError> {
+    if token.iter().all(|&b| b == 0) {
+        return Err(TransportError::Protocol(ProtocolError::InvalidField(
+            "relay session token must not be all zeros",
+        )));
+    }
+    let mut buf = [0u8; RELAY_HEADER_LEN];
+    buf[..4].copy_from_slice(RELAY_MAGIC);
+    buf[4..RELAY_HEADER_LEN].copy_from_slice(token);
+    Ok(buf)
+}
+
+/// Wraps an opaque encrypted QUIC payload inside an `RLY1` datagram (`<= 1500B`).
+pub fn encode_relay_packet(
+    token: &[u8; RELAY_TOKEN_LEN],
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if token.iter().all(|&b| b == 0) {
+        return Err(TransportError::Protocol(ProtocolError::InvalidField(
+            "relay session token must not be all zeros",
+        )));
+    }
+    if payload.is_empty() {
+        return Err(TransportError::Protocol(ProtocolError::InvalidField(
+            "relay payload must not be empty",
+        )));
+    }
+    if payload.len() > RELAY_MAX_PAYLOAD_BYTES {
+        return Err(TransportError::Protocol(ProtocolError::MessageTooLarge {
+            actual: payload.len(),
+            max: RELAY_MAX_PAYLOAD_BYTES,
+        }));
+    }
+    let mut out = Vec::with_capacity(RELAY_HEADER_LEN + payload.len());
+    out.extend_from_slice(RELAY_MAGIC);
+    out.extend_from_slice(token);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decodes a non-empty `RLY1` relayed QUIC datagram into `(session_token, opaque_quic_payload)`.
+pub fn decode_relay_packet(buf: &[u8]) -> Option<([u8; RELAY_TOKEN_LEN], &[u8])> {
+    if buf.len() <= RELAY_HEADER_LEN
+        || buf.len() > RELAY_MAX_PACKET_BYTES
+        || &buf[..4] != RELAY_MAGIC
+    {
+        return None;
+    }
+    let mut token = [0u8; RELAY_TOKEN_LEN];
+    token.copy_from_slice(&buf[4..RELAY_HEADER_LEN]);
+    if token.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some((token, &buf[RELAY_HEADER_LEN..]))
+}
+
+/// Local loopback UDP proxy that transparently encapsulates/decapsulates `RLY1 + session_token`
+/// in front of Quinn so TLS 1.3 remains 100% end-to-end encrypted through an untrusted UDP relay.
+pub struct RelayUdpBridge {
+    local_addr: SocketAddr,
+    relay_addr: SocketAddr,
+    token: [u8; RELAY_TOKEN_LEN],
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl RelayUdpBridge {
+    /// Starts a host-side bridge forwarding between `relay_addr` (framed with `RLY1 + token`)
+    /// and a local `QuicHostServer` bound at `local_host_addr`.
+    pub async fn start_for_host(
+        relay_addr: SocketAddr,
+        token: [u8; RELAY_TOKEN_LEN],
+        local_host_addr: SocketAddr,
+    ) -> Result<Self, TransportError> {
+        if relay_addr.port() == 0 || local_host_addr.port() == 0 {
+            return Err(TransportError::Protocol(ProtocolError::InvalidField(
+                "relay_addr and local_host_addr must have non-zero ports",
+            )));
+        }
+        let keepalive = encode_relay_keepalive(&token)?;
+
+        let local_bind = if local_host_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        };
+        let relay_bind = if relay_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+
+        let local_sock = tokio::net::UdpSocket::bind(local_bind).await?;
+        let relay_sock = tokio::net::UdpSocket::bind(relay_bind).await?;
+        let local_addr = local_sock.local_addr()?;
+
+        // Register host endpoint on the relay immediately before returning.
+        relay_sock.send_to(&keepalive, relay_addr).await?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let mut relay_buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            let mut local_buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            let mut out_buf = [0u8; RELAY_MAX_PACKET_BYTES];
+            out_buf[..4].copy_from_slice(RELAY_MAGIC);
+            out_buf[4..RELAY_HEADER_LEN].copy_from_slice(&token);
+
+            let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
+            keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            keepalive_tick.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    _ = keepalive_tick.tick() => {
+                        let _ = relay_sock.send_to(&keepalive, relay_addr).await;
+                    }
+                    res = relay_sock.recv_from(&mut relay_buf) => {
+                        match res {
+                            Ok((len, src)) => {
+                                if !matches_signaling_peer(src, relay_addr) {
+                                    continue;
+                                }
+                                if let Some((pkt_token, payload)) = decode_relay_packet(&relay_buf[..len]) {
+                                    if constant_time_eq(&pkt_token, &token) {
+                                        let _ = local_sock.send_to(payload, local_host_addr).await;
+                                    }
+                                }
+                            }
+                            Err(err) if is_transient_udp_error(&err) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    res = local_sock.recv_from(&mut local_buf) => {
+                        match res {
+                            Ok((len, src)) => {
+                                if canonical_ip(src.ip()) != canonical_ip(local_host_addr.ip())
+                                    || src.port() != local_host_addr.port()
+                                {
+                                    continue;
+                                }
+                                if len == 0 || len > RELAY_MAX_PAYLOAD_BYTES {
+                                    continue;
+                                }
+                                out_buf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + len]
+                                    .copy_from_slice(&local_buf[..len]);
+                                let _ = relay_sock
+                                    .send_to(&out_buf[..RELAY_HEADER_LEN + len], relay_addr)
+                                    .await;
+                            }
+                            Err(err) if is_transient_udp_error(&err) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            relay_addr,
+            token,
+            shutdown_tx,
+        })
+    }
+
+    /// Starts a client-side bridge exposing a local loopback UDP endpoint (`Self::local_addr()`)
+    /// to which Quinn connects normally while all packets are relayed via `RLY1 + token`.
+    pub async fn start_for_client(
+        relay_addr: SocketAddr,
+        token: [u8; RELAY_TOKEN_LEN],
+    ) -> Result<Self, TransportError> {
+        if relay_addr.port() == 0 {
+            return Err(TransportError::Protocol(ProtocolError::InvalidField(
+                "relay_addr must have a non-zero port",
+            )));
+        }
+        let keepalive = encode_relay_keepalive(&token)?;
+
+        let local_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let relay_bind = if relay_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+
+        let local_sock = tokio::net::UdpSocket::bind(local_bind).await?;
+        let relay_sock = tokio::net::UdpSocket::bind(relay_bind).await?;
+        let local_addr = local_sock.local_addr()?;
+
+        // Register client endpoint on the relay immediately.
+        relay_sock.send_to(&keepalive, relay_addr).await?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let mut relay_buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            let mut local_buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            let mut out_buf = [0u8; RELAY_MAX_PACKET_BYTES];
+            out_buf[..4].copy_from_slice(RELAY_MAGIC);
+            out_buf[4..RELAY_HEADER_LEN].copy_from_slice(&token);
+            let mut client_peer: Option<SocketAddr> = None;
+
+            let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
+            keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            keepalive_tick.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    _ = keepalive_tick.tick() => {
+                        let _ = relay_sock.send_to(&keepalive, relay_addr).await;
+                    }
+                    res = local_sock.recv_from(&mut local_buf) => {
+                        match res {
+                            Ok((len, src)) => {
+                                if !canonical_ip(src.ip()).is_loopback() {
+                                    continue;
+                                }
+                                let peer = *client_peer.get_or_insert(src);
+                                if src != peer {
+                                    continue;
+                                }
+                                if len == 0 || len > RELAY_MAX_PAYLOAD_BYTES {
+                                    continue;
+                                }
+                                out_buf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + len]
+                                    .copy_from_slice(&local_buf[..len]);
+                                let _ = relay_sock
+                                    .send_to(&out_buf[..RELAY_HEADER_LEN + len], relay_addr)
+                                    .await;
+                            }
+                            Err(err) if is_transient_udp_error(&err) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    res = relay_sock.recv_from(&mut relay_buf) => {
+                        match res {
+                            Ok((len, src)) => {
+                                if !matches_signaling_peer(src, relay_addr) {
+                                    continue;
+                                }
+                                if let Some(peer) = client_peer {
+                                    if let Some((pkt_token, payload)) = decode_relay_packet(&relay_buf[..len]) {
+                                        if constant_time_eq(&pkt_token, &token) {
+                                            let _ = local_sock.send_to(payload, peer).await;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) if is_transient_udp_error(&err) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            relay_addr,
+            token,
+            shutdown_tx,
+        })
+    }
+
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub const fn relay_addr(&self) -> SocketAddr {
+        self.relay_addr
+    }
+
+    pub const fn token(&self) -> [u8; RELAY_TOKEN_LEN] {
+        self.token
+    }
+
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Drop for RelayUdpBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 async fn write_framed_with_limit<W: AsyncWriteExt + Unpin>(
@@ -1066,23 +1478,85 @@ impl PairingRateLimiter {
     }
 }
 
+/// Access privilege level granted to a connected remote client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessLevel {
+    FullControl,
+    ViewOnly,
+}
+
+impl AccessLevel {
+    pub const fn is_view_only(self) -> bool {
+        matches!(self, Self::ViewOnly)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullControl => "full_control",
+            Self::ViewOnly => "view_only",
+        }
+    }
+}
+
+/// Snapshot metadata for an active connected client in multi-client mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedClientInfo {
+    pub client_id: u64,
+    pub client_name: String,
+    pub peer_addr: SocketAddr,
+    pub platform: PlatformKind,
+    pub access_level: AccessLevel,
+    pub is_relayed: bool,
+}
+
 struct ActiveVideoStream {
     gop_id: u32,
     send: quinn::SendStream,
 }
 
 #[derive(Clone)]
+struct OutboundClientVideoFrame {
+    frame_id: u32,
+    timestamp_us: u32,
+    codec: CodecId,
+    is_keyframe: bool,
+    payload: Bytes,
+}
+
+#[derive(Clone)]
 struct ActiveClient {
+    client_id: u64,
     conn: quinn::Connection,
+    peer_addr: SocketAddr,
+    platform: PlatformKind,
     client_name: String,
+    access_level: AccessLevel,
+    is_relayed: bool,
+    audio_muted: Arc<AtomicBool>,
     control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
-    video_stream: Arc<tokio::sync::Mutex<Option<ActiveVideoStream>>>,
-    next_gop_id: Arc<AtomicU32>,
+    video_tx: mpsc::Sender<OutboundClientVideoFrame>,
     has_active_gop: Arc<AtomicBool>,
     last_stream_frame_at: Arc<Mutex<Option<Instant>>>,
     supports_fec: Arc<AtomicBool>,
-    input_allowed: bool,
+    consecutive_video_drops: Arc<AtomicU32>,
+}
+
+impl ActiveClient {
+    fn input_allowed(&self) -> bool {
+        self.access_level == AccessLevel::FullControl
+    }
+
+    fn info(&self) -> ConnectedClientInfo {
+        ConnectedClientInfo {
+            client_id: self.client_id,
+            client_name: self.client_name.clone(),
+            peer_addr: self.peer_addr,
+            platform: self.platform,
+            access_level: self.access_level,
+            is_relayed: self.is_relayed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1098,6 +1572,7 @@ pub struct IncomingAuthRequest {
     pub client_name: String,
     pub client_platform: PlatformKind,
     pub provided_code: String,
+    pub is_relayed: bool,
 }
 
 pub type HostAuthHook = Arc<dyn Fn(IncomingAuthRequest) -> HostAuthDecision + Send + Sync>;
@@ -1164,6 +1639,7 @@ pub struct IncomingFriendRequest {
     pub from_cert_sha256: String,
     pub proposed_secret: String,
     pub security_code: String,
+    pub is_relayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1282,9 +1758,16 @@ struct HostSharedState {
     reject_loopback_clients: Arc<AtomicBool>,
     friend_inbox_only: Arc<AtomicBool>,
     accepting_connections: Arc<AtomicBool>,
-    active_client: Arc<RwLock<Option<ActiveClient>>>,
-    active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
+    max_clients: Arc<AtomicUsize>,
+    next_client_id: Arc<AtomicU64>,
+    active_clients: Arc<RwLock<Vec<ActiveClient>>>,
+    active_clients_fec: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    authenticated_wan_ips: Arc<Mutex<HashMap<u64, IpAddr>>>,
+    relay_bridge_addrs: Arc<Mutex<HashSet<SocketAddr>>>,
+    relay_blocked_until: Arc<AtomicU64>,
+    host_av1_encode_supported: Arc<AtomicBool>,
+    host_hevc_encode_supported: Arc<AtomicBool>,
+    live_video_codec: Arc<AtomicU8>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     friend_request_limiter: Arc<Mutex<FriendRequestLimiter>>,
     friend_request_prompt_busy: Arc<AtomicBool>,
@@ -1313,6 +1796,7 @@ pub struct ConnectedPeerInfo {
     pub max_height: u16,
     pub max_fps: u8,
     pub view_only: bool,
+    pub is_relayed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1331,6 +1815,10 @@ pub enum HostEvent {
     MediaAction(RemoteMediaAction),
     OpenUrl(String),
     SessionModeChanged { kvm_only: bool },
+    PrivacyModeChanged { enabled: bool },
+    ChromaModeChanged { mode: ChromaMode },
+    GamepadState(GamepadState),
+    MicAudioPacket { seq: u16, opus_data: Vec<u8> },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -1353,10 +1841,17 @@ pub struct QuicHostServer {
     reject_loopback_clients: Arc<AtomicBool>,
     friend_inbox_only: Arc<AtomicBool>,
     accepting_connections: Arc<AtomicBool>,
+    max_clients: Arc<AtomicUsize>,
     fec_enabled: Arc<AtomicBool>,
     socket_dropped: Arc<(Mutex<bool>, Condvar)>,
-    active_client: Arc<RwLock<Option<ActiveClient>>>,
-    active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_clients: Arc<RwLock<Vec<ActiveClient>>>,
+    active_clients_fec: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    relay_bridge_addrs: Arc<Mutex<HashSet<SocketAddr>>>,
+    relay_bridges: Mutex<HashMap<[u8; RELAY_TOKEN_LEN], RelayUdpBridge>>,
+    relay_blocked_until: Arc<AtomicU64>,
+    host_av1_encode_supported: Arc<AtomicBool>,
+    host_hevc_encode_supported: Arc<AtomicBool>,
+    live_video_codec: Arc<AtomicU8>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -1441,7 +1936,8 @@ impl QuicHostServer {
             Arc::new(Mutex::new(HashMap::new()));
         let stun_servers: Arc<Mutex<HashMap<IpAddr, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
+        let authenticated_wan_ips: Arc<Mutex<HashMap<u64, IpAddr>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let wan_dropped_packets = Arc::new(AtomicU64::new(0));
         let socket_dropped = Arc::new((Mutex::new(false), Condvar::new()));
         let (raw_rx_tx, raw_rx_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(MUX_SIGNALING_RX_CAP);
@@ -1452,7 +1948,7 @@ impl QuicHostServer {
             allow_public_wan,
             punched_wan_peers,
             stun_servers,
-            authenticated_wan_ip,
+            authenticated_wan_ips,
             wan_dropped_packets,
             raw_rx_tx,
             _drop_signal: SocketDropSignal(Arc::clone(&socket_dropped)),
@@ -1493,8 +1989,17 @@ impl QuicHostServer {
         let pairing_code = generate_pairing_code()?;
         let runtime_handle = tokio::runtime::Handle::current();
 
-        let active_client: Arc<RwLock<Option<ActiveClient>>> = Arc::new(RwLock::new(None));
-        let active_client_fec: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let active_clients: Arc<RwLock<Vec<ActiveClient>>> = Arc::new(RwLock::new(Vec::new()));
+        let active_clients_fec: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let relay_bridge_addrs: Arc<Mutex<HashSet<SocketAddr>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let relay_blocked_until = Arc::new(AtomicU64::new(0));
+        let host_av1_encode_supported = Arc::new(AtomicBool::new(false));
+        let host_hevc_encode_supported = Arc::new(AtomicBool::new(true));
+        let live_video_codec = Arc::new(AtomicU8::new(0));
+        let max_clients = Arc::new(AtomicUsize::new(DEFAULT_MAX_CLIENTS));
+        let next_client_id = Arc::new(AtomicU64::new(1));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_hook: Arc<Mutex<Option<HostAuthHook>>> = Arc::new(Mutex::new(None));
         let friend_request_hook: Arc<Mutex<Option<HostFriendRequestHook>>> =
@@ -1530,9 +2035,16 @@ impl QuicHostServer {
             reject_loopback_clients: Arc::clone(&reject_loopback_clients),
             friend_inbox_only: Arc::clone(&friend_inbox_only),
             accepting_connections: Arc::clone(&accepting_connections),
-            active_client: Arc::clone(&active_client),
-            active_client_fec: Arc::clone(&active_client_fec),
-            authenticated_wan_ip: Arc::clone(&mux_socket.authenticated_wan_ip),
+            max_clients: Arc::clone(&max_clients),
+            next_client_id,
+            active_clients: Arc::clone(&active_clients),
+            active_clients_fec: Arc::clone(&active_clients_fec),
+            authenticated_wan_ips: Arc::clone(&mux_socket.authenticated_wan_ips),
+            relay_bridge_addrs: Arc::clone(&relay_bridge_addrs),
+            relay_blocked_until: Arc::clone(&relay_blocked_until),
+            host_av1_encode_supported: Arc::clone(&host_av1_encode_supported),
+            host_hevc_encode_supported: Arc::clone(&host_hevc_encode_supported),
+            live_video_codec: Arc::clone(&live_video_codec),
             pairing_limiter,
             friend_request_limiter,
             friend_request_prompt_busy,
@@ -1549,10 +2061,35 @@ impl QuicHostServer {
                         let Some(connecting) = incoming else {
                             break;
                         };
-                        if shared.reject_loopback_clients.load(Ordering::Relaxed)
-                            && canonical_ip(connecting.remote_address().ip()).is_loopback()
+                        let remote_addr = connecting.remote_address();
+                        let is_own_relay_bridge = shared
+                            .relay_bridge_addrs
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| g.contains(&remote_addr));
+                        if is_own_relay_bridge
+                            && current_unix_secs()
+                                < shared.relay_blocked_until.load(Ordering::Acquire)
                         {
-                            let remote_addr = connecting.remote_address();
+                            tracing::warn!(
+                                remote = %remote_addr,
+                                "dropping incoming relayed QUIC connection: relay temporarily blocked"
+                            );
+                            emit_security_audit(
+                                &shared,
+                                SecurityAuditKind::RateLimited,
+                                remote_addr,
+                                "-",
+                                "relay_pre_accept",
+                                "relay temporarily blocked",
+                            );
+                            drop(connecting);
+                            continue;
+                        }
+                        if shared.reject_loopback_clients.load(Ordering::Relaxed)
+                            && canonical_ip(remote_addr.ip()).is_loopback()
+                            && !is_own_relay_bridge
+                        {
                             tracing::warn!(
                                 remote = %remote_addr,
                                 "dropping loopback QUIC connection while running as privileged SYSTEM service"
@@ -1571,7 +2108,6 @@ impl QuicHostServer {
                         // Enforce pairing / host-kick IP bans unconditionally (even when
                         // `require_pairing_code == false`, so `Kick & Block` always holds).
                         {
-                            let remote_addr = connecting.remote_address();
                             let remote_ip = remote_addr.ip();
                             let lockout_msg = shared
                                 .pairing_limiter
@@ -1607,9 +2143,14 @@ impl QuicHostServer {
                         let shared_conn = shared.clone();
                         let sd_conn = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                handle_host_connection(connecting, permit, shared_conn, sd_conn)
-                                    .await
+                            if let Err(err) = handle_host_connection(
+                                connecting,
+                                permit,
+                                shared_conn,
+                                sd_conn,
+                                is_own_relay_bridge,
+                            )
+                            .await
                             {
                                 tracing::warn!(error = %err, "host QUIC session ended");
                             }
@@ -1636,10 +2177,17 @@ impl QuicHostServer {
                 reject_loopback_clients,
                 friend_inbox_only,
                 accepting_connections,
+                max_clients,
                 fec_enabled,
                 socket_dropped,
-                active_client,
-                active_client_fec,
+                active_clients,
+                active_clients_fec,
+                relay_bridge_addrs,
+                relay_bridges: Mutex::new(HashMap::new()),
+                relay_blocked_until,
+                host_av1_encode_supported,
+                host_hevc_encode_supported,
+                live_video_codec,
                 pairing_limiter: pairing_limiter_for_server,
                 event_tx: event_tx_for_server,
                 shutdown_tx,
@@ -1665,6 +2213,121 @@ impl QuicHostServer {
     /// Returns `true` when this host is currently accepting new incoming connections.
     pub fn is_accepting_connections(&self) -> bool {
         self.accepting_connections.load(Ordering::Acquire)
+    }
+
+    /// Configures the maximum number of simultaneous connected clients (clamped to `1..=4`).
+    pub fn set_max_clients(&self, n: usize) {
+        let clamped = n.clamp(1, MAX_SUPPORTED_CLIENTS);
+        self.max_clients.store(clamped, Ordering::Release);
+    }
+
+    /// Returns the configured maximum number of simultaneous connected clients (`1..=4`).
+    pub fn max_clients(&self) -> usize {
+        self.max_clients.load(Ordering::Acquire)
+    }
+
+    /// Declares whether this host's hardware encoder actually supports AV1 encoding (default `false`).
+    pub fn set_host_av1_encode_supported(&self, supported: bool) {
+        self.host_av1_encode_supported
+            .store(supported, Ordering::Release);
+    }
+
+    /// Declares whether this host's hardware encoder actually supports HEVC encoding (default `true`).
+    pub fn set_host_hevc_encode_supported(&self, supported: bool) {
+        self.host_hevc_encode_supported
+            .store(supported, Ordering::Release);
+    }
+
+    /// Advertises the currently active shared video codec (or `None` when idle) so joining
+    /// multi-client peers receive the real live stream codec in `Welcome.selected_codec`.
+    pub fn set_live_video_codec(&self, codec: Option<CodecId>) {
+        let encoded = match codec {
+            Some(c) if c.is_video() => c as u8,
+            _ => 0,
+        };
+        self.live_video_codec.store(encoded, Ordering::Release);
+    }
+
+    /// Returns `true` when incoming connections via the UDP relay bridge are temporarily blocked
+    /// (e.g. after a `Kick & Block` on a relayed peer).
+    pub fn is_relay_blocked(&self) -> bool {
+        current_unix_secs() < self.relay_blocked_until.load(Ordering::Acquire)
+    }
+
+    /// Returns a snapshot of all currently connected clients with their unique `client_id`,
+    /// name, address, platform, and `AccessLevel`.
+    pub async fn connected_clients_info(&self) -> Vec<ConnectedClientInfo> {
+        let guard = self.active_clients.read().await;
+        guard.iter().map(ActiveClient::info).collect()
+    }
+
+    /// Returns the number of currently connected clients.
+    pub async fn connected_client_count(&self) -> usize {
+        self.active_clients.read().await.len()
+    }
+
+    /// Starts a zero-knowledge `RLY1` UDP relay bridge forwarding encrypted QUIC datagrams
+    /// between `relay_addr` (using `token`) and this host's QUIC UDP socket.
+    /// Returns the local bridge socket address.
+    pub async fn enable_udp_relay(
+        &self,
+        relay_addr: SocketAddr,
+        token: [u8; RELAY_TOKEN_LEN],
+    ) -> Result<SocketAddr, TransportError> {
+        let local_target = if self.local_addr.ip().is_unspecified() {
+            if self.local_addr.is_ipv6() {
+                SocketAddr::from((Ipv6Addr::LOCALHOST, self.local_addr.port()))
+            } else {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_addr.port()))
+            }
+        } else {
+            self.local_addr
+        };
+
+        let bridge = RelayUdpBridge::start_for_host(relay_addr, token, local_target).await?;
+        let bridge_local = bridge.local_addr();
+
+        if let Ok(mut addrs) = self.relay_bridge_addrs.lock() {
+            addrs.insert(bridge_local);
+        }
+        if let Ok(mut map) = self.relay_bridges.lock() {
+            if let Some(old) = map.insert(token, bridge) {
+                let old_addr = old.local_addr();
+                old.stop();
+                if let Ok(mut addrs) = self.relay_bridge_addrs.lock() {
+                    addrs.remove(&old_addr);
+                }
+            }
+            // Bound active relay bridges to MAX_SUPPORTED_CLIENTS.
+            while map.len() > MAX_SUPPORTED_CLIENTS {
+                let victim = map.keys().find(|&&k| k != token).copied();
+                if let Some(k) = victim {
+                    if let Some(old) = map.remove(&k) {
+                        let old_addr = old.local_addr();
+                        old.stop();
+                        if let Ok(mut addrs) = self.relay_bridge_addrs.lock() {
+                            addrs.remove(&old_addr);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(bridge_local)
+    }
+
+    /// Stops and removes all active host-side UDP relay bridges.
+    pub fn disable_udp_relay(&self) {
+        if let Ok(mut map) = self.relay_bridges.lock() {
+            for (_, bridge) in map.drain() {
+                bridge.stop();
+            }
+        }
+        if let Ok(mut addrs) = self.relay_bridge_addrs.lock() {
+            addrs.clear();
+        }
     }
 
     /// Returns `true` when `ip` is currently rate-limited, kicked-and-blocked, or covered by
@@ -1917,23 +2580,23 @@ impl QuicHostServer {
         }
     }
 
-    /// Opens an outbound [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-stream to the active full-control
-    /// client (e.g. for Host Ctrl+C file auto-push). Writes the `0x05` stream tag byte before returning.
+    /// Opens an outbound [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-stream to the first active
+    /// full-control client (e.g. for Host Ctrl+C file auto-push). Writes the `0x05` stream tag byte before returning.
     pub async fn open_file_transfer_stream(
         &self,
     ) -> Result<(quinn::SendStream, quinn::RecvStream), TransportError> {
         let active = {
-            let guard = self.active_client.read().await;
-            guard.clone()
+            let guard = self.active_clients.read().await;
+            if guard.is_empty() {
+                return Err(TransportError::NotConnected);
+            }
+            guard.iter().find(|c| c.input_allowed()).cloned()
         };
         let Some(active) = active else {
-            return Err(TransportError::NotConnected);
-        };
-        if !active.input_allowed {
             return Err(TransportError::Stream(
                 "file transfer disabled for view-only client".to_owned(),
             ));
-        }
+        };
         let (mut send, recv) = active
             .conn
             .open_bi()
@@ -1980,20 +2643,76 @@ impl QuicHostServer {
         self.fec_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Returns `true` iff host FEC is enabled AND the currently connected client advertised
+    /// Returns `true` iff host FEC is enabled AND at least one connected client advertised
     /// `ControlMessage::ClientCapabilities { supports_fec: true, .. }`.
     pub fn is_fec_active_for_client(&self) -> bool {
         if !self.fec_enabled.load(Ordering::Relaxed) {
             return false;
         }
-        self.active_client_fec
+        self.active_clients_fec
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|flag| flag.load(Ordering::Acquire)))
-            .unwrap_or(false)
+            .is_some_and(|map| map.values().any(|flag| flag.load(Ordering::Acquire)))
     }
 
-    /// Pushes the host's current display inventory and active display index to the connected client.
+    /// Fans out a validated [`ControlMessage`] to all currently connected clients (non-blocking
+    /// per client so one stalled client never blocks others). Returns number of clients queued.
+    pub async fn send_control(&self, msg: ControlMessage) -> Result<usize, TransportError> {
+        msg.validate()?;
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard.iter().map(|c| c.control_tx.clone()).collect()
+        };
+        if txs.is_empty() {
+            return Err(TransportError::NotConnected);
+        }
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            return Err(TransportError::ChannelClosed);
+        }
+        Ok(sent)
+    }
+
+    /// Sends gamepad vibration feedback (`ControlMessage::GamepadRumble`) to all connected
+    /// full-control clients.
+    pub async fn send_gamepad_rumble(
+        &self,
+        controller_idx: u8,
+        large_motor: u8,
+        small_motor: u8,
+    ) -> Result<usize, TransportError> {
+        let msg = ControlMessage::GamepadRumble {
+            controller_idx,
+            large_motor,
+            small_motor,
+        };
+        msg.validate()?;
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed())
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        if txs.is_empty() {
+            return Err(TransportError::NotConnected);
+        }
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Pushes the host's current display inventory and active display index to all connected clients.
     pub async fn send_display_list(
         &self,
         displays: Vec<DisplayInfo>,
@@ -2004,17 +2723,41 @@ impl QuicHostServer {
             active_index,
         };
         msg.validate()?;
-        let tx = {
-            let guard = self.active_client.read().await;
-            guard.as_ref().map(|active| active.control_tx.clone())
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard.iter().map(|c| c.control_tx.clone()).collect()
         };
-        let Some(tx) = tx else {
+        if txs.is_empty() {
             return Err(TransportError::NotConnected);
-        };
-        tx.send(msg).await.map_err(|_| TransportError::ChannelClosed)
+        }
+        let mut any_ok = false;
+        let single_client = txs.len() == 1;
+        for tx in txs {
+            match tx.try_send(msg.clone()) {
+                Ok(()) => any_ok = true,
+                Err(mpsc::error::TrySendError::Full(unsent)) if single_client => {
+                    if tokio::time::timeout(Duration::from_millis(200), tx.send(unsent))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        any_ok = true;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Multi-client fan-out: never block healthy peers on a slow client's control queue.
+                    any_ok = true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        if any_ok {
+            Ok(())
+        } else {
+            Err(TransportError::ChannelClosed)
+        }
     }
 
-    /// Pushes a host pipeline telemetry sample to the connected client (non-blocking if queue full).
+    /// Pushes a host pipeline telemetry sample to all connected clients (non-blocking if queue full).
     pub async fn send_host_telemetry(
         &self,
         capture_us: u32,
@@ -2033,16 +2776,24 @@ impl QuicHostServer {
             fec_active,
         };
         msg.validate()?;
-        let tx = {
-            let guard = self.active_client.read().await;
-            guard.as_ref().map(|active| active.control_tx.clone())
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard.iter().map(|c| c.control_tx.clone()).collect()
         };
-        let Some(tx) = tx else {
+        if txs.is_empty() {
             return Err(TransportError::NotConnected);
-        };
-        match tx.try_send(msg) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(TransportError::ChannelClosed),
+        }
+        let mut any_alive = false;
+        for tx in txs {
+            match tx.try_send(msg.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => any_alive = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        if any_alive {
+            Ok(())
+        } else {
+            Err(TransportError::ChannelClosed)
         }
     }
 
@@ -2086,9 +2837,61 @@ impl QuicHostServer {
         encode_pairing_uri(&payload)
     }
 
-    /// Sends an encoded media frame: H.264/HEVC video over Media-over-QUIC per-GOP unidirectional
-    /// streams (RACK packet recovery with zero cross-GOP head-of-line blocking), and Opus audio
-    /// over low-latency QUIC datagrams.
+    /// Fans out an encoded video frame to all connected clients (alias for `send_media_frame` video).
+    pub async fn send_video_frame(
+        &self,
+        frame_id: u32,
+        timestamp_us: u32,
+        codec: CodecId,
+        is_keyframe: bool,
+        payload: &[u8],
+    ) -> Result<usize, TransportError> {
+        self.send_media_frame(
+            frame_id,
+            timestamp_us,
+            MediaKind::Video,
+            codec,
+            is_keyframe,
+            payload,
+        )
+        .await
+    }
+
+    /// Fans out an encoded video frame to all connected clients with zero inter-client HoL blocking.
+    pub async fn broadcast_video_frame(
+        &self,
+        frame_id: u32,
+        timestamp_us: u32,
+        codec: CodecId,
+        is_keyframe: bool,
+        payload: &[u8],
+    ) -> Result<usize, TransportError> {
+        self.send_video_frame(frame_id, timestamp_us, codec, is_keyframe, payload)
+            .await
+    }
+
+    /// Fans out an encoded Opus audio packet to all connected clients over low-latency QUIC datagrams.
+    pub async fn send_audio_packet(
+        &self,
+        frame_id: u32,
+        timestamp_us: u32,
+        opus_payload: &[u8],
+    ) -> Result<usize, TransportError> {
+        self.send_media_frame(
+            frame_id,
+            timestamp_us,
+            MediaKind::Audio,
+            CodecId::Opus,
+            false,
+            opus_payload,
+        )
+        .await
+    }
+
+    /// Sends an encoded media frame to all connected clients (up to `max_clients`): H.264/HEVC/AV1
+    /// video over isolated per-client Media-over-QUIC per-GOP unidirectional streams (zero cross-client
+    /// head-of-line blocking; saturated slow clients drop frames / are evicted without stalling healthy
+    /// peers), and Opus audio over low-latency QUIC datagrams.
     pub async fn send_media_frame(
         &self,
         frame_id: u32,
@@ -2098,52 +2901,93 @@ impl QuicHostServer {
         is_keyframe: bool,
         payload: &[u8],
     ) -> Result<usize, TransportError> {
-        let active = {
-            let guard = self.active_client.read().await;
+        let clients = {
+            let guard = self.active_clients.read().await;
             guard.clone()
         };
-        let Some(active) = active else {
+        if clients.is_empty() {
             return Err(TransportError::NotConnected);
-        };
+        }
 
         match media {
             MediaKind::Audio => {
-                let conn = active.conn;
-                let max_datagram_bytes = match conn.max_datagram_size() {
-                    Some(size) if size > VIDEO_HEADER_LEN => {
-                        size.min(VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD)
-                    }
-                    Some(size) => {
-                        return Err(TransportError::Stream(format!(
-                            "peer max datagram size ({size} B) too small for {VIDEO_HEADER_LEN}-byte header"
-                        )));
-                    }
-                    None => {
-                        return Err(TransportError::Stream(
-                            "peer does not support QUIC datagrams".to_owned(),
-                        ));
-                    }
-                };
-
-                let datagrams = packetize_frame_with_mtu(
-                    frame_id,
-                    timestamp_us,
-                    media,
-                    codec,
-                    is_keyframe,
-                    payload,
-                    max_datagram_bytes,
-                )
-                .map_err(|e| TransportError::Stream(e.to_string()))?;
-                let count = datagrams.len();
-                for dgram in datagrams {
-                    conn.send_datagram(Bytes::from(dgram))
-                        .map_err(|e| TransportError::Stream(e.to_string()))?;
+                if !matches!(codec, CodecId::Opus) || is_keyframe {
+                    return Err(TransportError::Protocol(
+                        ProtocolError::IncompatibleMediaCodec {
+                            media,
+                            codec,
+                            is_keyframe,
+                        },
+                    ));
                 }
-                Ok(count)
+                let mut max_sent = 0usize;
+                let mut delivered_clients = 0usize;
+                let mut muted_clients = 0usize;
+                let mut last_err: Option<TransportError> = None;
+
+                for active in clients {
+                    if active.audio_muted.load(Ordering::Acquire) {
+                        muted_clients += 1;
+                        continue;
+                    }
+                    let max_datagram_bytes = match active.conn.max_datagram_size() {
+                        Some(size) if size > VIDEO_HEADER_LEN => {
+                            size.min(VIDEO_HEADER_LEN + MAX_DATAGRAM_PAYLOAD)
+                        }
+                        Some(size) => {
+                            last_err = Some(TransportError::Stream(format!(
+                                "peer max datagram size ({size} B) too small for {VIDEO_HEADER_LEN}-byte header"
+                            )));
+                            continue;
+                        }
+                        None => {
+                            last_err = Some(TransportError::Stream(
+                                "peer does not support QUIC datagrams".to_owned(),
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let datagrams = match packetize_frame_with_mtu(
+                        frame_id,
+                        timestamp_us,
+                        media,
+                        codec,
+                        is_keyframe,
+                        payload,
+                        max_datagram_bytes,
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            last_err = Some(TransportError::Stream(e.to_string()));
+                            continue;
+                        }
+                    };
+                    let count = datagrams.len();
+                    let mut ok = true;
+                    for dgram in datagrams {
+                        if let Err(e) = active.conn.send_datagram(Bytes::from(dgram)) {
+                            last_err = Some(TransportError::Stream(e.to_string()));
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        delivered_clients += 1;
+                        max_sent = max_sent.max(count);
+                    }
+                }
+
+                if delivered_clients > 0 {
+                    Ok(max_sent)
+                } else if muted_clients > 0 && last_err.is_none() {
+                    Ok(0)
+                } else {
+                    Err(last_err.unwrap_or(TransportError::NotConnected))
+                }
             }
             MediaKind::Video => {
-                if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
+                if !codec.is_video() {
                     return Err(TransportError::Protocol(
                         ProtocolError::IncompatibleMediaCodec {
                             media,
@@ -2158,176 +3002,219 @@ impl QuicHostServer {
                         payload.len()
                     )));
                 }
-
-                // Hybrid opt-in fast-path: small P-frames <= 16 KiB may use zero-RTT Reed-Solomon
-                // FEC QUIC Datagrams when BOTH host and client explicitly enable FEC, a GOP is
-                // active, and no recent MoQ Uni-Stream frame (IDR or >16 KiB P-frame) is still in
-                // flight on WAN/4G/Tailscale links (preventing datagrams from overtaking streams).
-                let stream_barrier_clear = {
-                    let rtt = active.conn.rtt();
-                    if rtt < FEC_STREAM_BARRIER_MIN_RTT {
-                        true
-                    } else {
-                        let barrier = rtt.saturating_mul(2).min(FEC_STREAM_BARRIER_MAX);
-                        active
-                            .last_stream_frame_at
-                            .lock()
-                            .ok()
-                            .and_then(|g| *g)
-                            .is_none_or(|ts| ts.elapsed() >= barrier)
-                    }
-                };
-                if !is_keyframe
-                    && payload.len() <= FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
-                    && self.fec_enabled.load(Ordering::Relaxed)
-                    && active.supports_fec.load(Ordering::Acquire)
-                    && active.has_active_gop.load(Ordering::Acquire)
-                    && stream_barrier_clear
-                {
-                    let max_dgram = active.conn.max_datagram_size().unwrap_or(0);
-                    if max_dgram >= FEC_MIN_DATAGRAM_BYTES {
-                        match encode_fec_video_frame_with_mtu(
-                            frame_id,
-                            timestamp_us,
-                            codec,
-                            false,
-                            payload,
-                            FEC_DEFAULT_PARITY_PERCENT,
-                            max_dgram,
-                        ) {
-                            Ok(datagrams) => {
-                                let count = datagrams.len();
-                                let mut fallback_to_stream = false;
-                                for (idx, dgram) in datagrams.into_iter().enumerate() {
-                                    match active.conn.send_datagram(Bytes::from(dgram)) {
-                                        Ok(()) => {}
-                                        Err(quinn::SendDatagramError::TooLarge) if idx == 0 => {
-                                            fallback_to_stream = true;
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            return Err(TransportError::Stream(e.to_string()));
-                                        }
-                                    }
-                                }
-                                if !fallback_to_stream {
-                                    return Ok(count);
-                                }
-                            }
-                            Err(FecError::TooManyDataShards { .. }) => {
-                                // Seamlessly fall back to MoQ Per-GOP Uni-Stream on constrained MTU.
-                            }
-                            Err(err) => {
-                                return Err(TransportError::Stream(err.to_string()));
-                            }
-                        }
-                    }
-                }
-
-                let payload_len = u32::try_from(payload.len()).map_err(|_| {
+                let _ = u32::try_from(payload.len()).map_err(|_| {
                     TransportError::Stream("video frame exceeds u32 length".to_owned())
                 })?;
 
-                let mut stream_guard = active.video_stream.lock().await;
-                let mut combined_hdr = [0u8; VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN];
-                let hdr_len: usize;
+                let shared_payload = Bytes::copy_from_slice(payload);
+                let host_fec_enabled = self.fec_enabled.load(Ordering::Relaxed);
+                let fec_codec_ok = matches!(codec, CodecId::H264 | CodecId::Hevc);
+                let default_chunks = payload.len().div_ceil(MAX_DATAGRAM_PAYLOAD).max(1);
 
-                if is_keyframe {
-                    if let Some(mut old) = stream_guard.take() {
-                        let _ = old.send.finish();
-                    }
-                    let gop_id = next_non_zero_gop_id(&active.next_gop_id);
-                    let send = match tokio::time::timeout(
-                        VIDEO_STREAM_OPEN_TIMEOUT,
-                        active.conn.open_uni(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => return Err(TransportError::Stream(e.to_string())),
-                        Err(_) => {
-                            return Err(TransportError::Stream(
-                                "video GOP stream open timed out (congested)".to_owned(),
-                            ));
+                let mut max_chunks = 0usize;
+                let mut healthy_clients = 0usize;
+                let mut closed_clients = 0usize;
+                let mut to_evict: Vec<u64> = Vec::new();
+
+                for active in &clients {
+                    // Hybrid opt-in fast-path: small P-frames <= 16 KiB may use zero-RTT Reed-Solomon
+                    // FEC QUIC Datagrams (H.264/HEVC) when BOTH host and client explicitly enable FEC,
+                    // a GOP is active, and no recent MoQ Uni-Stream frame is still in flight.
+                    let stream_barrier_clear = {
+                        let rtt = active.conn.rtt();
+                        if rtt < FEC_STREAM_BARRIER_MIN_RTT {
+                            true
+                        } else {
+                            let barrier = rtt.saturating_mul(2).min(FEC_STREAM_BARRIER_MAX);
+                            active
+                                .last_stream_frame_at
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .is_none_or(|ts| ts.elapsed() >= barrier)
                         }
                     };
-                    // Prioritize newer GOP streams ahead of any lingering bytes from older GOPs.
-                    let _ = send.set_priority(gop_id.min(i32::MAX as u32) as i32);
-
-                    combined_hdr[0] = STREAM_TAG_VIDEO;
-                    combined_hdr[1..5].copy_from_slice(&gop_id.to_be_bytes());
-                    let f = VIDEO_STREAM_HEADER_LEN;
-                    combined_hdr[f..f + 4].copy_from_slice(&payload_len.to_be_bytes());
-                    combined_hdr[f + 4..f + 8].copy_from_slice(&frame_id.to_be_bytes());
-                    combined_hdr[f + 8..f + 12].copy_from_slice(&timestamp_us.to_be_bytes());
-                    combined_hdr[f + 12] = codec as u8;
-                    combined_hdr[f + 13] = VIDEO_FRAME_FLAG_KEYFRAME;
-                    hdr_len = VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN;
-                    *stream_guard = Some(ActiveVideoStream { gop_id, send });
-                } else {
-                    if stream_guard.is_none() {
-                        // Drop orphaned P-frames until the next recovery IDR starts a valid GOP.
-                        return Ok(0);
-                    }
-                    combined_hdr[0..4].copy_from_slice(&payload_len.to_be_bytes());
-                    combined_hdr[4..8].copy_from_slice(&frame_id.to_be_bytes());
-                    combined_hdr[8..12].copy_from_slice(&timestamp_us.to_be_bytes());
-                    combined_hdr[12] = codec as u8;
-                    combined_hdr[13] = 0;
-                    hdr_len = VIDEO_FRAME_RECORD_HEADER_LEN;
-                }
-
-                let write_res = {
-                    let Some(stream) = stream_guard.as_mut() else {
-                        return Err(TransportError::Stream(
-                            "missing active video stream".to_owned(),
-                        ));
-                    };
-                    tokio::time::timeout(VIDEO_FRAME_WRITE_TIMEOUT, async {
-                        stream.send.write_all(&combined_hdr[..hdr_len]).await?;
-                        stream.send.write_all(payload).await
-                    })
-                    .await
-                };
-
-                match write_res {
-                    Ok(Ok(())) => {
-                        if is_keyframe
-                            || payload.len()
-                                > FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
-                        {
-                            if let Ok(mut last_ts) = active.last_stream_frame_at.lock() {
-                                *last_ts = Some(Instant::now());
+                    if !is_keyframe
+                        && fec_codec_ok
+                        && payload.len() <= FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
+                        && host_fec_enabled
+                        && active.supports_fec.load(Ordering::Acquire)
+                        && active.has_active_gop.load(Ordering::Acquire)
+                        && stream_barrier_clear
+                    {
+                        let max_dgram = active.conn.max_datagram_size().unwrap_or(0);
+                        if max_dgram >= FEC_MIN_DATAGRAM_BYTES {
+                            match encode_fec_video_frame_with_mtu(
+                                frame_id,
+                                timestamp_us,
+                                codec,
+                                false,
+                                payload,
+                                FEC_DEFAULT_PARITY_PERCENT,
+                                max_dgram,
+                            ) {
+                                Ok(datagrams) => {
+                                    let count = datagrams.len();
+                                    let mut fallback_to_stream = false;
+                                    let mut send_failed = false;
+                                    for (idx, dgram) in datagrams.into_iter().enumerate() {
+                                        match active.conn.send_datagram(Bytes::from(dgram)) {
+                                            Ok(()) => {}
+                                            Err(quinn::SendDatagramError::TooLarge) if idx == 0 => {
+                                                fallback_to_stream = true;
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                send_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !fallback_to_stream {
+                                        if send_failed {
+                                            closed_clients += 1;
+                                            to_evict.push(active.client_id);
+                                        } else {
+                                            active
+                                                .consecutive_video_drops
+                                                .store(0, Ordering::Relaxed);
+                                            healthy_clients += 1;
+                                            max_chunks = max_chunks.max(count);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                Err(FecError::TooManyDataShards { .. }) => {
+                                    // Seamlessly fall back to MoQ Per-GOP Uni-Stream on constrained MTU.
+                                }
+                                Err(_) => {}
                             }
                         }
-                        if is_keyframe {
-                            active.has_active_gop.store(true, Ordering::Release);
-                        }
-                        Ok(payload.len().div_ceil(MAX_DATAGRAM_PAYLOAD).max(1))
                     }
-                    Ok(Err(e)) => {
-                        active.has_active_gop.store(false, Ordering::Release);
-                        if let Some(mut stale) = stream_guard.take() {
-                            let _ = stale.send.reset(0u32.into());
-                        }
-                        Err(TransportError::StreamWrite(e))
+
+                    // MoQ Per-GOP Uni-Stream path dispatched non-blockingly to this client's isolated writer.
+                    if !is_keyframe && !active.has_active_gop.load(Ordering::Acquire) {
+                        // Drop orphaned P-frames until the next recovery IDR starts a valid GOP.
+                        healthy_clients += 1;
+                        continue;
                     }
-                    Err(_) => {
-                        active.has_active_gop.store(false, Ordering::Release);
-                        if let Some(mut stale) = stream_guard.take() {
-                            tracing::warn!(
-                                gop_id = stale.gop_id,
-                                frame_id,
-                                is_keyframe,
-                                bytes = payload.len(),
-                                "video frame send timed out (congested); resetting GOP stream"
-                            );
-                            let _ = stale.send.reset(0u32.into());
+
+                    let frame = OutboundClientVideoFrame {
+                        frame_id,
+                        timestamp_us,
+                        codec,
+                        is_keyframe,
+                        payload: shared_payload.clone(),
+                    };
+
+                    match active.video_tx.try_send(frame) {
+                        Ok(()) => {
+                            active.consecutive_video_drops.store(0, Ordering::Relaxed);
+                            if is_keyframe {
+                                active.has_active_gop.store(true, Ordering::Release);
+                            }
+                            if is_keyframe
+                                || payload.len()
+                                    > FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
+                            {
+                                if let Ok(mut last_ts) = active.last_stream_frame_at.lock() {
+                                    *last_ts = Some(Instant::now());
+                                }
+                            }
+                            healthy_clients += 1;
+                            max_chunks = max_chunks.max(default_chunks);
                         }
-                        Err(TransportError::Stream(
-                            "video frame send timed out (congested)".to_owned(),
-                        ))
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Slow/congested client: NEVER block healthy clients!
+                            // Reset active GOP so this client waits cleanly for the next IDR,
+                            // and evict if persistently saturated.
+                            active.has_active_gop.store(false, Ordering::Release);
+                            let drops = active
+                                .consecutive_video_drops
+                                .fetch_add(1, Ordering::Relaxed)
+                                .saturating_add(1);
+                            if drops >= SLOW_CLIENT_EVICT_DROPS {
+                                to_evict.push(active.client_id);
+                            } else {
+                                healthy_clients += 1;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            active.has_active_gop.store(false, Ordering::Release);
+                            closed_clients += 1;
+                            to_evict.push(active.client_id);
+                        }
                     }
+                }
+
+                if !to_evict.is_empty() {
+                    let (evicted, notify_all_muted): (Vec<ActiveClient>, bool) = {
+                        let mut guard = self.active_clients.write().await;
+                        let mut removed = Vec::new();
+                        let mut removed_any_unmuted = false;
+                        let mut idx = 0;
+                        while idx < guard.len() {
+                            if to_evict.contains(&guard[idx].client_id) {
+                                let c = guard.swap_remove(idx);
+                                if !c.audio_muted.load(Ordering::Acquire) {
+                                    removed_any_unmuted = true;
+                                }
+                                if let Ok(mut fec_map) = self.active_clients_fec.lock() {
+                                    fec_map.remove(&c.client_id);
+                                }
+                                if let Ok(mut wan_map) = self.mux_socket.authenticated_wan_ips.lock()
+                                {
+                                    wan_map.remove(&c.client_id);
+                                }
+                                removed.push(c);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        let all_remaining_muted = removed_any_unmuted
+                            && !guard.is_empty()
+                            && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
+                        (removed, all_remaining_muted)
+                    };
+                    let evicted_count = evicted.len();
+                    for c in evicted {
+                        tracing::warn!(
+                            client_id = c.client_id,
+                            client_name = %c.client_name,
+                            "evicting saturated/disconnected client without blocking peers"
+                        );
+                        c.conn.close(6u32.into(), b"client video queue saturated");
+                    }
+                    if evicted_count > 0 {
+                        let event_tx = self.event_tx.clone();
+                        let mut shutdown_rx = self.shutdown_tx.subscribe();
+                        tokio::spawn(async move {
+                            for _ in 0..evicted_count {
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                                    _ = event_tx.send(HostEvent::ClientDisconnected {
+                                        reason: "client video queue saturated".to_owned(),
+                                    }) => {}
+                                }
+                            }
+                            if notify_all_muted {
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                                    _ = event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+                                }
+                            }
+                        });
+                    }
+                }
+
+                if healthy_clients > 0 {
+                    Ok(max_chunks)
+                } else if closed_clients > 0 {
+                    Err(TransportError::ChannelClosed)
+                } else {
+                    Err(TransportError::Stream(
+                        "all connected clients saturated".to_owned(),
+                    ))
                 }
             }
         }
@@ -2335,31 +3222,197 @@ impl QuicHostServer {
 
     pub async fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), TransportError> {
         payload.validate()?;
-        let tx = {
-            let guard = self.active_client.read().await;
-            guard.as_ref().map(|active| active.clipboard_tx.clone())
+        let txs: Vec<mpsc::Sender<ClipboardPayload>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed())
+                .map(|c| c.clipboard_tx.clone())
+                .collect()
         };
-        let Some(tx) = tx else {
+        if txs.is_empty() {
+            let any_connected = !self.active_clients.read().await.is_empty();
+            if any_connected {
+                return Ok(());
+            }
             return Err(TransportError::NotConnected);
-        };
-        tx.send(payload)
-            .await
-            .map_err(|_| TransportError::ChannelClosed)
+        }
+        let mut any_ok = false;
+        let single_client = txs.len() == 1;
+        for tx in txs {
+            match tx.try_send(payload.clone()) {
+                Ok(()) => any_ok = true,
+                Err(mpsc::error::TrySendError::Full(unsent)) if single_client => {
+                    if tokio::time::timeout(Duration::from_millis(200), tx.send(unsent))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        any_ok = true;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Multi-client fan-out: never block healthy peers on a stalled client's clipboard queue.
+                    any_ok = true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        if any_ok {
+            Ok(())
+        } else {
+            Err(TransportError::ChannelClosed)
+        }
     }
 
     pub async fn has_client(&self) -> bool {
-        self.active_client.read().await.is_some()
+        !self.active_clients.read().await.is_empty()
     }
 
-    /// Immediately disconnects the currently connected remote client (e.g. from the controlled-PC
+    /// Kicks a specific connected client by `client_id`. Returns `true` if found and kicked.
+    pub async fn kick_client(&self, client_id: u64) -> bool {
+        self.kick_client_with_reason(client_id, "Espulso dall'host", None)
+            .await
+    }
+
+    /// Kicks a specific connected client by `client_id` and blocks its IP for `duration`.
+    /// Returns `true` if found and kicked.
+    pub async fn kick_and_block_client(&self, client_id: u64, duration: Duration) -> bool {
+        self.kick_client_with_reason(
+            client_id,
+            "Espulso temporaneamente dall'host",
+            Some(duration),
+        )
+        .await
+    }
+
+    async fn kick_client_with_reason(
+        &self,
+        client_id: u64,
+        reason: &str,
+        block_duration: Option<Duration>,
+    ) -> bool {
+        let clean_reason = sanitize_disconnect_reason(reason);
+        let (removed_clients, notify_all_muted) = {
+            let mut guard = self.active_clients.write().await;
+            let Some(pos) = guard.iter().position(|c| c.client_id == client_id) else {
+                return false;
+            };
+            let primary = guard.swap_remove(pos);
+            let mut taken = vec![primary];
+
+            if let Some(dur) = block_duration {
+                if taken[0].is_relayed {
+                    // Never ban 127.0.0.1 in `pairing_limiter` and never destroy configured
+                    // `relay_bridges`. Block relay accepts via `relay_blocked_until` and
+                    // disconnect all currently connected relayed clients.
+                    if !dur.is_zero() {
+                        let until = relay_block_expiry_secs(dur);
+                        self.relay_blocked_until.fetch_max(until, Ordering::AcqRel);
+                    }
+                    let mut idx = 0;
+                    while idx < guard.len() {
+                        if guard[idx].is_relayed {
+                            taken.push(guard.swap_remove(idx));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                } else {
+                    let remote_ip = canonical_ip(taken[0].conn.remote_address().ip());
+                    if let Ok(mut lim) = self.pairing_limiter.lock() {
+                        lim.block_ip_for(remote_ip, dur, Instant::now());
+                    }
+                }
+            }
+
+            let mut removed_any_unmuted = false;
+            for client in &taken {
+                if !client.audio_muted.load(Ordering::Acquire) {
+                    removed_any_unmuted = true;
+                }
+                if let Ok(mut fec_map) = self.active_clients_fec.lock() {
+                    fec_map.remove(&client.client_id);
+                }
+                if let Ok(mut wan_map) = self.mux_socket.authenticated_wan_ips.lock() {
+                    wan_map.remove(&client.client_id);
+                }
+                if !client.is_relayed {
+                    let remote_ip = canonical_ip(client.conn.remote_address().ip());
+                    if let Ok(mut punched) = self.mux_socket.punched_wan_peers.lock() {
+                        punched.remove(&remote_ip);
+                    }
+                }
+            }
+
+            let all_remaining_muted = removed_any_unmuted
+                && !guard.is_empty()
+                && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
+            (taken, all_remaining_muted)
+        };
+
+        let cb = self.security_audit.lock().ok().and_then(|g| g.clone());
+        for active in &removed_clients {
+            let remote_addr = active.conn.remote_address();
+            if let Some(ref cb) = cb {
+                let (method, detail) = match block_duration {
+                    Some(dur) => (
+                        "host_kick_block".to_owned(),
+                        format!("{clean_reason} (block={}s)", dur.as_secs()),
+                    ),
+                    None => ("host_kick".to_owned(), clean_reason.clone()),
+                };
+                cb(SecurityAuditEvent {
+                    kind: SecurityAuditKind::ClientKicked,
+                    remote_addr,
+                    client_name: active.client_name.clone(),
+                    method,
+                    detail,
+                });
+            }
+            let _ = active
+                .control_tx
+                .try_send(ControlMessage::Disconnect {
+                    reason: clean_reason.clone(),
+                });
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let disconnected_count = removed_clients.len();
+        for active in removed_clients {
+            active.conn.close(0u32.into(), clean_reason.as_bytes());
+        }
+
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        for _ in 0..disconnected_count {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => return true,
+                _ = self.event_tx.send(HostEvent::ClientDisconnected {
+                    reason: clean_reason.clone(),
+                }) => {}
+            }
+        }
+        if notify_all_muted {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = self.event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+            }
+        }
+        true
+    }
+
+    /// Immediately disconnects all currently connected remote clients (e.g. from the controlled-PC
     /// floating session badge or Dashboard `Kick` button), sending a clean
-    /// `ControlMessage::Disconnect`, closing the QUIC connection, and emitting
-    /// `HostEvent::ClientDisconnected`. Returns `true` if an active client was disconnected.
+    /// `ControlMessage::Disconnect`, closing the QUIC connection(s), and emitting
+    /// `HostEvent::ClientDisconnected`. Returns `true` if at least one active client was disconnected.
     pub async fn disconnect_active_client(&self, reason: &str) -> bool {
         self.kick_active_client(reason, None).await
     }
 
-    /// Kicks the currently connected remote client immediately, optionally applying a temporary
+    /// Kicks all active clients and blocks their IPs for `duration`.
+    pub async fn kick_and_block_active_client(&self, reason: &str, duration: Duration) -> bool {
+        self.kick_active_client(reason, Some(duration)).await
+    }
+
+    /// Kicks all currently connected remote clients immediately, optionally applying a temporary
     /// IP reconnect ban (`block_duration`) so unwanted guests cannot reconnect right back.
     /// Always emits `HostEvent::ClientDisconnected` so host capture/resolution/badge clean up
     /// synchronously without missing a disconnect event.
@@ -2369,59 +3422,71 @@ impl QuicHostServer {
         block_duration: Option<Duration>,
     ) -> bool {
         let clean_reason = sanitize_disconnect_reason(reason);
-        let active = {
-            let mut guard = self.active_client.write().await;
-            let taken = guard.take();
-            if let Some(ref client) = taken {
-                let remote_ip = canonical_ip(client.conn.remote_address().ip());
-                if let Ok(mut fec_guard) = self.active_client_fec.lock() {
-                    *fec_guard = None;
-                }
-                if let Ok(mut wan_guard) = self.mux_socket.authenticated_wan_ip.lock() {
-                    *wan_guard = None;
-                }
-                if let Ok(mut punched) = self.mux_socket.punched_wan_peers.lock() {
-                    punched.remove(&remote_ip);
-                }
-                if let Some(dur) = block_duration {
-                    if let Ok(mut lim) = self.pairing_limiter.lock() {
-                        lim.block_ip_for(remote_ip, dur, Instant::now());
+        let kicked: Vec<ActiveClient> = {
+            let mut guard = self.active_clients.write().await;
+            if guard.is_empty() {
+                return false;
+            }
+            let taken: Vec<ActiveClient> = guard.drain(..).collect();
+            if let Ok(mut fec_map) = self.active_clients_fec.lock() {
+                fec_map.clear();
+            }
+            if let Ok(mut wan_map) = self.mux_socket.authenticated_wan_ips.lock() {
+                wan_map.clear();
+            }
+            for client in &taken {
+                if client.is_relayed {
+                    if let Some(dur) = block_duration {
+                        if !dur.is_zero() {
+                            let until = relay_block_expiry_secs(dur);
+                            self.relay_blocked_until.fetch_max(until, Ordering::AcqRel);
+                        }
+                    }
+                } else {
+                    let remote_ip = canonical_ip(client.conn.remote_address().ip());
+                    if let Ok(mut punched) = self.mux_socket.punched_wan_peers.lock() {
+                        punched.remove(&remote_ip);
+                    }
+                    if let Some(dur) = block_duration {
+                        if let Ok(mut lim) = self.pairing_limiter.lock() {
+                            lim.block_ip_for(remote_ip, dur, Instant::now());
+                        }
                     }
                 }
             }
             taken
         };
-        let Some(active) = active else {
-            return false;
-        };
 
-        let remote_addr = active.conn.remote_address();
         let cb = self.security_audit.lock().ok().and_then(|g| g.clone());
-        if let Some(cb) = cb {
-            let (method, detail) = match block_duration {
-                Some(dur) => (
-                    "host_kick_block".to_owned(),
-                    format!("{clean_reason} (block={}s)", dur.as_secs()),
-                ),
-                None => ("host_kick".to_owned(), clean_reason.clone()),
-            };
-            cb(SecurityAuditEvent {
-                kind: SecurityAuditKind::ClientKicked,
-                remote_addr,
-                client_name: active.client_name.clone(),
-                method,
-                detail,
-            });
+        for active in &kicked {
+            let remote_addr = active.conn.remote_address();
+            if let Some(ref cb) = cb {
+                let (method, detail) = match block_duration {
+                    Some(dur) => (
+                        "host_kick_block".to_owned(),
+                        format!("{clean_reason} (block={}s)", dur.as_secs()),
+                    ),
+                    None => ("host_kick".to_owned(), clean_reason.clone()),
+                };
+                cb(SecurityAuditEvent {
+                    kind: SecurityAuditKind::ClientKicked,
+                    remote_addr,
+                    client_name: active.client_name.clone(),
+                    method,
+                    detail,
+                });
+            }
+            let _ = active
+                .control_tx
+                .try_send(ControlMessage::Disconnect {
+                    reason: clean_reason.clone(),
+                });
         }
-
-        let _ = active
-            .control_tx
-            .try_send(ControlMessage::Disconnect {
-                reason: clean_reason.clone(),
-            });
         tokio::time::sleep(Duration::from_millis(40)).await;
-        active.conn.close(0u32.into(), clean_reason.as_bytes());
-        // Emit `HostEvent::ClientDisconnected` directly since we atomically cleared `active_client`
+        for active in kicked {
+            active.conn.close(0u32.into(), clean_reason.as_bytes());
+        }
+        // Emit `HostEvent::ClientDisconnected` directly since we atomically cleared `active_clients`
         // (making `was_active == false` in `handle_host_connection`, guaranteeing exactly 1 event).
         // Guard against a newer client connecting during the 40ms grace window AND race against
         // host shutdown so a full channel can never hang shutdown.
@@ -2440,15 +3505,17 @@ impl QuicHostServer {
     /// Synchronously signals shutdown and closes the QUIC endpoint without awaiting.
     pub fn shutdown_nonblocking(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.disable_udp_relay();
         self.endpoint.close(0u32.into(), b"host shutdown");
-        if let Ok(mut guard) = self.active_client.try_write() {
-            if let Some(active) = guard.take() {
+        if let Ok(mut guard) = self.active_clients.try_write() {
+            for active in guard.drain(..) {
                 active.conn.close(0u32.into(), b"host shutdown");
             }
         } else {
-            let active_client = Arc::clone(&self.active_client);
+            let active_clients = Arc::clone(&self.active_clients);
             self.runtime_handle.spawn(async move {
-                if let Some(active) = active_client.write().await.take() {
+                let mut guard = active_clients.write().await;
+                for active in guard.drain(..) {
                     active.conn.close(0u32.into(), b"host shutdown");
                 }
             });
@@ -2457,8 +3524,12 @@ impl QuicHostServer {
 
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(active) = self.active_client.write().await.take() {
-            active.conn.close(0u32.into(), b"host shutdown");
+        self.disable_udp_relay();
+        {
+            let mut guard = self.active_clients.write().await;
+            for active in guard.drain(..) {
+                active.conn.close(0u32.into(), b"host shutdown");
+            }
         }
         self.endpoint.close(0u32.into(), b"host shutdown");
     }
@@ -2540,6 +3611,26 @@ async fn handle_incoming_friend_request(
             &resp,
             5,
             b"host paused",
+        )
+        .await;
+    }
+
+    if req.is_relayed && current_unix_secs() < shared.relay_blocked_until.load(Ordering::Acquire) {
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::FriendRequest,
+            remote_addr,
+            req.from_name.clone(),
+            "rate_limit",
+            format!("from={} blocked: relay temporarily blocked", req.from_tag),
+        );
+        let resp = make_reject("Relay temporaneamente bloccato dall'host".to_owned());
+        return write_friend_request_response_and_close(
+            &conn,
+            &mut ctrl_send,
+            &resp,
+            3,
+            b"relay temporarily blocked",
         )
         .await;
     }
@@ -2761,12 +3852,19 @@ async fn handle_host_connection(
     handshake_permit: OwnedSemaphorePermit,
     shared: HostSharedState,
     mut shutdown_rx: watch::Receiver<bool>,
+    is_from_relay_bridge: bool,
 ) -> Result<(), TransportError> {
     let hello_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let conn = connecting
             .await
             .map_err(|e| TransportError::Connection(e.to_string()))?;
         let remote_addr = conn.remote_address();
+        let is_relayed = is_from_relay_bridge
+            || shared
+                .relay_bridge_addrs
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains(&remote_addr));
 
         // Accept the mandatory Control bi-stream first.
         let (ctrl_send, mut ctrl_recv) = conn
@@ -2814,6 +3912,7 @@ async fn handle_host_connection(
                         max_height,
                         max_fps,
                         view_only: false,
+                        is_relayed,
                     },
                     pairing_code,
                 )
@@ -2850,6 +3949,7 @@ async fn handle_host_connection(
                     from_cert_sha256: normalized_cert,
                     proposed_secret,
                     security_code,
+                    is_relayed,
                 })
             }
             _ => {
@@ -2881,6 +3981,28 @@ async fn handle_host_connection(
             .await;
         }
     };
+
+    if peer_info.is_relayed
+        && current_unix_secs() < shared.relay_blocked_until.load(Ordering::Acquire)
+    {
+        let reason_msg = "Relay temporaneamente bloccato dall'host";
+        emit_security_audit(
+            &shared,
+            SecurityAuditKind::RateLimited,
+            peer_info.remote_addr,
+            peer_info.client_name.clone(),
+            "relay_handshake",
+            reason_msg,
+        );
+        let reject = encode_message(&ControlMessage::Disconnect {
+            reason: reason_msg.to_owned(),
+        })?;
+        let _ = write_framed(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        conn.close(3u32.into(), b"relay temporarily blocked");
+        return Err(TransportError::PairingRejected);
+    }
 
     // Enforce pairing / host-kick IP bans unconditionally (even when `require_pairing_code == false`).
     let remote_ip = peer_info.remote_addr.ip();
@@ -2936,10 +4058,14 @@ async fn handle_host_connection(
 
     // Authorize outside the 5s network handshake timeout so interactive Parsec-style approval
     // prompts via `auth_hook` have up to 30s without blocking Tokio or timing out prematurely.
+    let is_from_relay_bridge = peer_info.is_relayed;
     let mut input_allowed = true;
     if shared.host_cfg.require_pairing_code {
 
-        let from_trusted_network = is_trusted_local_or_tailscale_ip(remote_ip);
+        // SECURITY: Persistent personal access keys are NEVER accepted from public WAN IPs
+        // OR via an untrusted E2E UDP relay bridge (even though the local bridge connects over loopback).
+        let from_trusted_network =
+            !is_from_relay_bridge && is_trusted_local_or_tailscale_ip(remote_ip);
         let provided_trimmed = pairing_code.as_deref().unwrap_or("").trim();
         let normalized_provided = provided_trimmed.to_ascii_uppercase();
         let normalized_expected = shared.expected_pairing_code.trim().to_ascii_uppercase();
@@ -2972,6 +4098,7 @@ async fn handle_host_connection(
                     client_name: peer_info.client_name.clone(),
                     client_platform: peer_info.client_platform,
                     provided_code: provided_trimmed.to_owned(),
+                    is_relayed: is_from_relay_bridge,
                 };
                 let hook_res = tokio::select! {
                     _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -3069,13 +4196,58 @@ async fn handle_host_connection(
 
     peer_info.view_only = !input_allowed;
 
+    // Enforce multi-client capacity (when max_clients > 1, reject excess clients cleanly before Welcome).
+    let max_cap = shared
+        .max_clients
+        .load(Ordering::Acquire)
+        .clamp(1, MAX_SUPPORTED_CLIENTS);
+    let existing_clients_count = shared.active_clients.read().await.len();
+    if max_cap > 1 && existing_clients_count >= max_cap {
+        let reason = format!("Host client limit reached (max {max_cap})");
+        let reject = encode_message(&ControlMessage::Disconnect {
+            reason: reason.clone(),
+        })?;
+        let _ = write_framed(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        conn.close(5u32.into(), reason.as_bytes());
+        return Err(TransportError::Handshake(reason));
+    }
+
+    let live_codec = CodecId::try_from(shared.live_video_codec.load(Ordering::Acquire))
+        .ok()
+        .filter(|c| c.is_video());
     let selected_codec = if shared.host_cfg.host_platform == PlatformKind::Android {
         // Android MediaProjection phone host encodes H.264 only; advertise the real codec in Welcome.
         shared.host_cfg.default_codec
+    } else if max_cap > 1 && existing_clients_count > 0 && live_codec.is_some() {
+        // Multi-client shared stream: advertise the live encoder's actual active codec.
+        live_codec.unwrap_or(CodecId::H264)
     } else {
-        match peer_info.preferred_codec {
-            CodecId::H264 | CodecId::Hevc => peer_info.preferred_codec,
+        let av1_ok = shared.host_av1_encode_supported.load(Ordering::Acquire);
+        let hevc_ok = shared.host_hevc_encode_supported.load(Ordering::Acquire);
+        let requested = match peer_info.preferred_codec {
+            CodecId::H264 | CodecId::Hevc | CodecId::Av1 => peer_info.preferred_codec,
             CodecId::Opus => shared.host_cfg.default_codec,
+        };
+        match requested {
+            CodecId::Av1 => {
+                if av1_ok {
+                    CodecId::Av1
+                } else if hevc_ok {
+                    CodecId::Hevc
+                } else {
+                    CodecId::H264
+                }
+            }
+            CodecId::Hevc => {
+                if hevc_ok {
+                    CodecId::Hevc
+                } else {
+                    CodecId::H264
+                }
+            }
+            CodecId::H264 | CodecId::Opus => CodecId::H264,
         }
     };
 
@@ -3097,42 +4269,222 @@ async fn handle_host_connection(
     // Release handshake concurrency slot immediately once handshake + auth completes.
     drop(handshake_permit);
 
-    // Replace any previous active client atomically (connection + outbound channels together).
+    // Register client in the multi-client registry with isolated per-client video writer & channels.
+    let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let access_level = if input_allowed {
+        AccessLevel::FullControl
+    } else {
+        AccessLevel::ViewOnly
+    };
     let (host_ctrl_tx, mut host_ctrl_rx) = mpsc::channel::<ControlMessage>(64);
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardPayload>(32);
+    let (video_tx, mut video_rx) = mpsc::channel::<OutboundClientVideoFrame>(PER_CLIENT_VIDEO_QUEUE_CAP);
+    let client_audio_muted = Arc::new(AtomicBool::new(false));
     let client_supports_fec = Arc::new(AtomicBool::new(false));
-    {
-        let mut guard = shared.active_client.write().await;
-        if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
-            *fec_guard = Some(Arc::clone(&client_supports_fec));
+    let client_has_active_gop = Arc::new(AtomicBool::new(false));
+    let client_last_stream_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let client_video_drops = Arc::new(AtomicU32::new(0));
+    let prev_all_muted = {
+        let mut guard = shared.active_clients.write().await;
+        let was_all_muted = !guard.is_empty()
+            && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
+        let current_cap = shared
+            .max_clients
+            .load(Ordering::Acquire)
+            .clamp(1, MAX_SUPPORTED_CLIENTS);
+        if current_cap == 1 {
+            // Single-client replacement mode: displace prior client without spurious disconnect.
+            let displaced: Vec<ActiveClient> = guard.drain(..).collect();
+            if let Ok(mut fec_map) = shared.active_clients_fec.lock() {
+                fec_map.clear();
+            }
+            if let Ok(mut wan_map) = shared.authenticated_wan_ips.lock() {
+                wan_map.clear();
+            }
+            for prev in displaced {
+                prev.conn.close(0u32.into(), b"replaced by new session");
+            }
+        } else if guard.len() >= current_cap {
+            let reason = format!("Host client limit reached (max {current_cap})");
+            conn.close(5u32.into(), reason.as_bytes());
+            return Err(TransportError::Handshake(reason));
         }
-        if let Ok(mut wan_guard) = shared.authenticated_wan_ip.lock() {
-            let canon_ip = canonical_ip(peer_info.remote_addr.ip());
-            *wan_guard = if is_trusted_local_or_tailscale_ip(canon_ip) {
-                None
-            } else {
-                Some(canon_ip)
-            };
+
+        if let Ok(mut fec_map) = shared.active_clients_fec.lock() {
+            fec_map.insert(client_id, Arc::clone(&client_supports_fec));
         }
-        if let Some(prev) = guard.replace(ActiveClient {
+        let canon_ip = canonical_ip(peer_info.remote_addr.ip());
+        if !is_trusted_local_or_tailscale_ip(canon_ip) {
+            if let Ok(mut wan_map) = shared.authenticated_wan_ips.lock() {
+                wan_map.insert(client_id, canon_ip);
+            }
+        }
+        guard.push(ActiveClient {
+            client_id,
             conn: conn.clone(),
+            peer_addr: peer_info.remote_addr,
+            platform: peer_info.client_platform,
             client_name: peer_info.client_name.clone(),
+            access_level,
+            is_relayed: peer_info.is_relayed,
+            audio_muted: Arc::clone(&client_audio_muted),
             control_tx: host_ctrl_tx.clone(),
             clipboard_tx: clip_tx,
-            video_stream: Arc::new(tokio::sync::Mutex::new(None)),
-            next_gop_id: Arc::new(AtomicU32::new(1)),
-            has_active_gop: Arc::new(AtomicBool::new(false)),
-            last_stream_frame_at: Arc::new(Mutex::new(None)),
+            video_tx,
+            has_active_gop: Arc::clone(&client_has_active_gop),
+            last_stream_frame_at: Arc::clone(&client_last_stream_at),
             supports_fec: Arc::clone(&client_supports_fec),
-            input_allowed,
-        }) {
-            prev.conn.close(0u32.into(), b"replaced by new session");
-        }
-    }
+            consecutive_video_drops: client_video_drops,
+        });
+        was_all_muted
+    };
     let _ = shared
         .event_tx
         .send(HostEvent::ClientConnected(peer_info))
         .await;
+    if prev_all_muted {
+        let _ = shared.event_tx.try_send(HostEvent::AudioMuteChanged(false));
+    }
+
+    // Isolated per-client MoQ Per-GOP Uni-Stream video writer task (zero inter-client HoL).
+    let conn_video_out = conn.clone();
+    let has_gop_writer = Arc::clone(&client_has_active_gop);
+    let last_stream_writer = Arc::clone(&client_last_stream_at);
+    let mut sd_video_out = shutdown_rx.clone();
+    let video_out_task = tokio::spawn(async move {
+        let next_gop_id = AtomicU32::new(1);
+        let mut active_stream: Option<ActiveVideoStream> = None;
+        let mut combined_hdr = [0u8; VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN];
+        let mut consecutive_timeouts = 0u32;
+
+        loop {
+            let frame = tokio::select! {
+                _ = wait_for_shutdown(&mut sd_video_out) => break,
+                maybe = video_rx.recv() => {
+                    let Some(frame) = maybe else { break; };
+                    frame
+                }
+            };
+
+            let Ok(payload_len) = u32::try_from(frame.payload.len()) else {
+                continue;
+            };
+            let hdr_len: usize;
+            if frame.is_keyframe {
+                if let Some(mut old) = active_stream.take() {
+                    let _ = old.send.finish();
+                }
+                let gop_id = next_non_zero_gop_id(&next_gop_id);
+                let open_res = tokio::select! {
+                    _ = wait_for_shutdown(&mut sd_video_out) => break,
+                    res = tokio::time::timeout(VIDEO_STREAM_OPEN_TIMEOUT, conn_video_out.open_uni()) => res,
+                };
+                let send = match open_res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(_)) => {
+                        has_gop_writer.store(false, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        has_gop_writer.store(false, Ordering::Release);
+                        consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                        if consecutive_timeouts >= SLOW_CLIENT_EVICT_WRITE_TIMEOUTS {
+                            tracing::warn!(
+                                client_id,
+                                consecutive_timeouts,
+                                "evicting stalled client after repeated GOP open timeouts"
+                            );
+                            conn_video_out.close(6u32.into(), b"client video stream stalled");
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let _ = send.set_priority(gop_id.min(i32::MAX as u32) as i32);
+
+                combined_hdr[0] = STREAM_TAG_VIDEO;
+                combined_hdr[1..5].copy_from_slice(&gop_id.to_be_bytes());
+                let f = VIDEO_STREAM_HEADER_LEN;
+                combined_hdr[f..f + 4].copy_from_slice(&payload_len.to_be_bytes());
+                combined_hdr[f + 4..f + 8].copy_from_slice(&frame.frame_id.to_be_bytes());
+                combined_hdr[f + 8..f + 12].copy_from_slice(&frame.timestamp_us.to_be_bytes());
+                combined_hdr[f + 12] = frame.codec as u8;
+                combined_hdr[f + 13] = VIDEO_FRAME_FLAG_KEYFRAME;
+                hdr_len = VIDEO_STREAM_HEADER_LEN + VIDEO_FRAME_RECORD_HEADER_LEN;
+                active_stream = Some(ActiveVideoStream { gop_id, send });
+            } else {
+                if active_stream.is_none() {
+                    continue;
+                }
+                combined_hdr[0..4].copy_from_slice(&payload_len.to_be_bytes());
+                combined_hdr[4..8].copy_from_slice(&frame.frame_id.to_be_bytes());
+                combined_hdr[8..12].copy_from_slice(&frame.timestamp_us.to_be_bytes());
+                combined_hdr[12] = frame.codec as u8;
+                combined_hdr[13] = 0;
+                hdr_len = VIDEO_FRAME_RECORD_HEADER_LEN;
+            }
+
+            let write_res = {
+                let Some(stream) = active_stream.as_mut() else {
+                    continue;
+                };
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut sd_video_out) => break,
+                    res = tokio::time::timeout(VIDEO_FRAME_WRITE_TIMEOUT, async {
+                        stream.send.write_all(&combined_hdr[..hdr_len]).await?;
+                        stream.send.write_all(&frame.payload).await
+                    }) => res,
+                }
+            };
+
+            match write_res {
+                Ok(Ok(())) => {
+                    consecutive_timeouts = 0;
+                    if frame.is_keyframe
+                        || frame.payload.len()
+                            > FEC_HYBRID_MAX_FRAME_BYTES.min(FEC_MAX_FRAME_BYTES)
+                    {
+                        if let Ok(mut last_ts) = last_stream_writer.lock() {
+                            *last_ts = Some(Instant::now());
+                        }
+                    }
+                    if frame.is_keyframe {
+                        has_gop_writer.store(true, Ordering::Release);
+                    }
+                }
+                Ok(Err(_)) => {
+                    has_gop_writer.store(false, Ordering::Release);
+                    if let Some(mut stale) = active_stream.take() {
+                        let _ = stale.send.reset(0u32.into());
+                    }
+                }
+                Err(_) => {
+                    has_gop_writer.store(false, Ordering::Release);
+                    if let Some(mut stale) = active_stream.take() {
+                        tracing::warn!(
+                            client_id,
+                            gop_id = stale.gop_id,
+                            frame_id = frame.frame_id,
+                            is_keyframe = frame.is_keyframe,
+                            bytes = frame.payload.len(),
+                            "per-client video frame send timed out; resetting GOP stream"
+                        );
+                        let _ = stale.send.reset(0u32.into());
+                    }
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                    if consecutive_timeouts >= SLOW_CLIENT_EVICT_WRITE_TIMEOUTS {
+                        tracing::warn!(
+                            client_id,
+                            consecutive_timeouts,
+                            "evicting stalled client after repeated video write timeouts"
+                        );
+                        conn_video_out.close(6u32.into(), b"client video stream stalled");
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     // Outbound host control writer (Pong, DisplayList, HostTelemetry).
     let mut sd_ctrl_out = shutdown_rx.clone();
@@ -3164,6 +4516,8 @@ async fn handle_host_connection(
     let evt_ctrl = shared.event_tx.clone();
     let conn_ctrl = conn.clone();
     let fec_flag_ctrl = Arc::clone(&client_supports_fec);
+    let audio_muted_ctrl = Arc::clone(&client_audio_muted);
+    let active_clients_ctrl = Arc::clone(&shared.active_clients);
     let allow_host_control = input_allowed;
     let mut sd_ctrl = shutdown_rx.clone();
     let ctrl_task = tokio::spawn(async move {
@@ -3189,7 +4543,17 @@ async fn handle_host_connection(
                     let _ = evt_ctrl.try_send(HostEvent::KeyframeRequested);
                 }
                 ControlMessage::BitrateHint { target_kbps } => {
-                    let _ = evt_ctrl.try_send(HostEvent::BitrateHint { target_kbps });
+                    let allow_bitrate_hint = if allow_host_control {
+                        true
+                    } else {
+                        let guard = active_clients_ctrl.read().await;
+                        !guard
+                            .iter()
+                            .any(|c| c.access_level == AccessLevel::FullControl)
+                    };
+                    if allow_bitrate_hint {
+                        let _ = evt_ctrl.try_send(HostEvent::BitrateHint { target_kbps });
+                    }
                 }
                 ControlMessage::ClientCapabilities { supports_fec, .. } => {
                     fec_flag_ctrl.store(supports_fec, Ordering::Release);
@@ -3205,7 +4569,15 @@ async fn handle_host_connection(
                     }
                 }
                 ControlMessage::SetAudioMute { muted } => {
-                    let _ = evt_ctrl.try_send(HostEvent::AudioMuteChanged(muted));
+                    audio_muted_ctrl.store(muted, Ordering::Release);
+                    let all_muted = {
+                        let guard = active_clients_ctrl.read().await;
+                        !guard.is_empty()
+                            && guard
+                                .iter()
+                                .all(|c| c.audio_muted.load(Ordering::Acquire))
+                    };
+                    let _ = evt_ctrl.try_send(HostEvent::AudioMuteChanged(all_muted));
                 }
                 ControlMessage::PowerAction { action } => {
                     if allow_host_control {
@@ -3238,6 +4610,16 @@ async fn handle_host_connection(
                 ControlMessage::SetSessionMode { kvm_only } => {
                     if allow_host_control {
                         let _ = evt_ctrl.try_send(HostEvent::SessionModeChanged { kvm_only });
+                    }
+                }
+                ControlMessage::SetPrivacyMode { enabled } => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::PrivacyModeChanged { enabled });
+                    }
+                }
+                ControlMessage::SetChromaMode(mode) => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::ChromaModeChanged { mode });
                     }
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -3297,7 +4679,7 @@ async fn handle_host_connection(
         }
     });
 
-    // Inbound QUIC datagram reader for TwinDesk tdv2 zero-HoL mouse move lane.
+    // Inbound QUIC datagram reader for zero-HoL mouse (`0x49`), gamepad (`0x47`), and mic (`0x4D`).
     let evt_dgram = shared.event_tx.clone();
     let conn_dgram_in = conn.clone();
     let allow_dgram_input = input_allowed;
@@ -3315,15 +4697,33 @@ async fn handle_host_connection(
             if !allow_dgram_input {
                 continue;
             }
-            if let Some((seq, x_norm, y_norm)) = decode_mouse_move_datagram(&bytes) {
-                if seq <= last_applied_mouse_seq {
-                    continue;
+            match bytes.first().copied() {
+                Some(INPUT_DATAGRAM_MAGIC) => {
+                    if let Some((seq, x_norm, y_norm)) = decode_mouse_move_datagram(&bytes) {
+                        if seq <= last_applied_mouse_seq {
+                            continue;
+                        }
+                        last_applied_mouse_seq = seq;
+                        let _ = evt_dgram.try_send(HostEvent::Input(InputEvent::MouseMoveAbs {
+                            x_norm,
+                            y_norm,
+                        }));
+                    }
                 }
-                last_applied_mouse_seq = seq;
-                let _ = evt_dgram.try_send(HostEvent::Input(InputEvent::MouseMoveAbs {
-                    x_norm,
-                    y_norm,
-                }));
+                Some(GAMEPAD_DATAGRAM_MAGIC) => {
+                    if let Some(state) = decode_gamepad_datagram(&bytes) {
+                        let _ = evt_dgram.try_send(HostEvent::GamepadState(state));
+                    }
+                }
+                Some(MIC_DATAGRAM_MAGIC) => {
+                    if let Some((seq, opus)) = decode_mic_datagram(&bytes) {
+                        let _ = evt_dgram.try_send(HostEvent::MicAudioPacket {
+                            seq,
+                            opus_data: opus.to_vec(),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -3431,27 +4831,29 @@ async fn handle_host_connection(
         });
     }
 
+    video_out_task.abort();
     ctrl_task.abort();
     ctrl_out_task.abort();
     clip_out_task.abort();
     dgram_in_task.abort();
 
-    let was_active = {
-        let mut guard = shared.active_client.write().await;
-        if guard
-            .as_ref()
-            .is_some_and(|active| active.conn.stable_id() == conn.stable_id())
-        {
-            *guard = None;
-            if let Ok(mut fec_guard) = shared.active_client_fec.lock() {
-                *fec_guard = None;
+    let (was_active, notify_all_muted) = {
+        let mut guard = shared.active_clients.write().await;
+        if let Some(pos) = guard.iter().position(|c| c.client_id == client_id) {
+            let removed = guard.swap_remove(pos);
+            let was_unmuted = !removed.audio_muted.load(Ordering::Acquire);
+            if let Ok(mut fec_map) = shared.active_clients_fec.lock() {
+                fec_map.remove(&client_id);
             }
-            if let Ok(mut wan_guard) = shared.authenticated_wan_ip.lock() {
-                *wan_guard = None;
+            if let Ok(mut wan_map) = shared.authenticated_wan_ips.lock() {
+                wan_map.remove(&client_id);
             }
-            true
+            let all_remaining_muted = was_unmuted
+                && !guard.is_empty()
+                && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
+            (true, all_remaining_muted)
         } else {
-            false
+            (false, false)
         }
     };
     if was_active {
@@ -3460,6 +4862,12 @@ async fn handle_host_connection(
             _ = shared.event_tx.send(HostEvent::ClientDisconnected {
                 reason: "connection closed".to_owned(),
             }) => {}
+        }
+        if notify_all_muted {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = shared.event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+            }
         }
     }
     Ok(())
@@ -3510,6 +4918,11 @@ pub enum ClientEvent {
         zero_copy: bool,
         fec_active: bool,
     },
+    GamepadRumble {
+        controller_idx: u8,
+        large_motor: u8,
+        small_motor: u8,
+    },
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -3524,6 +4937,7 @@ pub struct QuicClientSession {
     mouse_retransmit_state: Arc<Mutex<Option<PendingMouseDatagram>>>,
     mouse_retransmit_notify: Arc<Notify>,
     file_sync_handler: Arc<Mutex<Option<FileSyncStreamHandler>>>,
+    relay_bridge: Mutex<Option<RelayUdpBridge>>,
     abr: Arc<Mutex<AbrController>>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -3727,6 +5141,32 @@ impl QuicClientSession {
             _ => Err(TransportError::Handshake(
                 "unexpected response to FriendRequest".to_owned(),
             )),
+        }
+    }
+
+    /// Connects a QUIC client session through a zero-knowledge `RLY1` UDP relay server
+    /// (`relay_addr` + 16-byte `token`). TLS 1.3 remains 100% end-to-end encrypted between
+    /// client and host; the relay sees only opaque QUIC ciphertext.
+    pub async fn connect_via_udp_relay(
+        relay_addr: SocketAddr,
+        token: [u8; RELAY_TOKEN_LEN],
+        expected_cert_sha256: Option<&str>,
+        hello: ControlMessage,
+        profile: QualityProfile,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        let bridge = RelayUdpBridge::start_for_client(relay_addr, token).await?;
+        let local_target = bridge.local_addr();
+        match Self::connect(local_target, expected_cert_sha256, hello, profile).await {
+            Ok((session, events)) => {
+                if let Ok(mut guard) = session.relay_bridge.lock() {
+                    *guard = Some(bridge);
+                }
+                Ok((session, events))
+            }
+            Err(err) => {
+                bridge.stop();
+                Err(err)
+            }
         }
     }
 
@@ -4134,6 +5574,17 @@ impl QuicClientSession {
                             display_count,
                             zero_copy,
                             fec_active,
+                        });
+                    }
+                    ControlMessage::GamepadRumble {
+                        controller_idx,
+                        large_motor,
+                        small_motor,
+                    } => {
+                        let _ = evt_ctrl.try_send(ClientEvent::GamepadRumble {
+                            controller_idx,
+                            large_motor,
+                            small_motor,
                         });
                     }
                     ControlMessage::Disconnect { reason } => {
@@ -4766,7 +6217,7 @@ impl QuicClientSession {
                             let _ = recv.stop(0u32.into());
                             break;
                         };
-                        if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
+                        if !codec.is_video() {
                             let _ = recv.stop(0u32.into());
                             break;
                         }
@@ -4866,6 +6317,7 @@ impl QuicClientSession {
                 mouse_retransmit_state,
                 mouse_retransmit_notify,
                 file_sync_handler,
+                relay_bridge: Mutex::new(None),
                 abr,
                 closed,
                 shutdown_tx,
@@ -5101,6 +6553,70 @@ impl QuicClientSession {
             .map_err(|_| TransportError::ChannelClosed)
     }
 
+    pub async fn set_privacy_mode(&self, enabled: bool) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::SetPrivacyMode { enabled };
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    pub async fn set_chroma_mode(&self, mode: ChromaMode) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::SetChromaMode(mode);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a 14-byte ultra-low-latency gamepad state datagram (`0x47`) directly via QUIC datagrams (zero-HoL).
+    pub fn send_gamepad_state(&self, state: GamepadState) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let pkt = encode_gamepad_datagram(state)?;
+        if !self
+            .conn
+            .max_datagram_size()
+            .is_some_and(|max| max >= GAMEPAD_DATAGRAM_LEN)
+        {
+            return Err(TransportError::Stream(
+                "peer does not support QUIC datagrams for gamepad input".to_owned(),
+            ));
+        }
+        self.conn
+            .send_datagram(Bytes::copy_from_slice(&pkt))
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+
+    /// Sends a 48 kHz mono Opus microphone datagram (`0x4D`) directly via QUIC datagrams (zero-HoL).
+    pub fn send_mic_audio(&self, seq: u16, opus_data: &[u8]) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let pkt = encode_mic_datagram(seq, opus_data)?;
+        if !self
+            .conn
+            .max_datagram_size()
+            .is_some_and(|max| max >= pkt.len())
+        {
+            return Err(TransportError::Stream(
+                "mic Opus datagram exceeds peer max datagram size".to_owned(),
+            ));
+        }
+        self.conn
+            .send_datagram(Bytes::from(pkt))
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+
     #[cfg(test)]
     pub(crate) fn quic_udp_tx_bytes(&self) -> u64 {
         self.conn.stats().udp_tx.bytes
@@ -5144,6 +6660,11 @@ impl QuicClientSession {
         let _ = self.shutdown_tx.send(true);
         self.conn.close(0u32.into(), reason.as_bytes());
         self.endpoint.close(0u32.into(), reason.as_bytes());
+        if let Ok(mut guard) = self.relay_bridge.lock() {
+            if let Some(bridge) = guard.take() {
+                bridge.stop();
+            }
+        }
     }
 }
 
@@ -5408,6 +6929,7 @@ mod tests {
             },
         )
         .expect("bind host");
+        server.set_max_clients(1);
         let addr = server.local_addr();
 
         let make_hello = |name: &str| ControlMessage::Hello {
@@ -8277,7 +9799,7 @@ mod tests {
             allow_public_wan: Arc::new(AtomicBool::new(false)),
             punched_wan_peers: Arc::new(Mutex::new(HashMap::new())),
             stun_servers: Arc::new(Mutex::new(HashMap::new())),
-            authenticated_wan_ip: Arc::new(Mutex::new(None)),
+            authenticated_wan_ips: Arc::new(Mutex::new(HashMap::new())),
             wan_dropped_packets: Arc::new(AtomicU64::new(0)),
             raw_rx_tx: raw_tx,
             _drop_signal: SocketDropSignal(Arc::new((Mutex::new(false), Condvar::new()))),
@@ -8312,5 +9834,1176 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 47984)
         );
         assert!(raw_rx.try_recv().is_err(), "no foreign or non-STUN packets in raw_rx");
+    }
+
+    #[tokio::test]
+    async fn multi_client_fanout_cap_enforcement_and_individual_kick() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::Av1,
+                width: 2560,
+                height: 1440,
+                fps: 120,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind host");
+        assert_eq!(server.max_clients(), DEFAULT_MAX_CLIENTS);
+        server.set_max_clients(2);
+        assert_eq!(server.max_clients(), 2);
+        server.set_host_av1_encode_supported(true);
+
+        let addr = server.local_addr();
+        let make_hello = |name: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: name.to_owned(),
+            preferred_codec: CodecId::Av1,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 120,
+            pairing_code: None,
+        };
+
+        let (c1, mut ev1) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("Player-1"),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("client 1 connects");
+        assert_eq!(c1.welcome().selected_codec, CodecId::Av1);
+
+        let (c2, mut ev2) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("Player-2"),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("client 2 connects");
+
+        // 3rd client exceeds max_clients=2 and MUST be rejected cleanly without displacing c1/c2!
+        let c3_res = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("Player-3"),
+            QualityProfile::Balanced,
+        )
+        .await;
+        assert!(c3_res.is_err(), "3rd client must be rejected at max_clients=2");
+
+        let info = server.connected_clients_info().await;
+        assert_eq!(info.len(), 2);
+        let p1_id = info
+            .iter()
+            .find(|c| c.client_name == "Player-1")
+            .expect("Player-1 in registry")
+            .client_id;
+        let p2_id = info
+            .iter()
+            .find(|c| c.client_name == "Player-2")
+            .expect("Player-2 in registry")
+            .client_id;
+        assert_ne!(p1_id, p2_id);
+
+        // Fan-out AV1 video keyframe + Opus audio packet to BOTH clients simultaneously!
+        let av1_idr: Vec<u8> = (0..8192usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        server
+            .broadcast_video_frame(1, 8_333, CodecId::Av1, true, &av1_idr)
+            .await
+            .expect("broadcast AV1 IDR");
+        let opus_audio = vec![0xAAu8; 48];
+        server
+            .send_audio_packet(1, 20_000, &opus_audio)
+            .await
+            .expect("broadcast audio");
+
+        for ev_rx in [&mut ev1, &mut ev2] {
+            let mut got_video = false;
+            let mut got_audio = false;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !(got_video && got_audio) {
+                    match ev_rx.recv().await {
+                        Some(ClientEvent::VideoFrame(f))
+                            if f.codec == CodecId::Av1 && f.payload == av1_idr =>
+                        {
+                            got_video = true;
+                        }
+                        Some(ClientEvent::AudioFrame(a)) if a.payload == opus_audio => {
+                            got_audio = true;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            })
+            .await
+            .expect("both clients must receive fanned-out video & audio");
+            assert!(got_video && got_audio);
+        }
+
+        // Kick Player-1 only; Player-2 MUST remain connected!
+        assert!(server.kick_client(p1_id).await);
+        let remaining = server.connected_clients_info().await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].client_id, p2_id);
+        assert!(server.has_client().await);
+
+        // Drain host_events so channel stays clean.
+        while host_events.try_recv().is_ok() {}
+
+        drop(c1);
+        drop(c2);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gamepad_mic_privacy_chroma_rumble_and_view_only_enforcement() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("loopback"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+
+        // Auth hook: "FULL-CODE" -> FullControl, "VIEW-CODE" -> ViewOnly.
+        server.set_auth_hook(Some(Arc::new(|req| match req.provided_code.as_str() {
+            "FULL-CODE" => HostAuthDecision::AllowFullControl,
+            "VIEW-CODE" => HostAuthDecision::AllowViewOnly,
+            _ => HostAuthDecision::Deny("invalid pairing code".to_owned()),
+        })));
+
+        let addr = server.local_addr();
+        let make_hello = |name: &str, code: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: name.to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(code.to_owned()),
+        };
+
+        // 1. Connect ViewOnly client: privacy, chroma, gamepad, mic MUST all be blocked!
+        let (viewer, _viewer_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("Spectator", "VIEW-CODE"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("viewer connects");
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("viewer connected");
+
+        viewer.set_privacy_mode(true).await.expect("send privacy");
+        viewer
+            .set_chroma_mode(ChromaMode::Sharp444)
+            .await
+            .expect("send chroma");
+        viewer
+            .send_gamepad_state(GamepadState {
+                controller_idx: 0,
+                buttons: 0x1000,
+                left_trigger: 200,
+                right_trigger: 100,
+                thumb_lx: 12_345,
+                thumb_ly: -12_345,
+                thumb_rx: 500,
+                thumb_ry: -500,
+            })
+            .expect("send gamepad");
+        viewer
+            .send_mic_audio(7, &[1, 2, 3, 4])
+            .expect("send mic");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(180);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, host_events.recv()).await {
+            assert!(
+                !matches!(
+                    ev,
+                    HostEvent::PrivacyModeChanged { .. }
+                        | HostEvent::ChromaModeChanged { .. }
+                        | HostEvent::GamepadState(_)
+                        | HostEvent::MicAudioPacket { .. }
+                ),
+                "ViewOnly client must NEVER trigger privileged events: got {ev:?}"
+            );
+        }
+
+        // 2. Connect FullControl client alongside ViewOnly client: all 4 events + Rumble work!
+        let (controller, mut ctrl_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("Gamer", "FULL-CODE"),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("full control connects");
+
+        let gp = GamepadState {
+            controller_idx: 1,
+            buttons: 0xF00D,
+            left_trigger: 255,
+            right_trigger: 64,
+            thumb_lx: -30_000,
+            thumb_ly: 30_000,
+            thumb_rx: 4_096,
+            thumb_ry: -4_096,
+        };
+        let mic_payload = vec![0x55, 0x66, 0x77, 0x88, 0x99];
+
+        controller
+            .set_privacy_mode(true)
+            .await
+            .expect("set privacy");
+        controller
+            .set_chroma_mode(ChromaMode::Sharp444)
+            .await
+            .expect("set chroma");
+        controller
+            .send_gamepad_state(gp)
+            .expect("send gamepad state");
+        controller
+            .send_mic_audio(42, &mic_payload)
+            .expect("send mic audio");
+
+        let mut got_privacy = false;
+        let mut got_chroma = false;
+        let mut got_gp = false;
+        let mut got_mic = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(got_privacy && got_chroma && got_gp && got_mic) {
+                match host_events.recv().await {
+                    Some(HostEvent::PrivacyModeChanged { enabled: true }) => got_privacy = true,
+                    Some(HostEvent::ChromaModeChanged {
+                        mode: ChromaMode::Sharp444,
+                    }) => got_chroma = true,
+                    Some(HostEvent::GamepadState(received)) if received == gp => got_gp = true,
+                    Some(HostEvent::MicAudioPacket { seq: 42, opus_data })
+                        if opus_data == mic_payload =>
+                    {
+                        got_mic = true;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("full control events received");
+        assert!(got_privacy && got_chroma && got_gp && got_mic);
+
+        // Host -> Client GamepadRumble feedback.
+        let sent_rumble = server
+            .send_gamepad_rumble(1, 220, 90)
+            .await
+            .expect("send rumble");
+        assert_eq!(sent_rumble, 1);
+
+        let got_rumble = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = ctrl_events.recv().await {
+                if matches!(
+                    ev,
+                    ClientEvent::GamepadRumble {
+                        controller_idx: 1,
+                        large_motor: 220,
+                        small_motor: 90,
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("rumble timeout");
+        assert!(got_rumble);
+
+        drop(viewer);
+        drop(controller);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_rly1_framing_and_quic_e2e_bridge_respects_system_loopback_isolation() {
+        let token_personal = generate_relay_session_token().expect("relay token 1");
+        let token_pin = generate_relay_session_token().expect("relay token 2");
+        let encoded = encode_relay_packet(&token_pin, b"opaque-quic").expect("encode");
+        assert_eq!(&encoded[..4], RELAY_MAGIC);
+        assert_eq!(
+            decode_relay_packet(&encoded),
+            Some((token_pin, b"opaque-quic".as_slice()))
+        );
+        assert!(encode_relay_packet(&[0u8; RELAY_TOKEN_LEN], b"x").is_err());
+        assert!(encode_relay_packet(&token_pin, &[]).is_err());
+        assert!(encode_relay_packet(&token_pin, &vec![0u8; RELAY_MAX_PAYLOAD_BYTES + 1]).is_err());
+
+        // Minimal loopback RLY1 pair-forwarder simulating the untrusted relay server.
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let relay_addr = relay_sock.local_addr().expect("relay addr");
+        let (relay_sd_tx, mut relay_sd_rx) = watch::channel(false);
+        let relay_task = tokio::spawn(async move {
+            let mut peers: HashMap<[u8; RELAY_TOKEN_LEN], (SocketAddr, Option<SocketAddr>)> =
+                HashMap::new();
+            let mut buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            loop {
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut relay_sd_rx) => break,
+                    res = relay_sock.recv_from(&mut buf) => {
+                        let Ok((len, src)) = res else { continue; };
+                        if !(RELAY_HEADER_LEN..=RELAY_MAX_PACKET_BYTES).contains(&len)
+                            || &buf[..4] != RELAY_MAGIC
+                        {
+                            continue;
+                        }
+                        let mut tok = [0u8; RELAY_TOKEN_LEN];
+                        tok.copy_from_slice(&buf[4..RELAY_HEADER_LEN]);
+                        let target = match peers.get_mut(&tok) {
+                            Some((a, b)) => {
+                                if src == *a {
+                                    *b
+                                } else if *b == Some(src) {
+                                    Some(*a)
+                                } else if b.is_none() {
+                                    *b = Some(src);
+                                    Some(*a)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => {
+                                peers.insert(tok, (src, None));
+                                None
+                            }
+                        };
+                        if len > RELAY_HEADER_LEN {
+                            if let Some(dst) = target {
+                                let _ = relay_sock.send_to(&buf[..len], dst).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind host"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("host bind");
+        // Verify relay bridge works even with `reject_loopback_clients = true` (SYSTEM service),
+        // while refusing personal_key over the relay (treated as untrusted WAN)!
+        server.set_reject_loopback_clients(true);
+        assert!(server.set_persistent_access_key(Some("PersonalKey-1234")));
+        server
+            .enable_udp_relay(relay_addr, token_personal)
+            .await
+            .expect("enable host udp relay 1");
+        server
+            .enable_udp_relay(relay_addr, token_pin)
+            .await
+            .expect("enable host udp relay 2");
+        let valid_pin = server.pairing_code().to_owned();
+
+        // Personal key MUST fail through the relay (treated as untrusted WAN).
+        let hello_personal = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "RelayPersonal".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some("PersonalKey-1234".to_owned()),
+        };
+        assert!(QuicClientSession::connect_via_udp_relay(
+            relay_addr,
+            token_personal,
+            Some(&valid_fp),
+            hello_personal,
+            QualityProfile::Balanced,
+        )
+        .await
+        .is_err());
+
+        // Session PIN + pinned TLS 1.3 cert succeeds E2E through the relay!
+        let hello_pin = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: "RelayClient".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(valid_pin),
+        };
+        let (client, _client_events) = QuicClientSession::connect_via_udp_relay(
+            relay_addr,
+            token_pin,
+            Some(&valid_fp),
+            hello_pin,
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("QUIC handshake via RLY1 UDP relay succeeds");
+        assert_eq!(client.welcome().host_platform, PlatformKind::Windows);
+
+        let connected = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("host connected event")
+            .expect("some");
+        assert!(matches!(
+            connected,
+            HostEvent::ClientConnected(ref p) if p.client_name == "RelayClient"
+        ));
+
+        client.disconnect("done");
+        server.shutdown().await;
+        let _ = relay_sd_tx.send(true);
+        let _ = relay_task.await;
+    }
+
+    #[test]
+    fn resolve_canonical_relay_token_handles_hex_passphrase_cert_and_fallback() {
+        // 1a. Explicit 32-char hex (lowercase & uppercase with surrounding whitespace).
+        let hex_lower = "  0123456789abcdef0011223344556677  ";
+        let hex_upper = "0123456789ABCDEF0011223344556677";
+        let expected_bytes: [u8; RELAY_TOKEN_LEN] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77,
+        ];
+        assert_eq!(
+            resolve_canonical_relay_token(Some(hex_lower), Some("ignored-cert"), Some("ignored")),
+            Some(expected_bytes)
+        );
+        assert_eq!(
+            resolve_canonical_relay_token(Some(hex_upper), None, None),
+            Some(expected_bytes)
+        );
+
+        // 1b. All-zero 32-char hex must still produce a valid non-zero token.
+        let zero_hex = "00000000000000000000000000000000";
+        let zero_tok = resolve_canonical_relay_token(Some(zero_hex), None, None)
+            .expect("zero hex resolves to non-zero derived token");
+        assert!(zero_tok.iter().any(|&b| b != 0));
+        assert!(encode_relay_keepalive(&zero_tok).is_ok());
+
+        // 1c. Explicit passphrase (non-32-hex) uses derive_relay_session_token(trimmed).
+        assert_eq!(
+            resolve_canonical_relay_token(Some("  my-relay-pass  "), Some("cert"), Some("fb")),
+            Some(derive_relay_session_token("my-relay-pass"))
+        );
+
+        // 2. Cert SHA-256 fallback normalizes ASCII case so upper & lower match identically.
+        let cert_upper = "  AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899 ";
+        let cert_lower = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let from_upper = resolve_canonical_relay_token(Some("   "), Some(cert_upper), Some("fb"));
+        let from_lower = resolve_canonical_relay_token(None, Some(cert_lower), Some("fb"));
+        assert_eq!(from_upper, from_lower);
+        assert_eq!(from_lower, Some(derive_relay_session_token(cert_lower)));
+
+        // 3. Fallback secret used when explicit & cert are absent/blank.
+        assert_eq!(
+            resolve_canonical_relay_token(Some(""), Some("  "), Some("  host-pin-fallback  ")),
+            Some(derive_relay_session_token("host-pin-fallback"))
+        );
+
+        // 4. All absent/blank -> None.
+        assert_eq!(resolve_canonical_relay_token(None, None, None), None);
+        assert_eq!(
+            resolve_canonical_relay_token(Some("  "), Some(""), Some("\t")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn is_relayed_trust_boundary_and_relay_kick_block_never_bans_loopback() {
+        // Minimal loopback RLY1 pair-forwarder supporting reconnects on new ports.
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let relay_addr = relay_sock.local_addr().expect("relay addr");
+        let (relay_sd_tx, mut relay_sd_rx) = watch::channel(false);
+        let relay_task = tokio::spawn(async move {
+            let mut peers: HashMap<[u8; RELAY_TOKEN_LEN], (SocketAddr, Option<SocketAddr>)> =
+                HashMap::new();
+            let mut buf = [0u8; RELAY_MAX_PACKET_BYTES + 1];
+            loop {
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut relay_sd_rx) => break,
+                    res = relay_sock.recv_from(&mut buf) => {
+                        let Ok((len, src)) = res else { continue; };
+                        if !(RELAY_HEADER_LEN..=RELAY_MAX_PACKET_BYTES).contains(&len)
+                            || &buf[..4] != RELAY_MAGIC
+                        {
+                            continue;
+                        }
+                        let mut tok = [0u8; RELAY_TOKEN_LEN];
+                        tok.copy_from_slice(&buf[4..RELAY_HEADER_LEN]);
+                        let target = match peers.get_mut(&tok) {
+                            Some((a, b)) => {
+                                if src == *a {
+                                    *b
+                                } else {
+                                    // Always allow a fresh client port to replace peer_b in this harness.
+                                    *b = Some(src);
+                                    Some(*a)
+                                }
+                            }
+                            None => {
+                                peers.insert(tok, (src, None));
+                                None
+                            }
+                        };
+                        if len > RELAY_HEADER_LEN {
+                            if let Some(dst) = target {
+                                let _ = relay_sock.send_to(&buf[..len], dst).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind host"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+        let host_addr = server.local_addr();
+
+        let observed_auth: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_auth_hook = Arc::clone(&observed_auth);
+        server.set_auth_hook(Some(Arc::new(move |req: IncomingAuthRequest| {
+            if let Ok(mut list) = observed_auth_hook.lock() {
+                list.push((req.client_name.clone(), req.is_relayed));
+            }
+            if req.provided_code == "FRIEND-SECRET" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("invalid pairing code".to_owned())
+            }
+        })));
+
+        let relay_token = generate_relay_session_token().expect("relay token");
+        server
+            .enable_udp_relay(relay_addr, relay_token)
+            .await
+            .expect("enable udp relay");
+
+        let make_hello = |name: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: name.to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some("FRIEND-SECRET".to_owned()),
+        };
+
+        // 1. Direct connection -> is_relayed == false everywhere.
+        let (direct_c, _direct_ev) = QuicClientSession::connect(
+            host_addr,
+            Some(&valid_fp),
+            make_hello("DirectPeer"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("direct connects");
+        let direct_connected = tokio::time::timeout(Duration::from_secs(2), host_events.recv())
+            .await
+            .expect("direct event")
+            .expect("some");
+        assert!(matches!(
+            direct_connected,
+            HostEvent::ClientConnected(ref p) if p.client_name == "DirectPeer" && !p.is_relayed
+        ));
+
+        // 2. Relayed connection -> is_relayed == true everywhere.
+        let (relayed_c1, _rel_ev1) = QuicClientSession::connect_via_udp_relay(
+            relay_addr,
+            relay_token,
+            Some(&valid_fp),
+            make_hello("RelayedPeer1"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("relayed 1 connects");
+        let relayed_connected = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match host_events.recv().await {
+                    Some(HostEvent::ClientConnected(p)) if p.client_name == "RelayedPeer1" => {
+                        return p;
+                    }
+                    Some(_) => {}
+                    None => panic!("host events closed"),
+                }
+            }
+        })
+        .await
+        .expect("relayed connected event");
+        assert!(relayed_connected.is_relayed);
+
+        let clients_snapshot = server.connected_clients_info().await;
+        let direct_info = clients_snapshot
+            .iter()
+            .find(|c| c.client_name == "DirectPeer")
+            .expect("direct info");
+        let relayed_info = clients_snapshot
+            .iter()
+            .find(|c| c.client_name == "RelayedPeer1")
+            .expect("relayed info");
+        assert!(!direct_info.is_relayed);
+        assert!(relayed_info.is_relayed);
+
+        {
+            let recorded = observed_auth.lock().expect("lock");
+            assert!(recorded.contains(&("DirectPeer".to_owned(), false)));
+            assert!(recorded.contains(&("RelayedPeer1".to_owned(), true)));
+        }
+
+        // 3. Simple kick on relayed client MUST NOT destroy relay_bridges nor block relay!
+        assert!(server.kick_client(relayed_info.client_id).await);
+        assert!(!server.is_relay_blocked());
+        assert!(!server.is_ip_locked_out(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(server.relay_bridges.lock().expect("bridges").len(), 1);
+        drop(relayed_c1);
+
+        // Relayed client reconnects over the surviving relay bridge.
+        let (relayed_c2, _rel_ev2) = QuicClientSession::connect_via_udp_relay(
+            relay_addr,
+            relay_token,
+            Some(&valid_fp),
+            make_hello("RelayedPeer2"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("relayed 2 reconnects after simple kick because bridge was preserved");
+        let relayed2_id = server
+            .connected_clients_info()
+            .await
+            .into_iter()
+            .find(|c| c.client_name == "RelayedPeer2")
+            .expect("relayed 2 info")
+            .client_id;
+
+        // 4. Kick & Block on relayed client MUST NOT ban 127.0.0.1 and MUST NOT destroy relay_bridges,
+        //    yet MUST set relay_blocked_until and reject relayed reconnects!
+        assert!(
+            server
+                .kick_and_block_client(relayed2_id, Duration::from_secs(300))
+                .await
+        );
+        assert!(server.is_relay_blocked());
+        assert!(
+            !server.is_ip_locked_out(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "kick_and_block on relayed client must NEVER ban 127.0.0.1 in pairing_limiter"
+        );
+        assert_eq!(
+            server.relay_bridges.lock().expect("bridges").len(),
+            1,
+            "configured relay_bridges must remain intact across kick_and_block"
+        );
+        drop(relayed_c2);
+
+        // Direct loopback client STILL connects cleanly while relay is blocked!
+        let (direct_c2, _direct_ev2) = QuicClientSession::connect(
+            host_addr,
+            Some(&valid_fp),
+            make_hello("DirectPeer2"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("direct 127.0.0.1 client must still connect after relayed kick_and_block");
+
+        // Relayed reconnect MUST be rejected while relay_blocked_until is active!
+        let blocked_relayed = tokio::time::timeout(
+            Duration::from_secs(2),
+            QuicClientSession::connect_via_udp_relay(
+                relay_addr,
+                relay_token,
+                Some(&valid_fp),
+                make_hello("RelayedAttacker"),
+                QualityProfile::Balanced,
+            ),
+        )
+        .await;
+        assert!(
+            !matches!(blocked_relayed, Ok(Ok(_))),
+            "relayed reconnect must be rejected while relay_blocked_until is active"
+        );
+
+        drop(direct_c);
+        drop(direct_c2);
+        server.shutdown().await;
+        let _ = relay_sd_tx.send(true);
+        let _ = relay_task.await;
+    }
+
+    #[tokio::test]
+    async fn per_client_audio_mute_and_view_only_bitrate_hint_isolation() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+
+        server.set_auth_hook(Some(Arc::new(|req: IncomingAuthRequest| {
+            match req.provided_code.as_str() {
+                "FULL" => HostAuthDecision::AllowFullControl,
+                "VIEW" => HostAuthDecision::AllowViewOnly,
+                _ => HostAuthDecision::Deny("invalid pairing code".to_owned()),
+            }
+        })));
+
+        let make_hello = |name: &str, code: &str| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: name.to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: Some(code.to_owned()),
+        };
+
+        let (full_c, mut full_ev) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("FullUser", "FULL"),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("full connects");
+        let (view_c, mut view_ev) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("ViewGuest", "VIEW"),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("view connects");
+
+        // Drain initial ClientConnected + initial BitrateHint events.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while host_events.try_recv().is_ok() {}
+
+        // 1. ViewOnly mutes audio -> AudioMuteChanged(false) because FullControl is unmuted;
+        //    audio packets are skipped ONLY for ViewOnly and still delivered to FullControl!
+        view_c.set_audio_mute(true).expect("view mute");
+        let saw_all_muted_false = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, HostEvent::AudioMuteChanged(false)) {
+                    return true;
+                }
+                if matches!(ev, HostEvent::AudioMuteChanged(true)) {
+                    panic!("ViewOnly mute must NOT set host all_muted=true while FullControl is unmuted");
+                }
+            }
+            false
+        })
+        .await
+        .expect("mute event");
+        assert!(saw_all_muted_false);
+
+        let opus1 = vec![0xABu8; 40];
+        server
+            .send_audio_packet(1, 20_000, &opus1)
+            .await
+            .expect("send audio 1");
+        let full_got_audio = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = full_ev.recv().await {
+                if matches!(ev, ClientEvent::AudioFrame(ref a) if a.payload == opus1) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("full audio");
+        assert!(full_got_audio, "unmuted FullControl client must receive audio");
+        let view_got_audio = tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(ev) = view_ev.recv().await {
+                if matches!(ev, ClientEvent::AudioFrame(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            !matches!(view_got_audio, Ok(true)),
+            "muted ViewOnly client must NOT receive audio packets"
+        );
+
+        // 2. ViewOnly BitrateHint is IGNORED while FullControl is active!
+        while host_events.try_recv().is_ok() {}
+        let mobile_kbps = view_c
+            .set_quality_profile(QualityProfile::CellularLow)
+            .expect("view bitrate hint");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(140);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, host_events.recv()).await {
+            if matches!(ev, HostEvent::BitrateHint { target_kbps } if target_kbps == mobile_kbps) {
+                panic!("ViewOnly BitrateHint must be ignored while FullControl client is active");
+            }
+        }
+
+        // FullControl BitrateHint STILL works!
+        let balanced_kbps = full_c
+            .set_quality_profile(QualityProfile::Balanced)
+            .expect("full bitrate hint");
+        let got_full_hint = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, HostEvent::BitrateHint { target_kbps } if target_kbps == balanced_kbps)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("full bitrate hint");
+        assert!(got_full_hint);
+
+        // 3. When FullControl also mutes -> AudioMuteChanged(true) and send_audio_packet returns Ok(0).
+        full_c.set_audio_mute(true).expect("full mute");
+        let saw_all_muted_true = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, HostEvent::AudioMuteChanged(true)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("all muted true");
+        assert!(saw_all_muted_true);
+        assert_eq!(
+            server
+                .send_audio_packet(2, 40_000, &[0xCDu8; 32])
+                .await
+                .expect("all muted send returns Ok(0)"),
+            0
+        );
+
+        // 4. FullControl unmutes, then disconnects -> only muted ViewOnly remains ->
+        //    host gets AudioMuteChanged(true) AND ViewOnly BitrateHint is now honored!
+        full_c.set_audio_mute(false).expect("full unmute");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while host_events.try_recv().is_ok() {}
+        full_c.disconnect("bye");
+        drop(full_c);
+
+        let mut saw_disc = false;
+        let mut saw_recalc_mute = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(saw_disc && saw_recalc_mute) {
+                match host_events.recv().await {
+                    Some(HostEvent::ClientDisconnected { .. }) => saw_disc = true,
+                    Some(HostEvent::AudioMuteChanged(true)) => saw_recalc_mute = true,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("disconnect mute recalculation");
+        assert!(saw_disc && saw_recalc_mute);
+
+        let solo_view_kbps = view_c
+            .set_quality_profile(QualityProfile::Ultra120)
+            .expect("solo view hint");
+        let got_solo_hint = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(ev, HostEvent::BitrateHint { target_kbps } if target_kbps == solo_view_kbps)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("solo view hint");
+        assert!(got_solo_hint);
+
+        drop(view_c);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn welcome_selected_codec_negotiation_and_live_shared_codec() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, _host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+
+        let make_hello = |name: &str, preferred_codec: CodecId| ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: name.to_owned(),
+            preferred_codec,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+
+        // 1. Defaults: av1=false, hevc=true -> AV1 request downgrades to HEVC.
+        let (c1, _) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("C1", CodecId::Av1),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("c1 connects");
+        assert_eq!(c1.welcome().selected_codec, CodecId::Hevc);
+        c1.disconnect("done");
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 2. Disable HEVC too -> both AV1 and HEVC downgrade to H.264.
+        server.set_host_hevc_encode_supported(false);
+        let (c2, _) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("C2", CodecId::Av1),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("c2 connects");
+        assert_eq!(c2.welcome().selected_codec, CodecId::H264);
+        let (c3, _) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("C3", CodecId::Hevc),
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("c3 connects");
+        assert_eq!(c3.welcome().selected_codec, CodecId::H264);
+        c2.disconnect("done");
+        c3.disconnect("done");
+        drop(c2);
+        drop(c3);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 3. Enable AV1 + HEVC -> AV1 succeeds, and once a live shared codec is active for an
+        //    existing client, joining clients truthfully receive that live codec!
+        server.set_host_hevc_encode_supported(true);
+        server.set_host_av1_encode_supported(true);
+        let (c4, _) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("C4", CodecId::Av1),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("c4 connects");
+        assert_eq!(c4.welcome().selected_codec, CodecId::Av1);
+
+        server.set_live_video_codec(Some(CodecId::H264));
+        let (c5, _) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            make_hello("C5", CodecId::Av1),
+            QualityProfile::Ultra120,
+        )
+        .await
+        .expect("c5 connects while c4 is active");
+        assert_eq!(
+            c5.welcome().selected_codec,
+            CodecId::H264,
+            "joining multi-client peer must receive active live_video_codec"
+        );
+
+        drop(c4);
+        drop(c5);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_client_eviction_delivers_client_disconnected_even_when_event_queue_full() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+
+        let (client, _client_events) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "SlowPeer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: None,
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect");
+
+        // Replace the client's video_tx with a closed channel to deterministically trigger
+        // the `send_media_frame` eviction branch.
+        {
+            let mut guard = server.active_clients.write().await;
+            assert_eq!(guard.len(), 1);
+            let (closed_tx, closed_rx) = mpsc::channel(1);
+            drop(closed_rx);
+            guard[0].video_tx = closed_tx;
+        }
+
+        // Completely saturate `server.event_tx` (cap 512) so `try_send` would have dropped the event!
+        let mut filler_count = 0usize;
+        while server.event_tx.try_send(HostEvent::KeyframeRequested).is_ok() {
+            filler_count += 1;
+        }
+        assert!(filler_count > 0, "event_tx should have been filled to capacity");
+
+        // Trigger eviction via `send_media_frame`.
+        let res = server
+            .send_media_frame(1, 16_666, MediaKind::Video, CodecId::H264, true, &[0u8; 64])
+            .await;
+        assert!(matches!(res, Err(TransportError::ChannelClosed)));
+        assert!(!server.has_client().await);
+
+        // Drain the saturated queue: `HostEvent::ClientDisconnected` MUST still arrive!
+        let saw_evict_disconnect = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = host_events.recv().await {
+                if matches!(
+                    ev,
+                    HostEvent::ClientDisconnected { ref reason }
+                        if reason == "client video queue saturated"
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("reliable eviction ClientDisconnected timeout");
+        assert!(saw_evict_disconnect);
+
+        drop(client);
+        server.shutdown().await;
     }
 }

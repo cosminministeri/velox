@@ -5,7 +5,8 @@ use tokio::net::UdpSocket;
 
 use crate::protocol::{
     is_transient_udp_recv_error, validate_nonzero_port, SignalMessage, SignalingError,
-    MAX_PRESENCE_QUERY_PEERS, MAX_SIGNAL_PACKET_BYTES, SIGNAL_AUTH_TOKEN_LEN,
+    MAX_PRESENCE_QUERY_PEERS, MAX_RELAY_PACKET_BYTES, MAX_SIGNAL_PACKET_BYTES, RELAY_HEADER_LEN,
+    RELAY_MAGIC, RELAY_TOKEN_LEN, SIGNAL_AUTH_TOKEN_LEN,
 };
 
 pub use crate::protocol::PUNCH_DATAGRAM_MAGIC;
@@ -245,6 +246,42 @@ pub async fn send_udp_punch_burst(
             tokio::time::sleep(PUNCH_BURST_INTERVAL).await;
         }
     }
+    Ok(())
+}
+
+/// Encodes an `RLY1` relay datagram (`4B magic + 16B token + payload`, max 1500B).
+pub fn encode_relay_datagram(
+    token: [u8; RELAY_TOKEN_LEN],
+    payload: &[u8],
+) -> Result<Vec<u8>, SignalingError> {
+    if token.iter().all(|&b| b == 0) {
+        return Err(SignalingError::InvalidField(
+            "relay token must not be all zeros",
+        ));
+    }
+    let total = RELAY_HEADER_LEN.saturating_add(payload.len());
+    if total > MAX_RELAY_PACKET_BYTES {
+        return Err(SignalingError::PacketTooLarge {
+            actual: total,
+            max: MAX_RELAY_PACKET_BYTES,
+        });
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(RELAY_MAGIC);
+    out.extend_from_slice(&token);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Sends a 20-byte `RLY1` keepalive/registration packet to `relay_addr`.
+pub async fn send_relay_keepalive(
+    socket: &UdpSocket,
+    relay_addr: SocketAddr,
+    token: [u8; RELAY_TOKEN_LEN],
+) -> Result<(), SignalingError> {
+    validate_nonzero_port(relay_addr, "relay_addr port must be non-zero")?;
+    let pkt = encode_relay_datagram(token, &[])?;
+    socket.send_to(&pkt, relay_addr).await?;
     Ok(())
 }
 

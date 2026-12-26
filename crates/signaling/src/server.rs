@@ -10,8 +10,9 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
-    is_transient_udp_recv_error, parse_user_tag, SignalMessage, SignalingError,
-    MAX_PRESENCE_QUERY_PEERS, MAX_SIGNAL_PACKET_BYTES, SIGNAL_AUTH_TOKEN_LEN,
+    is_transient_udp_recv_error, parse_relay_header, parse_user_tag, SignalMessage, SignalingError,
+    MAX_PRESENCE_QUERY_PEERS, MAX_RELAY_PACKET_BYTES, MAX_SIGNAL_PACKET_BYTES, RELAY_TOKEN_LEN,
+    SIGNAL_AUTH_TOKEN_LEN,
 };
 
 pub const DEFAULT_MAX_PEERS: usize = 4096;
@@ -19,6 +20,13 @@ pub const DEFAULT_MAX_PEERS_PER_IP: usize = 8;
 pub const DEFAULT_MAX_PACKETS_PER_SEC_PER_IP: u32 = 30;
 pub const MAX_RATE_LIMIT_ENTRIES: usize = 8192;
 pub const DEFAULT_PEER_TTL: Duration = Duration::from_secs(60);
+
+pub const DEFAULT_RELAY_TTL: Duration = Duration::from_secs(90);
+pub const DEFAULT_RELAY_PEER_IDLE_TTL: Duration = Duration::from_secs(25);
+pub const DEFAULT_MAX_RELAY_SESSIONS: usize = 256;
+pub const DEFAULT_RELAY_MAX_PACKETS_PER_SEC_PER_IP: u32 = 12_000;
+pub const DEFAULT_RELAY_MAX_NEW_SESSIONS_PER_MIN_PER_IP: u32 = 30;
+const RELAY_NEW_SESSION_WINDOW: Duration = Duration::from_secs(60);
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 const MIN_EVICT_INTERVAL: Duration = Duration::from_millis(50);
@@ -996,6 +1004,382 @@ impl SignalingServer {
             }
             Err(err) => {
                 warn!(%target, error = %err, "failed to encode outbound signaling message");
+            }
+        }
+    }
+}
+
+/// Configuration for the zero-knowledge `RLY1` E2E UDP relay server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayServerConfig {
+    pub max_sessions: usize,
+    pub session_ttl: Duration,
+    pub peer_idle_ttl: Duration,
+    pub max_packets_per_sec_per_ip: u32,
+    pub max_new_sessions_per_min_per_ip: u32,
+}
+
+impl Default for RelayServerConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: DEFAULT_MAX_RELAY_SESSIONS,
+            session_ttl: DEFAULT_RELAY_TTL,
+            peer_idle_ttl: DEFAULT_RELAY_PEER_IDLE_TTL,
+            max_packets_per_sec_per_ip: DEFAULT_RELAY_MAX_PACKETS_PER_SEC_PER_IP,
+            max_new_sessions_per_min_per_ip: DEFAULT_RELAY_MAX_NEW_SESSIONS_PER_MIN_PER_IP,
+        }
+    }
+}
+
+impl RelayServerConfig {
+    pub fn validate(&self) -> Result<(), SignalingError> {
+        if self.max_sessions == 0 {
+            return Err(SignalingError::InvalidConfig(
+                "relay max_sessions must be greater than zero",
+            ));
+        }
+        if self.session_ttl.is_zero() {
+            return Err(SignalingError::InvalidConfig(
+                "relay session_ttl must be greater than zero",
+            ));
+        }
+        if self.peer_idle_ttl.is_zero() {
+            return Err(SignalingError::InvalidConfig(
+                "relay peer_idle_ttl must be greater than zero",
+            ));
+        }
+        if self.max_packets_per_sec_per_ip == 0 {
+            return Err(SignalingError::InvalidConfig(
+                "relay max_packets_per_sec_per_ip must be greater than zero",
+            ));
+        }
+        if self.max_new_sessions_per_min_per_ip == 0 {
+            return Err(SignalingError::InvalidConfig(
+                "relay max_new_sessions_per_min_per_ip must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+
+    fn evict_interval(&self) -> Duration {
+        (self.session_ttl / 2).clamp(MIN_EVICT_INTERVAL, MAX_EVICT_INTERVAL)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RelaySession {
+    peer_a: SocketAddr,
+    peer_a_last_seen: Instant,
+    peer_b: Option<SocketAddr>,
+    peer_b_last_seen: Option<Instant>,
+    last_activity: Instant,
+}
+
+/// Zero-knowledge `RLY1` UDP relay that pairs two endpoints `(peer_a, peer_b)` by a 16-byte
+/// `session_token` and forwards opaque encrypted QUIC datagrams zero-copy between them.
+///
+/// Security properties:
+/// - Never inspects or terminates TLS 1.3 (end-to-end encrypted between client and host).
+/// - Zero amplification: never sends any response to unregistered or unpaired senders.
+/// - Rejects 3rd-party injection into already-paired `(peer_a, peer_b)` sessions.
+/// - Bounds active sessions (`max_sessions`, default 256), TTL (`90s`), and per-IP rates.
+#[derive(Debug)]
+pub struct VeloxSignalingRelay {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    config: RelayServerConfig,
+    sessions: HashMap<[u8; RELAY_TOKEN_LEN], RelaySession>,
+    ip_pkt_rates: HashMap<IpAddr, IpRateWindow>,
+    ip_new_session_rates: HashMap<IpAddr, IpRateWindow>,
+}
+
+impl VeloxSignalingRelay {
+    pub async fn bind(
+        addr: SocketAddr,
+        config: RelayServerConfig,
+    ) -> Result<Self, SignalingError> {
+        config.validate()?;
+        let socket = UdpSocket::bind(addr).await?;
+        let local_addr = socket.local_addr()?;
+        Ok(Self {
+            socket,
+            local_addr,
+            config,
+            sessions: HashMap::with_capacity(config.max_sessions.min(512)),
+            ip_pkt_rates: HashMap::new(),
+            ip_new_session_rates: HashMap::new(),
+        })
+    }
+
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub const fn config(&self) -> RelayServerConfig {
+        self.config
+    }
+
+    pub async fn run(
+        mut self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), SignalingError> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
+        let mut buf = [0u8; MAX_RELAY_PACKET_BYTES + 1];
+        let mut evict_tick = tokio::time::interval(self.config.evict_interval());
+        evict_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        evict_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    match changed {
+                        Ok(()) if *shutdown.borrow() => {
+                            debug!(local_addr = %self.local_addr, "E2E UDP relay shutting down");
+                            break;
+                        }
+                        Ok(()) => {}
+                        Err(_) => {
+                            debug!(local_addr = %self.local_addr, "shutdown channel closed; stopping relay");
+                            break;
+                        }
+                    }
+                }
+                _ = evict_tick.tick() => {
+                    let now = Instant::now();
+                    let evicted = self.evict_expired(now);
+                    self.evict_stale_rates(now);
+                    if evicted > 0 {
+                        debug!(
+                            evicted,
+                            active_sessions = self.sessions.len(),
+                            "evicted expired relay sessions"
+                        );
+                    }
+                }
+                recv_res = self.socket.recv_from(&mut buf) => {
+                    match recv_res {
+                        Ok((len, src)) => {
+                            self.handle_packet(&buf[..len], src).await;
+                        }
+                        Err(err) if is_transient_udp_recv_error(&err) => {
+                            trace!(error = %err, "ignoring transient UDP recv error in relay");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "UDP recv error in E2E relay");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn evict_expired(&mut self, now: Instant) -> usize {
+        let ttl = self.config.session_ttl;
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|_, s| now.saturating_duration_since(s.last_activity) < ttl);
+        before.saturating_sub(self.sessions.len())
+    }
+
+    fn evict_stale_rates(&mut self, now: Instant) {
+        self.ip_pkt_rates.retain(|_, w| {
+            now.saturating_duration_since(w.window_start) < RATE_LIMIT_WINDOW
+        });
+        self.ip_new_session_rates.retain(|_, w| {
+            now.saturating_duration_since(w.window_start) < RELAY_NEW_SESSION_WINDOW
+        });
+    }
+
+    fn check_pkt_rate(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(window) = self.ip_pkt_rates.get_mut(&ip) {
+            if now.saturating_duration_since(window.window_start) >= RATE_LIMIT_WINDOW {
+                window.window_start = now;
+                window.packet_count = 1;
+                return true;
+            }
+            if window.packet_count >= self.config.max_packets_per_sec_per_ip {
+                return false;
+            }
+            window.packet_count = window.packet_count.saturating_add(1);
+            return true;
+        }
+        if self.ip_pkt_rates.len() >= MAX_RATE_LIMIT_ENTRIES {
+            self.evict_stale_rates(now);
+            if self.ip_pkt_rates.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return false;
+            }
+        }
+        self.ip_pkt_rates.insert(
+            ip,
+            IpRateWindow {
+                window_start: now,
+                packet_count: 1,
+            },
+        );
+        true
+    }
+
+    fn check_new_session_rate(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(window) = self.ip_new_session_rates.get_mut(&ip) {
+            if now.saturating_duration_since(window.window_start) >= RELAY_NEW_SESSION_WINDOW {
+                window.window_start = now;
+                window.packet_count = 1;
+                return true;
+            }
+            if window.packet_count >= self.config.max_new_sessions_per_min_per_ip {
+                return false;
+            }
+            window.packet_count = window.packet_count.saturating_add(1);
+            return true;
+        }
+        if self.ip_new_session_rates.len() >= MAX_RATE_LIMIT_ENTRIES {
+            self.evict_stale_rates(now);
+            if self.ip_new_session_rates.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return false;
+            }
+        }
+        self.ip_new_session_rates.insert(
+            ip,
+            IpRateWindow {
+                window_start: now,
+                packet_count: 1,
+            },
+        );
+        true
+    }
+
+    async fn handle_packet(&mut self, packet: &[u8], src: SocketAddr) {
+        if src.port() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if !self.check_pkt_rate(src.ip(), now) {
+            trace!(%src, "dropping relay datagram: per-IP packet rate limit exceeded");
+            return;
+        }
+        let Some((token, payload)) = parse_relay_header(packet) else {
+            return;
+        };
+
+        let ttl = self.config.session_ttl;
+        if self
+            .sessions
+            .get(&token)
+            .is_some_and(|s| now.saturating_duration_since(s.last_activity) >= ttl)
+        {
+            self.sessions.remove(&token);
+        }
+
+        let peer_idle_ttl = self.config.peer_idle_ttl;
+        let forward_target: Option<SocketAddr> = match self.sessions.get_mut(&token) {
+            Some(session) => {
+                if src == session.peer_a {
+                    session.peer_a_last_seen = now;
+                    session.last_activity = now;
+                    // Clear an idle peer_b slot without letting peer_a keepalives renew it.
+                    if session.peer_b.is_some()
+                        && session
+                            .peer_b_last_seen
+                            .is_none_or(|ts| now.saturating_duration_since(ts) >= peer_idle_ttl)
+                    {
+                        session.peer_b = None;
+                        session.peer_b_last_seen = None;
+                    }
+                    session.peer_b
+                } else if session.peer_b == Some(src) {
+                    session.peer_b_last_seen = Some(now);
+                    session.last_activity = now;
+                    if now.saturating_duration_since(session.peer_a_last_seen) >= peer_idle_ttl {
+                        // peer_a went idle past peer_idle_ttl: promote active peer_b into peer_a
+                        // so a reconnecting peer can cleanly take peer_b.
+                        session.peer_a = src;
+                        session.peer_a_last_seen = now;
+                        session.peer_b = None;
+                        session.peer_b_last_seen = None;
+                        None
+                    } else {
+                        Some(session.peer_a)
+                    }
+                } else if session.peer_b.is_none() {
+                    if now.saturating_duration_since(session.peer_a_last_seen) >= peer_idle_ttl {
+                        // Existing sole peer_a is already idle past peer_idle_ttl: replace it.
+                        session.peer_a = src;
+                        session.peer_a_last_seen = now;
+                        session.last_activity = now;
+                        None
+                    } else {
+                        session.peer_b = Some(src);
+                        session.peer_b_last_seen = Some(now);
+                        session.last_activity = now;
+                        Some(session.peer_a)
+                    }
+                } else {
+                    let peer_a_expired =
+                        now.saturating_duration_since(session.peer_a_last_seen) >= peer_idle_ttl;
+                    let peer_b_expired = session
+                        .peer_b_last_seen
+                        .is_none_or(|ts| now.saturating_duration_since(ts) >= peer_idle_ttl);
+
+                    if peer_a_expired && peer_b_expired {
+                        session.peer_a = src;
+                        session.peer_a_last_seen = now;
+                        session.peer_b = None;
+                        session.peer_b_last_seen = None;
+                        session.last_activity = now;
+                        None
+                    } else if peer_b_expired {
+                        session.peer_b = Some(src);
+                        session.peer_b_last_seen = Some(now);
+                        session.last_activity = now;
+                        Some(session.peer_a)
+                    } else if peer_a_expired {
+                        session.peer_a = src;
+                        session.peer_a_last_seen = now;
+                        session.last_activity = now;
+                        session.peer_b
+                    } else {
+                        // Both peer_a and peer_b are active within peer_idle_ttl: reject 3rd endpoint (anti-hijack).
+                        trace!(%src, "dropping relay packet from unauthorized 3rd endpoint");
+                        return;
+                    }
+                }
+            }
+            None => {
+                if !self.check_new_session_rate(src.ip(), now) {
+                    trace!(%src, "dropping new relay session: per-IP session rate limit exceeded");
+                    return;
+                }
+                if self.sessions.len() >= self.config.max_sessions {
+                    self.evict_expired(now);
+                    if self.sessions.len() >= self.config.max_sessions {
+                        trace!(%src, max = self.config.max_sessions, "dropping new relay session: cap reached");
+                        return;
+                    }
+                }
+                self.sessions.insert(
+                    token,
+                    RelaySession {
+                        peer_a: src,
+                        peer_a_last_seen: now,
+                        peer_b: None,
+                        peer_b_last_seen: None,
+                        last_activity: now,
+                    },
+                );
+                None
+            }
+        };
+
+        // Zero-copy forward opaque bytes (keepalive packets with empty payload are not forwarded).
+        if !payload.is_empty() {
+            if let Some(target) = forward_target {
+                let _ = self.socket.send_to(packet, target).await;
             }
         }
     }

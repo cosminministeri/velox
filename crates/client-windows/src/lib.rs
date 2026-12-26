@@ -3,6 +3,7 @@ mod clipboard;
 pub mod cloud_punch;
 mod decode;
 mod file_dialog;
+mod gamepad;
 mod input_map;
 mod overlay_d2d;
 mod probe;
@@ -38,26 +39,32 @@ use velox_core::file_sync::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    decode_message, encode_message, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
-    InputEvent, MediaKind, PlatformKind, ProtocolError, ResolutionRequestMode, SystemCommand,
-    TouchPhase,
+    decode_message, encode_message, AndroidAction, ChromaMode, ClipboardPayload, CodecId,
+    ControlMessage, InputEvent, MediaKind, PlatformKind, ProtocolError, ResolutionRequestMode,
+    SystemCommand, TouchPhase,
 };
 use velox_core::security::{normalize_fingerprint, parse_extended_pairing_uri, SecurityError};
 use velox_core::settings::GraphicsEngine;
-use velox_core::transport::{ClientConnectOptions, ClientEvent, QuicClientSession, TransportError};
-use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
+use velox_core::transport::{
+    ClientConnectOptions, ClientEvent, QuicClientSession, TransportError,
+};
+use velox_core::{
+    resolve_canonical_relay_token, CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD,
+    PROTOCOL_VERSION, RELAY_TOKEN_LEN,
+};
 use velox_signaling::client::{punch_and_lookup_on_socket, register_peer};
 use velox_signaling::protocol::{
     generate_auth_token, validate_peer_id, SignalingError, DEFAULT_SIGNALING_PORT,
 };
 
-use crate::audio::AudioPlayer;
+use crate::audio::{AudioPlayer, MicCapturer};
 use crate::clipboard::{
     encode_dib_to_clipboard_payload, prepare_remote_clipboard, MAX_CLIPBOARD_AUTO_PUSH_BYTES,
     MAX_CLIPBOARD_AUTO_PUSH_FILES,
 };
 use crate::decode::mf_hw::MfVideoDecoder;
 use crate::file_dialog::default_client_receive_dir;
+use crate::gamepad::GamepadManager;
 use crate::overlay_d2d::OverlayResolutionChoice;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::target::{parse_target, TargetEndpoint, TargetParseError};
@@ -96,9 +103,13 @@ OPTIONS:
     --pair <velox://pair|qr?...>  Connect using a Velox pairing or QR URI
     --pin <XXXX-XXXX>             Pairing code for host authentication
     --fp <64hex>                  Expected host TLS 1.3 SHA-256 certificate fingerprint
-    --codec <h264|hevc>           Preferred video codec (default: h264)
-    --profile <auto|cellular|balanced|ultra>
+    --codec <h264|hevc|av1>       Preferred video codec (default: h264)
+    --profile <auto|cellular|balanced|ultra|ultra120>
                                   Adaptive bitrate & resolution profile (default: auto)
+    --chroma <420|444>            Chroma subsampling mode: 420 (default) or 444 sharp text
+    --privacy-mode                Blank remote Windows host screen during session (default: off)
+    --relay <host:port>           Optional E2E UDP relay fallback (or primary when no direct target)
+    --relay-token <token|pass>    128-bit hex relay token or passphrase (or set VELOX_RELAY_TOKEN)
     --fullscreen                  Start in borderless fullscreen (default: windowed; F11 toggles)
     --renderer <d3d11|d3d12>      Graphics engine: DirectX 11 (default) or DirectX 12 native
     --vsync                       Enable DirectX VSync presentation (default: off for lowest latency)
@@ -168,10 +179,14 @@ struct ConnectOptions {
     cloud_url: Option<String>,
     cloud_from_id: Option<String>,
     cloud_target_id: Option<String>,
+    relay: Option<TargetEndpoint>,
+    relay_token: Option<String>,
     pairing_code: Option<String>,
     cert_sha256: Option<String>,
     preferred_codec: CodecId,
     profile: QualityProfile,
+    chroma_mode: ChromaMode,
+    privacy_mode: bool,
     enable_audio: bool,
     /// Must remain `false` by default (Velox opens windowed!).
     fullscreen: bool,
@@ -197,10 +212,14 @@ impl ConnectOptions {
             cloud_url: None,
             cloud_from_id: None,
             cloud_target_id: None,
+            relay: None,
+            relay_token: None,
             pairing_code: None,
             cert_sha256: None,
             preferred_codec: CodecId::H264,
             profile: QualityProfile::Auto,
+            chroma_mode: ChromaMode::Standard420,
+            privacy_mode: false,
             enable_audio: true,
             fullscreen: false,
             graphics_engine: GraphicsEngine::DirectX11,
@@ -278,10 +297,14 @@ enum ClientError {
     Security(#[from] SecurityError),
     #[error("invalid --pin value (must be non-empty without control characters)")]
     InvalidPin,
-    #[error("invalid --codec value '{0}' (expected: h264 or hevc)")]
+    #[error("invalid --codec value '{0}' (expected: h264, hevc, or av1)")]
     InvalidCodec(String),
-    #[error("invalid --profile value '{0}' (expected: auto, cellular, balanced, or ultra)")]
+    #[error("invalid --profile value '{0}' (expected: auto, cellular, balanced, ultra, or ultra120)")]
     InvalidProfile(String),
+    #[error("invalid --chroma value '{0}' (expected: 420 or 444)")]
+    InvalidChromaMode(String),
+    #[error("invalid UDP relay option: {0}")]
+    InvalidRelayOption(String),
     #[error("invalid --resolution-mode value '{0}' (expected: keep, match, 1080p, or 1440p)")]
     InvalidResolutionMode(String),
     #[error("packetizer self-test failed: {0}")]
@@ -313,21 +336,41 @@ fn print_usage() {
 }
 
 fn parse_codec_arg(raw: &str) -> Result<CodecId, ClientError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "h264" | "h.264" | "avc" => Ok(CodecId::H264),
-        "hevc" | "h265" | "h.265" => Ok(CodecId::Hevc),
+    match CodecId::parse_str(raw) {
+        Some(codec) if codec.is_video() => Ok(codec),
         _ => Err(ClientError::InvalidCodec(raw.to_owned())),
     }
 }
 
 fn parse_profile_arg(raw: &str) -> Result<QualityProfile, ClientError> {
+    if let Some(profile) = QualityProfile::parse_str(raw) {
+        return Ok(profile);
+    }
     match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(QualityProfile::Auto),
-        "cellular" | "cellular-low" | "low" | "4g" | "5g" => Ok(QualityProfile::CellularLow),
-        "balanced" => Ok(QualityProfile::Balanced),
-        "ultra" | "lan-ultra" | "lan" => Ok(QualityProfile::LanUltra),
+        "cellular-low" | "low" | "5g" => Ok(QualityProfile::CellularLow),
+        "lan-ultra" | "lan" => Ok(QualityProfile::LanUltra),
+        "ultra-120" | "120hz" => Ok(QualityProfile::Ultra120),
         _ => Err(ClientError::InvalidProfile(raw.to_owned())),
     }
+}
+
+fn parse_chroma_arg(raw: &str) -> Result<ChromaMode, ClientError> {
+    ChromaMode::parse_str(raw).ok_or_else(|| ClientError::InvalidChromaMode(raw.to_owned()))
+}
+
+fn parse_relay_token_arg(raw: &str) -> Result<String, ClientError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ClientError::InvalidRelayOption(
+            "relay token must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidRelayOption(
+            "relay token must not be empty".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_resolution_mode_arg(raw: &str) -> Result<ResolutionCliMode, ClientError> {
@@ -589,10 +632,14 @@ where
     let mut cloud_url: Option<String> = None;
     let mut cloud_from_id: Option<String> = None;
     let mut cloud_target_id: Option<String> = None;
+    let mut relay: Option<TargetEndpoint> = None;
+    let mut relay_token: Option<String> = None;
     let mut pairing_code: Option<String> = None;
     let mut cert_sha256: Option<String> = None;
     let mut preferred_codec = CodecId::H264;
     let mut profile = QualityProfile::Auto;
+    let mut chroma_mode = ChromaMode::Standard420;
+    let mut privacy_mode = false;
     let mut enable_audio = true;
     let mut fullscreen = false;
     let mut graphics_engine = GraphicsEngine::DirectX11;
@@ -735,6 +782,23 @@ where
             profile = parse_profile_arg(&raw)?;
         } else if let Some(raw) = arg.strip_prefix("--profile=") {
             profile = parse_profile_arg(raw)?;
+        } else if arg == "--chroma" {
+            let raw = take_opt_str(&mut iter, "--chroma", false)?;
+            chroma_mode = parse_chroma_arg(&raw)?;
+        } else if let Some(raw) = arg.strip_prefix("--chroma=") {
+            chroma_mode = parse_chroma_arg(raw)?;
+        } else if arg == "--privacy-mode" {
+            privacy_mode = true;
+        } else if arg == "--relay" {
+            let raw = take_opt_str(&mut iter, "--relay", false)?;
+            relay = Some(parse_target(&raw, DEFAULT_PORT)?);
+        } else if let Some(raw) = arg.strip_prefix("--relay=") {
+            relay = Some(parse_target(raw, DEFAULT_PORT)?);
+        } else if arg == "--relay-token" {
+            let raw = take_opt_str(&mut iter, "--relay-token", false)?;
+            relay_token = Some(parse_relay_token_arg(&raw)?);
+        } else if let Some(raw) = arg.strip_prefix("--relay-token=") {
+            relay_token = Some(parse_relay_token_arg(raw)?);
         } else if arg == "--no-audio" {
             enable_audio = false;
         } else if arg == "--fullscreen" {
@@ -774,10 +838,17 @@ where
         }
     }
 
+    if relay_token.is_some() && relay.is_none() {
+        return Err(ClientError::InvalidRelayOption(
+            "--relay-token requires --relay <host:port>".to_owned(),
+        ));
+    }
+
     let has_direct = endpoint.is_some() || !endpoints.is_empty();
     let has_p2p = signaling.is_some() && peer_id.is_some();
     let has_cloud_punch = cloud_from_id.is_some() && cloud_target_id.is_some();
-    if !has_direct && !has_p2p && !has_cloud_punch {
+    let has_relay = relay.is_some();
+    if !has_direct && !has_p2p && !has_cloud_punch && !has_relay {
         return Err(ClientError::MissingConnectTarget);
     }
 
@@ -789,10 +860,14 @@ where
         cloud_url,
         cloud_from_id,
         cloud_target_id,
+        relay,
+        relay_token,
         pairing_code,
         cert_sha256,
         preferred_codec,
         profile,
+        chroma_mode,
+        privacy_mode,
         enable_audio,
         fullscreen,
         graphics_engine,
@@ -1141,6 +1216,11 @@ fn spawn_video_decoder_thread(
                         error = %err,
                         "failed to initialize Media Foundation video decoder"
                     );
+                    if initial_codec == CodecId::Av1 {
+                        window_handle.set_file_transfer_toast(
+                            "Decoder AV1 HW non disponibile su questa GPU",
+                        );
+                    }
                     failed_codec = Some(initial_codec);
                     None
                 }
@@ -1155,6 +1235,11 @@ fn spawn_video_decoder_thread(
                         error = %err,
                         "failed to initialize Media Foundation video decoder"
                     );
+                    if initial_codec == CodecId::Av1 {
+                        window_handle.set_file_transfer_toast(
+                            "Decoder AV1 HW non disponibile su questa GPU",
+                        );
+                    }
                     failed_codec = Some(initial_codec);
                     None
                 }
@@ -1224,6 +1309,11 @@ fn spawn_video_decoder_thread(
                                 error = %err,
                                 "failed to reinitialize Media Foundation video decoder"
                             );
+                            if pkt.codec == CodecId::Av1 {
+                                window_handle.set_file_transfer_toast(
+                                    "Decoder AV1 HW non disponibile su questa GPU",
+                                );
+                            }
                             failed_codec = Some(pkt.codec);
                             continue;
                         }
@@ -1275,7 +1365,7 @@ fn negotiate_client_resolution(
     let profile_params = profile.params();
     let target_w = profile_params.target_width;
     let target_h = profile_params.target_height;
-    if profile == QualityProfile::LanUltra {
+    if matches!(profile, QualityProfile::LanUltra | QualityProfile::Ultra120) {
         return (target_w, target_h);
     }
     let max_width = if primary_width > 0 {
@@ -1343,6 +1433,7 @@ struct ConnectionPlan {
     p2p_signaling: Option<(TargetEndpoint, String)>,
     cloud_punch_configured: bool,
     remaining_candidates: Vec<TargetEndpoint>,
+    relay: Option<TargetEndpoint>,
 }
 
 impl ConnectionPlan {
@@ -1350,6 +1441,7 @@ impl ConnectionPlan {
         self.p2p_signaling.is_some()
             || self.cloud_punch_configured
             || !self.remaining_candidates.is_empty()
+            || self.relay.is_some()
     }
 }
 
@@ -1381,7 +1473,68 @@ fn build_connection_plan(opts: &ConnectOptions) -> ConnectionPlan {
         p2p_signaling,
         cloud_punch_configured,
         remaining_candidates: direct,
+        relay: opts.relay.clone(),
     }
+}
+
+/// Resolves the 128-bit UDP relay session token via [`resolve_canonical_relay_token`] with
+/// precedence matching Host, Tray, and Android:
+/// 1. Explicit `--relay-token <32-hex|passphrase>` CLI flag
+/// 2. `VELOX_RELAY_TOKEN` environment variable (keeps secret tokens out of process command line)
+/// 3. Host pinned TLS `cert_sha256` (from `--fp` or `--pair velox://pair|qr?...`)
+/// 4. Fallback pairing code (`--pin` or `--pair` `&code=...`)
+fn resolve_relay_token_with_env(
+    opts: &ConnectOptions,
+    env_token: Option<&str>,
+) -> Result<[u8; RELAY_TOKEN_LEN], ClientError> {
+    let explicit = opts
+        .relay_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_token.map(str::trim).filter(|s| !s.is_empty()));
+    resolve_canonical_relay_token(
+        explicit,
+        opts.cert_sha256.as_deref(),
+        opts.pairing_code.as_deref(),
+    )
+    .ok_or_else(|| {
+        ClientError::InvalidRelayOption(
+            "--relay requires --relay-token, VELOX_RELAY_TOKEN env var, --fp/--pair cert fingerprint, or --pin"
+                .to_owned(),
+        )
+    })
+}
+
+fn resolve_relay_token(opts: &ConnectOptions) -> Result<[u8; RELAY_TOKEN_LEN], ClientError> {
+    let env_token = std::env::var("VELOX_RELAY_TOKEN").ok();
+    resolve_relay_token_with_env(opts, env_token.as_deref())
+}
+
+async fn connect_via_relay_endpoint(
+    relay_ep: &TargetEndpoint,
+    opts: &ConnectOptions,
+    hello: &ControlMessage,
+) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
+    let token = resolve_relay_token(opts)?;
+    let relay_addr = resolve_endpoint(relay_ep).await?;
+    tracing::info!(
+        relay = %relay_ep,
+        resolved = %relay_addr,
+        codec = ?opts.preferred_codec,
+        profile = ?opts.profile,
+        pinned_tls = opts.cert_sha256.is_some(),
+        "connecting to Velox host via E2E RLY1 UDP relay"
+    );
+    QuicClientSession::connect_via_udp_relay(
+        relay_addr,
+        token,
+        opts.cert_sha256.as_deref(),
+        hello.clone(),
+        opts.profile,
+    )
+    .await
+    .map_err(ClientError::Transport)
 }
 
 /// Returns `true` when the remote host explicitly rejected authentication, denied approval,
@@ -1960,6 +2113,24 @@ async fn connect_with_fallbacks(
         }
     }
 
+    // 4. E2E UDP Relay (`--relay` primary when no direct target, or fallback when direct paths fail).
+    if let Some(ref relay_ep) = plan.relay {
+        match connect_via_relay_endpoint(relay_ep, opts, hello).await {
+            Ok(pair) => return Ok(pair),
+            Err(ClientError::Transport(err)) if is_non_retryable_auth_error(&err) => {
+                return Err(ClientError::Transport(err));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    relay = %relay_ep,
+                    error = %err,
+                    "E2E UDP relay connection failed"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
     Err(last_err.unwrap_or(ClientError::MissingConnectTarget))
 }
 
@@ -1978,6 +2149,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             .unwrap_or_else(|| {
                 if opts.cloud_from_id.is_some() && opts.cloud_target_id.is_some() {
                     "cloud-punch".to_owned()
+                } else if let Some(ref relay) = opts.relay {
+                    format!("relay:{relay}")
                 } else {
                     "p2p-only".to_owned()
                 }
@@ -1987,6 +2160,18 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "none".to_owned());
+        let relay_str = opts
+            .relay
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "none".to_owned());
+        let has_relay_token = opts
+            .relay_token
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("VELOX_RELAY_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
         tracing::info!(
             mode = "connect",
             dry_run = true,
@@ -1999,8 +2184,12 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             cloud_url = opts.cloud_url.as_deref().unwrap_or("none"),
             cloud_from_id = opts.cloud_from_id.as_deref().unwrap_or("none"),
             cloud_target_id = opts.cloud_target_id.as_deref().unwrap_or("none"),
+            relay = %relay_str,
+            has_relay_token,
             codec = ?opts.preferred_codec,
             profile = ?opts.profile,
+            chroma = %opts.chroma_mode,
+            privacy_mode = opts.privacy_mode,
             audio_enabled = opts.enable_audio,
             windowed = !opts.fullscreen,
             vsync = opts.vsync,
@@ -2073,6 +2262,34 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         }
     }
 
+    // Apply initial CLI chroma mode (`--chroma 444`) and Windows host privacy mode (`--privacy-mode`).
+    let mut active_chroma_mode = ChromaMode::Standard420;
+    let mut active_privacy_mode = false;
+    rt.block_on(async {
+        if opts.chroma_mode != ChromaMode::Standard420 {
+            match session.set_chroma_mode(opts.chroma_mode).await {
+                Ok(()) => {
+                    active_chroma_mode = opts.chroma_mode;
+                    tracing::info!(chroma = %opts.chroma_mode, "sent initial chroma subsampling mode");
+                }
+                Err(err) => {
+                    tracing::warn!(chroma = %opts.chroma_mode, error = %err, "failed to send initial chroma mode");
+                }
+            }
+        }
+        if opts.privacy_mode && welcome.host_platform == PlatformKind::Windows {
+            match session.set_privacy_mode(true).await {
+                Ok(()) => {
+                    active_privacy_mode = true;
+                    tracing::info!("enabled initial Windows host privacy mode");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to enable initial privacy mode");
+                }
+            }
+        }
+    });
+
     let window_handle = WindowHandle::new(
         welcome.host_platform,
         welcome.width,
@@ -2083,6 +2300,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         opts.show_stats_hud,
         opts.fec_enabled,
     );
+    if active_chroma_mode != ChromaMode::Standard420 {
+        window_handle.set_chroma_mode(active_chroma_mode);
+    }
     let (video_tx, video_drop_flag, video_thread) = spawn_video_decoder_thread(
         welcome.selected_codec,
         welcome.width,
@@ -2096,6 +2316,24 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         None
     };
     let audio_mute_flag = audio_player.as_ref().map(AudioPlayer::mute_flag);
+
+    // Privacy-strict client microphone capturer (DEFAULT OFF; opens WASAPI eCapture ONLY when toggled ON).
+    let wh_mic_status = window_handle.clone();
+    let mut mic_capturer = MicCapturer::spawn(
+        Arc::clone(&session),
+        Some(Arc::new(move |msg: &str| {
+            wh_mic_status.set_file_transfer_toast(msg.to_owned());
+        })),
+    );
+    let mic_enabled_flag = Some(mic_capturer.enabled_flag());
+    let mic_wake_fn = Some(mic_capturer.wake_notifier());
+
+    // 120 Hz XInput gamepad passthrough + rumble feedback manager bound to viewer focus state.
+    let window_focus_flag = Arc::new(AtomicBool::new(false));
+    let gamepad_mgr = Arc::new(GamepadManager::spawn(
+        Arc::clone(&session),
+        Arc::clone(&window_focus_flag),
+    ));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let pump_session = Arc::clone(&session);
@@ -2278,6 +2516,38 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         token.store(true, Ordering::SeqCst);
                                     }
                                 }
+                            }
+                            FileSyncCommand::SetPrivacyMode(enabled) => {
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = sess.set_privacy_mode(enabled).await {
+                                        tracing::warn!(
+                                            enabled,
+                                            error = %err,
+                                            "failed to send SetPrivacyMode to host"
+                                        );
+                                        wh.set_file_transfer_toast(format!(
+                                            "Privacy Mode fallita: {err}"
+                                        ));
+                                    }
+                                });
+                            }
+                            FileSyncCommand::SetChromaMode(mode) => {
+                                let sess = Arc::clone(&fs_session);
+                                let wh = fs_window.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = sess.set_chroma_mode(mode).await {
+                                        tracing::warn!(
+                                            mode = ?mode,
+                                            error = %err,
+                                            "failed to send SetChromaMode to host"
+                                        );
+                                        wh.set_file_transfer_toast(format!(
+                                            "Cambio nitidezza fallito: {err}"
+                                        ));
+                                    }
+                                });
                             }
                             FileSyncCommand::EncodeAndSendDib { dib_bytes } => {
                                 let seq = latest_dib_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2595,6 +2865,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         })
     };
 
+    let pump_gamepad = Arc::clone(&gamepad_mgr);
     let mut pump_handle = rt.spawn(async move {
         let mut last_drop_idr: Option<Instant> = None;
         let ctrl_c = tokio::signal::ctrl_c();
@@ -2681,6 +2952,13 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 fec_active,
                             );
                         }
+                        ClientEvent::GamepadRumble {
+                            controller_idx,
+                            large_motor,
+                            small_motor,
+                        } => {
+                            pump_gamepad.apply_rumble(controller_idx, large_motor, small_motor);
+                        }
                     }
                 }
             }
@@ -2709,12 +2987,22 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             show_stats_hud: opts.show_stats_hud,
             initial_relative_mouse: opts.relative_mouse,
             initial_resolution_choice: opts.resolution_mode.to_overlay_choice(),
+            initial_chroma_mode: active_chroma_mode,
+            initial_privacy_mode: active_privacy_mode,
             audio_mute_flag,
+            mic_enabled_flag,
+            mic_wake_fn,
+            window_focus_flag: Arc::clone(&window_focus_flag),
             session: Arc::clone(&session),
             file_sync_tx,
         },
         window_handle,
     );
+
+    // Immediately stop microphone capture and gamepad rumble/polling on viewer close/disconnect.
+    window_focus_flag.store(false, Ordering::Release);
+    mic_capturer.stop();
+    gamepad_mgr.stop();
 
     session.set_file_sync_handler(None);
     if let Ok(list) = active_cancels.lock() {
@@ -3006,10 +3294,14 @@ mod tests {
                 cloud_url: None,
                 cloud_from_id: None,
                 cloud_target_id: None,
+                relay: None,
+                relay_token: None,
                 pairing_code: Some("ABCD-2345".to_owned()),
                 cert_sha256: Some(fp.clone()),
                 preferred_codec: CodecId::Hevc,
                 profile: QualityProfile::LanUltra,
+                chroma_mode: ChromaMode::Standard420,
+                privacy_mode: false,
                 enable_audio: false,
                 fullscreen: false,
                 graphics_engine: GraphicsEngine::DirectX11,
@@ -3047,10 +3339,14 @@ mod tests {
                 cloud_url: None,
                 cloud_from_id: None,
                 cloud_target_id: None,
+                relay: None,
+                relay_token: None,
                 pairing_code: Some("WXYZ-9876".to_owned()),
                 cert_sha256: Some(fp),
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::CellularLow,
+                chroma_mode: ChromaMode::Standard420,
+                privacy_mode: false,
                 enable_audio: true,
                 fullscreen: false,
                 graphics_engine: GraphicsEngine::DirectX11,
@@ -3109,6 +3405,10 @@ mod tests {
         );
         assert_eq!(
             negotiate_client_resolution(1920, 1200, QualityProfile::LanUltra),
+            (2560, 1440)
+        );
+        assert_eq!(
+            negotiate_client_resolution(1920, 1200, QualityProfile::Ultra120),
             (2560, 1440)
         );
         // 4K display under Ultra caps at profile target 2560x1440.
@@ -3202,10 +3502,14 @@ mod tests {
                 cloud_url: None,
                 cloud_from_id: None,
                 cloud_target_id: None,
+                relay: None,
+                relay_token: None,
                 pairing_code: Some("1234-5678".to_owned()),
                 cert_sha256: None,
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::Auto,
+                chroma_mode: ChromaMode::Standard420,
+                privacy_mode: false,
                 enable_audio: true,
                 fullscreen: false,
                 graphics_engine: GraphicsEngine::DirectX11,
@@ -3240,10 +3544,14 @@ mod tests {
                 cloud_url: None,
                 cloud_from_id: None,
                 cloud_target_id: None,
+                relay: None,
+                relay_token: None,
                 pairing_code: None,
                 cert_sha256: None,
                 preferred_codec: CodecId::H264,
                 profile: QualityProfile::Auto,
+                chroma_mode: ChromaMode::Standard420,
+                privacy_mode: false,
                 enable_audio: true,
                 fullscreen: false,
                 graphics_engine: GraphicsEngine::DirectX11,
@@ -3862,6 +4170,282 @@ mod tests {
                 "--renderer"
             ]),
             Err(ClientError::MissingOptionValue("--renderer"))
+        ));
+    }
+
+    #[test]
+    fn parse_args_v020_av1_ultra120_chroma_privacy_and_relay_options() {
+        let token_hex = "0123456789abcdef0123456789abcdef";
+        let expected_token: [u8; RELAY_TOKEN_LEN] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+
+        // 1. Direct + all v0.20 flags (`--codec av1`, `--profile ultra120`, `--chroma 444`,
+        //    `--privacy-mode`, `--relay`, `--relay-token`).
+        let RunMode::Connect(opts) = parse_args([
+            "velox-client",
+            "--connect",
+            "192.168.1.50:47984",
+            "--codec",
+            "av1",
+            "--profile",
+            "ultra120",
+            "--chroma",
+            "444",
+            "--privacy-mode",
+            "--relay",
+            "relay.velox.example:47990",
+            "--relay-token",
+            token_hex,
+        ])
+        .expect("parse all v0.20 flags") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(opts.preferred_codec, CodecId::Av1);
+        assert_eq!(opts.profile, QualityProfile::Ultra120);
+        assert_eq!(opts.profile.target_fps(), 120);
+        assert_eq!(opts.chroma_mode, ChromaMode::Sharp444);
+        assert!(opts.privacy_mode);
+        assert_eq!(
+            opts.relay,
+            Some(TargetEndpoint {
+                host: "relay.velox.example".to_owned(),
+                port: 47990,
+            })
+        );
+        assert_eq!(opts.relay_token.as_deref(), Some(token_hex));
+        let plan = build_connection_plan(&opts);
+        assert!(plan.has_fallbacks_after_lan());
+        assert_eq!(plan.relay, opts.relay);
+        assert_eq!(
+            resolve_relay_token_with_env(&opts, None).expect("explicit cli token"),
+            expected_token
+        );
+        assert_eq!(
+            resolve_relay_token_with_env(&opts, Some("ignored-env-pass"))
+                .expect("cli token overrides env"),
+            resolve_canonical_relay_token(Some(token_hex), None, None).unwrap()
+        );
+
+        // 2. Relay-only mode using `VELOX_RELAY_TOKEN` env var (both 32-hex and passphrase).
+        let RunMode::Connect(relay_env_opts) = parse_args([
+            "velox-client",
+            "--relay=203.0.113.10:47990",
+            "--codec=av1",
+            "--profile=ultra120",
+            "--chroma=420",
+        ])
+        .expect("parse relay-only mode") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert!(relay_env_opts.endpoint.is_none());
+        assert_eq!(relay_env_opts.chroma_mode, ChromaMode::Standard420);
+        assert!(!relay_env_opts.privacy_mode);
+        assert_eq!(
+            resolve_relay_token_with_env(&relay_env_opts, Some(&token_hex.to_ascii_uppercase()))
+                .expect("env 32-hex VELOX_RELAY_TOKEN"),
+            resolve_canonical_relay_token(Some(&token_hex.to_ascii_uppercase()), None, None)
+                .unwrap()
+        );
+        assert_eq!(
+            resolve_relay_token_with_env(&relay_env_opts, Some("  my-host-relay-pass  "))
+                .expect("env passphrase VELOX_RELAY_TOKEN"),
+            resolve_canonical_relay_token(Some("my-host-relay-pass"), None, None).unwrap()
+        );
+        assert!(matches!(
+            resolve_relay_token_with_env(&relay_env_opts, None),
+            Err(ClientError::InvalidRelayOption(_))
+        ));
+
+        // 3. Explicit CLI passphrase + all-zero 32-hex both match canonical derivation.
+        let RunMode::Connect(relay_pass_opts) = parse_args([
+            "velox-client",
+            "--relay",
+            "203.0.113.10:47990",
+            "--relay-token",
+            "  shared-secret-passphrase  ",
+        ])
+        .expect("parse relay + passphrase") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            relay_pass_opts.relay_token.as_deref(),
+            Some("shared-secret-passphrase")
+        );
+        assert_eq!(
+            resolve_relay_token_with_env(&relay_pass_opts, None).expect("cli passphrase"),
+            resolve_canonical_relay_token(Some("shared-secret-passphrase"), None, None).unwrap()
+        );
+
+        let zero_hex = "00000000000000000000000000000000";
+        let RunMode::Connect(relay_zero_opts) = parse_args([
+            "velox-client",
+            "--relay",
+            "203.0.113.10:47990",
+            "--relay-token",
+            zero_hex,
+        ])
+        .expect("parse relay + all-zero hex") else {
+            panic!("expected RunMode::Connect");
+        };
+        let zero_resolved =
+            resolve_relay_token_with_env(&relay_zero_opts, None).expect("zero hex derives non-zero");
+        assert!(zero_resolved.iter().any(|&b| b != 0));
+        assert_eq!(
+            zero_resolved,
+            resolve_canonical_relay_token(Some(zero_hex), None, None).unwrap()
+        );
+
+        // 4. `--fp` uppercase and lowercase match canonical token identically and override `--pin`.
+        let fp_lower = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let fp_upper = fp_lower.to_ascii_uppercase();
+        let RunMode::Connect(relay_fp_upper) = parse_args([
+            "velox-client",
+            "--relay",
+            "203.0.113.10:47990",
+            "--fp",
+            &fp_upper,
+            "--pin",
+            "ABCD-9999",
+        ])
+        .expect("parse relay + uppercase --fp") else {
+            panic!("expected RunMode::Connect");
+        };
+        let RunMode::Connect(relay_fp_lower) = parse_args([
+            "velox-client",
+            "--relay",
+            "203.0.113.10:47990",
+            "--fp",
+            fp_lower,
+        ])
+        .expect("parse relay + lowercase --fp") else {
+            panic!("expected RunMode::Connect");
+        };
+        let tok_fp_upper =
+            resolve_relay_token_with_env(&relay_fp_upper, None).expect("token from upper --fp");
+        let tok_fp_lower =
+            resolve_relay_token_with_env(&relay_fp_lower, None).expect("token from lower --fp");
+        assert_eq!(tok_fp_upper, tok_fp_lower);
+        assert_eq!(
+            tok_fp_upper,
+            resolve_canonical_relay_token(None, Some(&fp_upper), Some("ABCD-9999")).unwrap()
+        );
+        assert_eq!(
+            tok_fp_lower,
+            resolve_canonical_relay_token(None, Some(fp_lower), None).unwrap()
+        );
+
+        // 5. `--pair velox://pair?...` passes extracted `cert_sha256` as 2nd arg so relay token
+        //    matches Host (derived from cert_sha256, not from pairing code).
+        let pair_uri = format!(
+            "velox://pair?host=100.64.0.10&port=47984&fp={fp_upper}&code=ABCD-1234"
+        );
+        let RunMode::Connect(pair_relay_opts) = parse_args([
+            "velox-client",
+            "--pair",
+            &pair_uri,
+            "--relay",
+            "203.0.113.10:47990",
+        ])
+        .expect("parse --pair + --relay") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(pair_relay_opts.cert_sha256.as_deref(), Some(fp_lower));
+        assert_eq!(pair_relay_opts.pairing_code.as_deref(), Some("ABCD-1234"));
+        let pair_tok =
+            resolve_relay_token_with_env(&pair_relay_opts, None).expect("token from --pair");
+        assert_eq!(
+            pair_tok,
+            resolve_canonical_relay_token(None, Some(fp_lower), Some("ABCD-1234")).unwrap()
+        );
+        assert_ne!(
+            pair_tok,
+            resolve_canonical_relay_token(None, None, Some("ABCD-1234")).unwrap()
+        );
+        // Env passphrase still overrides `--pair` cert_sha256 (matching Host).
+        assert_eq!(
+            resolve_relay_token_with_env(&pair_relay_opts, Some("override-pass"))
+                .expect("env overrides --pair"),
+            resolve_canonical_relay_token(Some("override-pass"), Some(fp_lower), Some("ABCD-1234"))
+                .unwrap()
+        );
+
+        // 6. `--pair velox://qr?...` also passes extracted `cert_sha256` to canonical resolver.
+        let qr_uri = velox_core::qr::build_velox_qr_uri(&velox_core::qr::QrPairTarget {
+            velox_id: "VLX-AABB-CCDD".to_owned(),
+            name: "Relay Host".to_owned(),
+            cert_sha256: fp_upper.clone(),
+            lan_ip: Some("192.168.1.40".to_owned()),
+            tailscale_ip: None,
+            port: 47984,
+            user_tag: None,
+        })
+        .expect("encode qr uri");
+        let RunMode::Connect(qr_relay_opts) = parse_args([
+            "velox-client",
+            "--pair",
+            &qr_uri,
+            "--relay",
+            "203.0.113.10:47990",
+        ])
+        .expect("parse --pair qr + --relay") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            resolve_relay_token_with_env(&qr_relay_opts, None).expect("token from --pair qr"),
+            resolve_canonical_relay_token(None, Some(fp_lower), None).unwrap()
+        );
+
+        // 7. Relay with `--pin` only derives deterministic session token via canonical fallback.
+        let RunMode::Connect(relay_pin_opts) = parse_args([
+            "velox-client",
+            "--relay",
+            "203.0.113.10:47990",
+            "--pin",
+            "ABCD-9999",
+        ])
+        .expect("parse relay + pin") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            resolve_relay_token_with_env(&relay_pin_opts, None).expect("derived pin fallback"),
+            resolve_canonical_relay_token(None, None, Some("ABCD-9999")).unwrap()
+        );
+
+        // 8. Error validation for invalid chroma, opus video codec, empty/control relay token,
+        //    and --relay-token without --relay.
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "1.2.3.4", "--codec", "opus"]),
+            Err(ClientError::InvalidCodec(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "1.2.3.4", "--chroma", "422"]),
+            Err(ClientError::InvalidChromaMode(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--relay-token", token_hex]),
+            Err(ClientError::InvalidRelayOption(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--relay",
+                "203.0.113.10:47990",
+                "--relay-token",
+                "   "
+            ]),
+            Err(ClientError::InvalidRelayOption(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--relay",
+                "203.0.113.10:47990",
+                "--relay-token",
+                "bad\ntoken"
+            ]),
+            Err(ClientError::InvalidRelayOption(_))
         ));
     }
 

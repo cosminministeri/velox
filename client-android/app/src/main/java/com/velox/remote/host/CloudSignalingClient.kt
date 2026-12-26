@@ -1479,7 +1479,7 @@ object CloudSignalingClient {
         https.instanceFollowRedirects = false
         https.useCaches = false
         https.setRequestProperty("Accept", "application/json")
-        https.setRequestProperty("User-Agent", "Velox-Android/0.19.0")
+        https.setRequestProperty("User-Agent", "Velox-Android/0.20.0")
         for ((k, v) in headers) {
             https.setRequestProperty(k, v)
         }

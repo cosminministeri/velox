@@ -33,6 +33,117 @@ pub const INPUT_DATAGRAM_MAGIC: u8 = 0x49;
 /// Fixed wire length of a mouse move QUIC datagram (`[0x49, seq: u64 BE, x_norm: u16 BE, y_norm: u16 BE]`).
 pub const INPUT_DATAGRAM_LEN: usize = 13;
 
+/// Ultra-low-latency gamepad state QUIC datagram magic byte (`'G'`).
+pub const GAMEPAD_DATAGRAM_MAGIC: u8 = 0x47;
+/// Fixed wire length of a gamepad QUIC datagram
+/// (`[0x47, idx, buttons_be(2), lt, rt, lx_be(2), ly_be(2), rx_be(2), ry_be(2)]`).
+pub const GAMEPAD_DATAGRAM_LEN: usize = 14;
+/// Maximum simultaneous XInput-compatible virtual controllers (`0..4`).
+pub const MAX_GAMEPAD_CONTROLLERS: u8 = 4;
+
+/// Bidirectional client-to-host microphone Opus QUIC datagram magic byte (`'M'`).
+pub const MIC_DATAGRAM_MAGIC: u8 = 0x4D;
+/// Fixed 3-byte header for microphone datagrams (`[0x4D, seq_be(2)]`).
+pub const MIC_DATAGRAM_HEADER_LEN: usize = 3;
+/// Maximum Opus payload length per 48 kHz mono microphone datagram.
+pub const MAX_MIC_OPUS_BYTES: usize = 1024;
+/// Maximum total wire length of a microphone datagram (`3 + 1024 = 1027` bytes).
+pub const MAX_MIC_DATAGRAM_LEN: usize = MIC_DATAGRAM_HEADER_LEN + MAX_MIC_OPUS_BYTES;
+
+/// XInput-compatible gamepad state transmitted over zero-HoL QUIC datagrams (`0x47`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GamepadState {
+    pub controller_idx: u8,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+impl GamepadState {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.controller_idx >= MAX_GAMEPAD_CONTROLLERS {
+            return Err(ProtocolError::InvalidField(
+                "gamepad controller_idx must be < 4",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Encodes a validated [`GamepadState`] into a fixed 14-byte big-endian QUIC datagram.
+pub fn encode_gamepad_datagram(
+    state: GamepadState,
+) -> Result<[u8; GAMEPAD_DATAGRAM_LEN], ProtocolError> {
+    state.validate()?;
+    let mut buf = [0u8; GAMEPAD_DATAGRAM_LEN];
+    buf[0] = GAMEPAD_DATAGRAM_MAGIC;
+    buf[1] = state.controller_idx;
+    buf[2..4].copy_from_slice(&state.buttons.to_be_bytes());
+    buf[4] = state.left_trigger;
+    buf[5] = state.right_trigger;
+    buf[6..8].copy_from_slice(&state.thumb_lx.to_be_bytes());
+    buf[8..10].copy_from_slice(&state.thumb_ly.to_be_bytes());
+    buf[10..12].copy_from_slice(&state.thumb_rx.to_be_bytes());
+    buf[12..14].copy_from_slice(&state.thumb_ry.to_be_bytes());
+    Ok(buf)
+}
+
+/// Decodes a fixed 14-byte gamepad QUIC datagram (`0x47`), validating `controller_idx < 4`.
+pub fn decode_gamepad_datagram(bytes: &[u8]) -> Option<GamepadState> {
+    if bytes.len() != GAMEPAD_DATAGRAM_LEN
+        || bytes[0] != GAMEPAD_DATAGRAM_MAGIC
+        || bytes[1] >= MAX_GAMEPAD_CONTROLLERS
+    {
+        return None;
+    }
+    Some(GamepadState {
+        controller_idx: bytes[1],
+        buttons: u16::from_be_bytes([bytes[2], bytes[3]]),
+        left_trigger: bytes[4],
+        right_trigger: bytes[5],
+        thumb_lx: i16::from_be_bytes([bytes[6], bytes[7]]),
+        thumb_ly: i16::from_be_bytes([bytes[8], bytes[9]]),
+        thumb_rx: i16::from_be_bytes([bytes[10], bytes[11]]),
+        thumb_ry: i16::from_be_bytes([bytes[12], bytes[13]]),
+    })
+}
+
+/// Encodes a 48 kHz mono Opus microphone frame into a QUIC datagram (`[0x4D, seq_be(2), opus...]`).
+pub fn encode_mic_datagram(seq: u16, opus: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    if opus.is_empty() {
+        return Err(ProtocolError::InvalidField(
+            "mic opus payload must not be empty",
+        ));
+    }
+    if opus.len() > MAX_MIC_OPUS_BYTES {
+        return Err(ProtocolError::MessageTooLarge {
+            actual: opus.len(),
+            max: MAX_MIC_OPUS_BYTES,
+        });
+    }
+    let mut buf = Vec::with_capacity(MIC_DATAGRAM_HEADER_LEN + opus.len());
+    buf.push(MIC_DATAGRAM_MAGIC);
+    buf.extend_from_slice(&seq.to_be_bytes());
+    buf.extend_from_slice(opus);
+    Ok(buf)
+}
+
+/// Decodes a microphone QUIC datagram (`0x4D`) into `(seq, opus_payload)`.
+pub fn decode_mic_datagram(buf: &[u8]) -> Option<(u16, &[u8])> {
+    if buf.len() <= MIC_DATAGRAM_HEADER_LEN
+        || buf.len() > MAX_MIC_DATAGRAM_LEN
+        || buf[0] != MIC_DATAGRAM_MAGIC
+    {
+        return None;
+    }
+    let seq = u16::from_be_bytes([buf[1], buf[2]]);
+    Some((seq, &buf[MIC_DATAGRAM_HEADER_LEN..]))
+}
+
 /// Encodes an absolute normalized mouse move into a fixed 13-byte QUIC datagram.
 pub fn encode_mouse_move_datagram(
     seq: u64,
@@ -117,6 +228,43 @@ pub enum CodecId {
     H264 = 1,
     Hevc = 2,
     Opus = 3,
+    Av1 = 4,
+}
+
+impl CodecId {
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Av1)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Opus => "opus",
+            Self::Av1 => "av1",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "h264" | "h.264" | "avc" => Some(Self::H264),
+            "hevc" | "h265" | "h.265" => Some(Self::Hevc),
+            "opus" => Some(Self::Opus),
+            "av1" | "av01" => Some(Self::Av1),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CodecId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::H264 => f.write_str("H.264"),
+            Self::Hevc => f.write_str("HEVC"),
+            Self::Opus => f.write_str("Opus"),
+            Self::Av1 => f.write_str("AV1"),
+        }
+    }
 }
 
 impl TryFrom<u8> for CodecId {
@@ -127,7 +275,42 @@ impl TryFrom<u8> for CodecId {
             1 => Ok(Self::H264),
             2 => Ok(Self::Hevc),
             3 => Ok(Self::Opus),
+            4 => Ok(Self::Av1),
             other => Err(ProtocolError::InvalidCodecId(other)),
+        }
+    }
+}
+
+/// Video chroma subsampling mode (`4:2:0` standard vs `4:4:4` razor-sharp text/IDE color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChromaMode {
+    #[default]
+    Standard420,
+    Sharp444,
+}
+
+impl ChromaMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard420 => "standard_420",
+            Self::Sharp444 => "sharp_444",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard_420" | "standard420" | "420" | "4:2:0" | "yuv420" => Some(Self::Standard420),
+            "sharp_444" | "sharp444" | "444" | "4:4:4" | "yuv444" => Some(Self::Sharp444),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ChromaMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Standard420 => f.write_str("4:2:0"),
+            Self::Sharp444 => f.write_str("4:4:4"),
         }
     }
 }
@@ -149,7 +332,7 @@ pub struct VideoPacketHeader {
 impl VideoPacketHeader {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         let codec_valid = match self.media {
-            MediaKind::Video => matches!(self.codec, CodecId::H264 | CodecId::Hevc),
+            MediaKind::Video => self.codec.is_video(),
             MediaKind::Audio => matches!(self.codec, CodecId::Opus) && !self.is_keyframe,
         };
         if !codec_valid {
@@ -519,6 +702,15 @@ pub enum ControlMessage {
     SetSessionMode {
         kvm_only: bool,
     },
+    SetChromaMode(ChromaMode),
+    SetPrivacyMode {
+        enabled: bool,
+    },
+    GamepadRumble {
+        controller_idx: u8,
+        large_motor: u8,
+        small_motor: u8,
+    },
 }
 
 /// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
@@ -603,8 +795,10 @@ pub struct PairingPayload {
 }
 
 fn validate_video_codec(codec: CodecId) -> Result<(), ProtocolError> {
-    if !matches!(codec, CodecId::H264 | CodecId::Hevc) {
-        return Err(ProtocolError::InvalidField("video codec must be H264 or Hevc"));
+    if !codec.is_video() {
+        return Err(ProtocolError::InvalidField(
+            "video codec must be H264, Hevc, or Av1",
+        ));
     }
     Ok(())
 }
@@ -962,6 +1156,13 @@ impl ControlMessage {
             Self::OpenUrl { url } => {
                 validate_safe_http_url(url)?;
             }
+            Self::GamepadRumble { controller_idx, .. } => {
+                if *controller_idx >= MAX_GAMEPAD_CONTROLLERS {
+                    return Err(ProtocolError::InvalidField(
+                        "gamepad_rumble controller_idx must be < 4",
+                    ));
+                }
+            }
             Self::RequestKeyframe
             | Self::Ping { .. }
             | Self::Pong { .. }
@@ -969,7 +1170,9 @@ impl ControlMessage {
             | Self::SetAudioMute { .. }
             | Self::PowerAction { .. }
             | Self::MediaAction { .. }
-            | Self::SetSessionMode { .. } => {}
+            | Self::SetSessionMode { .. }
+            | Self::SetChromaMode(_)
+            | Self::SetPrivacyMode { .. } => {}
         }
         Ok(())
     }
@@ -2183,5 +2386,141 @@ mod tests {
                 "expected ControlMessage::OpenUrl({bad_url:?}) to fail validate()"
             );
         }
+    }
+
+    #[test]
+    fn v020_av1_chroma_privacy_gamepad_and_mic_wire_compat() {
+        // 1. CodecId backward compatibility: H264=1, Hevc=2, Opus=3, Av1=4.
+        assert_eq!(CodecId::H264 as u8, 1);
+        assert_eq!(CodecId::Hevc as u8, 2);
+        assert_eq!(CodecId::Opus as u8, 3);
+        assert_eq!(CodecId::Av1 as u8, 4);
+        assert_eq!(CodecId::try_from(4), Ok(CodecId::Av1));
+        assert!(CodecId::Av1.is_video());
+        assert!(!CodecId::Opus.is_video());
+        assert_eq!(CodecId::Av1.as_str(), "av1");
+        assert_eq!(CodecId::Av1.to_string(), "AV1");
+        assert_eq!(CodecId::parse_str("AV1"), Some(CodecId::Av1));
+        assert_eq!(CodecId::parse_str("av01"), Some(CodecId::Av1));
+
+        // VideoPacketHeader accepts Av1 for video.
+        let av1_hdr = VideoPacketHeader {
+            media: MediaKind::Video,
+            is_keyframe: true,
+            is_end_of_frame: true,
+            codec: CodecId::Av1,
+            frame_id: 99,
+            frag_idx: 0,
+            frag_count: 1,
+            timestamp_us: 16_666,
+            payload_len: 512,
+        };
+        let encoded_hdr = av1_hdr.to_bytes().expect("av1 header encodes");
+        assert_eq!(encoded_hdr[1], 4);
+        assert_eq!(VideoPacketHeader::decode(&encoded_hdr), Ok(av1_hdr));
+
+        // Hello/Welcome accept CodecId::Av1.
+        let hello_av1 = ControlMessage::Hello {
+            protocol_version: crate::PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "WarpClient".to_owned(),
+            preferred_codec: CodecId::Av1,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 120,
+            pairing_code: None,
+        };
+        hello_av1.validate().expect("av1 hello valid");
+        let hello_wire = encode_message(&hello_av1).expect("encode av1 hello");
+        assert_eq!(
+            decode_message::<ControlMessage>(&hello_wire).expect("decode av1 hello"),
+            hello_av1
+        );
+
+        // 2. New ControlMessage variants appended strictly at tail: 20, 21, 22.
+        let chroma_msg = ControlMessage::SetChromaMode(ChromaMode::Sharp444);
+        chroma_msg.validate().expect("chroma valid");
+        let chroma_wire = encode_message(&chroma_msg).expect("encode chroma");
+        assert_eq!(chroma_wire[0], 20);
+        assert_eq!(
+            decode_message::<ControlMessage>(&chroma_wire).expect("decode chroma"),
+            chroma_msg
+        );
+        assert_eq!(ChromaMode::default(), ChromaMode::Standard420);
+        assert_eq!(ChromaMode::Sharp444.as_str(), "sharp_444");
+        assert_eq!(ChromaMode::Sharp444.to_string(), "4:4:4");
+        assert_eq!(ChromaMode::parse_str("444"), Some(ChromaMode::Sharp444));
+        assert_eq!(ChromaMode::parse_str("4:2:0"), Some(ChromaMode::Standard420));
+
+        let privacy_msg = ControlMessage::SetPrivacyMode { enabled: true };
+        privacy_msg.validate().expect("privacy valid");
+        let privacy_wire = encode_message(&privacy_msg).expect("encode privacy");
+        assert_eq!(privacy_wire[0], 21);
+        assert_eq!(
+            decode_message::<ControlMessage>(&privacy_wire).expect("decode privacy"),
+            privacy_msg
+        );
+
+        let rumble_msg = ControlMessage::GamepadRumble {
+            controller_idx: 3,
+            large_motor: 200,
+            small_motor: 120,
+        };
+        rumble_msg.validate().expect("rumble idx 3 valid");
+        let rumble_wire = encode_message(&rumble_msg).expect("encode rumble");
+        assert_eq!(rumble_wire[0], 22);
+        assert_eq!(
+            decode_message::<ControlMessage>(&rumble_wire).expect("decode rumble"),
+            rumble_msg
+        );
+        assert!(ControlMessage::GamepadRumble {
+            controller_idx: 4,
+            large_motor: 100,
+            small_motor: 50,
+        }
+        .validate()
+        .is_err());
+
+        // 3. Gamepad 14-byte datagram (0x47 'G') roundtrip & validation.
+        let gp = GamepadState {
+            controller_idx: 2,
+            buttons: 0xA55A,
+            left_trigger: 128,
+            right_trigger: 255,
+            thumb_lx: -32_768,
+            thumb_ly: 32_767,
+            thumb_rx: -1234,
+            thumb_ry: 5678,
+        };
+        let gp_wire = encode_gamepad_datagram(gp).expect("encode gamepad");
+        assert_eq!(gp_wire.len(), GAMEPAD_DATAGRAM_LEN);
+        assert_eq!(gp_wire[0], GAMEPAD_DATAGRAM_MAGIC);
+        assert_eq!(gp_wire[1], 2);
+        assert_eq!(decode_gamepad_datagram(&gp_wire), Some(gp));
+
+        let mut bad_gp = gp;
+        bad_gp.controller_idx = 4;
+        assert!(encode_gamepad_datagram(bad_gp).is_err());
+        let mut bad_wire = gp_wire;
+        bad_wire[1] = 4;
+        assert_eq!(decode_gamepad_datagram(&bad_wire), None);
+        let mut bad_magic = gp_wire;
+        bad_magic[0] = 0x49;
+        assert_eq!(decode_gamepad_datagram(&bad_magic), None);
+        assert_eq!(decode_gamepad_datagram(&gp_wire[..13]), None);
+
+        // 4. Mic datagram (0x4D 'M') roundtrip & cap checks.
+        let opus_sample = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        let mic_wire = encode_mic_datagram(0x1234, &opus_sample).expect("encode mic");
+        assert_eq!(mic_wire[0], MIC_DATAGRAM_MAGIC);
+        assert_eq!(&mic_wire[1..3], &[0x12, 0x34]);
+        assert_eq!(decode_mic_datagram(&mic_wire), Some((0x1234, opus_sample.as_slice())));
+        assert!(encode_mic_datagram(1, &[]).is_err());
+        assert!(encode_mic_datagram(1, &vec![0u8; MAX_MIC_OPUS_BYTES + 1]).is_err());
+        assert_eq!(decode_mic_datagram(&[MIC_DATAGRAM_MAGIC, 0, 1]), None);
+        assert_eq!(
+            decode_mic_datagram(&vec![MIC_DATAGRAM_MAGIC; MAX_MIC_DATAGRAM_LEN + 1]),
+            None
+        );
     }
 }

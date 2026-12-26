@@ -3,11 +3,12 @@ mod capture;
 pub mod clipboard;
 pub mod cloud_signaling;
 mod discovery;
-pub(crate) mod display_mgr;
+pub mod display_mgr;
 mod encode;
 pub mod file_sync_host;
-mod input;
+pub mod input;
 pub mod kvm;
+pub mod privacy;
 mod probe;
 pub mod service;
 mod session_badge;
@@ -20,7 +21,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,16 +38,17 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    validate_safe_http_url, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo, MediaKind,
-    PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
-    MAX_DISPLAYS,
+    validate_safe_http_url, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
+    MediaKind, PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction,
+    ResolutionRequestMode, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
 use velox_core::transport::{
-    normalize_persistent_access_key, FriendRequestDecision, HostAuthDecision, HostAuthHook,
-    HostEvent, HostFriendRequestHook, HostSessionConfig, IncomingAuthRequest,
-    IncomingFriendRequest, QuicHostServer, SecurityAuditEvent, SecurityAuditKind,
+    normalize_persistent_access_key, resolve_canonical_relay_token, AccessLevel,
+    ConnectedClientInfo, FriendRequestDecision, HostAuthDecision, HostAuthHook, HostEvent,
+    HostFriendRequestHook, HostSessionConfig, IncomingAuthRequest, IncomingFriendRequest,
+    QuicHostServer, SecurityAuditEvent, SecurityAuditKind, RELAY_TOKEN_LEN,
 };
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::protocol::{
@@ -54,7 +56,9 @@ use velox_signaling::protocol::{
     PUNCH_DATAGRAM_MAGIC, SIGNAL_AUTH_TOKEN_LEN,
 };
 
-use crate::audio::wasapi::{start_wasapi_loopback_with_options, AudioPacket, WasapiHandle};
+use crate::audio::wasapi::{
+    start_wasapi_loopback_with_self_exclusion_flag, AudioPacket, HostMicRenderer, WasapiHandle,
+};
 #[cfg(windows)]
 use crate::capture::dxgi::D3d11Nv12CaptureOutcome;
 use crate::capture::dxgi::{
@@ -67,11 +71,13 @@ use crate::display_mgr::{
     display_rect_for_index, enumerate_displays, DisplayRect, DisplayResolutionGuard,
 };
 use crate::encode::mf_hw::{
-    align_even_dimensions, detect_annexb_keyframe, MfHardwareEncoder,
+    align_even_dimensions, detect_annexb_keyframe, probe_hw_encoder_support, MfHardwareEncoder,
 };
+use crate::input::gamepad::ViGEmManager;
 use crate::input::win32::{
     inject_input_on_display, is_current_process_elevated, release_all_modifiers,
 };
+use crate::privacy::PrivacyCurtain;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::service::ServiceLiveStatus;
 use crate::tray::{activate_existing_dashboard, start_tray, TrayConfig};
@@ -155,7 +161,7 @@ OPTIONS:
     --encode-test           Run live DXGI + Media Foundation H.264 encode smoke test
     --serve                 Start native QUIC streaming host server
       --port <u16>          UDP port to bind (default: 47984)
-      --codec <h264|hevc>   Default video codec (default: h264)
+      --codec <h264|hevc|av1> Default video codec (default: h264)
       --fps <u8>            Target capture FPS, 1..=240 (default: 60)
       --bitrate-kbps <u32>  Initial video bitrate in kbps (default: 15000)
       --no-pairing          Disable pairing PIN validation on Hello
@@ -299,10 +305,11 @@ where
                 opts.codec = match raw.to_ascii_lowercase().as_str() {
                     "h264" | "avc" => CodecId::H264,
                     "hevc" | "h265" => CodecId::Hevc,
+                    "av1" | "av01" => CodecId::Av1,
                     _ => {
                         return Err(HostError::InvalidOptionValue {
                             flag: "--codec",
-                            detail: format!("expected 'h264' or 'hevc', got '{raw}'"),
+                            detail: format!("expected 'h264', 'hevc', or 'av1', got '{raw}'"),
                         });
                     }
                 };
@@ -1178,6 +1185,7 @@ const fn codec_to_u8(codec: CodecId) -> u8 {
     match codec {
         CodecId::H264 => 1,
         CodecId::Hevc => 2,
+        CodecId::Av1 => 4,
         CodecId::Opus => 1,
     }
 }
@@ -1185,8 +1193,176 @@ const fn codec_to_u8(codec: CodecId) -> u8 {
 const fn codec_from_u8(val: u8) -> CodecId {
     match val {
         2 => CodecId::Hevc,
+        4 => CodecId::Av1,
         _ => CodecId::H264,
     }
+}
+
+const fn chroma_to_u8(mode: ChromaMode) -> u8 {
+    match mode {
+        ChromaMode::Standard420 => 0,
+        ChromaMode::Sharp444 => 1,
+    }
+}
+
+const fn chroma_from_u8(val: u8) -> ChromaMode {
+    match val {
+        1 => ChromaMode::Sharp444,
+        _ => ChromaMode::Standard420,
+    }
+}
+
+const RELAY_E2E_LOCATION: &str = "Relay E2E (WAN)";
+const RELAY_E2E_CLIENT_IP: &str = "Relay E2E";
+
+/// Returns `true` iff at least one currently connected client holds `AccessLevel::FullControl`.
+fn has_full_control_client(clients: &[ConnectedClientInfo]) -> bool {
+    clients
+        .iter()
+        .any(|c| c.access_level == AccessLevel::FullControl)
+}
+
+/// Classifies a peer's origin respecting the `is_relayed` trust boundary.
+///
+/// SECURITY: Relayed peers connect to the host through a local loopback UDP bridge (`127.0.0.1`),
+/// so when `is_relayed == true` we MUST always classify them as untrusted WAN (`Relay E2E (WAN)`,
+/// `is_local = false`, `client_ip = "Relay E2E"`) — NEVER `"Questo PC (Localhost)"`.
+///
+/// Returns `(client_ip_label, location_label, is_local)`.
+fn classify_peer_origin(remote_addr: SocketAddr, is_relayed: bool) -> (String, String, bool) {
+    if is_relayed {
+        return (
+            RELAY_E2E_CLIENT_IP.to_owned(),
+            RELAY_E2E_LOCATION.to_owned(),
+            false,
+        );
+    }
+    let ip = remote_addr.ip();
+    match updater::resolve_client_location_local(ip) {
+        Some(local_loc) => (ip.to_string(), local_loc, true),
+        None => (ip.to_string(), "Rete esterna (WAN)".to_owned(), false),
+    }
+}
+
+/// Resolves the canonical 16-byte `RLY1` UDP relay session token from `VELOX_RELAY_TOKEN` env var
+/// (32-char hex literal or passphrase) or deterministically from the host's pinned TLS `cert_sha256`.
+fn resolve_host_relay_token(cert_sha256: &str) -> Option<[u8; RELAY_TOKEN_LEN]> {
+    let env_token = std::env::var("VELOX_RELAY_TOKEN").ok();
+    resolve_canonical_relay_token(env_token.as_deref(), Some(cert_sha256), None)
+}
+
+fn sync_host_udp_relay(
+    server: &Arc<QuicHostServer>,
+    relay_generation: &Arc<AtomicU64>,
+    relay_bridge_addrs: &Arc<Mutex<Vec<SocketAddr>>>,
+    relay_server: Option<&str>,
+    cert_sha256: &str,
+) {
+    let my_gen = relay_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    server.disable_udp_relay();
+    let Some(raw) = relay_server.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(token) = resolve_host_relay_token(cert_sha256) else {
+        tracing::warn!("cannot enable opt-in E2E UDP relay bridge: empty relay token and cert_sha256");
+        return;
+    };
+    let endpoint = raw.to_owned();
+    let srv = Arc::clone(server);
+    let gen_ref = Arc::clone(relay_generation);
+    let bridges_ref = Arc::clone(relay_bridge_addrs);
+    tokio::spawn(async move {
+        let resolved = match endpoint.parse::<SocketAddr>() {
+            Ok(addr) => Ok(addr),
+            Err(_) => tokio::net::lookup_host(&endpoint)
+                .await
+                .and_then(|mut it| {
+                    it.next().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "relay host resolved to zero addresses",
+                        )
+                    })
+                }),
+        };
+        if gen_ref.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        match resolved {
+            Ok(addr) => match srv.enable_udp_relay(addr, token).await {
+                Ok(bridge_local) => {
+                    if gen_ref.load(Ordering::Acquire) != my_gen {
+                        srv.disable_udp_relay();
+                        return;
+                    }
+                    if let Ok(mut guard) = bridges_ref.lock() {
+                        if !guard.contains(&bridge_local) {
+                            if guard.len() >= 8 {
+                                guard.remove(0);
+                            }
+                            guard.push(bridge_local);
+                        }
+                    }
+                    tracing::info!(
+                        relay_addr = %addr,
+                        bridge_local = %bridge_local,
+                        "enabled opt-in E2E UDP relay bridge on host"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        relay = %endpoint,
+                        error = %err,
+                        "failed to start opt-in E2E UDP relay bridge"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    relay = %endpoint,
+                    error = %err,
+                    "failed to resolve configured UDP relay server"
+                );
+            }
+        }
+    });
+}
+
+fn build_multi_client_badge_info(
+    clients: &[ConnectedClientInfo],
+    fallback: Option<&session_badge::RemoteSessionBadgeInfo>,
+) -> Option<session_badge::RemoteSessionBadgeInfo> {
+    let first = clients.first()?;
+    let (peer_ip_str, default_location, _is_local) =
+        classify_peer_origin(first.peer_addr, first.is_relayed);
+    let plat_label = match first.platform {
+        PlatformKind::Windows => "Windows",
+        PlatformKind::Android => "Android",
+    };
+    let location = if first.is_relayed {
+        default_location
+    } else {
+        fallback
+            .filter(|fb| fb.client_ip == peer_ip_str && !fb.location.is_empty())
+            .map(|fb| fb.location.clone())
+            .unwrap_or(default_location)
+    };
+    let all_view_only = !has_full_control_client(clients);
+    let client_names: Vec<String> = clients
+        .iter()
+        .take(4)
+        .map(|c| c.client_name.clone())
+        .collect();
+
+    Some(session_badge::RemoteSessionBadgeInfo {
+        client_name: first.client_name.clone(),
+        client_ip: peer_ip_str,
+        client_platform: plat_label.to_owned(),
+        view_only: all_view_only,
+        location,
+        connected_count: u8::try_from(clients.len().min(u8::MAX as usize)).unwrap_or(1),
+        client_names,
+    })
 }
 
 struct EncodedVideoOut {
@@ -1197,6 +1373,7 @@ struct EncodedVideoOut {
 }
 
 struct VideoPipelineState {
+    server: Arc<QuicHostServer>,
     shutdown: Arc<AtomicBool>,
     client_active: Arc<AtomicBool>,
     kvm_only_mode: Arc<AtomicBool>,
@@ -1206,6 +1383,7 @@ struct VideoPipelineState {
     target_max_height: Arc<AtomicU32>,
     target_fps: Arc<AtomicU8>,
     active_codec: Arc<AtomicU8>,
+    active_chroma: Arc<AtomicU8>,
     active_display_index: Arc<AtomicU8>,
     last_capture_us: Arc<AtomicU32>,
     last_encode_us: Arc<AtomicU32>,
@@ -2012,7 +2190,17 @@ fn append_security_audit_line(id_dir: &Path, line: &str) {
     }
 }
 
-fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
+fn format_audit_remote(remote_addr: Option<SocketAddr>, is_relayed: bool) -> String {
+    if is_relayed {
+        RELAY_E2E_LOCATION.to_owned()
+    } else {
+        remote_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    }
+}
+
+fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent, is_relayed: bool) {
     let kind_str = match ev.kind {
         SecurityAuditKind::AuthAllowed => "AUTH_ALLOW",
         SecurityAuditKind::AuthDenied => "AUTH_DENY",
@@ -2025,12 +2213,12 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let remote = format_audit_remote(Some(ev.remote_addr), is_relayed);
     let client = sanitize_audit_field(&ev.client_name, 64);
     let method = sanitize_audit_field(&ev.method, 32);
     let detail = sanitize_audit_field(&ev.detail, 128);
     let line = format!(
-        "[{ts}] {kind_str} remote={} client=\"{client}\" method={method} detail=\"{detail}\"\n",
-        ev.remote_addr
+        "[{ts}] {kind_str} remote={remote} client=\"{client}\" method={method} detail=\"{detail}\"\n"
     );
     append_security_audit_line(id_dir, &line);
 }
@@ -2038,6 +2226,7 @@ fn append_security_audit_log(id_dir: &Path, ev: &SecurityAuditEvent) {
 fn append_power_action_audit_log(
     id_dir: &Path,
     remote_addr: Option<SocketAddr>,
+    is_relayed: bool,
     client_name: &str,
     action: RemotePowerAction,
     outcome: &str,
@@ -2046,9 +2235,7 @@ fn append_power_action_audit_log(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let remote = remote_addr
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
+    let remote = format_audit_remote(remote_addr, is_relayed);
     let client = sanitize_audit_field(client_name, 64);
     let action_name = match action {
         RemotePowerAction::Lock => "lock",
@@ -2064,6 +2251,7 @@ fn append_power_action_audit_log(
 fn append_open_url_audit_log(
     id_dir: &Path,
     remote_addr: Option<SocketAddr>,
+    is_relayed: bool,
     client_name: &str,
     url: &str,
     outcome: &str,
@@ -2072,9 +2260,7 @@ fn append_open_url_audit_log(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let remote = remote_addr
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
+    let remote = format_audit_remote(remote_addr, is_relayed);
     let client = sanitize_audit_field(client_name, 64);
     let safe_url = sanitize_audit_field(url, 128);
     let detail = sanitize_audit_field(outcome, 128);
@@ -4415,9 +4601,14 @@ fn run_video_pipeline_thread(
         }
 
         let tick_start = Instant::now();
-        let active_fps = state.target_fps.load(Ordering::Acquire).max(1);
+        let active_fps = state.target_fps.load(Ordering::Acquire).clamp(1, 240);
         let frame_interval = Duration::from_nanos(1_000_000_000u64 / u64::from(active_fps));
         let synth_frame_dur_100ns = (10_000_000i64 / i64::from(active_fps)).max(1);
+        let dxgi_timeout_ms = if active_fps >= 90 {
+            4
+        } else {
+            DXGI_CAPTURE_TIMEOUT_MS
+        };
         let req_max_w = state.target_max_width.load(Ordering::Acquire);
         let req_max_h = state.target_max_height.load(Ordering::Acquire);
         if cached_req_caps != (req_max_w, req_max_h) {
@@ -4499,7 +4690,7 @@ fn run_video_pipeline_thread(
         #[cfg(windows)]
         let ran_zero_copy_tick = if !zero_copy_disabled {
             let cap_t0 = Instant::now();
-            match cap.capture_frame_d3d11_nv12(DXGI_CAPTURE_TIMEOUT_MS, req_max_w, req_max_h) {
+            match cap.capture_frame_d3d11_nv12(dxgi_timeout_ms, req_max_w, req_max_h) {
                 Ok(D3d11Nv12CaptureOutcome::Frame {
                     texture,
                     width,
@@ -4675,7 +4866,7 @@ fn run_video_pipeline_thread(
             state.zero_copy_active.store(false, Ordering::Release);
             let cap_t0 = Instant::now();
             let capture_res = cap.capture_frame_nv12(
-                DXGI_CAPTURE_TIMEOUT_MS,
+                dxgi_timeout_ms,
                 req_max_w,
                 req_max_h,
                 &mut nv12_buf,
@@ -4744,7 +4935,17 @@ fn run_video_pipeline_thread(
 
         let elapsed = tick_start.elapsed();
         if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+            let remaining = frame_interval - elapsed;
+            // High-precision 120 FPS (8.33ms) pacing: sleep coarse chunk leaving 1.5ms margin so
+            // Windows scheduler jitter never turns 120 FPS into 105 FPS, then yield cleanly.
+            if active_fps >= 90 && remaining > Duration::from_micros(2_000) {
+                std::thread::sleep(remaining - Duration::from_micros(1_500));
+            } else if remaining > Duration::from_micros(1_500) {
+                std::thread::sleep(remaining);
+            }
+            while tick_start.elapsed() < frame_interval && !state.shutdown.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -4790,12 +4991,14 @@ fn encode_and_dispatch_d3d11(
     };
 
     let desired_codec = codec_from_u8(state.active_codec.load(Ordering::Acquire));
+    let desired_chroma = chroma_from_u8(state.active_chroma.load(Ordering::Acquire));
     let desired_bitrate = state.target_bitrate_kbps.load(Ordering::Relaxed);
 
     let needs_reinit = match encoder.as_ref() {
         Some(enc) => {
             !enc.is_zero_copy()
                 || enc.codec() != desired_codec
+                || enc.requested_chroma() != desired_chroma
                 || enc.dimensions() != (even_w, even_h)
                 || enc.fps() != u32::from(active_fps)
         }
@@ -4805,39 +5008,24 @@ fn encode_and_dispatch_d3d11(
     let mut fresh_encoder = false;
     if needs_reinit {
         *encoder = None;
-        let init_res = MfHardwareEncoder::new_with_d3d11(
+        let init_res = MfHardwareEncoder::new_with_options(
             desired_codec,
             even_w,
             even_h,
             active_fps,
             desired_bitrate,
+            desired_chroma,
             d3d11_device,
-        )
-        .or_else(|hevc_err| {
-            if desired_codec == CodecId::Hevc {
-                tracing::warn!(
-                    error = %hevc_err,
-                    resolution = %format!("{even_w}x{even_h}"),
-                    "HEVC Media Foundation encoder initialization failed; falling back to H.264"
-                );
-                state
-                    .active_codec
-                    .store(codec_to_u8(CodecId::H264), Ordering::Release);
-                MfHardwareEncoder::new_with_d3d11(
-                    CodecId::H264,
-                    even_w,
-                    even_h,
-                    active_fps,
-                    desired_bitrate,
-                    d3d11_device,
-                )
-            } else {
-                Err(hevc_err)
-            }
-        });
+        );
 
         match init_res {
             Ok(enc) => {
+                if enc.codec() != desired_codec {
+                    state
+                        .active_codec
+                        .store(codec_to_u8(enc.codec()), Ordering::Release);
+                }
+                state.server.set_live_video_codec(Some(enc.codec()));
                 let backend = if enc.is_hardware() {
                     "hardware"
                 } else {
@@ -4848,6 +5036,8 @@ fn encode_and_dispatch_d3d11(
                     backend,
                     zero_copy = is_zc,
                     codec = ?enc.codec(),
+                    chroma = ?desired_chroma,
+                    native_444 = enc.native_444_active(),
                     resolution = %format!("{even_w}x{even_h}"),
                     fps = active_fps,
                     bitrate_kbps = desired_bitrate,
@@ -4971,12 +5161,14 @@ fn encode_and_dispatch_nv12(
     };
 
     let desired_codec = codec_from_u8(state.active_codec.load(Ordering::Acquire));
+    let desired_chroma = chroma_from_u8(state.active_chroma.load(Ordering::Acquire));
     let desired_bitrate = state.target_bitrate_kbps.load(Ordering::Relaxed);
 
     let needs_reinit = match encoder.as_ref() {
         Some(enc) => {
             enc.is_zero_copy()
                 || enc.codec() != desired_codec
+                || enc.requested_chroma() != desired_chroma
                 || enc.dimensions() != (even_w, even_h)
                 || enc.fps() != u32::from(active_fps)
         }
@@ -4986,32 +5178,24 @@ fn encode_and_dispatch_nv12(
     let mut fresh_encoder = false;
     if needs_reinit {
         *encoder = None;
-        let init_res =
-            MfHardwareEncoder::new(desired_codec, even_w, even_h, active_fps, desired_bitrate)
-                .or_else(|hevc_err| {
-                    if desired_codec == CodecId::Hevc {
-                        tracing::warn!(
-                            error = %hevc_err,
-                            resolution = %format!("{even_w}x{even_h}"),
-                            "HEVC Media Foundation encoder initialization failed; falling back to H.264"
-                        );
-                        state
-                            .active_codec
-                            .store(codec_to_u8(CodecId::H264), Ordering::Release);
-                        MfHardwareEncoder::new(
-                            CodecId::H264,
-                            even_w,
-                            even_h,
-                            active_fps,
-                            desired_bitrate,
-                        )
-                    } else {
-                        Err(hevc_err)
-                    }
-                });
+        let init_res = MfHardwareEncoder::new_with_options(
+            desired_codec,
+            even_w,
+            even_h,
+            active_fps,
+            desired_bitrate,
+            desired_chroma,
+            None,
+        );
 
         match init_res {
             Ok(enc) => {
+                if enc.codec() != desired_codec {
+                    state
+                        .active_codec
+                        .store(codec_to_u8(enc.codec()), Ordering::Release);
+                }
+                state.server.set_live_video_codec(Some(enc.codec()));
                 let backend = if enc.is_hardware() {
                     "hardware"
                 } else {
@@ -5021,6 +5205,8 @@ fn encode_and_dispatch_nv12(
                     backend,
                     zero_copy = false,
                     codec = ?enc.codec(),
+                    chroma = ?desired_chroma,
+                    native_444 = enc.native_444_active(),
                     resolution = %format!("{even_w}x{even_h}"),
                     fps = active_fps,
                     bitrate_kbps = desired_bitrate,
@@ -5135,17 +5321,19 @@ fn spawn_wasapi_instance(
     audio_muted: &Arc<AtomicBool>,
     audio_tx: &mpsc::Sender<AudioPacket>,
     client_active: &Arc<AtomicBool>,
+    self_pid_excluded: Arc<AtomicBool>,
     start_instant: Instant,
 ) -> Option<WasapiHandle> {
     // Use a dedicated per-instance stop flag so live settings hot-reload can restart WASAPI
     // without setting the host's global `shutdown` atomic.
     let instance_stop = Arc::new(AtomicBool::new(false));
-    match start_wasapi_loopback_with_options(
+    match start_wasapi_loopback_with_self_exclusion_flag(
         exclude_process,
         Arc::clone(audio_muted),
         audio_tx.clone(),
         instance_stop,
         Arc::clone(client_active),
+        self_pid_excluded,
         start_instant,
     ) {
         Ok(handle) => Some(handle),
@@ -5227,16 +5415,41 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let (server, mut event_rx) = QuicHostServer::bind(bind_addr, identity, host_cfg)
             .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
+        let (has_hw_av1, has_hw_hevc) = probe_hw_encoder_support();
+        server.set_host_av1_encode_supported(has_hw_av1);
+        server.set_host_hevc_encode_supported(has_hw_hevc);
+        tracing::info!(
+            hw_av1_encode = has_hw_av1,
+            hw_hevc_encode = has_hw_hevc,
+            "probed Media Foundation hardware encoder capabilities"
+        );
+
+        let relay_generation = Arc::new(AtomicU64::new(0));
+        let relay_bridge_addrs: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
         server.set_fec_enabled(current_settings.host_fec_enabled);
         server.set_allow_public_wan(current_settings.host_allow_public_wan);
         server.set_accepting_connections(current_settings.host_accepting_connections);
+        server.set_max_clients(usize::from(current_settings.host_max_clients));
+        sync_host_udp_relay(
+            &server,
+            &relay_generation,
+            &relay_bridge_addrs,
+            current_settings.relay_server.as_deref(),
+            server.cert_sha256(),
+        );
 
         let audit_log_dir = id_dir.clone();
         let audit_log_lock = Arc::new(Mutex::new(()));
         let audit_log_lock_for_cb = Arc::clone(&audit_log_lock);
+        let relay_bridges_for_audit = Arc::clone(&relay_bridge_addrs);
         server.set_security_audit_callback(Some(Arc::new(move |ev: SecurityAuditEvent| {
+            let is_relayed = ev.method.starts_with("relay")
+                || relay_bridges_for_audit
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.contains(&ev.remote_addr));
             let _guard = audit_log_lock_for_cb.lock().ok();
-            append_security_audit_log(&audit_log_dir, &ev);
+            append_security_audit_log(&audit_log_dir, &ev, is_relayed);
         })));
 
         let running_as_system = service::is_running_as_system();
@@ -5300,13 +5513,16 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             let Some(friend) = matched else {
                 return HostAuthDecision::Deny("invalid pairing code".to_owned());
             };
+            let (remote_label, location, _is_local) =
+                classify_peer_origin(req.remote_addr, req.is_relayed);
             match friend.access {
                 FriendAccess::Unattended => {
                     tracing::info!(
                         friend_name = %friend.name,
                         velox_id = %friend.velox_id,
                         client_name = %req.client_name,
-                        remote = %req.remote_addr,
+                        remote = %remote_label,
+                        is_relayed = req.is_relayed,
                         "authorized friend connection (Unattended)"
                     );
                     HostAuthDecision::AllowFullControl
@@ -5316,19 +5532,19 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         friend_name = %friend.name,
                         velox_id = %friend.velox_id,
                         client_name = %req.client_name,
-                        remote = %req.remote_addr,
+                        remote = %remote_label,
+                        is_relayed = req.is_relayed,
                         "authorized friend connection (ViewOnly)"
                     );
                     HostAuthDecision::AllowViewOnly
                 }
                 FriendAccess::AskApproval => {
-                    let location = updater::resolve_client_location_local(req.remote_addr.ip())
-                        .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
                     tracing::info!(
                         friend_name = %friend.name,
                         velox_id = %friend.velox_id,
                         client_name = %req.client_name,
-                        remote = %req.remote_addr,
+                        remote = %remote_label,
+                        is_relayed = req.is_relayed,
                         location = %location,
                         "prompting host user for friend connection approval"
                     );
@@ -5399,6 +5615,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let target_max_height = Arc::new(AtomicU32::new(0));
         let target_fps = Arc::new(AtomicU8::new(host_max_fps));
         let active_codec = Arc::new(AtomicU8::new(codec_to_u8(opts.codec)));
+        let active_chroma = Arc::new(AtomicU8::new(chroma_to_u8(ChromaMode::Standard420)));
         let active_display_index = Arc::new(AtomicU8::new(initial_display));
         let last_capture_us = Arc::new(AtomicU32::new(0));
         let last_encode_us = Arc::new(AtomicU32::new(0));
@@ -5479,8 +5696,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let cert_for_req = server.cert_sha256().to_owned();
         let notify_ui_for_req = Arc::clone(&notify_ui);
         let friend_request_hook: HostFriendRequestHook = Arc::new(move |req: IncomingFriendRequest| {
-            let location = updater::resolve_client_location_local(req.remote_addr.ip())
-                .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
+            let (remote_label, location, _is_local) =
+                classify_peer_origin(req.remote_addr, req.is_relayed);
             let already_known = service::with_friends_store_lock(|| {
                 FriendsStore::load(&friends_path_for_req)
                     .entries
@@ -5495,7 +5712,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 from_tag = %req.from_tag,
                 from_name = %req.from_name,
                 from_velox_id = %req.from_velox_id,
-                remote = %req.remote_addr,
+                remote = %remote_label,
+                is_relayed = req.is_relayed,
                 location = %location,
                 already_known,
                 "incoming encrypted connection request; prompting host user"
@@ -5536,13 +5754,15 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             };
             let mut effective_lan_ip = req.from_lan_ip.clone();
             let mut effective_ts_ip = req.from_tailscale_ip.clone();
-            if let IpAddr::V4(v4) = req.remote_addr.ip() {
-                let o = v4.octets();
-                let is_ts = o[0] == 100 && (o[1] & 0xC0) == 0x40;
-                if is_ts && effective_ts_ip.is_none() {
-                    effective_ts_ip = Some(v4.to_string());
-                } else if v4.is_private() && effective_lan_ip.is_none() {
-                    effective_lan_ip = Some(v4.to_string());
+            if !req.is_relayed {
+                if let IpAddr::V4(v4) = req.remote_addr.ip() {
+                    let o = v4.octets();
+                    let is_ts = o[0] == 100 && (o[1] & 0xC0) == 0x40;
+                    if is_ts && effective_ts_ip.is_none() {
+                        effective_ts_ip = Some(v4.to_string());
+                    } else if v4.is_private() && effective_lan_ip.is_none() {
+                        effective_lan_ip = Some(v4.to_string());
+                    }
                 }
             }
             let current_sig = sig_cfg_for_req.lock().ok().and_then(|g| g.clone());
@@ -5835,6 +6055,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 active_client_view_only,
                 active_client_location,
                 active_client_since_unix,
+                active_client_count,
+                active_client_names,
             ) = match active_client_snap {
                 Some((info, since)) => (
                     Some(info.client_name),
@@ -5843,8 +6065,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     info.view_only,
                     Some(info.location),
                     Some(since),
+                    info.connected_count.max(1),
+                    info.client_names,
                 ),
-                None => (None, None, None, false, None, None),
+                None => (None, None, None, false, None, None, 0, Vec::new()),
             };
             let status = ServiceLiveStatus {
                 pid: std::process::id(),
@@ -5871,6 +6095,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 active_client_view_only,
                 active_client_location,
                 active_client_since_unix,
+                active_client_count,
+                active_client_names,
             };
             service::write_live_status(&id_dir, &status);
         };
@@ -5880,6 +6106,8 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         }
 
         // Audio loopback capture -> QUIC audio datagrams (supports live per-app echo cancel & mute).
+        // When host loopback audio is disabled, no loopback exists so HostMicRenderer cannot loop.
+        let self_pid_loopback_excluded = Arc::new(AtomicBool::new(!opts.enable_audio));
         let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(16);
         let mut wasapi_handle: Option<WasapiHandle> = if opts.enable_audio {
             spawn_wasapi_instance(
@@ -5887,6 +6115,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 &audio_muted,
                 &audio_tx,
                 &client_active,
+                Arc::clone(&self_pid_loopback_excluded),
                 start_instant,
             )
         } else {
@@ -5932,6 +6161,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         // for mobile/WAN BBR pacing without adding latency on uncongested links).
         let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(4);
         let video_state = VideoPipelineState {
+            server: Arc::clone(&server),
             shutdown: Arc::clone(&shutdown),
             client_active: Arc::clone(&client_active),
             kvm_only_mode: Arc::clone(&kvm_only_mode),
@@ -5941,6 +6171,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             target_max_height: Arc::clone(&target_max_height),
             target_fps: Arc::clone(&target_fps),
             active_codec: Arc::clone(&active_codec),
+            active_chroma: Arc::clone(&active_chroma),
             active_display_index: Arc::clone(&active_display_index),
             last_capture_us: Arc::clone(&last_capture_us),
             last_encode_us: Arc::clone(&last_encode_us),
@@ -6055,7 +6286,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut last_access_key_stamp = file_stamp(&access_key_path);
         let mut last_friends_stamp = file_stamp(&friends_path);
         let mut last_signaling_stamp = file_stamp(&signaling_conf_path);
-        let mut active_client_remote: Option<(SocketAddr, String)> = None;
+        let mut active_client_remote: Option<(SocketAddr, String, bool)> = None;
         let mut last_power_action: Option<Instant> = None;
         let power_action_in_flight = Arc::new(AtomicBool::new(false));
         let mut media_action_limiter = MediaActionRateLimiter::new();
@@ -6063,6 +6294,17 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let open_url_in_flight = Arc::new(AtomicBool::new(false));
         let pending_host_volume: Arc<Mutex<Option<(u8, bool)>>> = Arc::new(Mutex::new(None));
         let host_volume_worker_running = Arc::new(AtomicBool::new(false));
+        let mut privacy_curtain: Option<PrivacyCurtain> = None;
+        let server_for_rumble = Arc::clone(&server);
+        let rt_for_rumble = tokio::runtime::Handle::current();
+        let mut vigem_manager = ViGEmManager::new(Some(Arc::new(move |idx, large, small| {
+            let srv = Arc::clone(&server_for_rumble);
+            rt_for_rumble.spawn(async move {
+                let _ = srv.send_gamepad_rumble(idx, large, small).await;
+            });
+        })));
+        let mic_renderer =
+            HostMicRenderer::spawn_with_loopback_exclusion(Arc::clone(&self_pid_loopback_excluded));
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
@@ -6100,6 +6342,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         tracing::info!("shutdown signal received; stopping Velox Host");
                         break;
                     }
+                    // Clean up Privacy Curtain handle immediately if dismissed locally via Ctrl+Alt+P.
+                    if privacy_curtain.as_ref().is_some_and(|c| !c.is_active()) {
+                        privacy_curtain = None;
+                    }
 
                     // Hot-reload `settings.json` every ~2s on mtime change in both GUI and Service mode.
                     if last_settings_poll.elapsed() >= SETTINGS_RELOAD_INTERVAL {
@@ -6113,6 +6359,36 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             server.set_accepting_connections(
                                 new_settings.host_accepting_connections,
                             );
+                            server.set_max_clients(usize::from(new_settings.host_max_clients));
+                            if new_settings.relay_server != current_settings.relay_server {
+                                sync_host_udp_relay(
+                                    &server,
+                                    &relay_generation,
+                                    &relay_bridge_addrs,
+                                    new_settings.relay_server.as_deref(),
+                                    server.cert_sha256(),
+                                );
+                            }
+                            if new_settings.host_privacy_mode_default
+                                != current_settings.host_privacy_mode_default
+                                && client_active.load(Ordering::Relaxed)
+                            {
+                                if new_settings.host_privacy_mode_default {
+                                    let clients = server.connected_clients_info().await;
+                                    let has_full_control = has_full_control_client(&clients);
+                                    if has_full_control && privacy_curtain.is_none() {
+                                        match PrivacyCurtain::enable(None) {
+                                            Ok(curtain) => privacy_curtain = Some(curtain),
+                                            Err(err) => tracing::warn!(
+                                                error = %err,
+                                                "failed to enable Privacy Mode Curtain on settings reload"
+                                            ),
+                                        }
+                                    }
+                                } else {
+                                    privacy_curtain = None;
+                                }
+                            }
                             let prev_accepting = host_accepting_connections.swap(
                                 new_settings.host_accepting_connections,
                                 Ordering::AcqRel,
@@ -6172,11 +6448,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     if let Some(old_wasapi) = wasapi_handle.take() {
                                         old_wasapi.stop();
                                     }
+                                    self_pid_loopback_excluded.store(false, Ordering::Release);
                                     wasapi_handle = spawn_wasapi_instance(
                                         new_settings.host_audio_exclude_process.clone(),
                                         &audio_muted,
                                         tx_ref,
                                         &client_active,
+                                        Arc::clone(&self_pid_loopback_excluded),
                                         start_instant,
                                     );
                                 }
@@ -6277,6 +6555,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 display_index = current_settings.host_display_index,
                                 audio_enabled = current_settings.host_audio_enabled,
                                 audio_exclude = %current_settings.host_audio_exclude_process.as_deref().unwrap_or("none"),
+                                self_pid_loopback_excluded = wasapi_handle.as_ref().is_some_and(WasapiHandle::is_self_pid_excluded),
                                 fec_enabled = current_settings.host_fec_enabled,
                                 "hot-reloaded settings.json live"
                             );
@@ -6290,6 +6569,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         let kick_block = service::poll_kick_and_block_active_client();
                         let kick_only = service::poll_kick_active_client();
                         if kick_block {
+                            // Failsafe: immediately disable Privacy Curtain, gamepads & mic on kick.
+                            privacy_curtain = None;
+                            vigem_manager.release_all();
+                            mic_renderer.reset();
                             tracing::info!("kicking & blocking active guest (5m) per controlled-PC badge request");
                             let srv = Arc::clone(&server);
                             tokio::spawn(async move {
@@ -6301,6 +6584,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     .await;
                             });
                         } else if kick_only {
+                            privacy_curtain = None;
+                            vigem_manager.release_all();
+                            mic_renderer.reset();
                             tracing::info!("kicking active remote client per controlled-PC badge request");
                             let srv = Arc::clone(&server);
                             tokio::spawn(async move {
@@ -6380,142 +6666,221 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     };
                     match event {
                         HostEvent::ClientConnected(peer) => {
-                            let chosen = match peer.preferred_codec {
-                                CodecId::H264 | CodecId::Hevc => peer.preferred_codec,
-                                CodecId::Opus => opts.codec,
+                            let connected_clients = server.connected_clients_info().await;
+                            let connected_count = connected_clients.len().max(1);
+                            let full_control_count = connected_clients
+                                .iter()
+                                .filter(|c| c.access_level == AccessLevel::FullControl)
+                                .count();
+                            let has_full_control = if connected_clients.is_empty() {
+                                !peer.view_only
+                            } else {
+                                full_control_count > 0
                             };
-                            client_audio_muted = false;
-                            audio_muted
-                                .store(!current_settings.host_audio_enabled, Ordering::Release);
-                            active_res_override = None;
-                            connected_client_max_dims = Some((peer.max_width, peer.max_height));
-                            connected_client_max_fps = peer.max_fps;
+                            let is_first_client =
+                                !client_active.load(Ordering::Relaxed) || connected_count <= 1;
 
-                            displays_cache = enumerate_displays();
-                            let active_disp = clamp_display_index(
-                                current_settings.host_display_index,
-                                &displays_cache,
-                            );
-                            active_display_index.store(active_disp, Ordering::Release);
-
-                            // Apply configured host resolution adaptation (restored cleanly on disconnect).
-                            resolution_guard = None;
-                            if let Some((rw, rh)) = resolve_target_resolution(
-                                None,
-                                current_settings.host_resolution_mode,
-                                connected_client_max_dims,
-                            ) {
-                                match DisplayResolutionGuard::apply_resolution(
-                                    active_disp,
-                                    rw,
-                                    rh,
-                                ) {
-                                    Ok(guard) => {
-                                        resolution_guard = Some(guard);
-                                        displays_cache = enumerate_displays();
+                            if is_first_client {
+                                let chosen = match peer.preferred_codec {
+                                    CodecId::H264 | CodecId::Hevc | CodecId::Av1 => {
+                                        peer.preferred_codec
                                     }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            display = active_disp,
-                                            requested = %format!("{rw}x{rh}"),
+                                    CodecId::Opus => opts.codec,
+                                };
+                                client_audio_muted = false;
+                                audio_muted
+                                    .store(!current_settings.host_audio_enabled, Ordering::Release);
+                                active_res_override = None;
+                                connected_client_max_dims =
+                                    Some((peer.max_width, peer.max_height));
+                                connected_client_max_fps = peer.max_fps;
+
+                                let min_fps = 15u8.min(host_max_fps);
+                                let negotiated_fps = if peer.max_fps == 0 {
+                                    host_max_fps
+                                } else {
+                                    peer.max_fps.clamp(min_fps, host_max_fps)
+                                };
+
+                                displays_cache = enumerate_displays();
+                                let active_disp = clamp_display_index(
+                                    current_settings.host_display_index,
+                                    &displays_cache,
+                                );
+                                active_display_index.store(active_disp, Ordering::Release);
+
+                                // Apply configured host resolution adaptation (restored cleanly on disconnect).
+                                resolution_guard = None;
+                                if let Some((rw, rh)) = resolve_target_resolution(
+                                    None,
+                                    current_settings.host_resolution_mode,
+                                    connected_client_max_dims,
+                                ) {
+                                    match DisplayResolutionGuard::apply_resolution_with_fps(
+                                        active_disp,
+                                        rw,
+                                        rh,
+                                        u32::from(negotiated_fps),
+                                    ) {
+                                        Ok(guard) => {
+                                            resolution_guard = Some(guard);
+                                            displays_cache = enumerate_displays();
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                display = active_disp,
+                                                requested = %format!("{rw}x{rh}"),
+                                                error = %err,
+                                                "host resolution adaptation unavailable; keeping native resolution"
+                                            );
+                                        }
+                                    }
+                                }
+                                let safe_disp = clamp_display_index(active_disp, &displays_cache);
+                                active_display_index.store(safe_disp, Ordering::Release);
+                                active_display_rect = display_rect_for_index(safe_disp);
+
+                                if !displays_cache.is_empty() {
+                                    if let Err(err) = server
+                                        .send_display_list(displays_cache.clone(), safe_disp)
+                                        .await
+                                    {
+                                        tracing::debug!(
                                             error = %err,
-                                            "host resolution adaptation unavailable; keeping native resolution"
+                                            "failed to send initial DisplayList"
                                         );
                                     }
                                 }
-                            }
-                            let safe_disp = clamp_display_index(active_disp, &displays_cache);
-                            active_display_index.store(safe_disp, Ordering::Release);
-                            active_display_rect = display_rect_for_index(safe_disp);
 
-                            if !displays_cache.is_empty() {
-                                if let Err(err) = server
-                                    .send_display_list(displays_cache.clone(), safe_disp)
-                                    .await
-                                {
-                                    tracing::debug!(error = %err, "failed to send initial DisplayList");
+                                let (disp_w, disp_h) = displays_cache
+                                    .iter()
+                                    .find(|d| d.index == safe_disp)
+                                    .map(|d| (u32::from(d.width), u32::from(d.height)))
+                                    .unwrap_or((u32::from(width), u32::from(height)));
+
+                                let (peer_w, peer_h) =
+                                    (u32::from(peer.max_width), u32::from(peer.max_height));
+                                let (req_max_w, req_max_h) =
+                                    match current_settings.host_resolution_mode {
+                                        ResolutionMode::Fixed1080p => (
+                                            if peer_w == 0 { 1920 } else { peer_w.min(1920) },
+                                            if peer_h == 0 { 1080 } else { peer_h.min(1080) },
+                                        ),
+                                        ResolutionMode::Fixed1440p => (
+                                            if peer_w == 0 { 2560 } else { peer_w.min(2560) },
+                                            if peer_h == 0 { 1440 } else { peer_h.min(1440) },
+                                        ),
+                                        ResolutionMode::KeepHost | ResolutionMode::MatchClient => {
+                                            (peer_w, peer_h)
+                                        }
+                                    };
+                                let (stream_w, stream_h) = compute_target_stream_dims(
+                                    disp_w,
+                                    disp_h,
+                                    req_max_w,
+                                    req_max_h,
+                                );
+                                tracing::info!(
+                                    client_name = %peer.client_name,
+                                    client_platform = ?peer.client_platform,
+                                    remote_addr = %peer.remote_addr,
+                                    codec = ?chosen,
+                                    active_display = safe_disp,
+                                    display_count = displays_cache.len(),
+                                    requested_max = %format!("{req_max_w}x{req_max_h}@{negotiated_fps}fps"),
+                                    stream_target = %format!("{stream_w}x{stream_h}@{negotiated_fps}fps"),
+                                    "client connected; activating stream"
+                                );
+                                let initial_kbps = if stream_w <= 1280 {
+                                    2_500
+                                } else if stream_w <= 1920 {
+                                    8_000
+                                } else {
+                                    host_max_bitrate_kbps
+                                }
+                                .min(host_max_bitrate_kbps)
+                                .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                                target_max_width.store(req_max_w, Ordering::Release);
+                                target_max_height.store(req_max_h, Ordering::Release);
+                                target_fps.store(negotiated_fps, Ordering::Release);
+                                target_bitrate_kbps.store(initial_kbps, Ordering::Release);
+                                active_codec.store(codec_to_u8(chosen), Ordering::Release);
+                                active_chroma.store(
+                                    chroma_to_u8(ChromaMode::Standard420),
+                                    Ordering::Release,
+                                );
+                                kvm_only_mode.store(false, Ordering::Release);
+                            } else {
+                                let safe_disp = clamp_display_index(
+                                    active_display_index.load(Ordering::Acquire),
+                                    &displays_cache,
+                                );
+                                if !displays_cache.is_empty() {
+                                    let _ = server
+                                        .send_display_list(displays_cache.clone(), safe_disp)
+                                        .await;
+                                }
+                                tracing::info!(
+                                    client_name = %peer.client_name,
+                                    client_platform = ?peer.client_platform,
+                                    remote_addr = %peer.remote_addr,
+                                    is_relayed = peer.is_relayed,
+                                    connected_count,
+                                    "additional multi-client guest joined live fan-out stream"
+                                );
+                            }
+
+                            // Enable default Privacy Curtain ONLY when a FullControl client is present
+                            // (on initial session start or when the first FullControl client joins
+                            // alongside existing ViewOnly spectators).
+                            let first_full_control_joined =
+                                !peer.view_only && (is_first_client || full_control_count == 1);
+                            if current_settings.host_privacy_mode_default
+                                && has_full_control
+                                && first_full_control_joined
+                                && privacy_curtain.is_none()
+                            {
+                                match PrivacyCurtain::enable(None) {
+                                    Ok(curtain) => privacy_curtain = Some(curtain),
+                                    Err(err) => tracing::warn!(
+                                        error = %err,
+                                        "default Privacy Mode Curtain could not be enabled; continuing with visible monitor"
+                                    ),
                                 }
                             }
 
-                            let (disp_w, disp_h) = displays_cache
-                                .iter()
-                                .find(|d| d.index == safe_disp)
-                                .map(|d| (u32::from(d.width), u32::from(d.height)))
-                                .unwrap_or((u32::from(width), u32::from(height)));
-
-                            let (peer_w, peer_h) = (u32::from(peer.max_width), u32::from(peer.max_height));
-                            let (req_max_w, req_max_h) = match current_settings.host_resolution_mode {
-                                ResolutionMode::Fixed1080p => (
-                                    if peer_w == 0 { 1920 } else { peer_w.min(1920) },
-                                    if peer_h == 0 { 1080 } else { peer_h.min(1080) },
-                                ),
-                                ResolutionMode::Fixed1440p => (
-                                    if peer_w == 0 { 2560 } else { peer_w.min(2560) },
-                                    if peer_h == 0 { 1440 } else { peer_h.min(1440) },
-                                ),
-                                ResolutionMode::KeepHost | ResolutionMode::MatchClient => {
-                                    (peer_w, peer_h)
-                                }
-                            };
-                            let min_fps = 15u8.min(host_max_fps);
-                            let negotiated_fps = if peer.max_fps == 0 {
-                                host_max_fps
-                            } else {
-                                peer.max_fps.clamp(min_fps, host_max_fps)
-                            };
-                            let (stream_w, stream_h) = compute_target_stream_dims(
-                                disp_w,
-                                disp_h,
-                                req_max_w,
-                                req_max_h,
-                            );
-                            tracing::info!(
-                                client_name = %peer.client_name,
-                                client_platform = ?peer.client_platform,
-                                remote_addr = %peer.remote_addr,
-                                codec = ?chosen,
-                                active_display = safe_disp,
-                                display_count = displays_cache.len(),
-                                requested_max = %format!("{req_max_w}x{req_max_h}@{negotiated_fps}fps"),
-                                stream_target = %format!("{stream_w}x{stream_h}@{negotiated_fps}fps"),
-                                "client connected; activating stream"
-                            );
-                            let initial_kbps = if stream_w <= 1280 {
-                                2_500
-                            } else if stream_w <= 1920 {
-                                8_000
-                            } else {
-                                host_max_bitrate_kbps
-                            }
-                            .min(host_max_bitrate_kbps)
-                            .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
-                            target_max_width.store(req_max_w, Ordering::Release);
-                            target_max_height.store(req_max_h, Ordering::Release);
-                            target_fps.store(negotiated_fps, Ordering::Release);
-                            target_bitrate_kbps.store(initial_kbps, Ordering::Release);
-                            active_codec.store(codec_to_u8(chosen), Ordering::Release);
-                            kvm_only_mode.store(false, Ordering::Release);
                             force_keyframe.store(true, Ordering::Release);
                             client_active.store(true, Ordering::SeqCst);
                             if let Some(ref clip) = clipboard_handle {
                                 clip.sync_baseline();
                             }
                             let peer_ip = peer.remote_addr.ip();
-                            active_client_remote = Some((peer.remote_addr, peer.client_name.clone()));
-                            let peer_ip_str = peer_ip.to_string();
+                            let (peer_ip_str, initial_loc, is_local) =
+                                classify_peer_origin(peer.remote_addr, peer.is_relayed);
+                            active_client_remote = Some((
+                                peer.remote_addr,
+                                peer.client_name.clone(),
+                                peer.is_relayed,
+                            ));
                             let plat_label = match peer.client_platform {
                                 PlatformKind::Windows => "Windows",
                                 PlatformKind::Android => "Android",
                             };
-                            let initial_loc = updater::resolve_client_location_local(peer_ip)
-                                .unwrap_or_else(|| "Rete esterna (WAN)".to_owned());
-                            let badge_info = session_badge::RemoteSessionBadgeInfo {
-                                client_name: peer.client_name.clone(),
-                                client_ip: peer_ip_str.clone(),
-                                client_platform: plat_label.to_owned(),
-                                view_only: peer.view_only,
-                                location: initial_loc,
-                            };
+                            let prev_badge = active_client_info
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|(b, _)| b.clone()));
+                            let badge_info =
+                                build_multi_client_badge_info(&connected_clients, prev_badge.as_ref())
+                                    .unwrap_or_else(|| session_badge::RemoteSessionBadgeInfo {
+                                        client_name: peer.client_name.clone(),
+                                        client_ip: peer_ip_str.clone(),
+                                        client_platform: plat_label.to_owned(),
+                                        view_only: peer.view_only,
+                                        location: initial_loc,
+                                        connected_count: connected_count.min(u8::MAX as usize) as u8,
+                                        client_names: vec![peer.client_name.clone()],
+                                    });
                             let since_unix = SystemTime::now()
                                 .duration_since(SystemTime::UNIX_EPOCH)
                                 .map(|d| d.as_secs())
@@ -6531,8 +6896,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             if let Some(ref tray) = tray_handle {
                                 tray.set_connected_session(Some(badge_info.clone()));
                             }
-                            // Only for public WAN IPs: resolve city/country asynchronously without blocking QUIC.
-                            if updater::resolve_client_location_local(peer_ip).is_none() {
+                            // Only for direct public WAN IPs (NEVER relayed loopback bridges):
+                            // resolve city/country asynchronously without blocking QUIC.
+                            if !peer.is_relayed && !is_local {
                                 let info_slot = Arc::clone(&active_client_info);
                                 let dirty_flag = Arc::clone(&live_status_dirty);
                                 let ui_notify = Arc::clone(&notify_ui);
@@ -6603,7 +6969,27 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         HostEvent::ClientDisconnected { reason } => {
                             tracing::info!(reason = %reason, "client disconnected");
                             release_all_modifiers();
-                            if !server.has_client().await {
+                            let remaining_clients = server.connected_clients_info().await;
+                            let has_full_control = has_full_control_client(&remaining_clients);
+                            if !has_full_control {
+                                // MANDATORY MULTI-CLIENT FAILSAFE: whenever NO FullControl client
+                                // remains (even if ViewOnly spectators are still connected!), always
+                                // disable Privacy Curtain, unplug virtual gamepads, reset host mic,
+                                // and exit KVM-only mode.
+                                privacy_curtain = None;
+                                vigem_manager.release_all();
+                                mic_renderer.reset();
+                                let prev_kvm = kvm_only_mode.swap(false, Ordering::AcqRel);
+                                if prev_kvm && !remaining_clients.is_empty() {
+                                    force_keyframe.store(true, Ordering::Release);
+                                }
+                            }
+                            if remaining_clients.is_empty() {
+                                server.set_live_video_codec(None);
+                                active_chroma.store(
+                                    chroma_to_u8(ChromaMode::Standard420),
+                                    Ordering::Release,
+                                );
                                 resolution_guard = None;
                                 active_res_override = None;
                                 connected_client_max_dims = None;
@@ -6613,7 +6999,6 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     !current_settings.host_audio_enabled,
                                     Ordering::Release,
                                 );
-                                kvm_only_mode.store(false, Ordering::Release);
                                 client_active.store(false, Ordering::SeqCst);
                                 target_max_width.store(0, Ordering::Release);
                                 target_max_height.store(0, Ordering::Release);
@@ -6636,6 +7021,35 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 }
                                 if let Some(ref tray) = tray_handle {
                                     tray.set_connected_session(None);
+                                }
+                            } else {
+                                let prev_badge = active_client_info
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|(b, _)| b.clone()));
+                                if let Some(updated_badge) = build_multi_client_badge_info(
+                                    &remaining_clients,
+                                    prev_badge.as_ref(),
+                                ) {
+                                    if let Some(first) = remaining_clients.first() {
+                                        active_client_remote = Some((
+                                            first.peer_addr,
+                                            first.client_name.clone(),
+                                            first.is_relayed,
+                                        ));
+                                    }
+                                    if let Ok(mut guard) = active_client_info.lock() {
+                                        let since = guard.as_ref().map(|(_, s)| *s).unwrap_or(0);
+                                        *guard = Some((updated_badge.clone(), since));
+                                    }
+                                    live_status_dirty.store(true, Ordering::Release);
+                                    if opts.system_host_mode {
+                                        publish_live_status();
+                                        live_status_dirty.store(false, Ordering::Release);
+                                    }
+                                    if let Some(ref tray) = tray_handle {
+                                        tray.set_connected_session(Some(updated_badge));
+                                    }
                                 }
                             }
                         }
@@ -6767,13 +7181,14 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 continue;
                             }
                             last_power_action = Some(now);
-                            let (remote_addr, client_name) = active_client_remote
+                            let (remote_addr, client_name, is_relayed) = active_client_remote
                                 .as_ref()
-                                .map(|(addr, name)| (Some(*addr), name.clone()))
-                                .unwrap_or_else(|| (None, "unknown".to_owned()));
+                                .map(|(addr, name, relayed)| (Some(*addr), name.clone(), *relayed))
+                                .unwrap_or_else(|| (None, "unknown".to_owned(), false));
                             tracing::info!(
                                 ?action,
-                                remote = ?remote_addr,
+                                remote = %format_audit_remote(remote_addr, is_relayed),
+                                is_relayed,
                                 client = %client_name,
                                 "received authorized remote power action"
                             );
@@ -6785,6 +7200,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 append_power_action_audit_log(
                                     &audit_dir,
                                     remote_addr,
+                                    is_relayed,
                                     &client_name,
                                     action,
                                     "requested",
@@ -6812,6 +7228,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             append_power_action_audit_log(
                                                 &audit_dir,
                                                 remote_addr,
+                                                is_relayed,
                                                 &client_name,
                                                 action,
                                                 detail,
@@ -6827,6 +7244,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             append_power_action_audit_log(
                                                 &audit_dir,
                                                 remote_addr,
+                                                is_relayed,
                                                 &client_name,
                                                 action,
                                                 &format!("failed:{err}"),
@@ -6934,12 +7352,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 continue;
                             }
                             last_open_url = Some(now);
-                            let (remote_addr, client_name) = active_client_remote
+                            let (remote_addr, client_name, is_relayed) = active_client_remote
                                 .as_ref()
-                                .map(|(addr, name)| (Some(*addr), name.clone()))
-                                .unwrap_or_else(|| (None, "unknown".to_owned()));
+                                .map(|(addr, name, relayed)| (Some(*addr), name.clone(), *relayed))
+                                .unwrap_or_else(|| (None, "unknown".to_owned(), false));
                             tracing::info!(
-                                remote = ?remote_addr,
+                                remote = %format_audit_remote(remote_addr, is_relayed),
+                                is_relayed,
                                 client = %client_name,
                                 url = %clean_url,
                                 "received authorized remote OpenUrl"
@@ -6951,6 +7370,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 append_open_url_audit_log(
                                     &audit_dir,
                                     remote_addr,
+                                    is_relayed,
                                     &client_name,
                                     &clean_url,
                                     "requested",
@@ -6977,6 +7397,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             append_open_url_audit_log(
                                                 &audit_dir,
                                                 remote_addr,
+                                                is_relayed,
                                                 &client_name,
                                                 &clean_url,
                                                 detail,
@@ -6991,6 +7412,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             append_open_url_audit_log(
                                                 &audit_dir,
                                                 remote_addr,
+                                                is_relayed,
                                                 &client_name,
                                                 &clean_url,
                                                 &format!("failed:{err}"),
@@ -7013,13 +7435,69 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 "updated host session video mode (KVM-only toggle)"
                             );
                         }
+                        HostEvent::PrivacyModeChanged { enabled } => {
+                            if enabled {
+                                // Failsafe: enable Privacy Curtain ONLY when at least one
+                                // FullControl client is currently connected (never for ViewOnly/0).
+                                let clients = server.connected_clients_info().await;
+                                if !has_full_control_client(&clients) {
+                                    privacy_curtain = None;
+                                } else if privacy_curtain.is_none() {
+                                    match PrivacyCurtain::enable(None) {
+                                        Ok(curtain) => {
+                                            privacy_curtain = Some(curtain);
+                                            tracing::info!("enabled Privacy Mode Curtain per remote request");
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "remote Privacy Mode Curtain rejected (failsafe: keeping display visible)"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if privacy_curtain.take().is_some() {
+                                tracing::info!("disabled Privacy Mode Curtain per remote request");
+                            }
+                        }
+                        HostEvent::ChromaModeChanged { mode } => {
+                            let prev = chroma_from_u8(
+                                active_chroma.swap(chroma_to_u8(mode), Ordering::AcqRel),
+                            );
+                            if prev != mode {
+                                force_keyframe.store(true, Ordering::Release);
+                                tracing::info!(
+                                    chroma = ?mode,
+                                    "updated host encoder chroma mode per client request"
+                                );
+                            }
+                        }
+                        HostEvent::GamepadState(gp_state) => {
+                            if let Err(err) = vigem_manager.update_state(gp_state) {
+                                tracing::trace!(
+                                    controller_idx = gp_state.controller_idx,
+                                    error = %err,
+                                    "virtual gamepad update skipped"
+                                );
+                            }
+                        }
+                        HostEvent::MicAudioPacket { seq, opus_data } => {
+                            mic_renderer.push_packet(seq, opus_data);
+                        }
                     }
                 }
             }
         }
 
-        // Graceful shutdown order: restore display resolution immediately, stop network, stop tasks, join OS threads.
+        // Graceful shutdown order: unconditionally tear down Privacy Curtain, virtual gamepads,
+        // mic renderer, and display resolution BEFORE stopping network & threads.
+        drop(privacy_curtain);
+        vigem_manager.release_all();
+        drop(mic_renderer);
         drop(resolution_guard);
+        server.set_live_video_codec(None);
+        relay_generation.fetch_add(1, Ordering::AcqRel);
+        server.disable_udp_relay();
         shutdown.store(true, Ordering::SeqCst);
         client_active.store(false, Ordering::SeqCst);
         server.set_file_sync_handler(None);
@@ -7612,6 +8090,13 @@ mod tests {
             parse_args(["velox-host", "--serve", "--port", "0"]),
             Err(HostError::InvalidOptionValue { flag: "--port", .. })
         ));
+        assert_eq!(
+            parse_args(["velox-host", "--serve", "--codec", "av1"]).expect("av1 codec arg"),
+            RunMode::Serve(ServeOptions {
+                codec: CodecId::Av1,
+                ..ServeOptions::default()
+            })
+        );
         assert!(matches!(
             parse_args(["velox-host", "--serve", "--codec", "vp9"]),
             Err(HostError::InvalidOptionValue {
@@ -7825,6 +8310,7 @@ mod tests {
                 .to_owned(),
             proposed_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
             security_code: "A3F9-8B2C".to_owned(),
+            is_relayed: false,
         };
         let req_body = build_friend_request_prompt_body(&req, false);
         assert!(req_body.contains("\"Portatile-LavoroSPOOF\" vuole collegarsi a questo PC."));
@@ -7881,6 +8367,7 @@ mod tests {
         append_power_action_audit_log(
             &tmp_dir,
             Some(addr),
+            false,
             "Pixel\"Evil\r\nFAKE",
             RemotePowerAction::Lock,
             "requested",
@@ -7888,20 +8375,32 @@ mod tests {
         append_power_action_audit_log(
             &tmp_dir,
             None,
+            false,
             "Phone",
             RemotePowerAction::Sleep,
             "suspended_sleep",
+        );
+        let loopback_bridge: SocketAddr = "127.0.0.1:54321".parse().expect("loopback");
+        append_power_action_audit_log(
+            &tmp_dir,
+            Some(loopback_bridge),
+            true,
+            "RelayedPhone",
+            RemotePowerAction::Lock,
+            "requested",
         );
 
         let content = std::fs::read_to_string(tmp_dir.join(SECURITY_AUDIT_LOG_FILENAME))
             .expect("read security_audit.log");
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2, "CRLF injection must never split audit lines");
+        assert_eq!(lines.len(), 3, "CRLF injection must never split audit lines");
         assert!(lines[0].contains("POWER_ACTION remote=192.168.1.44:51234"));
         assert!(lines[0].contains("client=\"PixelEvilFAKE\""));
         assert!(lines[0].contains("method=lock detail=\"requested\""));
         assert!(lines[1].contains("POWER_ACTION remote=unknown"));
         assert!(lines[1].contains("method=sleep detail=\"suspended_sleep\""));
+        assert!(lines[2].contains("POWER_ACTION remote=Relay E2E (WAN)"));
+        assert!(!lines[2].contains("127.0.0.1"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -7967,6 +8466,7 @@ mod tests {
         append_open_url_audit_log(
             &tmp_dir,
             Some(addr),
+            false,
             "Pixel\r\nBad",
             "https://example.com/ok",
             "opened_via_console_user",
@@ -7979,6 +8479,84 @@ mod tests {
         assert!(lines[0].contains("client=\"PixelBad\""));
         assert!(lines[0].contains("url=\"https://example.com/ok\""));
         assert!(lines[0].contains("detail=\"opened_via_console_user\""));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_client_full_control_and_relayed_trust_boundary_are_enforced() {
+        let loopback_bridge: SocketAddr = "127.0.0.1:59123".parse().expect("loopback");
+        let lan_peer: SocketAddr = "192.168.1.50:49000".parse().expect("lan");
+
+        // Relayed peer arriving over loopback UDP bridge MUST be classified as WAN ("Relay E2E (WAN)"),
+        // NEVER "Questo PC (Localhost)".
+        let (relayed_ip, relayed_loc, relayed_local) = classify_peer_origin(loopback_bridge, true);
+        assert_eq!(relayed_ip, "Relay E2E");
+        assert_eq!(relayed_loc, "Relay E2E (WAN)");
+        assert!(!relayed_local);
+
+        let (direct_lo_ip, direct_lo_loc, direct_lo_local) =
+            classify_peer_origin(loopback_bridge, false);
+        assert_eq!(direct_lo_ip, "127.0.0.1");
+        assert_eq!(direct_lo_loc, "Questo PC (Localhost)");
+        assert!(direct_lo_local);
+
+        let view_only_relayed = ConnectedClientInfo {
+            client_id: 1,
+            client_name: "Spectator".to_owned(),
+            peer_addr: loopback_bridge,
+            platform: PlatformKind::Android,
+            access_level: AccessLevel::ViewOnly,
+            is_relayed: true,
+        };
+        let full_control_lan = ConnectedClientInfo {
+            client_id: 2,
+            client_name: "AdminPC".to_owned(),
+            peer_addr: lan_peer,
+            platform: PlatformKind::Windows,
+            access_level: AccessLevel::FullControl,
+            is_relayed: false,
+        };
+
+        assert!(!has_full_control_client(&[]));
+        assert!(!has_full_control_client(std::slice::from_ref(
+            &view_only_relayed
+        )));
+        assert!(has_full_control_client(&[
+            view_only_relayed.clone(),
+            full_control_lan.clone()
+        ]));
+
+        let badge = build_multi_client_badge_info(std::slice::from_ref(&view_only_relayed), None)
+            .expect("badge");
+        assert_eq!(badge.client_ip, "Relay E2E");
+        assert_eq!(badge.location, "Relay E2E (WAN)");
+        assert!(badge.view_only);
+
+        // Security audit log for relayed event must NEVER log 127.0.0.1.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-relay-audit-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        append_security_audit_log(
+            &tmp_dir,
+            &SecurityAuditEvent {
+                kind: SecurityAuditKind::AuthAllowed,
+                remote_addr: loopback_bridge,
+                client_name: "RemoteGuest".to_owned(),
+                method: "friend_or_approval".to_owned(),
+                detail: "view_only".to_owned(),
+            },
+            true,
+        );
+        let audit_text = std::fs::read_to_string(tmp_dir.join(SECURITY_AUDIT_LOG_FILENAME))
+            .expect("read security_audit.log");
+        assert!(audit_text.contains("remote=Relay E2E (WAN)"));
+        assert!(!audit_text.contains("127.0.0.1"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

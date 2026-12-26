@@ -230,7 +230,13 @@ impl TrayHandle {
         &self,
         session: Option<crate::session_badge::RemoteSessionBadgeInfo>,
     ) {
-        let label = session.as_ref().map(|s| s.client_name.clone());
+        let label = session.as_ref().map(|s| {
+            if s.connected_count > 1 {
+                s.pill_text()
+            } else {
+                s.client_name.clone()
+            }
+        });
         if let Ok(mut guard) = self.connected_client.lock() {
             *guard = label;
         }
@@ -470,8 +476,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.19.1";
-    const WINDOW_TITLE: &str = "Velox v0.19.1";
+    const APP_VERSION_TAG: &str = "v0.20.0";
+    const WINDOW_TITLE: &str = "Velox v0.20.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1213,12 +1219,15 @@ mod platform {
     const fn codec_arg_from_combo_index(idx: i32) -> &'static str {
         match idx {
             1 => "hevc",
+            2 => "av1",
             _ => "h264",
         }
     }
 
     fn normalize_codec_arg(codec: &str) -> &'static str {
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+        if codec.eq_ignore_ascii_case("av1") || codec.eq_ignore_ascii_case("av01") {
+            "av1"
+        } else if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
             "hevc"
         } else {
             "h264"
@@ -1391,6 +1400,16 @@ mod platform {
         if settings.client_fec_enabled {
             args.push("--fec".to_owned());
         }
+        if settings.client_chroma_mode == velox_core::protocol::ChromaMode::Sharp444 {
+            args.push("--chroma".to_owned());
+            args.push("444".to_owned());
+        }
+        if let Some(ref relay) = settings.relay_server {
+            if !relay.trim().is_empty() {
+                args.push("--relay".to_owned());
+                args.push(relay.trim().to_owned());
+            }
+        }
     }
 
     fn user_fallback_settings_path(config_dir: &Path) -> Option<PathBuf> {
@@ -1506,6 +1525,8 @@ mod platform {
         dst.client_show_stats_hud = src.client_show_stats_hud;
         dst.client_relative_mouse_default = src.client_relative_mouse_default;
         dst.client_fec_enabled = src.client_fec_enabled;
+        dst.client_chroma_mode = src.client_chroma_mode;
+        dst.client_target_fps = src.client_target_fps;
         dst.kvm_edge = src.kvm_edge;
         dst.kvm_target_velox_id = src.kvm_target_velox_id.clone();
     }
@@ -1524,6 +1545,9 @@ mod platform {
         dst.host_audio_enabled = src.host_audio_enabled;
         dst.host_audio_exclude_process = src.host_audio_exclude_process.clone();
         dst.host_fec_enabled = src.host_fec_enabled;
+        dst.host_max_clients = src.host_max_clients;
+        dst.host_privacy_mode_default = src.host_privacy_mode_default;
+        dst.relay_server = src.relay_server.clone();
         dst.auto_start_windows = src.auto_start_windows;
         dst.host_allow_public_wan = src.host_allow_public_wan;
         dst.cloud_signaling_enabled = src.cloud_signaling_enabled;
@@ -2545,7 +2569,8 @@ mod platform {
         pending_approval: Option<PendingApprovalRequest>,
         last_decided_approval_id: Option<String>,
         selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
-        selected_codec: usize,   // 0 = H.264, 1 = HEVC
+        selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
+        optional_drivers_status: String,
         grid_scroll_y: f32,
         settings_scroll_y: f32,
         show_advanced_settings: bool,
@@ -2710,6 +2735,20 @@ mod platform {
         }
     }
 
+    fn probe_optional_drivers_status_line() -> String {
+        let vdd_label = if crate::display_mgr::has_virtual_display_driver() {
+            "Rilevato"
+        } else {
+            "Non installato"
+        };
+        let vigem_label = if crate::input::gamepad::is_vigem_available() {
+            "Attivo"
+        } else {
+            "Non installato"
+        };
+        format!("Virtual Display: {vdd_label} · ViGEm Gamepad: {vigem_label}")
+    }
+
     fn current_active_client_name(ctx: &DashboardContext) -> Option<String> {
         ctx.connected_client
             .lock()
@@ -2721,7 +2760,13 @@ mod platform {
                     .live
                     .active_client
                     .as_ref()
-                    .map(|c| c.client_name.clone())
+                    .map(|c| {
+                        if c.connected_count > 1 {
+                            c.pill_text()
+                        } else {
+                            c.client_name.clone()
+                        }
+                    })
             })
     }
 
@@ -2890,6 +2935,12 @@ mod platform {
                     live.active_client = if live.service_online {
                         match (status.active_client_name, status.active_client_ip) {
                             (Some(name), Some(ip)) if !name.is_empty() && !ip.is_empty() => {
+                                let count = status.active_client_count.max(1);
+                                let names = if status.active_client_names.is_empty() {
+                                    vec![name.clone()]
+                                } else {
+                                    status.active_client_names
+                                };
                                 Some(crate::session_badge::RemoteSessionBadgeInfo {
                                     client_name: name,
                                     client_ip: ip,
@@ -2900,6 +2951,8 @@ mod platform {
                                     location: status
                                         .active_client_location
                                         .unwrap_or_else(|| "Rete locale".to_owned()),
+                                    connected_count: count,
+                                    client_names: names,
                                 })
                             }
                             _ => None,
@@ -3733,6 +3786,39 @@ mod platform {
             .map(|pair| pair[1].as_str())
     }
 
+    /// Resolves the canonical 32-char lowercase hex `VELOX_RELAY_TOKEN` for launching a relayed
+    /// viewer session, normalizing explicit env token/passphrase, `--fp`, `--pair velox://...`
+    /// (`velox://pair?...` / `velox://qr?...`), and `--pin` via `velox_core::resolve_canonical_relay_token`.
+    fn resolve_viewer_relay_token_hex(
+        args: &[String],
+        env_relay_token: Option<&str>,
+    ) -> Option<String> {
+        let (pair_fp, pair_pin) = match extract_cli_flag_value(args, "--pair") {
+            Some(uri) => {
+                if let Ok(ext) = velox_core::security::parse_extended_pairing_uri(uri) {
+                    (Some(ext.base.cert_sha256), Some(ext.base.pairing_code))
+                } else if let Ok(qr) = velox_core::qr::parse_velox_qr_uri(uri) {
+                    (Some(qr.cert_sha256), None)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        let cert_sha256 = extract_cli_flag_value(args, "--fp").or(pair_fp.as_deref());
+        let fallback_secret = extract_cli_flag_value(args, "--pin").or(pair_pin.as_deref());
+        let bytes = velox_core::resolve_canonical_relay_token(
+            env_relay_token,
+            cert_sha256,
+            fallback_secret,
+        )?;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+        }
+        Some(hex)
+    }
+
     fn spawn_viewer_process(
         hwnd: HWND,
         ctx: &DashboardContext,
@@ -3835,6 +3921,14 @@ mod platform {
                     if let Some(ref sec) = extra_env.cloud_punch_secret {
                         cmd.env("VELOX_CLOUD_PUNCH_SECRET", sec);
                     }
+                    if extract_cli_flag_value(&args, "--relay").is_some() {
+                        let env_tok = std::env::var("VELOX_RELAY_TOKEN").ok();
+                        if let Some(tok) =
+                            resolve_viewer_relay_token_hex(&args, env_tok.as_deref())
+                        {
+                            cmd.env("VELOX_RELAY_TOKEN", tok);
+                        }
+                    }
                     match cmd.spawn() {
                         Ok(child) => {
                             if let Ok(output) = child.wait_with_output() {
@@ -3880,6 +3974,13 @@ mod platform {
         }
         if let Some(ref sec) = extra_env.cloud_punch_secret {
             cmd.env("VELOX_CLOUD_PUNCH_SECRET", sec);
+        }
+        // When `--relay` is active, pass canonical `VELOX_RELAY_TOKEN` via environment (NEVER in argv!).
+        if extract_cli_flag_value(&args, "--relay").is_some() {
+            let env_tok = std::env::var("VELOX_RELAY_TOKEN").ok();
+            if let Some(tok) = resolve_viewer_relay_token_hex(&args, env_tok.as_deref()) {
+                cmd.env("VELOX_RELAY_TOKEN", tok);
+            }
         }
         let spawn_res = cmd.spawn();
 
@@ -3928,12 +4029,19 @@ mod platform {
         }
     }
 
-    fn current_stream_profile_and_codec(ctx: &DashboardContext) -> (&'static str, &'static str) {
+    fn current_stream_profile_and_codec(
+        ctx: &DashboardContext,
+        settings: &VeloxSettings,
+    ) -> (&'static str, &'static str) {
         let st = ctx.state.borrow();
-        let profile = match st.selected_quality {
-            0 => "cellular",
-            2 => "ultra",
-            _ => "auto",
+        let profile = if settings.client_target_fps == 120 {
+            "ultra120"
+        } else {
+            match st.selected_quality {
+                0 => "cellular",
+                2 => "ultra",
+                _ => "auto",
+            }
         };
         let codec = codec_arg_from_combo_index(st.selected_codec as i32);
         (profile, codec)
@@ -3963,7 +4071,7 @@ mod platform {
             st.settings = settings.clone();
             (st.live.signaling_server.clone(), st.live.velox_id.clone())
         };
-        let (profile, codec) = current_stream_profile_and_codec(ctx);
+        let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
 
         let cloud_url_opt = settings
             .effective_cloud_signaling_url()
@@ -4087,7 +4195,7 @@ mod platform {
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
-        let (profile, codec) = current_stream_profile_and_codec(ctx);
+        let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
         let cloud_url = match settings.effective_cloud_signaling_url() {
             Some(url) => url.to_owned(),
             None => {
@@ -4340,7 +4448,7 @@ mod platform {
                 st.live.velox_id.clone(),
             )
         };
-        let (profile, codec) = current_stream_profile_and_codec(ctx);
+        let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
         let trimmed_target = target_raw.trim();
 
         if starts_with_ignore_ascii_case(trimmed_target, "velox://friend?") {
@@ -5871,6 +5979,8 @@ mod platform {
                 last_decided_approval_id: None,
                 selected_quality: 1, // Auto 1080p default
                 selected_codec: 0,   // H.264 default
+                optional_drivers_status:
+                    "Virtual Display: Verifica... · ViGEm Gamepad: Verifica...".to_owned(),
                 grid_scroll_y: 0.0,
                 settings_scroll_y: 0.0,
                 show_advanced_settings: false,
@@ -6482,7 +6592,10 @@ mod platform {
                 &ctx.config.config_dir,
                 user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
             );
-            ctx.state.borrow_mut().settings = fresh_settings;
+            let drivers_line = probe_optional_drivers_status_line();
+            let mut st = ctx.state.borrow_mut();
+            st.settings = fresh_settings;
+            st.optional_drivers_status = drivers_line;
         }
         {
             let mut st = ctx.state.borrow_mut();
@@ -6718,6 +6831,13 @@ mod platform {
                 has_github_token: has_gh_token,
                 kvm_target_label,
                 kvm_status_subtitle,
+                relay_display: st
+                    .settings
+                    .relay_server
+                    .clone()
+                    .unwrap_or_else(|| "Non configurato (opzionale · copia host:porta)".to_owned()),
+                has_relay_server: st.settings.relay_server.is_some(),
+                optional_drivers_status: st.optional_drivers_status.clone(),
                 hovered: st.hovered,
                 pressed: st.pressed,
             }
@@ -8989,7 +9109,7 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::CodecSelect(idx) => {
-                ctx.state.borrow_mut().selected_codec = idx.min(1);
+                ctx.state.borrow_mut().selected_codec = idx.min(2);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::SettingClientGraphicsEngine(engine) => {
@@ -8999,6 +9119,22 @@ mod platform {
             }
             DashboardHit::SettingHostFps(fps) => {
                 let _ = apply_and_save_setting(hwnd, ctx, true, |s| s.host_fps = fps);
+            }
+            DashboardHit::SettingClientTargetFps(target_fps) => {
+                let normalized = velox_core::settings::sanitize_client_target_fps(target_fps);
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.client_target_fps = normalized;
+                });
+            }
+            DashboardHit::SettingClientChromaMode(chroma_mode) => {
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.client_chroma_mode = chroma_mode;
+                });
+            }
+            DashboardHit::SettingHostPrivacyModeDefault(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.host_privacy_mode_default = enabled;
+                });
             }
             DashboardHit::SettingHostBitrate(kbps) => {
                 let _ = apply_and_save_setting(hwnd, ctx, true, |s| s.host_max_bitrate_kbps = kbps);
@@ -9504,6 +9640,50 @@ mod platform {
                         s.kvm_target_velox_id = next_id.clone();
                     });
                     sync_kvm_controller(hwnd, ctx);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CycleHostMaxClients => {
+                let cur = ctx.state.borrow().settings.host_max_clients;
+                let next = if cur >= 4 || cur == 0 { 1 } else { cur + 1 };
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.host_max_clients = next;
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ConfigureRelayServer => {
+                let clip_text = read_clipboard_text().unwrap_or_default();
+                let candidate = velox_core::settings::sanitize_relay_server(Some(&clip_text));
+                let has_existing = ctx.state.borrow().settings.relay_server.is_some();
+                if let Some(valid_relay) = candidate {
+                    let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                        s.relay_server = Some(valid_relay.clone());
+                    });
+                    if saved {
+                        set_active_view_feedback(
+                            ctx,
+                            format!("Server Relay UDP impostato: {valid_relay}"),
+                            false,
+                        );
+                    }
+                } else if has_existing {
+                    let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                        s.relay_server = None;
+                    });
+                    if saved {
+                        set_active_view_feedback(
+                            ctx,
+                            "Server Relay UDP rimosso.".to_owned(),
+                            false,
+                        );
+                    }
+                } else {
+                    set_active_view_feedback(
+                        ctx,
+                        "Copia prima un indirizzo host:porta (es. relay.esempio.com:47988) negli appunti."
+                            .to_owned(),
+                        true,
+                    );
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -10378,8 +10558,10 @@ mod platform {
             build_client_launch_args, build_friend_launch_args, build_home_cards_and_guests_vm,
             build_unified_combo_entries, codec_arg_from_combo_index,
             create_and_store_friend_invite, finalize_settings_save, format_header_update_pill,
-            is_permission_denied_error_msg, load_effective_settings, parse_add_friend_input,
-            parse_velox_window_version, remove_and_save_friend, save_settings_with_fallback,
+            is_permission_denied_error_msg, load_effective_settings, normalize_codec_arg,
+            parse_add_friend_input,
+            parse_velox_window_version, remove_and_save_friend, resolve_viewer_relay_token_hex,
+            save_settings_with_fallback,
             summarize_client_failure, upsert_and_save_friend, upsert_pair_and_save_friends,
             AddFriendInput, ComboEntry, InviteBuildParams, UpdateBusy, WINDOW_TITLE,
         };
@@ -10438,7 +10620,10 @@ mod platform {
             );
             assert_eq!(codec_arg_from_combo_index(0), "h264");
             assert_eq!(codec_arg_from_combo_index(1), "hevc");
+            assert_eq!(codec_arg_from_combo_index(2), "av1");
             assert_eq!(codec_arg_from_combo_index(-1), "h264");
+            assert_eq!(normalize_codec_arg("AV1"), "av1");
+            assert_eq!(normalize_codec_arg("av01"), "av1");
             assert!(build_client_launch_args("   ", "", "auto", "h264", &defaults).is_err());
         }
 
@@ -10555,17 +10740,24 @@ mod platform {
                 client_show_stats_hud: false,
                 client_relative_mouse_default: true,
                 client_fec_enabled: true,
+                client_chroma_mode: velox_core::protocol::ChromaMode::Sharp444,
+                client_target_fps: 120,
+                relay_server: Some("relay.velox.test:47988".to_owned()),
                 ..VeloxSettings::default()
             };
             let custom_args = build_client_launch_args(
                 "192.168.1.10",
                 "1234",
-                "ultra",
-                "hevc",
+                "ultra120",
+                "av1",
                 &all_custom,
             )
             .expect("custom args");
             for required in [
+                "--codec",
+                "av1",
+                "--profile",
+                "ultra120",
                 "--renderer",
                 "d3d12",
                 "--fullscreen",
@@ -10575,6 +10767,10 @@ mod platform {
                 "--no-hud",
                 "--relative-mouse",
                 "--fec",
+                "--chroma",
+                "444",
+                "--relay",
+                "relay.velox.test:47988",
             ] {
                 assert!(
                     custom_args.contains(&required.to_owned()),
@@ -10896,11 +11092,60 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 19, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 20, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.19.0")
+                    > parse_velox_window_version("Velox v0.19.1")
             );
+
+            // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
+            let cert_lower = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+            let cert_upper = cert_lower.to_ascii_uppercase();
+            let args_fp = vec![
+                "--relay".to_owned(),
+                "relay.example.com:47985".to_owned(),
+                "--fp".to_owned(),
+                cert_upper.clone(),
+            ];
+            let pair_uri = format!(
+                "velox://pair?host=192.168.1.50&port=47984&fp={cert_upper}&code=ABCD-EFGH"
+            );
+            let args_pair = vec![
+                "--relay".to_owned(),
+                "relay.example.com:47985".to_owned(),
+                "--pair".to_owned(),
+                pair_uri,
+            ];
+            let tok_from_fp = resolve_viewer_relay_token_hex(&args_fp, None)
+                .expect("token from --fp");
+            let tok_from_pair = resolve_viewer_relay_token_hex(&args_pair, None)
+                .expect("token from --pair");
+            assert_eq!(tok_from_fp.len(), 32);
+            assert_eq!(tok_from_fp, tok_from_pair);
+            // Must match host canonical resolution identically.
+            let host_bytes =
+                velox_core::resolve_canonical_relay_token(None, Some(cert_lower), None)
+                    .expect("host canonical token");
+            let host_hex: String = host_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(tok_from_pair, host_hex);
+
+            // Explicit passphrase or uppercase hex env var also canonicalizes identically.
+            let env_pass_tok = resolve_viewer_relay_token_hex(&args_pair, Some("  shared-pass  "))
+                .expect("token from passphrase");
+            let host_pass_bytes = velox_core::resolve_canonical_relay_token(
+                Some("shared-pass"),
+                Some(cert_lower),
+                None,
+            )
+            .expect("host pass token");
+            let host_pass_hex: String =
+                host_pass_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(env_pass_tok, host_pass_hex);
+
+            let raw_hex_upper = "00112233445566778899AABBCCDDEEFF";
+            let env_hex_tok = resolve_viewer_relay_token_hex(&args_pair, Some(raw_hex_upper))
+                .expect("token from hex");
+            assert_eq!(env_hex_tok, raw_hex_upper.to_ascii_lowercase());
         }
 
         #[test]

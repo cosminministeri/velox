@@ -1,9 +1,12 @@
 package com.velox.remote
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -20,6 +23,7 @@ import com.velox.remote.bridge.ClipboardHistoryStore
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
+import com.velox.remote.input.GamepadController
 import com.velox.remote.tile.ACTION_SEND_CLIPBOARD_QUICK
 import com.velox.remote.tile.VeloxTileBridge
 import com.velox.remote.ui.ConnectScreen
@@ -112,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private var activeSession by mutableStateOf<ActiveClientSession?>(null)
     private var pendingQuickClipboardSend: Boolean = false
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val gamepadController by lazy { GamepadController(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -160,6 +165,7 @@ class MainActivity : ComponentActivity() {
                     key(currentSession) {
                         StreamScreen(
                             session = currentSession,
+                            gamepadController = gamepadController,
                             onExitStream = {
                                 if (activeSession === currentSession) {
                                     activeSession = null
@@ -231,7 +237,25 @@ class MainActivity : ComponentActivity() {
         AppUpdater.resumePendingInstallIfPermitted(this)
     }
 
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val live = activeSession?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        if (live != null && gamepadController.handleKeyEvent(event, live)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val live = activeSession?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        if (live != null && gamepadController.handleGenericMotionEvent(event, live)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun onStop() {
+        gamepadController.stopAllRumble()
         AndroidFriendInbox.onAppBackgrounded(isConfigChange = isChangingConfigurations)
         super.onStop()
     }
@@ -558,8 +582,11 @@ class MainActivity : ComponentActivity() {
             syncQuickSettingsTile(null)
             ClipboardHistoryStore.clear()
         }
-        // Release hardware decoder/audio synchronously on caller thread if needed,
+        // Release hardware decoder/audio/mic/rumble synchronously on caller thread if needed,
         // then complete native QUIC disconnect off the main thread.
+        gamepadController.resetAllStates(session)
+        session.setGamepadRumbleCallback(null)
+        session.stopMicCapture()
         session.detachDecoder()
         session.detachAudioPlayer()
         session.detachClipboardSync()

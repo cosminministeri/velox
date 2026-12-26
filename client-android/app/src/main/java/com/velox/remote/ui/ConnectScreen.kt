@@ -246,11 +246,13 @@ private data class LoadedConnectPrefs(
     val savedPeers: List<DiscoveredPeer>,
     val savedFriends: List<SavedFriend>,
     val savedSignalingServer: String,
+    val savedRelayServer: String,
     val savedPhoneCertSha256: String?,
     val savedUserTag: String?,
     val savedTsKey: String?,
     val savedGitHubToken: String?,
     val statsHudEnabled: Boolean,
+    val sharpChroma444Enabled: Boolean,
     val cloudSignalingEnabled: Boolean,
     val cloudSignalingUrl: String,
     val pendingCloudRequests: List<PendingCloudFriendRequest>,
@@ -334,6 +336,7 @@ fun ConnectScreen(
     var selectedCodecName by rememberSaveable { mutableStateOf(FfiCodec.H264.name) }
     var selectedProfileName by rememberSaveable { mutableStateOf(FfiQualityProfile.AUTO.name) }
     var statsHudEnabled by rememberSaveable { mutableStateOf(false) }
+    var sharpChroma444Enabled by rememberSaveable { mutableStateOf(false) }
 
     // Connection & 1-tap pairing state
     var isConnecting by remember { mutableStateOf(false) }
@@ -375,6 +378,10 @@ fun ConnectScreen(
     var signalingServerSaved by rememberSaveable { mutableStateOf("") }
     var signalingNotice by remember { mutableStateOf<String?>(null) }
     var signalingError by remember { mutableStateOf<String?>(null) }
+    var relayServerInput by rememberSaveable { mutableStateOf("") }
+    var relayServerSaved by rememberSaveable { mutableStateOf("") }
+    var relayNotice by remember { mutableStateOf<String?>(null) }
+    var relayError by remember { mutableStateOf<String?>(null) }
     var tailscaleApiKeyInput by rememberSaveable { mutableStateOf("") }
     var tailscaleApiKeySaved by rememberSaveable { mutableStateOf<String?>(null) }
     var tailscaleKeyNotice by remember { mutableStateOf<String?>(null) }
@@ -569,6 +576,7 @@ fun ConnectScreen(
                     context = context,
                     apkFile = cachedFile,
                     expectedVersionName = update.versionName,
+                    expectedSha256 = update.sha256,
                 )
             ) {
                 InstallResult.Launched -> {
@@ -616,6 +624,7 @@ fun ConnectScreen(
                         context = context,
                         apkFile = apkFile,
                         expectedVersionName = update.versionName,
+                        expectedSha256 = update.sha256,
                     )
                 ) {
                     InstallResult.Launched -> {
@@ -728,11 +737,13 @@ fun ConnectScreen(
                 savedPeers = VeloxPrefs.getSavedPeers(context),
                 savedFriends = VeloxPrefs.getSavedFriends(context),
                 savedSignalingServer = VeloxPrefs.getSignalingServer(context),
+                savedRelayServer = VeloxPrefs.getRelayServer(context),
                 savedPhoneCertSha256 = VeloxPrefs.getPhoneHostCertSha256(context),
                 savedUserTag = VeloxPrefs.getSavedUserTag(context),
                 savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
                 savedGitHubToken = VeloxPrefs.getGitHubToken(context),
                 statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
+                sharpChroma444Enabled = VeloxPrefs.isSharpChroma444Enabled(context),
                 cloudSignalingEnabled = VeloxPrefs.isCloudSignalingEnabled(context),
                 cloudSignalingUrl = VeloxPrefs.getCloudSignalingUrl(context),
                 pendingCloudRequests = VeloxPrefs.getPendingCloudFriendRequests(context),
@@ -743,9 +754,11 @@ fun ConnectScreen(
         personalKeySaved = loaded.savedKey
         lastSavedHostIp = loaded.savedHost?.host
         signalingServerSaved = loaded.savedSignalingServer
+        relayServerSaved = loaded.savedRelayServer
         tailscaleApiKeySaved = loaded.savedTsKey
         githubTokenSaved = loaded.savedGitHubToken
         statsHudEnabled = loaded.statsHudEnabled
+        sharpChroma444Enabled = loaded.sharpChroma444Enabled
         cloudSignalingEnabled = loaded.cloudSignalingEnabled
         cloudSignalingUrl = loaded.cloudSignalingUrl
         pendingCloudRequests = loaded.pendingCloudRequests
@@ -765,13 +778,16 @@ fun ConnectScreen(
 
         if (!prefsLoaded) {
             prefsLoaded = true
-            selectedCodecName = if (loaded.savedPreferredCodec == VeloxPrefs.CODEC_HEVC) {
-                FfiCodec.HEVC.name
-            } else {
-                FfiCodec.H264.name
+            selectedCodecName = when (loaded.savedPreferredCodec) {
+                VeloxPrefs.CODEC_HEVC -> FfiCodec.HEVC.name
+                VeloxPrefs.CODEC_AV1 -> FfiCodec.AV1.name
+                else -> FfiCodec.H264.name
             }
             if (loaded.savedSignalingServer.isNotEmpty() && signalingServerInput.isEmpty()) {
                 signalingServerInput = loaded.savedSignalingServer
+            }
+            if (loaded.savedRelayServer.isNotEmpty() && relayServerInput.isEmpty()) {
+                relayServerInput = loaded.savedRelayServer
             }
             if (loaded.savedTsKey != null && tailscaleApiKeyInput.isEmpty()) {
                 tailscaleApiKeyInput = loaded.savedTsKey
@@ -1328,6 +1344,7 @@ fun ConnectScreen(
         val codecSnapshot = selectedCodec
         val profileSnapshot = selectedProfile
         val globalSignalingSnapshot = signalingServerSaved
+        val relayServerSnapshot = relayServerSaved
         val cloudEnabledSnapshot = cloudSignalingEnabled
         val cloudUrlSnapshot = cloudSignalingUrl
         val phoneCertSnapshot = effectivePhoneCert
@@ -1335,6 +1352,60 @@ fun ConnectScreen(
         scope.launch {
             val pendingSession = AtomicReference<ActiveClientSession?>(null)
             var triggerFallbackAccessCode: String? = null
+
+            suspend fun attemptRelayFallback(
+                relayCertSha: String?,
+                relayCode: String?,
+                relayHostLabel: String?,
+            ): EndpointAttemptResult {
+                if (relayServerSnapshot.isBlank()) return EndpointAttemptResult.Skipped
+                val tokenSeed = relayCertSha?.trim()?.lowercase(Locale.US)
+                    ?.takeIf { it.length == 64 }
+                    ?: relayCode?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return EndpointAttemptResult.Skipped
+                val tokenHex = ActiveClientSession.deriveRelayTokenHexSafe(tokenSeed)
+                    ?: return EndpointAttemptResult.Skipped
+                return withContext(Dispatchers.IO) {
+                    try {
+                        val connected = ActiveClientSession.connectViaRelay(
+                            relayAddr = relayServerSnapshot,
+                            sessionTokenHex = tokenHex,
+                            certSha256 = relayCertSha,
+                            pairingCode = relayCode,
+                            clientName = clientName,
+                            preferredCodec = codecSnapshot,
+                            profile = profileSnapshot,
+                            hostLabel = relayHostLabel,
+                            context = context,
+                        )
+                        pendingSession.set(connected)
+                        if (!isActive) throw CancellationException("Cancelled")
+                        EndpointAttemptResult.Connected(connected, "")
+                    } catch (e: CancellationException) {
+                        val leaked = pendingSession.getAndSet(null)
+                        if (leaked != null) {
+                            withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                        }
+                        throw e
+                    } catch (e: FfiException) {
+                        val raw = VeloxBridge.formatFfiError(e)
+                        if (isTerminalAuthOrRejectionError(raw)) {
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                        } else {
+                            EndpointAttemptResult.NetworkFailure(raw)
+                        }
+                    } catch (e: LinkageError) {
+                        EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                    } catch (e: RuntimeException) {
+                        val raw = VeloxBridge.formatFfiError(e)
+                        if (isTerminalAuthOrRejectionError(raw)) {
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                        } else {
+                            EndpointAttemptResult.NetworkFailure(raw)
+                        }
+                    }
+                }
+            }
 
             suspend fun attemptEndpoint(
                 host: String,
@@ -1709,6 +1780,25 @@ fun ConnectScreen(
                         }
                     }
 
+                    // 6. Optional E2E UDP Relay fallback (`RLY1`) when direct & NAT punch both fail
+                    if (relayServerSnapshot.isNotBlank()) {
+                        when (val relayRes = attemptRelayFallback(targetCertPin, friendCode, activeFriend.name)) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                onSessionConnected(relayRes.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = relayRes.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = relayRes.rawMessage
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+
                     val fallbackCode = fallbackAccessCodeOnNetworkFailure?.trim()?.takeIf { it.isNotEmpty() }
                     if (fallbackCode != null && cloudEnabledSnapshot && onFallbackAccessCode != null) {
                         triggerFallbackAccessCode = fallbackCode
@@ -1744,6 +1834,26 @@ fun ConnectScreen(
 
                             is EndpointAttemptResult.NetworkFailure -> {
                                 lastNetworkError = res.rawMessage
+                            }
+
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+                    if (relayServerSnapshot.isNotBlank()) {
+                        when (val relayRes = attemptRelayFallback(targetCertPin, targetCode, directList.firstOrNull()?.first)) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                onSessionConnected(relayRes.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = relayRes.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> {
+                                lastNetworkError = relayRes.rawMessage
                             }
 
                             EndpointAttemptResult.Skipped -> Unit
@@ -1965,6 +2075,7 @@ fun ConnectScreen(
         val clientName = deviceName.ifBlank { fallbackDeviceModelName() }
         val codecSnapshot = selectedCodec
         val profileSnapshot = selectedProfile
+        val relayServerSnapshot = relayServerSaved
         val cloudUrlSnapshot = cloudSignalingUrl
         val cloudEnabledSnapshot = cloudSignalingEnabled
 
@@ -2164,13 +2275,76 @@ fun ConnectScreen(
                         connectError = punchResult.message
                     }
 
-                    is EndpointAttemptResult.NetworkFailure -> {
-                        connectError = friendlyConnectError(punchResult.rawMessage)
-                    }
-
+                    is EndpointAttemptResult.NetworkFailure,
                     EndpointAttemptResult.Skipped -> {
-                        connectError = lastNetworkError?.let { friendlyConnectError(it) }
-                            ?: "${resolved.hostName} non raggiungibile."
+                        val punchErr = (punchResult as? EndpointAttemptResult.NetworkFailure)?.rawMessage
+                        var fallbackConnected = false
+                        var terminalErr: String? = null
+                        var relayErr: String? = null
+                        if (relayServerSnapshot.isNotBlank()) {
+                            val tokenSeed = resolved.certSha256.trim().lowercase(Locale.US)
+                                .takeIf { it.length == 64 }
+                                ?: resolved.pin
+                            val tokenHex = ActiveClientSession.deriveRelayTokenHexSafe(tokenSeed)
+                            if (tokenHex != null) {
+                                val relayRes = withContext(Dispatchers.IO) {
+                                    try {
+                                        val connected = ActiveClientSession.connectViaRelay(
+                                            relayAddr = relayServerSnapshot,
+                                            sessionTokenHex = tokenHex,
+                                            certSha256 = resolved.certSha256,
+                                            pairingCode = resolved.pin,
+                                            clientName = clientName,
+                                            preferredCodec = codecSnapshot,
+                                            profile = profileSnapshot,
+                                            hostLabel = resolved.hostName,
+                                            context = context,
+                                        )
+                                        pendingSession.set(connected)
+                                        if (!isActive) throw CancellationException("Cancelled")
+                                        EndpointAttemptResult.Connected(connected, "")
+                                    } catch (e: CancellationException) {
+                                        val leaked = pendingSession.getAndSet(null)
+                                        if (leaked != null) {
+                                            withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                                        }
+                                        throw e
+                                    } catch (e: FfiException) {
+                                        val raw = VeloxBridge.formatFfiError(e)
+                                        if (isTerminalAuthOrRejectionError(raw)) {
+                                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                        } else {
+                                            EndpointAttemptResult.NetworkFailure(raw)
+                                        }
+                                    } catch (e: LinkageError) {
+                                        EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                                    } catch (e: RuntimeException) {
+                                        val raw = VeloxBridge.formatFfiError(e)
+                                        if (isTerminalAuthOrRejectionError(raw)) {
+                                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                        } else {
+                                            EndpointAttemptResult.NetworkFailure(raw)
+                                        }
+                                    }
+                                }
+                                when (relayRes) {
+                                    is EndpointAttemptResult.Connected -> {
+                                        pendingSession.set(null)
+                                        searchQuery = ""
+                                        fallbackConnected = true
+                                        onSessionConnected(relayRes.session)
+                                    }
+                                    is EndpointAttemptResult.TerminalFailure -> terminalErr = relayRes.message
+                                    is EndpointAttemptResult.NetworkFailure -> relayErr = relayRes.rawMessage
+                                    EndpointAttemptResult.Skipped -> Unit
+                                }
+                            }
+                        }
+                        if (!fallbackConnected) {
+                            connectError = terminalErr
+                                ?: (relayErr ?: punchErr ?: lastNetworkError)?.let { friendlyConnectError(it) }
+                                ?: "${resolved.hostName} non raggiungibile."
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -3331,6 +3505,29 @@ fun ConnectScreen(
         }
     }
 
+    val saveRelayServer: () -> Unit = {
+        val trimmed = relayServerInput.trim()
+        if (trimmed.isEmpty()) {
+            relayError = null
+            VeloxPrefs.saveRelayServer(context, "")
+            relayServerSaved = ""
+            relayServerInput = ""
+            relayNotice = "Server Relay rimosso."
+        } else {
+            val normalized = VeloxPrefs.normalizeRelayServer(trimmed)
+            if (normalized == null) {
+                relayError = "Indirizzo non valido (usa host:porta, es. relay.esempio.it:47988)."
+                relayNotice = null
+            } else {
+                relayError = null
+                val saved = VeloxPrefs.saveRelayServer(context, normalized)
+                relayServerSaved = saved
+                relayServerInput = saved
+                relayNotice = "Relay salvato: $saved"
+            }
+        }
+    }
+
     val saveTailscaleApiKey: () -> Unit = {
         val trimmed = tailscaleApiKeyInput.trim()
         if (trimmed.isNotEmpty() && trimmed.length < 8) {
@@ -3850,13 +4047,22 @@ fun ConnectScreen(
                 selectedCodec = selectedCodec,
                 onSelectCodec = { codec ->
                     selectedCodecName = codec.name
-                    val prefVal = if (codec == FfiCodec.HEVC) VeloxPrefs.CODEC_HEVC else VeloxPrefs.CODEC_H264
+                    val prefVal = when (codec) {
+                        FfiCodec.HEVC -> VeloxPrefs.CODEC_HEVC
+                        FfiCodec.AV1 -> VeloxPrefs.CODEC_AV1
+                        FfiCodec.H264 -> VeloxPrefs.CODEC_H264
+                    }
                     scope.launch(Dispatchers.IO) { VeloxPrefs.savePreferredCodec(context, prefVal) }
                 },
                 statsHudEnabled = statsHudEnabled,
                 onToggleStatsHud = { enabled ->
                     statsHudEnabled = enabled
                     scope.launch(Dispatchers.IO) { VeloxPrefs.setStatsHudEnabled(context, enabled) }
+                },
+                sharpChroma444Enabled = sharpChroma444Enabled,
+                onToggleSharpChroma444 = { enabled ->
+                    sharpChroma444Enabled = enabled
+                    scope.launch(Dispatchers.IO) { VeloxPrefs.setSharpChroma444Enabled(context, enabled) }
                 },
                 cloudSignalingEnabled = cloudSignalingEnabled,
                 onToggleCloudSignaling = { enabled ->
@@ -3941,6 +4147,15 @@ fun ConnectScreen(
                 signalingNotice = signalingNotice,
                 signalingError = signalingError,
                 onSaveSignalingServer = saveSignalingServer,
+                relayServerInput = relayServerInput,
+                onRelayInputChange = {
+                    relayServerInput = it.replace("\r", "").replace("\n", "")
+                    relayError = null
+                    relayNotice = null
+                },
+                relayNotice = relayNotice,
+                relayError = relayError,
+                onSaveRelayServer = saveRelayServer,
                 tailscaleApiKeyInput = tailscaleApiKeyInput,
                 onTailscaleKeyChange = {
                     tailscaleApiKeyInput = it.replace("\r", "").replace("\n", "")
@@ -5806,6 +6021,8 @@ private fun SettingsOverlayScreen(
     onSelectCodec: (FfiCodec) -> Unit,
     statsHudEnabled: Boolean,
     onToggleStatsHud: (Boolean) -> Unit,
+    sharpChroma444Enabled: Boolean,
+    onToggleSharpChroma444: (Boolean) -> Unit,
     cloudSignalingEnabled: Boolean,
     onToggleCloudSignaling: (Boolean) -> Unit,
     hostInput: String,
@@ -5829,6 +6046,11 @@ private fun SettingsOverlayScreen(
     signalingNotice: String?,
     signalingError: String?,
     onSaveSignalingServer: () -> Unit,
+    relayServerInput: String,
+    onRelayInputChange: (String) -> Unit,
+    relayNotice: String?,
+    relayError: String?,
+    onSaveRelayServer: () -> Unit,
     tailscaleApiKeyInput: String,
     onTailscaleKeyChange: (String) -> Unit,
     tailscaleKeyNotice: String?,
@@ -6215,7 +6437,7 @@ private fun SettingsOverlayScreen(
                         exit = shrinkVertically() + fadeOut(),
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            // Quality, Codec & Stats HUD (default OFF)
+                            // Quality, Codec, Chroma 4:4:4 & Stats HUD (default OFF)
                             QualityAndCodecPanel(
                                 selectedProfile = selectedProfile,
                                 onSelectProfile = onSelectProfile,
@@ -6223,6 +6445,8 @@ private fun SettingsOverlayScreen(
                                 onSelectCodec = onSelectCodec,
                                 showStatsHud = statsHudEnabled,
                                 onToggleStatsHud = onToggleStatsHud,
+                                sharpChroma444Enabled = sharpChroma444Enabled,
+                                onToggleSharpChroma444 = onToggleSharpChroma444,
                             )
 
                             // Connessione manuale
@@ -6474,6 +6698,43 @@ private fun SettingsOverlayScreen(
                                     Text(text = signalingError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
                                 }
 
+                                // Server Relay UDP (opzionale)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = relayServerInput,
+                                        onValueChange = onRelayInputChange,
+                                        singleLine = true,
+                                        label = { Text("Server Relay UDP (opzionale)") },
+                                        placeholder = { Text("host:47988") },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Ascii,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = veloxFieldColors(),
+                                    )
+                                    OutlinedButton(
+                                        onClick = onSaveRelayServer,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                    ) {
+                                        Text("Salva", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                    }
+                                }
+                                if (relayNotice != null) {
+                                    Text(text = relayNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                                }
+                                if (relayError != null) {
+                                    Text(text = relayError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                                }
+
                                 // Tailscale API Key
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -6662,9 +6923,15 @@ private fun QualityAndCodecPanel(
     onSelectCodec: (FfiCodec) -> Unit,
     showStatsHud: Boolean,
     onToggleStatsHud: (Boolean) -> Unit,
+    sharpChroma444Enabled: Boolean,
+    onToggleSharpChroma444: (Boolean) -> Unit,
 ) {
     val target = remember(selectedProfile) { negotiatedProfileTarget(selectedProfile) }
-    val codecLabel = if (selectedCodec == FfiCodec.HEVC) "HEVC" else "H.264"
+    val codecLabel = when (selectedCodec) {
+        FfiCodec.H264 -> "H.264"
+        FfiCodec.HEVC -> "HEVC"
+        FfiCodec.AV1 -> "AV1"
+    }
     val summaryLabel = "${target.maxHeight}p · ${target.maxFps}fps · $codecLabel"
 
     SettingsCard {
@@ -6739,6 +7006,12 @@ private fun QualityAndCodecPanel(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                SegmentedOptionPill(
+                    label = "Ultra 120 FPS",
+                    selected = selectedProfile == FfiQualityProfile.ULTRA120,
+                    onClick = { onSelectProfile(FfiQualityProfile.ULTRA120) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
@@ -6777,8 +7050,50 @@ private fun QualityAndCodecPanel(
                         onClick = { onSelectCodec(FfiCodec.HEVC) },
                         modifier = Modifier.weight(1f),
                     )
+                    SegmentedOptionPill(
+                        label = "AV1",
+                        selected = selectedCodec == FfiCodec.AV1,
+                        onClick = { onSelectCodec(FfiCodec.AV1) },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
+        }
+
+        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Nitidezza 4:4:4",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = VeloxColors.TextPrimary,
+                )
+                Text(
+                    text = "Testo e codice ultra-nitidi (4:4:4 Testo)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.TextMuted,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(
+                checked = sharpChroma444Enabled,
+                onCheckedChange = onToggleSharpChroma444,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VeloxColors.CyanDeep,
+                    checkedTrackColor = VeloxColors.Cyan,
+                    checkedBorderColor = VeloxColors.Cyan,
+                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                    uncheckedTrackColor = VeloxColors.Obsidian,
+                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                ),
+            )
         }
 
         HorizontalDivider(color = VeloxColors.SlateBorderSubtle)

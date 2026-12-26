@@ -13,6 +13,7 @@ pub const VK_END_CODE: u16 = 0x23;
 pub const VK_1_CODE: u16 = 0x31;
 pub const VK_2_CODE: u16 = 0x32;
 pub const VK_3_CODE: u16 = 0x33;
+pub const VK_4_CODE: u16 = 0x34;
 pub const VK_D_CODE: u16 = 0x44;
 pub const VK_F_CODE: u16 = 0x46;
 pub const VK_G_CODE: u16 = 0x47;
@@ -161,7 +162,7 @@ pub enum SystemKeyDecision {
     LocalCycleDisplay,
     /// Local viewer hotkey (`Ctrl+Shift+R`): toggle Relative Mouse (3D/FPS Raw Input) ON/OFF.
     LocalToggleRelativeMouse,
-    /// Local viewer hotkey (`Ctrl+Alt+1`/`2`/`3`): switch live ABR quality profile.
+    /// Local viewer hotkey (`Ctrl+Alt+1`/`2`/`3`/`4`): switch live ABR quality profile.
     SetQualityProfile(QualityProfile),
 }
 
@@ -220,6 +221,7 @@ pub const fn should_intercept_system_key(
             VK_1_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::CellularLow),
             VK_2_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::Auto),
             VK_3_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::LanUltra),
+            VK_4_CODE => return SystemKeyDecision::SetQualityProfile(QualityProfile::Ultra120),
             _ => {}
         }
     }
@@ -517,37 +519,41 @@ pub const fn codec_hud_label(codec: CodecId) -> &'static str {
     match codec {
         CodecId::H264 => "H.264",
         CodecId::Hevc => "HEVC",
+        CodecId::Av1 => "AV1",
         CodecId::Opus => "OPUS",
     }
 }
 
-/// Returns a concise quality profile badge (`4G`, `Auto`, `Balanced`, `Ultra`) for the HUD.
+/// Returns a concise quality profile badge (`4G`, `Auto`, `Balanced`, `Ultra`, `Ultra 120Hz`) for the HUD.
 pub const fn quality_profile_hud_label(profile: QualityProfile) -> &'static str {
     match profile {
         QualityProfile::Auto => "Auto",
         QualityProfile::CellularLow => "4G",
         QualityProfile::Balanced => "Balanced",
         QualityProfile::LanUltra => "Ultra",
+        QualityProfile::Ultra120 => "Ultra 120Hz",
     }
 }
 
-/// Encodes a `QualityProfile` into the `WPARAM` (`0..=3`) payload for `WM_APP_SET_PROFILE`.
+/// Encodes a `QualityProfile` into the `WPARAM` (`0..=4`) payload for `WM_APP_SET_PROFILE`.
 pub const fn quality_profile_to_wparam(profile: QualityProfile) -> usize {
     match profile {
         QualityProfile::Auto => 0,
         QualityProfile::CellularLow => 1,
         QualityProfile::Balanced => 2,
         QualityProfile::LanUltra => 3,
+        QualityProfile::Ultra120 => 4,
     }
 }
 
-/// Decodes a `WM_APP_SET_PROFILE` `WPARAM` (`0..=3`) back into a `QualityProfile`.
+/// Decodes a `WM_APP_SET_PROFILE` `WPARAM` (`0..=4`) back into a `QualityProfile`.
 pub const fn quality_profile_from_wparam(raw: usize) -> Option<QualityProfile> {
     match raw {
         0 => Some(QualityProfile::Auto),
         1 => Some(QualityProfile::CellularLow),
         2 => Some(QualityProfile::Balanced),
         3 => Some(QualityProfile::LanUltra),
+        4 => Some(QualityProfile::Ultra120),
         _ => None,
     }
 }
@@ -560,6 +566,8 @@ pub struct HudTelemetry {
     pub zero_copy: bool,
     pub dx12_active: bool,
     pub fec_active: bool,
+    pub chroma_444: bool,
+    pub target_120hz: bool,
     pub relative_mouse: bool,
     pub show_stats_hud: bool,
 }
@@ -572,6 +580,8 @@ impl Default for HudTelemetry {
             zero_copy: false,
             dx12_active: false,
             fec_active: false,
+            chroma_444: false,
+            target_120hz: false,
             relative_mouse: false,
             show_stats_hud: true,
         }
@@ -579,9 +589,9 @@ impl Default for HudTelemetry {
 }
 
 /// Formats the compact Parsec-style telemetry summary shown inside the Overlay Menu:
-/// `Enc X.Xms · Dec X.Xms · Net Xms · 60fps · XX.X Mb/s · ZC · FEC`.
+/// `Enc X.Xms · Dec X.Xms · Net Xms · 60fps · XX.X Mb/s · 120Hz · 4:4:4 · DX12 · ZC · FEC`.
 pub fn format_overlay_stats_line(stats: Option<SessionStats>, telemetry: HudTelemetry) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(8);
+    let mut parts: Vec<String> = Vec::with_capacity(10);
     if telemetry.encode_us > 0 {
         let enc_ms = f64::from(telemetry.encode_us) / 1000.0;
         parts.push(format!("Enc {enc_ms:.1}ms"));
@@ -607,6 +617,12 @@ pub fn format_overlay_stats_line(stats: Option<SessionStats>, telemetry: HudTele
         parts.push(format!("{mbps:.1} Mb/s"));
     } else if parts.is_empty() {
         parts.push("In attesa stream...".to_owned());
+    }
+    if telemetry.target_120hz {
+        parts.push("120Hz".to_owned());
+    }
+    if telemetry.chroma_444 {
+        parts.push("4:4:4".to_owned());
     }
     if telemetry.dx12_active {
         parts.push("DX12".to_owned());
@@ -713,6 +729,9 @@ pub fn format_hud_title_with_grab(
         None => parts.push("Waiting for stream...".to_owned()),
     }
 
+    if telemetry.chroma_444 {
+        parts.push("4:4:4".to_owned());
+    }
     if telemetry.dx12_active {
         parts.push("DX12".to_owned());
     }
@@ -1054,6 +1073,8 @@ mod tests {
                 zero_copy: true,
                 dx12_active: false,
                 fec_active: true,
+                chroma_444: false,
+                target_120hz: false,
                 relative_mouse: true,
                 show_stats_hud: true,
             },
@@ -1095,6 +1116,8 @@ mod tests {
                 zero_copy: true,
                 dx12_active: false,
                 fec_active: true,
+                chroma_444: false,
+                target_120hz: false,
                 relative_mouse: false,
                 show_stats_hud: true,
             },
@@ -1167,7 +1190,7 @@ mod tests {
 
     #[test]
     fn quality_profile_hotkeys_and_wparam_roundtrip() {
-        // Ctrl+LeftAlt+1 -> 4G (CellularLow), Ctrl+LeftAlt+2 -> Auto, Ctrl+LeftAlt+3 -> Ultra (LanUltra).
+        // Ctrl+LeftAlt+1 -> 4G (CellularLow), 2 -> Auto, 3 -> Ultra (LanUltra), 4 -> Ultra120.
         assert_eq!(
             should_intercept_system_key(VK_1_CODE, true, true, false, false),
             SystemKeyDecision::SetQualityProfile(QualityProfile::CellularLow)
@@ -1180,9 +1203,13 @@ mod tests {
             should_intercept_system_key(VK_3_CODE, true, true, false, false),
             SystemKeyDecision::SetQualityProfile(QualityProfile::LanUltra)
         );
+        assert_eq!(
+            should_intercept_system_key(VK_4_CODE, true, true, false, false),
+            SystemKeyDecision::SetQualityProfile(QualityProfile::Ultra120)
+        );
 
-        // AltGr (LCtrl + RAlt) MUST pass through so European/US-Intl layouts never hijack 1/2/3.
-        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE] {
+        // AltGr (LCtrl + RAlt) MUST pass through so European/US-Intl layouts never hijack 1/2/3/4.
+        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_4_CODE] {
             assert_eq!(
                 should_intercept_system_key(vk, true, true, true, false),
                 SystemKeyDecision::PassThrough
@@ -1190,7 +1217,7 @@ mod tests {
         }
 
         // With Shift, or without both Ctrl and Alt, digits pass through normally.
-        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE] {
+        for vk in [VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_4_CODE] {
             assert_eq!(
                 should_intercept_system_key(vk, true, true, false, true),
                 SystemKeyDecision::PassThrough
@@ -1209,26 +1236,29 @@ mod tests {
             );
         }
 
-        // WM_APP_SET_PROFILE WPARAM (0..=3) roundtrip & out-of-range guard.
+        // WM_APP_SET_PROFILE WPARAM (0..=4) roundtrip & out-of-range guard.
         for profile in [
             QualityProfile::Auto,
             QualityProfile::CellularLow,
             QualityProfile::Balanced,
             QualityProfile::LanUltra,
+            QualityProfile::Ultra120,
         ] {
             let encoded = quality_profile_to_wparam(profile);
-            assert!(encoded <= 3);
+            assert!(encoded <= 4);
             assert_eq!(quality_profile_from_wparam(encoded), Some(profile));
         }
-        assert_eq!(quality_profile_from_wparam(4), None);
+        assert_eq!(quality_profile_from_wparam(5), None);
         assert_eq!(quality_profile_from_wparam(usize::MAX), None);
 
         assert_eq!(quality_profile_hud_label(QualityProfile::CellularLow), "4G");
         assert_eq!(quality_profile_hud_label(QualityProfile::Auto), "Auto");
         assert_eq!(quality_profile_hud_label(QualityProfile::Balanced), "Balanced");
         assert_eq!(quality_profile_hud_label(QualityProfile::LanUltra), "Ultra");
+        assert_eq!(quality_profile_hud_label(QualityProfile::Ultra120), "Ultra 120Hz");
         assert_eq!(codec_hud_label(CodecId::H264), "H.264");
         assert_eq!(codec_hud_label(CodecId::Hevc), "HEVC");
+        assert_eq!(codec_hud_label(CodecId::Av1), "AV1");
     }
 
     #[test]
@@ -1525,5 +1555,44 @@ mod tests {
         let ov_12 = format_overlay_stats_line(stats, t12);
         assert!(!ov_11.contains("DX12"));
         assert!(ov_12.contains("DX12"));
+    }
+
+    #[test]
+    fn hud_and_overlay_report_av1_120hz_and_chroma_444_badges() {
+        let stats = Some(SessionStats {
+            fps: 120.0,
+            rtt_ms: 1.8,
+            bitrate_kbps: 50_000,
+            packet_loss_pct: 0.0,
+        });
+        let tel = HudTelemetry {
+            encode_us: 2_100,
+            decode_us: 700,
+            zero_copy: true,
+            dx12_active: true,
+            fec_active: false,
+            chroma_444: true,
+            target_120hz: true,
+            relative_mouse: false,
+            show_stats_hud: true,
+        };
+        let title = format_hud_title_with_grab(
+            PlatformKind::Windows,
+            (2560, 1440),
+            codec_hud_label(CodecId::Av1),
+            QualityProfile::Ultra120,
+            stats,
+            true,
+            tel,
+        );
+        assert!(title.contains("AV1"));
+        assert!(title.contains("Ultra 120Hz"));
+        assert!(title.contains("4:4:4"));
+        assert!(title.contains("DX12"));
+
+        let ov = format_overlay_stats_line(stats, tel);
+        assert!(ov.contains("120Hz"));
+        assert!(ov.contains("4:4:4"));
+        assert!(ov.contains("DX12"));
     }
 }

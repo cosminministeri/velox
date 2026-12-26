@@ -266,3 +266,47 @@ test('full worldwide directory, E2E friend request/response, punch & access code
   assert.equal(cGet.ok, true);
   assert.equal(cGet.entry.user_tag, 'BobDesktop#54321');
 });
+
+test('latest-release proxy parses GitHub digests, enforces download URL prefix, and caches', async () => {
+  const store = makeMemStore();
+  let calls = 0;
+  const mockFetch = async () => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({
+        tag_name: 'v0.20.0',
+        published_at: '2026-12-26T09:00:00Z',
+        body: '- `Velox-Android.apk` (`0.20.0`, `versionCode = 29`)',
+        assets: [
+          {
+            name: 'Velox-Setup.exe',
+            size: 5800000,
+            digest: `sha256:${'a'.repeat(64)}`,
+            browser_download_url: 'https://github.com/cosminministeri/velox/releases/download/v0.20.0/Velox-Setup.exe',
+          },
+          {
+            name: 'Velox-Android.apk',
+            size: 18000000,
+            digest: `sha256:${'b'.repeat(64)}`,
+            browser_download_url: 'https://github.com/cosminministeri/velox/releases/download/v0.20.0/Velox-Android.apk',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  const r1 = await (await handleSignalingRequest(req('/api/v1/latest-release'), store, mockFetch)).json();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.cached, false);
+  assert.equal(r1.version, '0.20.0');
+  assert.equal(r1.android_version_code, 29);
+  assert.equal(r1.windows_sha256, 'a'.repeat(64));
+  assert.equal(r1.android_sha256, 'b'.repeat(64));
+  assert.equal(calls, 1);
+
+  const r2 = await (await handleSignalingRequest(req('/api/v1/latest-release'), store, mockFetch)).json();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.cached, true);
+  assert.equal(calls, 1);
+});
