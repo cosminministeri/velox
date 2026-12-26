@@ -374,7 +374,7 @@ mod platform {
         parse_user_tag, validate_username, FriendAccess, FriendEntry, FriendsStore,
     };
     use velox_core::protocol::PairingPayload;
-    use velox_core::qr::{build_velox_qr_uri, QrCode, QrPairTarget};
+    use velox_core::qr::{build_velox_qr_uri, QrCode, QrPairTarget, MAX_QR_BYTE_CAPACITY};
     use velox_core::security::{encode_pairing_uri, parse_extended_pairing_uri, ExtendedPairingUri};
     use velox_core::settings::{
         sanitize_device_name, GraphicsEngine, KvmEdge, VeloxSettings, SETTINGS_FILENAME,
@@ -470,8 +470,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.19.0";
-    const WINDOW_TITLE: &str = "Velox v0.19.0";
+    const APP_VERSION_TAG: &str = "v0.19.1";
+    const WINDOW_TITLE: &str = "Velox v0.19.1";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1815,13 +1815,27 @@ mod platform {
         Ok(args)
     }
 
+    fn is_valid_live_pairing_code(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "----"
+            && trimmed != "---- ----"
+            && !trimmed
+                .chars()
+                .all(|c| c == '-' || c.is_ascii_whitespace())
+            && !trimmed.chars().any(char::is_control)
+    }
+
     /// Builds a complete shareable `velox://pair?...` link embedding `lan`, `ts`, `pub` (STUN),
-    /// `id` (`VLX-XXXX-XXXX`), `tag`, and `pin` for universal 1-click connect across LAN, Tailscale,
-    /// and Internet.
+    /// `id` (`VLX-XXXX-XXXX`), `tag`, and `code` for universal 1-click connect across LAN,
+    /// Tailscale, and Internet.
     fn build_shareable_pair_link(
         live: &LiveDisplayInfo,
         own_tag: Option<&str>,
     ) -> Result<String, String> {
+        if !is_valid_live_pairing_code(&live.pairing_code) {
+            return Err("Codice di accesso non ancora pronto.".to_owned());
+        }
         let lan_clean = live.lan_ip.trim();
         let is_loopback_lan = lan_clean.is_empty()
             || lan_clean == "127.0.0.1"
@@ -1861,7 +1875,7 @@ mod platform {
             host: primary_host,
             port: primary_port,
             cert_sha256: live.cert_sha256.clone(),
-            pairing_code: live.pairing_code.clone(),
+            pairing_code: live.pairing_code.trim().to_owned(),
         };
         let mut uri = encode_pairing_uri(&payload)
             .map_err(|e| format!("Link non disponibile: {e}"))?;
@@ -1887,6 +1901,81 @@ mod platform {
             uri.push_str(&percent_encode_query_component(tag));
         }
         Ok(uri)
+    }
+
+    /// Builds the direct-access URI encoded into the Windows Dashboard QR Code.
+    ///
+    /// Prefers the complete instant-connect `velox://pair?...` link (`code`, `fp`, `lan`, `ts`,
+    /// `pub`, `id`, `tag`) so scanning with either the system camera or Velox connects directly
+    /// to this PC without manually copying links or codes. Falls back to `velox://qr?...` only
+    /// when `build_shareable_pair_link` cannot be built yet (e.g., temporary pairing code not
+    /// ready or URI exceeds QR Version 16 capacity).
+    fn build_qr_connect_uri(
+        live: &LiveDisplayInfo,
+        own_tag: Option<&str>,
+    ) -> Result<String, String> {
+        let resolved_tag = own_tag
+            .map(str::trim)
+            .filter(|s| parse_user_tag(s).is_some())
+            .or_else(|| {
+                live.user_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| parse_user_tag(s).is_some())
+            });
+
+        if is_valid_live_pairing_code(&live.pairing_code) {
+            if let Ok(uri) = build_shareable_pair_link(live, resolved_tag) {
+                if uri.len() <= MAX_QR_BYTE_CAPACITY {
+                    return Ok(uri);
+                }
+            }
+        }
+
+        let lan_clean = live.lan_ip.trim();
+        let is_loopback_lan = lan_clean.is_empty()
+            || lan_clean == "127.0.0.1"
+            || lan_clean == "::1"
+            || lan_clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let effective_lan = (!is_loopback_lan).then(|| lan_clean.to_owned());
+        let effective_ts = live
+            .tailscale_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_public_endpoint = live
+            .public_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s.parse::<SocketAddr>().is_ok());
+
+        if effective_lan.is_none() && effective_ts.is_none() {
+            if has_public_endpoint {
+                return Err(
+                    "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned(),
+                );
+            }
+            return Err(
+                "Collega questo PC a Wi-Fi, Ethernet o Tailscale per generare il QR Code."
+                    .to_owned(),
+            );
+        }
+
+        let target = QrPairTarget {
+            velox_id: live.velox_id.clone(),
+            name: live.device_name.clone(),
+            cert_sha256: live.cert_sha256.clone(),
+            lan_ip: effective_lan,
+            tailscale_ip: effective_ts,
+            port: live.port,
+            user_tag: resolved_tag.map(str::to_owned),
+        };
+        build_velox_qr_uri(&target).map_err(|_| {
+            "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned()
+        })
     }
 
     struct InviteBuildParams<'a> {
@@ -8571,48 +8660,15 @@ mod platform {
                 let qr_result: Result<QrCode, String> = {
                     let st = ctx.state.borrow();
                     let live = &st.live;
-                    let lan_clean = live.lan_ip.trim();
-                    let is_loopback_lan = lan_clean == "127.0.0.1"
-                        || lan_clean == "::1"
-                        || lan_clean
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback());
-                    let effective_lan = if lan_clean.is_empty() || is_loopback_lan {
-                        None
-                    } else {
-                        Some(lan_clean.to_owned())
-                    };
-                    let effective_ts = live
-                        .tailscale_ip
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    if effective_lan.is_none() && effective_ts.is_none() {
-                        Err(
-                            "Collega questo PC a Wi-Fi, Ethernet o Tailscale per generare il QR Code."
-                                .to_owned(),
-                        )
-                    } else {
-                        let target = QrPairTarget {
-                            velox_id: live.velox_id.clone(),
-                            name: live.device_name.clone(),
-                            cert_sha256: live.cert_sha256.clone(),
-                            lan_ip: effective_lan,
-                            tailscale_ip: effective_ts,
-                            port: live.port,
-                            user_tag: live
-                                .user_tag
-                                .clone()
-                                .or_else(|| st.settings.current_user_tag()),
-                        };
-                        build_velox_qr_uri(&target)
-                            .and_then(|uri| QrCode::encode(uri.as_bytes()))
-                            .map_err(|_| {
-                                "Identità di rete non ancora pronta: riprova tra 2 secondi."
-                                    .to_owned()
-                            })
-                    }
+                    let own_tag = live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag());
+                    build_qr_connect_uri(live, own_tag.as_deref()).and_then(|uri| {
+                        QrCode::encode(uri.as_bytes()).map_err(|_| {
+                            "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned()
+                        })
+                    })
                 };
                 {
                     let mut st = ctx.state.borrow_mut();
@@ -10840,10 +10896,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 19, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 19, 1));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.18.2")
+                    > parse_velox_window_version("Velox v0.19.0")
             );
         }
 
@@ -10979,6 +11035,105 @@ mod platform {
             assert!(super::resolve_universal_connect_cta("Computer").is_none());
             assert!(super::resolve_universal_connect_cta("Giovanni").is_none());
             assert!(super::resolve_universal_connect_cta("Notebook").is_none());
+        }
+
+        #[test]
+        fn qr_connect_uri_encodes_direct_pair_link_and_handles_fallbacks() {
+            let full_live = super::LiveDisplayInfo {
+                port: 47984,
+                pairing_code: "AB23-CD45".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                velox_id: "VLX-1111-2222".to_owned(),
+                user_tag: Some("MaxLengthUserName_123456#98765".to_owned()),
+                device_name: "Alice-Desktop-PC".to_owned(),
+                host_accepting_connections: true,
+                lan_ip: "192.168.1.50".to_owned(),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
+                public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                pairing_uri: String::new(),
+                tailscale_uri: None,
+                signaling_server: None,
+                running_as_system: false,
+                service_online: true,
+                active_client: None,
+            };
+
+            // 1. Direct-access QR URI prefers complete `velox://pair?...` with all fields.
+            let uri = super::build_qr_connect_uri(
+                &full_live,
+                Some("MaxLengthUserName_123456#98765"),
+            )
+            .expect("build direct QR connect URI");
+            assert!(uri.starts_with("velox://pair?"));
+            assert!(uri.contains("code=AB23-CD45"));
+            assert!(uri.contains(&format!("fp={TEST_SHA}")));
+            assert!(uri.contains("&lan=192.168.1.50"));
+            assert!(uri.contains("&ts=100.64.0.10"));
+            assert!(uri.contains("&pub=203.0.113.8%3A47984"));
+            assert!(uri.contains("&id=VLX-1111-2222"));
+            assert!(uri.contains("&tag=MaxLengthUserName_123456%2398765"));
+
+            // 2. Full URI encodes cleanly into a Version <= 16 ISO/IEC 18004 QR Code.
+            let qr = velox_core::qr::QrCode::encode(uri.as_bytes())
+                .expect("QR encode full velox://pair URI");
+            assert!(qr.version <= 16, "QR version {} must stay <= 16", qr.version);
+
+            // 3. `parse_extended_pairing_uri` decodes every field losslessly.
+            let parsed = velox_core::security::parse_extended_pairing_uri(&uri)
+                .expect("parse direct QR velox://pair URI");
+            assert_eq!(parsed.base.host, "100.64.0.10");
+            assert_eq!(parsed.base.port, 47984);
+            assert_eq!(parsed.base.cert_sha256, TEST_SHA);
+            assert_eq!(parsed.base.pairing_code, "AB23-CD45");
+            assert_eq!(parsed.lan_ip.as_deref(), Some("192.168.1.50"));
+            assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.64.0.10"));
+            assert_eq!(parsed.public_endpoint.as_deref(), Some("203.0.113.8:47984"));
+            assert_eq!(parsed.velox_id.as_deref(), Some("VLX-1111-2222"));
+            assert_eq!(
+                parsed.user_tag.as_deref(),
+                Some("MaxLengthUserName_123456#98765")
+            );
+
+            // 4. Public-endpoint-only (no LAN/Tailscale) still produces direct `velox://pair?...`.
+            let pub_only_live = super::LiveDisplayInfo {
+                lan_ip: "127.0.0.1".to_owned(),
+                tailscale_ip: None,
+                public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                ..full_live.clone()
+            };
+            let pub_uri = super::build_qr_connect_uri(&pub_only_live, Some("Alice#12345"))
+                .expect("public-endpoint-only QR URI");
+            assert!(pub_uri.starts_with("velox://pair?"));
+            assert!(pub_uri.contains("host=203.0.113.8"));
+            assert!(pub_uri.contains("&pub=203.0.113.8%3A47984"));
+            assert!(velox_core::qr::QrCode::encode(pub_uri.as_bytes()).is_ok());
+
+            // 5. Placeholder or empty pairing code falls back cleanly to `velox://qr?...`.
+            for bad_code in ["----", "---- ----", "", "   "] {
+                let pending_live = super::LiveDisplayInfo {
+                    pairing_code: bad_code.to_owned(),
+                    ..full_live.clone()
+                };
+                let fallback_uri =
+                    super::build_qr_connect_uri(&pending_live, Some("Alice#12345"))
+                        .expect("fallback velox://qr URI");
+                assert!(
+                    fallback_uri.starts_with("velox://qr?"),
+                    "expected velox://qr fallback for pairing_code={bad_code:?}, got {fallback_uri}"
+                );
+                assert!(velox_core::qr::QrCode::encode(fallback_uri.as_bytes()).is_ok());
+            }
+
+            // 6. No LAN, Tailscale, or public endpoint fails with a user-actionable message.
+            let offline_live = super::LiveDisplayInfo {
+                lan_ip: "127.0.0.1".to_owned(),
+                tailscale_ip: None,
+                public_endpoint: None,
+                ..full_live
+            };
+            let err = super::build_qr_connect_uri(&offline_live, Some("Alice#12345"))
+                .expect_err("offline host must fail QR generation");
+            assert!(err.contains("Wi-Fi"));
         }
 
         #[test]

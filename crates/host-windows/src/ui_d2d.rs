@@ -2257,7 +2257,7 @@ impl D2dUiRenderer {
         let sub_text = if !vm.qr_feedback.is_empty() {
             vm.qr_feedback.as_str()
         } else {
-            "Scansiona dal telefono oppure condividi Tag, Codice o Link"
+            "Inquadra con la fotocamera o con Velox per accedere subito"
         };
         let sub_color = if !vm.qr_feedback.is_empty() {
             if vm.qr_feedback_is_err {

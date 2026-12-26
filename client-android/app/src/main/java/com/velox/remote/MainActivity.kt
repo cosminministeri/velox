@@ -34,6 +34,25 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+/**
+ * Shared state holder for `velox://` deep links received via Android's system camera,
+ * Google Lens, or browser (`ACTION_VIEW`) while [ConnectScreen] is initializing or foregrounding.
+ */
+object PendingDeepLinkBridge {
+    val pendingUri = MutableStateFlow<String?>(null)
+
+    @Synchronized
+    fun setPendingUri(uri: String) {
+        val clean = uri.trim()
+        if (clean.isEmpty()) return
+        pendingUri.value = clean
+    }
+
+    @Synchronized
+    fun consumePendingUri(): String? = pendingUri.getAndUpdate { null }
+}
 
 /**
  * Shared state holder for files or text received via Android's system Share Sheet
@@ -259,7 +278,44 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        if (incoming.action == Intent.ACTION_VIEW) {
+            handleDeepLinkIntent(incoming)
+            return
+        }
         handleShareIntent(incoming)
+    }
+
+    private fun handleDeepLinkIntent(incoming: Intent) {
+        // Clear processed deep-link intent immediately so rotation/recreation never replays it.
+        setIntent(Intent(Intent.ACTION_MAIN))
+        val data = incoming.data ?: return
+        if (!data.scheme.equals(DEEP_LINK_SCHEME, ignoreCase = true)) return
+        val host = data.host?.lowercase(Locale.US) ?: return
+        if (host !in ALLOWED_DEEP_LINK_HOSTS) return
+        if (data.userInfo != null || data.port != -1) return
+        val raw = data.toString().trim()
+        if (raw.length !in MIN_DEEP_LINK_LEN..MAX_DEEP_LINK_LEN) return
+        if (raw.any { it.code < 0x20 || it.code == 0x7F }) return
+
+        val sameActivitySession = (activeSession ?: retainedSession)
+            ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        val crossTaskSession = if (sameActivitySession == null) {
+            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        } else {
+            null
+        }
+        if (sameActivitySession != null || crossTaskSession != null) {
+            Toast.makeText(
+                applicationContext,
+                "Chiudi prima la sessione attiva per aprire un nuovo QR/link Velox.",
+                Toast.LENGTH_LONG,
+            ).show()
+            if (crossTaskSession != null && !isFinishing && !isDestroyed) {
+                finish()
+            }
+            return
+        }
+        PendingDeepLinkBridge.setPendingUri(raw)
     }
 
     private fun consumePendingQuickClipboardSend(): Boolean {
@@ -513,6 +569,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        private const val DEEP_LINK_SCHEME = "velox"
+        private val ALLOWED_DEEP_LINK_HOSTS = setOf("pair", "qr", "friend")
+        private const val MIN_DEEP_LINK_LEN = 10
+        private const val MAX_DEEP_LINK_LEN = 1_024
         private const val MAX_SHARED_URIS = 64
         private const val MAX_SHARED_TEXT_CHARS = 2_097_152
         private const val MAX_SHARED_TEXT_UTF8_BYTES = 2_097_152

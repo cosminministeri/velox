@@ -106,6 +106,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.velox.remote.PendingDeepLinkBridge
 import com.velox.remote.PendingShareBridge
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.CoreDiagnostics
@@ -305,6 +306,7 @@ fun ConnectScreen(
     var showEditDeviceNameDialog by rememberSaveable { mutableStateOf(false) }
     var showEditUsernameDialog by rememberSaveable { mutableStateOf(false) }
     var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
+    var prefilledFriendInput by remember { mutableStateOf("") }
     var pendingDeleteFriend by remember { mutableStateOf<SavedFriend?>(null) }
 
     // Global Cloud Signaling state
@@ -441,6 +443,7 @@ fun ConnectScreen(
         }
     }
 
+    val pendingDeepLink by PendingDeepLinkBridge.pendingUri.collectAsState()
     val pendingShareUris by PendingShareBridge.pendingUris.collectAsState()
     val pendingShareText by PendingShareBridge.pendingText.collectAsState()
     val pendingShareIsUrl by PendingShareBridge.pendingIsUrl.collectAsState()
@@ -1706,8 +1709,13 @@ fun ConnectScreen(
                         }
                     }
 
-                    connectError = lastNetworkError?.let { friendlyConnectError(it) }
-                        ?: "${activeFriend.name} non è raggiungibile al momento."
+                    val fallbackCode = fallbackAccessCodeOnNetworkFailure?.trim()?.takeIf { it.isNotEmpty() }
+                    if (fallbackCode != null && cloudEnabledSnapshot && onFallbackAccessCode != null) {
+                        triggerFallbackAccessCode = fallbackCode
+                    } else {
+                        connectError = lastNetworkError?.let { friendlyConnectError(it) }
+                            ?: "${activeFriend.name} non è raggiungibile al momento."
+                    }
                 } else {
                     val directList = if (extraDirectCandidates.isNotEmpty()) {
                         extraDirectCandidates
@@ -1940,7 +1948,10 @@ fun ConnectScreen(
         }
     }
 
-    fun connectWithAccessCode(rawCode: String) {
+    fun connectWithAccessCode(
+        rawCode: String,
+        expectedCertSha256: String? = null,
+    ) {
         val normalized = parseAccessCodeSafe(rawCode) ?: run {
             connectError = "Codice di accesso non valido (usa 8 caratteri, es. ABCD-1234)."
             return
@@ -1967,6 +1978,11 @@ fun ConnectScreen(
                 val resolved = CloudSignalingClient.lookupConnectCode(cloudUrlSnapshot, normalized)
                 if (resolved == null) {
                     connectError = "Codice $normalized non trovato o scaduto. Controlla il codice sull'altro dispositivo."
+                    return@launch
+                }
+                val pinnedCert = expectedCertSha256?.trim()?.takeIf { it.isNotEmpty() }
+                if (pinnedCert != null && !resolved.certSha256.trim().equals(pinnedCert, ignoreCase = true)) {
+                    connectError = "Il certificato del PC non corrisponde al QR Code scansionato."
                     return@launch
                 }
 
@@ -2715,6 +2731,10 @@ fun ConnectScreen(
             connectError = "Velox si sta ancora avviando, riprova tra un attimo."
             return
         }
+        if (isConnecting || pendingPairing != null) {
+            homeNotice = "Connessione già in corso. Attendi un attimo prima di aprire un altro QR."
+            return
+        }
         connectError = null
 
         when {
@@ -2835,11 +2855,14 @@ fun ConnectScreen(
                         portText = primaryEp.second.toString()
                         certPin = cleanCert
                         pinInput = cleanCode
+                        val targetLabel = cleanTag ?: rawHost.ifEmpty { cleanVeloxId ?: "PC" }
+                        homeNotice = "Connessione diretta a $targetLabel..."
+                        val fallbackAccessCode = parseAccessCodeSafe(cleanCode)
 
                         if (cleanVeloxId != null) {
                             val ephemeralTarget = SavedFriend(
                                 veloxId = cleanVeloxId,
-                                name = cleanTag ?: rawHost.ifEmpty { cleanVeloxId },
+                                name = targetLabel,
                                 certSha256 = cleanCert.orEmpty(),
                                 friendSecret = cleanCode,
                                 access = "ask_approval",
@@ -2858,6 +2881,13 @@ fun ConnectScreen(
                                 explicitPin = cleanCode,
                                 extraDirectCandidates = orderedCandidates,
                                 cloudPunchPinOpt = cleanCode,
+                                fallbackAccessCodeOnNetworkFailure = fallbackAccessCode,
+                                onFallbackAccessCode = { code ->
+                                    connectWithAccessCode(
+                                        rawCode = code,
+                                        expectedCertSha256 = cleanCert,
+                                    )
+                                },
                             )
                         } else {
                             launchConnection(
@@ -2866,8 +2896,13 @@ fun ConnectScreen(
                                 targetCertPin = cleanCert,
                                 explicitPin = cleanCode,
                                 extraDirectCandidates = orderedCandidates,
-                                fallbackAccessCodeOnNetworkFailure = parseAccessCodeSafe(cleanCode),
-                                onFallbackAccessCode = { code -> connectWithAccessCode(code) },
+                                fallbackAccessCodeOnNetworkFailure = fallbackAccessCode,
+                                onFallbackAccessCode = { code ->
+                                    connectWithAccessCode(
+                                        rawCode = code,
+                                        expectedCertSha256 = cleanCert,
+                                    )
+                                },
                             )
                         }
                     } else {
@@ -2875,17 +2910,24 @@ fun ConnectScreen(
                             is PairingParseResult.Success -> {
                                 val info = res.info
                                 val port = info.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                                val cleanCert = info.certSha256.trim().takeIf { it.isNotEmpty() }
                                 hostInput = info.host
                                 portText = port.toString()
-                                certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                                certPin = cleanCert
                                 pinInput = info.pairingCode
+                                homeNotice = "Connessione diretta a ${info.host}..."
                                 launchConnection(
                                     activeFriend = null,
                                     manualEndpoint = info.host to port,
-                                    targetCertPin = info.certSha256.trim().takeIf { it.isNotEmpty() },
+                                    targetCertPin = cleanCert,
                                     explicitPin = info.pairingCode,
                                     fallbackAccessCodeOnNetworkFailure = parseAccessCodeSafe(info.pairingCode),
-                                    onFallbackAccessCode = { code -> connectWithAccessCode(code) },
+                                    onFallbackAccessCode = { code ->
+                                        connectWithAccessCode(
+                                            rawCode = code,
+                                            expectedCertSha256 = cleanCert,
+                                        )
+                                    },
                                 )
                             }
 
@@ -2919,6 +2961,36 @@ fun ConnectScreen(
         if (trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) {
             searchQuery = ""
             handleScannedQrUri(trimmed)
+        }
+    }
+
+    // Dispatch external `velox://` deep links opened via system camera / Google Lens / browser.
+    // Wait until native diagnostics and persisted user preferences are loaded so cloud settings,
+    // device name, and codec preferences are respected on cold starts.
+    LaunchedEffect(pendingDeepLink, diagState, prefsLoaded) {
+        if (pendingDeepLink == null || diagState !is DiagnosticsState.Ready || !prefsLoaded) {
+            return@LaunchedEffect
+        }
+        val uri = PendingDeepLinkBridge.consumePendingUri() ?: return@LaunchedEffect
+        when {
+            uri.startsWith(PAIR_URI_PREFIX, ignoreCase = true) ||
+                uri.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
+                showQrScanner = false
+                showConnectCodeDialog = false
+                showAddFriendDialog = false
+                prefilledFriendInput = ""
+                showSettings = false
+                handleScannedQrUri(uri)
+            }
+
+            uri.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> {
+                // Anti-silent-add security: never persist an external friend link without explicit confirmation.
+                showQrScanner = false
+                showConnectCodeDialog = false
+                showSettings = false
+                prefilledFriendInput = uri
+                showAddFriendDialog = true
+            }
         }
     }
 
@@ -3856,7 +3928,10 @@ fun ConnectScreen(
                 localUserTag = localUserTag,
                 onCopyUserTag = copyLocalUserTag,
                 onEditUserTag = { showEditUsernameDialog = true },
-                onAddByTagClick = { showAddFriendDialog = true },
+                onAddByTagClick = {
+                    prefilledFriendInput = ""
+                    showAddFriendDialog = true
+                },
                 signalingServerInput = signalingServerInput,
                 onSignalingInputChange = {
                     signalingServerInput = it.replace("\r", "").replace("\n", "")
@@ -4024,9 +4099,10 @@ fun ConnectScreen(
         )
     }
 
-    // Add Friend by Tag or legacy link Dialog (Impostazioni -> Avanzate)
+    // Add Friend by Tag or legacy link Dialog (Impostazioni -> Avanzate or external velox://friend? deep link)
     if (showAddFriendDialog) {
         AddFriendDialog(
+            initialInput = prefilledFriendInput,
             localUserTag = localUserTag,
             localDeviceName = deviceName,
             effectiveCertSha256 = effectivePhoneCert,
@@ -4036,13 +4112,18 @@ fun ConnectScreen(
             cloudSignalingEnabled = cloudSignalingEnabled,
             cloudSignalingUrl = cloudSignalingUrl,
             onDiscoverLocalIps = onDiscoverLocalIps,
-            onDismiss = { showAddFriendDialog = false },
+            onDismiss = {
+                showAddFriendDialog = false
+                prefilledFriendInput = ""
+            },
             onCloudRequestSent = { banner ->
                 showAddFriendDialog = false
+                prefilledFriendInput = ""
                 homeNotice = banner
             },
             onSaveFriend = { friend, inboundGrant, banner ->
                 showAddFriendDialog = false
+                prefilledFriendInput = ""
                 scope.launch {
                     val updated = withContext(Dispatchers.IO) {
                         val saved = VeloxPrefs.saveFriend(context, friend)
@@ -7189,6 +7270,7 @@ internal fun IncomingConnectionApprovalDialog(
 
 @Composable
 private fun AddFriendDialog(
+    initialInput: String = "",
     localUserTag: String?,
     localDeviceName: String,
     effectiveCertSha256: String?,
@@ -7204,7 +7286,7 @@ private fun AddFriendDialog(
 ) {
     val context = LocalContext.current
     val dialogScope = rememberCoroutineScope()
-    var rawCode by remember { mutableStateOf("") }
+    var rawCode by remember(initialInput) { mutableStateOf(initialInput) }
     var decodedFriend by remember { mutableStateOf<SavedFriend?>(null) }
     var decodeError by remember { mutableStateOf<String?>(null) }
     var pairUriNotice by remember { mutableStateOf<String?>(null) }
