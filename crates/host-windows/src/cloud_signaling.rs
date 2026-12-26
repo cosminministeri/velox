@@ -40,7 +40,7 @@ const CLOUD_HTTP_TIMEOUT_MS: i32 = 6_000;
 const MAX_JSON_DEPTH: usize = 16;
 
 #[cfg(windows)]
-const CLOUD_USER_AGENT: &str = "Velox-CloudSignaling/0.20.0";
+const CLOUD_USER_AGENT: &str = "Velox-CloudSignaling/0.20.1";
 
 /// Cryptographic HKDF context string for client->host hole-punch envelopes.
 pub const CLOUD_PUNCH_CONTEXT: &str = "velox-punch-v1";

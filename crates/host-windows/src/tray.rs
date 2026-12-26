@@ -319,6 +319,19 @@ pub(crate) fn activate_existing_dashboard() -> bool {
     }
 }
 
+/// Returns `true` if any Velox Dashboard window (visible or hidden in Tray) already exists,
+/// WITHOUT focusing it (used by silent Windows logon autostart).
+pub(crate) fn dashboard_window_exists() -> bool {
+    #[cfg(windows)]
+    {
+        platform::dashboard_window_exists()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Spawns the native Win32 Desktop Dashboard + System Tray thread (zero WebView).
 pub(crate) fn start_tray(config: TrayConfig) -> Option<TrayHandle> {
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
@@ -476,8 +489,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.20.0";
-    const WINDOW_TITLE: &str = "Velox v0.20.0";
+    const APP_VERSION_TAG: &str = "v0.20.1";
+    const WINDOW_TITLE: &str = "Velox v0.20.1";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -2177,6 +2190,14 @@ mod platform {
         for guard in guards {
             let _ = unsafe { WaitForSingleObject(guard.0, 4_000) };
         }
+    }
+
+    pub(super) fn dashboard_window_exists() -> bool {
+        let class_wide = encode_wide_null(DASHBOARD_CLASS_NAME);
+        matches!(
+            unsafe { FindWindowW(PCWSTR::from_raw(class_wide.as_ptr()), PCWSTR::null()) },
+            Ok(h) if !h.0.is_null()
+        )
     }
 
     pub(super) fn activate_existing_dashboard() -> bool {
@@ -5865,6 +5886,21 @@ mod platform {
         if !config.config_dir.join(SETTINGS_FILENAME).is_file() && config.fps > 0 {
             initial_settings.host_fps = config.fps;
             initial_settings.sanitize();
+        }
+        // Two-way sync with Task Manager → "App di avvio" (visible `HKCU\...\Run\Velox` entry).
+        let autostart_desired =
+            crate::service::reconcile_user_autostart(initial_settings.auto_start_windows);
+        if autostart_desired != initial_settings.auto_start_windows {
+            let mut synced = initial_settings.clone();
+            synced.auto_start_windows = autostart_desired;
+            let fallback = user_fallback_settings_path(&config.config_dir);
+            match save_settings_with_fallback(&config.config_dir, fallback.as_deref(), &synced, true)
+            {
+                Ok(_) => initial_settings = synced,
+                Err(err) => {
+                    tracing::warn!(error = %err, "sincronizzazione impostazione avvio automatico fallita")
+                }
+            }
         }
         let live = LiveDisplayInfo::from_config(&config, &initial_settings);
         let initial_friends = config
@@ -11092,7 +11128,7 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 20, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 20, 1));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
                     > parse_velox_window_version("Velox v0.19.1")

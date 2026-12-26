@@ -353,6 +353,7 @@ where
             "--no-audio" => opts.enable_audio = false,
             "--gui" => opts.show_dashboard_on_start = true,
             "--minimized" => opts.show_dashboard_on_start = false,
+            "--autostart" => {}
             "--cleanup-staged" => {
                 if iter.next().is_none() {
                     return Err(HostError::InvalidOptionValue {
@@ -7899,6 +7900,47 @@ pub fn run_cli() -> ExitCode {
 
 /// Entry point for the native Windows desktop GUI application (`Velox.exe`).
 /// If Velox is already running in the tray (even elevated), focuses the existing window and exits.
+/// Silent logon autostart arbitration. Returns `Some(code)` when this process must exit
+/// (already running, disabled in Task Manager, or elevated launch delegated to `VeloxService`).
+fn handle_logon_autostart(in_service_mode: bool) -> Option<ExitCode> {
+    let elevated = is_current_process_elevated();
+    if service::user_startup_entry_state() == service::UserStartupEntryState::DisabledByUser {
+        // Task Manager → "Disabilitato" always wins over the elevated scheduled task.
+        if elevated {
+            service::remove_autostart_task();
+        }
+        tracing::info!("Velox autostart disabled by user in Task Manager; exiting");
+        return Some(ExitCode::SUCCESS);
+    }
+    if crate::tray::dashboard_window_exists() {
+        return Some(ExitCode::SUCCESS);
+    }
+    if elevated {
+        return None;
+    }
+    // Non-elevated `HKCU\...\Run` path: give the elevated `VeloxAutostart` task time to win.
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(250));
+        if crate::tray::dashboard_window_exists() {
+            return Some(ExitCode::SUCCESS);
+        }
+    }
+    if in_service_mode {
+        // `VeloxService` may still be starting right after logon: retry the zero-UAC delegation.
+        for _ in 0..40 {
+            if crate::tray::dashboard_window_exists() {
+                return Some(ExitCode::SUCCESS);
+            }
+            if service::request_elevated_ui_launch() {
+                tracing::info!("logon autostart delegated elevated Velox UI launch to VeloxService");
+                return Some(ExitCode::SUCCESS);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    None
+}
+
 pub fn run_gui_app() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(code) = updater::run_apply_update_cli(&raw_args) {
@@ -7922,9 +7964,20 @@ pub fn run_gui_app() -> ExitCode {
         .iter()
         .any(|a| a.to_str() == Some("--no-elevate"));
 
+    let autostart_launch = raw_args
+        .iter()
+        .any(|a| a.to_str() == Some(service::AUTOSTART_ARG));
+
     let in_service_mode = service::is_system_host_running()
         || (service::shared_service_config_dir().is_some()
             && service::is_velox_service_installed());
+
+    // Windows logon autostart (`VeloxAutostart` task and/or visible `HKCU\...\Run\Velox` entry).
+    if autostart_launch && !service::is_running_as_system() {
+        if let Some(code) = handle_logon_autostart(in_service_mode) {
+            return code;
+        }
+    }
 
     // Always open Velox as Administrator by default:
     // 1. When VeloxService is installed, ask VeloxService via `Global\VeloxRequestUiLaunch` to

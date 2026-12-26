@@ -512,6 +512,72 @@ pub fn configure_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+/// Command-line flag passed by both Windows logon startup paths (`VeloxAutostart` + `HKCU\...\Run`).
+pub const AUTOSTART_ARG: &str = "--autostart";
+/// Value name of the visible per-user startup entry (Task Manager → "App di avvio").
+pub const USER_RUN_VALUE_NAME: &str = "Velox";
+
+/// State of the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Velox` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserStartupEntryState {
+    /// No visible startup entry registered for the current user.
+    Missing,
+    /// Registered and enabled (runs at logon).
+    Enabled,
+    /// Registered but disabled by the user in Task Manager / Impostazioni → App → Avvio.
+    DisabledByUser,
+}
+
+/// `StartupApproved\Run` blobs use an odd first byte (`0x03`, `0x07`, ...) for "disabled".
+fn startup_approved_blob_is_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| b & 1 == 1)
+}
+
+fn build_user_run_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" {AUTOSTART_ARG}", exe.display())
+}
+
+/// Two-way sync between `settings.auto_start_windows` and the Task Manager startup entry:
+/// Task Manager "Disabilitato" always wins; re-enabling it in Task Manager turns autostart back on.
+fn reconciled_autostart_desired(state: UserStartupEntryState, setting_enabled: bool) -> bool {
+    match state {
+        UserStartupEntryState::DisabledByUser => false,
+        UserStartupEntryState::Enabled => true,
+        UserStartupEntryState::Missing => setting_enabled,
+    }
+}
+
+/// Returns the state of the visible per-user startup entry (always `Missing` as `LocalSystem`).
+pub fn user_startup_entry_state() -> UserStartupEntryState {
+    #[cfg(windows)]
+    {
+        win::user_startup_entry_state_native()
+    }
+    #[cfg(not(windows))]
+    {
+        UserStartupEntryState::Missing
+    }
+}
+
+/// Reconciles `settings.auto_start_windows` with the Task Manager startup entry and (when elevated)
+/// repairs `VeloxAutostart` + `HKCU\...\Run\Velox` in the background. Returns the desired value.
+pub fn reconcile_user_autostart(setting_enabled: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win::reconcile_user_autostart_native(setting_enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        setting_enabled
+    }
+}
+
+/// Removes only the elevated `VeloxAutostart` task (keeps the visible Task Manager entry).
+pub fn remove_autostart_task() {
+    #[cfg(windows)]
+    win::remove_autostart_task_native();
+}
+
 /// Returns `true` if the `VeloxAutostart` elevated logon task is currently registered.
 pub fn is_windows_autostart_enabled() -> bool {
     #[cfg(windows)]
@@ -2727,7 +2793,8 @@ mod win {
         extract_flag_u16, fill_default_service_args, filter_safe_service_args,
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
-        UninstallServiceOptions, AUTOSTART_TASK_NAME, CLOUD_OWNER_TOKEN_FILENAME,
+        UninstallServiceOptions, AUTOSTART_ARG, AUTOSTART_TASK_NAME, CLOUD_OWNER_TOKEN_FILENAME,
+        USER_RUN_VALUE_NAME,
         EVENT_APPROVAL_ACK, EVENT_APPROVAL_DECISION, EVENT_APPROVAL_REQUEST,
         FRIEND_RESPONSE_TOAST_FILENAME, FRIENDS_LOCK_MUTEX, HANDLED_FRIEND_REQUESTS_FILENAME,
         INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT, KICK_AND_BLOCK_CLIENT_EVENT,
@@ -2792,8 +2859,10 @@ mod win {
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
-        REG_DWORD, REG_OPTION_NON_VOLATILE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+        KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE,
     };
     use windows::Win32::System::RemoteDesktop::{
         WTSGetActiveConsoleSessionId, WTSQueryUserToken,
@@ -3765,6 +3834,7 @@ mod win {
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
       <Command>{exe_escaped}</Command>\r\n\
+      <Arguments>{AUTOSTART_ARG}</Arguments>\r\n\
       <WorkingDirectory>{work_dir_escaped}</WorkingDirectory>\r\n\
     </Exec>\r\n\
   </Actions>\r\n\
@@ -3772,29 +3842,264 @@ mod win {
         )
     }
 
+    fn delete_autostart_task() {
+        let _ = run_system32_silent(
+            "schtasks.exe",
+            &[
+                "/Delete".to_owned(),
+                "/TN".to_owned(),
+                AUTOSTART_TASK_NAME.to_owned(),
+                "/F".to_owned(),
+            ],
+        );
+    }
+
+    fn autostart_target_exe() -> Result<PathBuf, String> {
+        let installed = installed_service_exe_path();
+        if installed.is_file() {
+            Ok(installed)
+        } else {
+            std::env::current_exe()
+                .map_err(|e| format!("impossibile determinare percorso Velox.exe: {e}"))
+        }
+    }
+
+    const USER_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const USER_STARTUP_APPROVED_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    /// `StartupApproved` binary blob marking an entry as enabled (first byte even = enabled).
+    const STARTUP_APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const MAX_REG_VALUE_BYTES: u32 = 8 * 1024;
+
+    fn reg_read_value(root: HKEY, subkey: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+        let subkey_w = to_wide_null(subkey);
+        let name_w = to_wide_null(name);
+        let mut hkey_raw = HKEY::default();
+        // SAFETY: Opens an existing key read-only; handle is owned by `RegKeyGuard`.
+        let open = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR::from_raw(subkey_w.as_ptr()),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey_raw,
+            )
+        };
+        if open.is_err() {
+            return None;
+        }
+        let key = RegKeyGuard(hkey_raw);
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut size = 0u32;
+        // SAFETY: Size probe with null data buffer.
+        let probe = unsafe {
+            RegQueryValueExW(
+                key.raw(),
+                PCWSTR::from_raw(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut size),
+            )
+        };
+        if probe.is_err() || size > MAX_REG_VALUE_BYTES {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        // SAFETY: `data` holds exactly `size` writable bytes as reported by the probe.
+        let read = unsafe {
+            RegQueryValueExW(
+                key.raw(),
+                PCWSTR::from_raw(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(data.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+        data.truncate(size as usize);
+        Some((ty, data))
+    }
+
+    fn reg_write_value(
+        root: HKEY,
+        subkey: &str,
+        name: &str,
+        ty: REG_VALUE_TYPE,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let subkey_w = to_wide_null(subkey);
+        let name_w = to_wide_null(name);
+        let mut hkey_raw = HKEY::default();
+        // SAFETY: Opens/creates a per-user key with `KEY_SET_VALUE`; owned by `RegKeyGuard`.
+        unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR::from_raw(subkey_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey_raw,
+                None,
+            )
+        }
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW({subkey}) fallito: {e}"))?;
+        let key = RegKeyGuard(hkey_raw);
+        // SAFETY: `key.raw()` is a valid writable key; `data` is a borrowed byte slice.
+        unsafe {
+            RegSetValueExW(
+                key.raw(),
+                PCWSTR::from_raw(name_w.as_ptr()),
+                0,
+                ty,
+                Some(data),
+            )
+        }
+        .ok()
+        .map_err(|e| format!("RegSetValueExW({name}) fallito: {e}"))
+    }
+
+    fn reg_delete_value(root: HKEY, subkey: &str, name: &str) {
+        let subkey_w = to_wide_null(subkey);
+        let name_w = to_wide_null(name);
+        let mut hkey_raw = HKEY::default();
+        // SAFETY: Opens an existing key with `KEY_SET_VALUE`; owned by `RegKeyGuard`.
+        let open = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR::from_raw(subkey_w.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey_raw,
+            )
+        };
+        if open.is_err() {
+            return;
+        }
+        let key = RegKeyGuard(hkey_raw);
+        // SAFETY: Deleting a named value on a valid key; missing values are ignored.
+        let _ = unsafe { RegDeleteValueW(key.raw(), PCWSTR::from_raw(name_w.as_ptr())) };
+    }
+
+    pub(super) fn user_startup_entry_state_native() -> super::UserStartupEntryState {
+        use super::UserStartupEntryState as S;
+        // `HKCU` of `LocalSystem` is not the interactive user's hive: never touch it.
+        if is_running_as_system() {
+            return S::Missing;
+        }
+        match reg_read_value(HKEY_CURRENT_USER, USER_RUN_KEY, USER_RUN_VALUE_NAME) {
+            Some((ty, _)) if ty == REG_SZ || ty == REG_EXPAND_SZ => {}
+            _ => return S::Missing,
+        }
+        match reg_read_value(
+            HKEY_CURRENT_USER,
+            USER_STARTUP_APPROVED_KEY,
+            USER_RUN_VALUE_NAME,
+        ) {
+            Some((ty, data)) if ty == REG_BINARY && super::startup_approved_blob_is_disabled(&data) => {
+                S::DisabledByUser
+            }
+            _ => S::Enabled,
+        }
+    }
+
+    fn write_user_run_entry(target_exe: &Path) -> Result<(), String> {
+        let command = super::build_user_run_command(target_exe);
+        let mut bytes = Vec::with_capacity((command.len() + 1) * 2);
+        for unit in command.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        reg_write_value(
+            HKEY_CURRENT_USER,
+            USER_RUN_KEY,
+            USER_RUN_VALUE_NAME,
+            REG_SZ,
+            &bytes,
+        )?;
+        // Explicit enable from Velox clears any previous Task Manager "Disabilitato" state.
+        reg_write_value(
+            HKEY_CURRENT_USER,
+            USER_STARTUP_APPROVED_KEY,
+            USER_RUN_VALUE_NAME,
+            REG_BINARY,
+            &STARTUP_APPROVED_ENABLED,
+        )
+    }
+
+    fn delete_user_run_entry(force: bool) {
+        if is_running_as_system() {
+            return;
+        }
+        // Keep an entry the user disabled in Task Manager so it stays listed as "Disabilitato".
+        if !force
+            && user_startup_entry_state_native() == super::UserStartupEntryState::DisabledByUser
+        {
+            return;
+        }
+        reg_delete_value(HKEY_CURRENT_USER, USER_RUN_KEY, USER_RUN_VALUE_NAME);
+        reg_delete_value(
+            HKEY_CURRENT_USER,
+            USER_STARTUP_APPROVED_KEY,
+            USER_RUN_VALUE_NAME,
+        );
+    }
+
+    pub(super) fn remove_user_run_entry_native() {
+        delete_user_run_entry(true);
+    }
+
+    pub(super) fn remove_autostart_task_native() {
+        if is_running_as_admin() || is_running_as_system() {
+            delete_autostart_task();
+        }
+    }
+
+    pub(super) fn reconcile_user_autostart_native(setting_enabled: bool) -> bool {
+        use super::UserStartupEntryState as S;
+        if is_running_as_system() || !is_running_as_admin() {
+            return setting_enabled;
+        }
+        let state = user_startup_entry_state_native();
+        let desired = super::reconciled_autostart_desired(state, setting_enabled);
+        // `schtasks.exe` takes ~100-300 ms: never block the UI thread on it.
+        let _ = std::thread::Builder::new()
+            .name("velox-autostart-sync".to_owned())
+            .spawn(move || {
+                if desired {
+                    if let Err(err) = configure_windows_autostart_native(true) {
+                        tracing::warn!(error = %err, "sincronizzazione avvio automatico fallita");
+                    }
+                } else if state == S::DisabledByUser {
+                    // Honour Task Manager: keep the visible (disabled) entry, drop the elevated task.
+                    delete_autostart_task();
+                } else {
+                    delete_autostart_task();
+                    delete_user_run_entry(false);
+                }
+            });
+        desired
+    }
+
     pub(super) fn configure_windows_autostart_native(enabled: bool) -> Result<(), String> {
         if !enabled {
-            let _ = run_system32_silent(
-                "schtasks.exe",
-                &[
-                    "/Delete".to_owned(),
-                    "/TN".to_owned(),
-                    AUTOSTART_TASK_NAME.to_owned(),
-                    "/F".to_owned(),
-                ],
-            );
+            delete_autostart_task();
+            delete_user_run_entry(false);
             return Ok(());
         }
         if !(is_running_as_admin() || is_running_as_system()) {
             return Err("Privilegi Amministratore richiesti per configurare l'avvio automatico.".to_owned());
         }
-        let installed = installed_service_exe_path();
-        let target_exe = if installed.is_file() {
-            installed
-        } else {
-            std::env::current_exe()
-                .map_err(|e| format!("impossibile determinare percorso Velox.exe: {e}"))?
-        };
+        let target_exe = autostart_target_exe()?;
+        if !is_running_as_system() {
+            // Visible entry in Task Manager → "App di avvio" / Impostazioni → App → Avvio.
+            write_user_run_entry(&target_exe)?;
+        }
         let xml = build_autostart_task_xml(&target_exe);
         let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
         utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM for schtasks /XML
@@ -5768,9 +6073,11 @@ mod win {
         // 3. Stop (up to 10s) and delete `VeloxService` (succeeds cleanly if already absent).
         let deleted_service = stop_and_delete_velox_service(Duration::from_secs(10))?;
 
-        // 4. Remove legacy `VeloxHost` scheduled task, `VeloxAutostart`, and all Velox Firewall rules.
+        // 4. Remove legacy `VeloxHost` scheduled task, `VeloxAutostart`, the visible `HKCU\...\Run`
+        //    startup entry, and all Velox Firewall rules.
         remove_legacy_scheduled_task();
         let _ = configure_windows_autostart_native(false);
+        remove_user_run_entry_native();
         let dest_exe = installed_service_exe_path();
         remove_velox_firewall_rules_native(Some(&dest_exe), existing_port);
 
@@ -7617,6 +7924,27 @@ mod tests {
         assert!(!base.join(PENDING_DECISION_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_entry_blob_reconcile_and_run_command_are_consistent() {
+        assert!(!startup_approved_blob_is_disabled(&[]));
+        assert!(!startup_approved_blob_is_disabled(&[0x02, 0, 0]));
+        assert!(!startup_approved_blob_is_disabled(&[0x06, 0, 0]));
+        assert!(startup_approved_blob_is_disabled(&[0x03, 0xAA, 0xBB]));
+        assert!(startup_approved_blob_is_disabled(&[0x07]));
+
+        use UserStartupEntryState as S;
+        assert!(!reconciled_autostart_desired(S::DisabledByUser, true));
+        assert!(!reconciled_autostart_desired(S::DisabledByUser, false));
+        assert!(reconciled_autostart_desired(S::Enabled, false));
+        assert!(reconciled_autostart_desired(S::Enabled, true));
+        assert!(reconciled_autostart_desired(S::Missing, true));
+        assert!(!reconciled_autostart_desired(S::Missing, false));
+
+        let cmd = build_user_run_command(std::path::Path::new(r"C:\Program Files\Velox\Velox.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\Velox\Velox.exe" --autostart"#);
+        assert_eq!(AUTOSTART_ARG, "--autostart");
     }
 
     #[test]
