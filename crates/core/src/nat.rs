@@ -13,6 +13,7 @@ const STUN_HEADER_LEN: usize = 20;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS_RESPONSE: u16 = 0x0101;
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_MAGIC_COOKIE_BYTES: [u8; 4] = STUN_MAGIC_COOKIE.to_be_bytes();
 const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_FAMILY_IPV4: u8 = 0x01;
@@ -63,6 +64,37 @@ fn build_stun_binding_request(txid: &[u8; 12]) -> [u8; STUN_HEADER_LEN] {
     pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
     pkt[8..20].copy_from_slice(txid);
     pkt
+}
+
+/// Generates a fresh 12-byte CSPRNG transaction ID and an RFC 5389 20-byte STUN Binding Request.
+pub fn build_stun_binding_request_packet() -> Result<([u8; 12], [u8; 20]), String> {
+    let mut txid = [0u8; 12];
+    getrandom::getrandom(&mut txid)
+        .map_err(|e| format!("failed to generate STUN transaction ID: {e}"))?;
+    let pkt = build_stun_binding_request(&txid);
+    Ok((txid, pkt))
+}
+
+/// Parses an RFC 5389 STUN Binding Success Response packet and validates its transaction ID.
+pub fn parse_stun_binding_response_packet(
+    packet: &[u8],
+    expected_txid: &[u8; 12],
+) -> Result<SocketAddr, String> {
+    parse_stun_binding_response(packet, expected_txid)
+}
+
+/// Returns `true` iff `data` has an RFC 5389 STUN Binding Request header (`0x0001` + magic cookie).
+pub fn is_stun_binding_request(data: &[u8]) -> bool {
+    data.len() >= STUN_HEADER_LEN
+        && data[0..2] == [0x00, 0x01]
+        && data[4..8] == STUN_MAGIC_COOKIE_BYTES
+}
+
+/// Returns `true` iff `data` has an RFC 5389 STUN Binding Success header (`0x0101` + magic cookie).
+pub fn is_stun_binding_success(data: &[u8]) -> bool {
+    data.len() >= STUN_HEADER_LEN
+        && data[0..2] == [0x01, 0x01]
+        && data[4..8] == STUN_MAGIC_COOKIE_BYTES
 }
 
 fn parse_stun_xor_mapped_address(value: &[u8], txid: &[u8; 12]) -> Result<SocketAddr, String> {
@@ -1287,5 +1319,32 @@ mod tests {
 
         assert!(parse_ssdp_location_from(resp, real_router).is_some());
         assert!(parse_ssdp_location_from(resp, spoofed_host).is_none());
+    }
+
+    #[test]
+    fn public_stun_helpers_classify_and_roundtrip_packets() {
+        let (txid, req) = build_stun_binding_request_packet().expect("build stun req");
+        assert!(is_stun_binding_request(&req));
+        assert!(!is_stun_binding_success(&req));
+        assert_eq!(&req[8..20], &txid);
+
+        let ip = Ipv4Addr::new(203, 0, 113, 88);
+        let resp = build_stun_response_with_attrs(
+            &txid,
+            &[(STUN_ATTR_XOR_MAPPED_ADDRESS, encode_xor_mapped_v4(ip, 47984))],
+        );
+        assert!(is_stun_binding_success(&resp));
+        assert!(!is_stun_binding_request(&resp));
+        assert_eq!(
+            parse_stun_binding_response_packet(&resp, &txid).expect("parse resp"),
+            SocketAddr::new(IpAddr::V4(ip), 47984)
+        );
+
+        // Short / malformed cookie packets must never match.
+        assert!(!is_stun_binding_request(&req[..19]));
+        assert!(!is_stun_binding_success(&resp[..19]));
+        let mut bad_cookie = resp;
+        bad_cookie[4] ^= 0x01;
+        assert!(!is_stun_binding_success(&bad_cookie));
     }
 }

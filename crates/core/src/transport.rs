@@ -92,6 +92,8 @@ const MUX_SIGNALING_RX_CAP: usize = 128;
 const MUX_MAX_DRAIN_ITERS: usize = 32;
 const PUNCHED_WAN_PEER_TTL: Duration = Duration::from_secs(120);
 const MAX_PUNCHED_WAN_PEERS: usize = 64;
+const STUN_SERVER_ALLOW_TTL: Duration = Duration::from_secs(12);
+const MAX_STUN_SERVERS: usize = 16;
 /// DSCP CS4 (`32 << 2 = 0x80`): real-time interactive / multimedia low-latency traffic class.
 const DSCP_CS4_TOS: i32 = 0x80;
 /// TwinDesk `tdv2` resting-position mouse datagram retransmit schedule (`+8ms`, `+24ms`).
@@ -301,6 +303,7 @@ struct VeloxMuxUdpSocket {
     signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
     allow_public_wan: Arc<AtomicBool>,
     punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
+    stun_servers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>>,
     wan_dropped_packets: Arc<AtomicU64>,
     raw_rx_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
@@ -336,6 +339,32 @@ impl VeloxMuxUdpSocket {
             return true;
         }
         if let Ok(mut map) = self.punched_wan_peers.lock() {
+            if let Some(&expiry) = map.get(&canon) {
+                if now < expiry {
+                    return true;
+                }
+                map.remove(&canon);
+            }
+        }
+        false
+    }
+
+    fn register_stun_server(&self, ip: IpAddr, now: Instant) {
+        let canon = canonical_ip(ip);
+        if let Ok(mut map) = self.stun_servers.lock() {
+            map.retain(|_, exp| *exp > now);
+            if map.len() >= MAX_STUN_SERVERS && !map.contains_key(&canon) {
+                if let Some(&oldest_ip) = map.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k) {
+                    map.remove(&oldest_ip);
+                }
+            }
+            map.insert(canon, now + STUN_SERVER_ALLOW_TTL);
+        }
+    }
+
+    fn is_expected_stun_server(&self, ip: IpAddr, now: Instant) -> bool {
+        let canon = canonical_ip(ip);
+        if let Ok(mut map) = self.stun_servers.lock() {
             if let Some(&expiry) = map.get(&canon) {
                 if now < expiry {
                     return true;
@@ -402,6 +431,26 @@ impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
 
                 let from_signaling =
                     sig_peer.is_some_and(|peer| matches_signaling_peer(pkt_meta.addr, peer));
+
+                // Live STUN response demux on the shared QUIC UDP socket: strictly accepts ONLY
+                // RFC 5389 Binding Success responses (`0x0101` + magic cookie) from an IP we
+                // explicitly queried within `STUN_SERVER_ALLOW_TTL` (12s), routing them onto
+                // `raw_rx_tx` without ever opening the WAN stealth blackhole for any other packets.
+                if crate::nat::is_stun_binding_success(data)
+                    && self.is_expected_stun_server(pkt_meta.addr.ip(), now)
+                {
+                    let stride = pkt_meta.stride;
+                    if stride > 0 && pkt_len > stride {
+                        for chunk in data.chunks(stride) {
+                            if crate::nat::is_stun_binding_success(chunk) {
+                                let _ = self.raw_rx_tx.try_send((pkt_meta.addr, chunk.to_vec()));
+                            }
+                        }
+                    } else {
+                        let _ = self.raw_rx_tx.try_send((pkt_meta.addr, data.to_vec()));
+                    }
+                    continue;
+                }
 
                 // Pre-QUIC stealth blackhole: silently drop unsolicited public WAN UDP packets
                 // (zero reply bytes, zero TLS/QUIC fingerprint) unless public WAN is explicitly
@@ -1390,6 +1439,8 @@ impl QuicHostServer {
         let allow_public_wan = Arc::new(AtomicBool::new(false));
         let punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let stun_servers: Arc<Mutex<HashMap<IpAddr, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let authenticated_wan_ip: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
         let wan_dropped_packets = Arc::new(AtomicU64::new(0));
         let socket_dropped = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1400,6 +1451,7 @@ impl QuicHostServer {
             signaling_peer: Arc::clone(&signaling_peer),
             allow_public_wan,
             punched_wan_peers,
+            stun_servers,
             authenticated_wan_ip,
             wan_dropped_packets,
             raw_rx_tx,
@@ -1615,6 +1667,15 @@ impl QuicHostServer {
         self.accepting_connections.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when `ip` is currently rate-limited, kicked-and-blocked, or covered by
+    /// the global distributed-brute-force lockout.
+    pub fn is_ip_locked_out(&self, ip: IpAddr) -> bool {
+        match self.pairing_limiter.lock() {
+            Ok(mut lim) => lim.is_locked_out(ip, Instant::now()),
+            Err(_) => true,
+        }
+    }
+
     /// Returns a signal notified strictly AFTER the underlying OS UDP socket has been closed
     /// once this server and its Quinn driver drop.
     pub fn socket_drop_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
@@ -1679,6 +1740,9 @@ impl QuicHostServer {
             }
             self.mux_socket
                 .allow_punched_wan_peer(target.ip(), Instant::now());
+        } else if crate::nat::is_stun_binding_request(data) {
+            self.mux_socket
+                .register_stun_server(target.ip(), Instant::now());
         }
         for attempt in 0..4 {
             match self.mux_socket.raw_send_socket.send_to(data, target) {
@@ -1700,6 +1764,131 @@ impl QuicHostServer {
     /// this host's QUIC UDP socket. Returns `None` if already taken.
     pub fn take_signaling_rx(&self) -> Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>> {
         self.signaling_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Discovers this live host's public NAT-mapped `SocketAddr` using RFC 5389 STUN directly
+    /// over its active QUIC UDP socket (demultiplexed through `rx` obtained from
+    /// [`Self::take_signaling_rx`]), without interrupting active QUIC traffic or disabling the
+    /// WAN stealth blackhole.
+    pub async fn discover_live_stun_endpoint_with_rx(
+        &self,
+        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        stun_servers: &[&str],
+        timeout: Duration,
+    ) -> Result<SocketAddr, String> {
+        use std::collections::HashSet;
+        use std::net::ToSocketAddrs as _;
+
+        if timeout.is_zero() {
+            return Err("STUN timeout must be greater than zero".to_owned());
+        }
+        if stun_servers.is_empty() {
+            return Err("STUN server list must not be empty".to_owned());
+        }
+
+        let local_is_v6 = self.local_addr.is_ipv6();
+        let servers_owned: Vec<String> = stun_servers
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let resolved: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for server in servers_owned {
+                if let Ok(addrs) = server.to_socket_addrs() {
+                    let mut per_server = 0usize;
+                    for addr in addrs {
+                        if addr.is_ipv6() != local_is_v6 || addr.port() == 0 {
+                            continue;
+                        }
+                        if seen.insert(addr) {
+                            out.push(addr);
+                            per_server += 1;
+                            if per_server >= 2 || out.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| format!("STUN DNS resolution task failed: {e}"))?;
+
+        if resolved.is_empty() {
+            return Err("failed to resolve any STUN server matching QUIC socket IP family".to_owned());
+        }
+
+        let mut targets: Vec<(SocketAddr, [u8; 12], [u8; 20])> = Vec::with_capacity(resolved.len());
+        for addr in resolved {
+            let (txid, pkt) = crate::nat::build_stun_binding_request_packet()?;
+            targets.push((addr, txid, pkt));
+        }
+
+        // Drain any stale queued datagrams before sending fresh STUN requests.
+        while rx.try_recv().is_ok() {}
+
+        let mut sent_any = false;
+        for (target, _, pkt) in &targets {
+            if self.send_raw_udp(*target, pkt).is_ok() {
+                sent_any = true;
+            }
+        }
+        if !sent_any {
+            return Err("failed to send live STUN request on QUIC UDP socket".to_owned());
+        }
+
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(timeout)
+            .ok_or_else(|| "STUN timeout overflow".to_owned())?;
+        let retry_at = start + (timeout / 2);
+        let mut retried = timeout < Duration::from_millis(200);
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("live STUN discovery timed out after {timeout:?}"));
+            }
+            if !retried && now >= retry_at {
+                for (target, _, pkt) in &targets {
+                    let _ = self.send_raw_udp(*target, pkt);
+                }
+                retried = true;
+            }
+
+            let wait_until = if !retried && retry_at < deadline {
+                retry_at
+            } else {
+                deadline
+            };
+            let slice = wait_until.saturating_duration_since(now);
+            match tokio::time::timeout(slice, rx.recv()).await {
+                Ok(Some((src, data))) => {
+                    for (target, txid, _) in &targets {
+                        if canonical_ip(target.ip()) == canonical_ip(src.ip())
+                            && target.port() == src.port()
+                        {
+                            if let Ok(mapped) =
+                                crate::nat::parse_stun_binding_response_packet(&data, txid)
+                            {
+                                return Ok(mapped);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return Err("QUIC signaling receiver closed during live STUN discovery".to_owned());
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Sets or clears a dynamic authorization hook (e.g. Friends Store lookup + Parsec-style
@@ -3576,6 +3765,18 @@ impl QuicClientSession {
             HANDSHAKE_TIMEOUT,
         )
         .await
+    }
+
+    /// Alias for [`Self::connect_with_socket`] so callers can perform STUN + UDP hole-punch +
+    /// QUIC handshake on the exact same pre-bound local UDP socket.
+    pub async fn connect_on_socket(
+        socket: std::net::UdpSocket,
+        server_addr: SocketAddr,
+        expected_cert_sha256: Option<&str>,
+        hello: ControlMessage,
+        profile: QualityProfile,
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>), TransportError> {
+        Self::connect_with_socket(socket, server_addr, expected_cert_sha256, hello, profile).await
     }
 
     /// Connects a QUIC client session with an optional pre-bound `std::net::UdpSocket` and
@@ -7921,5 +8122,195 @@ mod tests {
 
         drop(view_client);
         server.shutdown_nonblocking();
+    }
+
+    #[tokio::test]
+    async fn live_stun_demux_on_quic_socket_accepts_queried_stun_and_blocks_foreign_ips() {
+        use quinn::AsyncUdpSocket as _;
+
+        // Build a valid RFC 5389 STUN Binding Success packet for a given txid & mapped addr.
+        fn make_stun_success(txid: &[u8; 12], mapped_ip: Ipv4Addr, mapped_port: u16) -> Vec<u8> {
+            let cookie: u32 = 0x2112_A442;
+            let xport = mapped_port ^ ((cookie >> 16) as u16);
+            let xip = u32::from(mapped_ip) ^ cookie;
+            let mut pkt = Vec::with_capacity(32);
+            pkt.extend_from_slice(&0x0101u16.to_be_bytes());
+            pkt.extend_from_slice(&12u16.to_be_bytes());
+            pkt.extend_from_slice(&cookie.to_be_bytes());
+            pkt.extend_from_slice(txid);
+            pkt.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+            pkt.extend_from_slice(&8u16.to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x01]);
+            pkt.extend_from_slice(&xport.to_be_bytes());
+            pkt.extend_from_slice(&xip.to_be_bytes());
+            pkt
+        }
+
+        // Part 1: End-to-end live STUN discovery on a running QuicHostServer UDP socket.
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let (server, _events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind addr"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind host");
+        let mut sig_rx = server.take_signaling_rx().expect("take_signaling_rx");
+
+        let mock_stun = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind mock stun");
+        let mock_stun_addr = mock_stun.local_addr().expect("mock addr");
+        mock_stun
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let expected_mapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 51234);
+
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            let (len, from) = mock_stun.recv_from(&mut buf).expect("recv stun req");
+            assert!(crate::nat::is_stun_binding_request(&buf[..len]));
+            let mut txid = [0u8; 12];
+            txid.copy_from_slice(&buf[8..20]);
+            let resp = make_stun_success(&txid, Ipv4Addr::new(198, 51, 100, 42), 51234);
+            mock_stun.send_to(&resp, from).expect("send stun resp");
+        });
+
+        let mock_str = mock_stun_addr.to_string();
+        let discovered = server
+            .discover_live_stun_endpoint_with_rx(
+                &mut sig_rx,
+                &[mock_str.as_str()],
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("live STUN discovery must succeed");
+        assert_eq!(discovered, expected_mapped);
+        responder.join().expect("responder join");
+        server.shutdown_nonblocking();
+
+        // Part 2: Strict WAN stealth-blackhole & foreign-IP STUN demux unit verification.
+        #[derive(Debug)]
+        struct MockUdpSocket {
+            queue: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
+        }
+        #[derive(Debug)]
+        struct NoopPoller;
+        impl quinn::UdpPoller for NoopPoller {
+            fn poll_writable(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl quinn::AsyncUdpSocket for MockUdpSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+                Box::pin(NoopPoller)
+            }
+            fn try_send(&self, _transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context<'_>,
+                bufs: &mut [IoSliceMut<'_>],
+                meta: &mut [quinn::udp::RecvMeta],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut q = self.queue.lock().expect("queue lock");
+                if q.is_empty() {
+                    return Poll::Pending;
+                }
+                let mut n = 0usize;
+                while n < bufs.len().min(meta.len()) && !q.is_empty() {
+                    let (addr, data) = q.remove(0);
+                    let len = data.len().min(bufs[n].len());
+                    bufs[n][..len].copy_from_slice(&data[..len]);
+                    meta[n] = quinn::udp::RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    n += 1;
+                }
+                Poll::Ready(Ok(n))
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("0.0.0.0:47984".parse().expect("local"))
+            }
+        }
+
+        let queried_stun_ip: SocketAddr = "198.51.100.77:3478".parse().expect("queried");
+        let foreign_wan_ip: SocketAddr = "203.0.113.99:3478".parse().expect("foreign");
+        let txid = [0x5Au8; 12];
+        let valid_stun_pkt = make_stun_success(&txid, Ipv4Addr::new(198, 51, 100, 1), 47984);
+        let non_stun_quic_pkt = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 0x08, 0xAA, 0xBB];
+
+        let mock = Arc::new(MockUdpSocket {
+            queue: Mutex::new(vec![
+                // 1. Valid 0x0101 from queried STUN server -> MUST route to raw_rx_tx.
+                (queried_stun_ip, valid_stun_pkt.clone()),
+                // 2. Non-STUN packet from SAME queried STUN IP -> MUST remain blackholed!
+                (queried_stun_ip, non_stun_quic_pkt),
+                // 3. Spoofed 0x0101 from foreign unqueried WAN IP -> MUST remain blackholed!
+                (foreign_wan_ip, valid_stun_pkt),
+            ]),
+        });
+
+        let (raw_tx, mut raw_rx) = mpsc::channel(16);
+        let dummy_send = std::net::UdpSocket::bind("127.0.0.1:0").expect("dummy send");
+        let mux = VeloxMuxUdpSocket {
+            inner: mock,
+            raw_send_socket: dummy_send,
+            signaling_peer: Arc::new(Mutex::new(None)),
+            allow_public_wan: Arc::new(AtomicBool::new(false)),
+            punched_wan_peers: Arc::new(Mutex::new(HashMap::new())),
+            stun_servers: Arc::new(Mutex::new(HashMap::new())),
+            authenticated_wan_ip: Arc::new(Mutex::new(None)),
+            wan_dropped_packets: Arc::new(AtomicU64::new(0)),
+            raw_rx_tx: raw_tx,
+            _drop_signal: SocketDropSignal(Arc::new((Mutex::new(false), Condvar::new()))),
+        };
+        mux.register_stun_server(queried_stun_ip.ip(), Instant::now());
+
+        let mut b0 = [0u8; 128];
+        let mut b1 = [0u8; 128];
+        let mut b2 = [0u8; 128];
+        let mut bufs = [
+            IoSliceMut::new(&mut b0),
+            IoSliceMut::new(&mut b1),
+            IoSliceMut::new(&mut b2),
+        ];
+        let mut metas = [quinn::udp::RecvMeta::default(); 3];
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // All 3 packets were either routed to raw_rx (1) or blackholed (2), so Quinn gets Pending (0 kept).
+        let poll = mux.poll_recv(&mut cx, &mut bufs, &mut metas);
+        assert!(matches!(poll, Poll::Pending));
+        assert_eq!(
+            mux.wan_dropped_packets.load(Ordering::Relaxed),
+            2,
+            "non-STUN from STUN IP and STUN from foreign WAN IP must both be blackholed"
+        );
+
+        let (src, payload) = raw_rx.try_recv().expect("expected single STUN response in raw_rx");
+        assert_eq!(src, queried_stun_ip);
+        assert_eq!(
+            crate::nat::parse_stun_binding_response_packet(&payload, &txid).expect("parse"),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 47984)
+        );
+        assert!(raw_rx.try_recv().is_err(), "no foreign or non-STUN packets in raw_rx");
     }
 }

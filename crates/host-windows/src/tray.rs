@@ -362,6 +362,12 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use velox_core::cloud_signaling::{
+        derive_mutual_security_code, hash_connect_code, normalize_access_code,
+        parse_home_search_connect_input, parse_universal_connect_input, validate_inbox_pubkey_b64,
+        CloudFriendRequestPayload, CloudFriendResponsePayload, CloudPeerSummary,
+        PendingCloudFriendRequest, UniversalConnectTarget, DEFAULT_CLOUD_SIGNALING_URL,
+    };
     use velox_core::friends::{
         decode_friend_code, derive_security_check_code, encode_friend_code, format_user_tag,
         generate_friend_secret, generate_unique_discriminator, ordered_connect_candidates,
@@ -369,7 +375,7 @@ mod platform {
     };
     use velox_core::protocol::PairingPayload;
     use velox_core::qr::{build_velox_qr_uri, QrCode, QrPairTarget};
-    use velox_core::security::encode_pairing_uri;
+    use velox_core::security::{encode_pairing_uri, parse_extended_pairing_uri, ExtendedPairingUri};
     use velox_core::settings::{
         sanitize_device_name, GraphicsEngine, KvmEdge, VeloxSettings, SETTINGS_FILENAME,
     };
@@ -427,21 +433,31 @@ mod platform {
 
     use super::{TailscalePeer, TrayConfig};
     use crate::clipboard::{read_clipboard_text, write_clipboard_text};
+    use crate::cloud_signaling::{
+        cloud_lookup_connect_code, cloud_presence, cloud_register, cloud_search,
+        cloud_send_friend_request, cloud_send_friend_response, decrypt_connect_code_payload,
+        encrypt_friend_request_payload, encrypt_friend_response_payload, generate_cloud_id,
+        load_or_create_cloud_owner_token, load_or_create_inbox_keypair,
+        percent_encode_query_component,
+    };
     use crate::discovery::{
         discover_lan_and_mdns_peers, discover_primary_lan_mac, matches_device_search_query,
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
-    use crate::service::{ApprovalDecisionKind, PendingApprovalDecision, PendingApprovalRequest};
+    use crate::service::{
+        ApprovalDecisionKind, PendingApprovalDecision, PendingApprovalRequest,
+        PENDING_FRIEND_REQUESTS_FILENAME,
+    };
     use crate::ui_d2d::{
-        compute_grid_max_scroll_with_banner, compute_settings_max_scroll, hit_test,
-        search_box_rect, search_edit_box_dip, D2dUiRenderer, DashboardHit, DashboardRenderVm,
-        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, ModalHit, ModalRenderVm,
-        ModalVmKind, NavView, PendingApprovalVm, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H,
-        MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H,
-        MODAL_MANUAL_W, MODAL_RENAME_H, MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W,
-        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT,
-        RECT_MODAL_MANUAL_PIN, RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT,
-        RECT_MODAL_USERNAME_INPUT,
+        compute_home_max_scroll, compute_settings_max_scroll, hit_test, search_box_rect,
+        search_edit_box_dip, CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm,
+        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, HomeScrollMetrics,
+        ModalHit, ModalRenderVm, ModalVmKind, NavView, PendingApprovalVm, PendingCloudFriendVm,
+        UniversalConnectCtaVm, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
+        MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
+        MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
+        RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
+        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -454,8 +470,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.18.2";
-    const WINDOW_TITLE: &str = "Velox v0.18.2";
+    const APP_VERSION_TAG: &str = "v0.19.0";
+    const WINDOW_TITLE: &str = "Velox v0.19.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -469,10 +485,15 @@ mod platform {
     const WM_VELOX_WOL_REFRESH: u32 = WM_APP + 8;
     const WM_VELOX_PENDING_APPROVAL: u32 = WM_APP + 9;
     const WM_VELOX_FRIEND_REQ_PROGRESS: u32 = WM_APP + 10;
+    const WM_VELOX_CLOUD_SEARCH_DONE: u32 = WM_APP + 11;
+    const WM_VELOX_CLOUD_FRESP_DONE: u32 = WM_APP + 12;
+    const WM_VELOX_CODE_CONNECT_READY: u32 = WM_APP + 13;
 
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
+    const TIMER_CLOUD_SEARCH_ID: usize = 2;
     const LIVE_STATUS_POLL_MS: u32 = 500;
+    const CLOUD_SEARCH_DEBOUNCE_MS: u32 = 400;
     const AUTO_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
     const HIDDEN_BADGE_SYNC_STRIDE: u32 = 4;
 
@@ -1057,6 +1078,7 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: entry.name.clone(),
+                        user_tag: entry.user_tag.clone(),
                         icon,
                         online: *online,
                         saved: true,
@@ -1094,6 +1116,7 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
+                        user_tag: peer.user_tag.clone(),
                         icon,
                         online: peer.online,
                         saved: false,
@@ -1114,6 +1137,7 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
+                        user_tag: None,
                         icon,
                         online: peer.online,
                         saved: false,
@@ -1126,6 +1150,34 @@ mod platform {
         // Surface Online devices first, then Saved ("I miei dispositivi") before discovered network peers.
         cards.sort_by_key(|c| (!c.online, !c.saved, c.index));
         (cards, guests)
+    }
+
+    /// Returns `Some(UniversalConnectCtaVm)` when the Home search query is a valid Velox URI
+    /// (`velox://pair`, `velox://qr`, `velox://friend`) or an explicit 8-char global access code
+    /// (`XXXX-XXXX`, digits, or ALL-CAPS), without hijacking normal 8-letter names like `"Computer"`.
+    fn resolve_universal_connect_cta(search_query: &str) -> Option<UniversalConnectCtaVm> {
+        match parse_home_search_connect_input(search_query)? {
+            UniversalConnectTarget::PairUri(p) => Some(UniversalConnectCtaVm {
+                title: "Connetti da Link Velox".to_owned(),
+                subtitle: format!("{}:{} · Premi Invio o clicca per connetterti subito", p.host, p.port),
+                button_label: "Connetti da Link".to_owned(),
+            }),
+            UniversalConnectTarget::QrUri(q) => Some(UniversalConnectCtaVm {
+                title: format!("Connetti a {} da Link QR", q.name),
+                subtitle: "Premi Invio o clicca per avviare subito la sessione".to_owned(),
+                button_label: "Connetti da Link".to_owned(),
+            }),
+            UniversalConnectTarget::FriendCode(f) => Some(UniversalConnectCtaVm {
+                title: format!("Connetti a {} da Codice Amico", f.name),
+                subtitle: "Premi Invio o clicca per avviare subito la sessione".to_owned(),
+                button_label: "Connetti da Link".to_owned(),
+            }),
+            UniversalConnectTarget::AccessCode(code) => Some(UniversalConnectCtaVm {
+                title: format!("Connetti con Codice {code}"),
+                subtitle: "Risoluzione E2E globale (LAN, Tailscale o Internet)".to_owned(),
+                button_label: "Connetti".to_owned(),
+            }),
+        }
     }
 
     /// Returns `Some(canonical_tag)` when the Home search query is a valid `Username#12345` tag,
@@ -1474,6 +1526,8 @@ mod platform {
         dst.host_fec_enabled = src.host_fec_enabled;
         dst.auto_start_windows = src.auto_start_windows;
         dst.host_allow_public_wan = src.host_allow_public_wan;
+        dst.cloud_signaling_enabled = src.cloud_signaling_enabled;
+        dst.cloud_signaling_url = src.cloud_signaling_url.clone();
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
     }
@@ -1569,9 +1623,34 @@ mod platform {
         )
     }
 
+    #[derive(Debug, Clone)]
+    struct CloudLaunchContext<'a> {
+        cloud_url: &'a str,
+        from_velox_id: &'a str,
+        target_velox_id: &'a str,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct ViewerExtraEnv {
+        cloud_owner_token: Option<String>,
+        cloud_punch_secret: Option<String>,
+    }
+
+    #[cfg(test)]
     fn build_friend_launch_args(
         entry: &FriendEntry,
         fallback_signaling: Option<&str>,
+        profile: &str,
+        codec: &str,
+        settings: &VeloxSettings,
+    ) -> Result<Vec<String>, String> {
+        build_friend_launch_args_with_cloud(entry, fallback_signaling, None, profile, codec, settings)
+    }
+
+    fn build_friend_launch_args_with_cloud(
+        entry: &FriendEntry,
+        fallback_signaling: Option<&str>,
+        cloud_ctx: Option<CloudLaunchContext<'_>>,
         profile: &str,
         codec: &str,
         settings: &VeloxSettings,
@@ -1584,11 +1663,11 @@ mod platform {
             .filter(|s| !s.is_empty())
             .or_else(|| fallback_signaling.map(str::trim).filter(|s| !s.is_empty()));
 
-        if candidates.is_empty() && signaling.is_none() {
+        if candidates.is_empty() && signaling.is_none() && cloud_ctx.is_none() {
             return Err("Nessun indirizzo disponibile per questo dispositivo.".to_owned());
         }
 
-        let mut args = Vec::with_capacity(20);
+        let mut args = Vec::with_capacity(28);
         if !candidates.is_empty() {
             let joined = candidates
                 .iter()
@@ -1606,6 +1685,14 @@ mod platform {
             args.push("--signaling".to_owned());
             args.push(sig.to_owned());
         }
+        if let Some(cloud) = cloud_ctx {
+            args.push("--cloud-url".to_owned());
+            args.push(cloud.cloud_url.to_owned());
+            args.push("--cloud-from-id".to_owned());
+            args.push(cloud.from_velox_id.to_owned());
+            args.push("--cloud-target-id".to_owned());
+            args.push(cloud.target_velox_id.to_owned());
+        }
         args.push("--peer-id".to_owned());
         args.push(entry.velox_id.clone());
         args.push("--codec".to_owned());
@@ -1614,6 +1701,192 @@ mod platform {
         args.push(profile.to_owned());
         append_client_settings_args(&mut args, settings);
         Ok(args)
+    }
+
+    fn push_formatted_endpoint(endpoints: &mut Vec<String>, raw: &str, port: u16, with_port: bool) {
+        let t = raw.trim();
+        if t.is_empty() {
+            return;
+        }
+        let ep = if with_port {
+            if t.contains(':') && !t.starts_with('[') {
+                format!("[{t}]:{port}")
+            } else {
+                format!("{t}:{port}")
+            }
+        } else {
+            t.to_owned()
+        };
+        if !endpoints.contains(&ep) {
+            endpoints.push(ep);
+        }
+    }
+
+    fn build_extended_pair_launch_args(
+        ext: &ExtendedPairingUri,
+        cloud_ctx: Option<CloudLaunchContext<'_>>,
+        profile: &str,
+        codec: &str,
+        settings: &VeloxSettings,
+    ) -> Result<Vec<String>, String> {
+        let port = if ext.base.port == 0 {
+            velox_core::DEFAULT_PORT
+        } else {
+            ext.base.port
+        };
+        let mut endpoints: Vec<String> = Vec::with_capacity(4);
+        if let Some(ref ts) = ext.tailscale_ip {
+            push_formatted_endpoint(&mut endpoints, ts, port, true);
+        }
+        if let Some(ref lan) = ext.lan_ip {
+            push_formatted_endpoint(&mut endpoints, lan, port, true);
+        }
+        push_formatted_endpoint(&mut endpoints, &ext.base.host, port, true);
+        if let Some(ref pub_ep) = ext.public_endpoint {
+            push_formatted_endpoint(&mut endpoints, pub_ep, port, false);
+        }
+
+        if endpoints.is_empty() && cloud_ctx.is_none() {
+            return Err("Link Velox senza alcun indirizzo raggiungibile.".to_owned());
+        }
+
+        let mut args = Vec::with_capacity(28);
+        if !endpoints.is_empty() {
+            args.push("--endpoints".to_owned());
+            args.push(endpoints.join(","));
+        }
+        args.push("--fp".to_owned());
+        args.push(ext.base.cert_sha256.clone());
+        args.push("--pin".to_owned());
+        args.push(ext.base.pairing_code.clone());
+        if let Some(cloud) = cloud_ctx {
+            args.push("--peer-id".to_owned());
+            args.push(cloud.target_velox_id.to_owned());
+            args.push("--cloud-url".to_owned());
+            args.push(cloud.cloud_url.to_owned());
+            args.push("--cloud-from-id".to_owned());
+            args.push(cloud.from_velox_id.to_owned());
+            args.push("--cloud-target-id".to_owned());
+            args.push(cloud.target_velox_id.to_owned());
+        }
+        args.push("--codec".to_owned());
+        args.push(normalize_codec_arg(codec).to_owned());
+        args.push("--profile".to_owned());
+        args.push(profile.to_owned());
+        append_client_settings_args(&mut args, settings);
+        Ok(args)
+    }
+
+    fn build_qr_launch_args_with_cloud(
+        raw_uri: &str,
+        pin_raw: &str,
+        cloud_ctx: Option<CloudLaunchContext<'_>>,
+        profile: &str,
+        codec: &str,
+        settings: &VeloxSettings,
+    ) -> Result<Vec<String>, String> {
+        let target = raw_uri.trim();
+        if !starts_with_ignore_ascii_case(target, "velox://qr?") {
+            return Err("Link QR Velox non valido.".to_owned());
+        }
+        let mut args = Vec::with_capacity(24);
+        args.push("--pair".to_owned());
+        args.push(target.to_owned());
+        let pin = pin_raw.trim();
+        if !pin.is_empty() {
+            args.push("--pin".to_owned());
+            args.push(pin.to_owned());
+        }
+        if let Some(cloud) = cloud_ctx {
+            args.push("--peer-id".to_owned());
+            args.push(cloud.target_velox_id.to_owned());
+            args.push("--cloud-url".to_owned());
+            args.push(cloud.cloud_url.to_owned());
+            args.push("--cloud-from-id".to_owned());
+            args.push(cloud.from_velox_id.to_owned());
+            args.push("--cloud-target-id".to_owned());
+            args.push(cloud.target_velox_id.to_owned());
+        }
+        args.push("--codec".to_owned());
+        args.push(normalize_codec_arg(codec).to_owned());
+        args.push("--profile".to_owned());
+        args.push(profile.to_owned());
+        append_client_settings_args(&mut args, settings);
+        Ok(args)
+    }
+
+    /// Builds a complete shareable `velox://pair?...` link embedding `lan`, `ts`, `pub` (STUN),
+    /// `id` (`VLX-XXXX-XXXX`), `tag`, and `pin` for universal 1-click connect across LAN, Tailscale,
+    /// and Internet.
+    fn build_shareable_pair_link(
+        live: &LiveDisplayInfo,
+        own_tag: Option<&str>,
+    ) -> Result<String, String> {
+        let lan_clean = live.lan_ip.trim();
+        let is_loopback_lan = lan_clean.is_empty()
+            || lan_clean == "127.0.0.1"
+            || lan_clean == "::1"
+            || lan_clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let lan_opt = (!is_loopback_lan).then(|| lan_clean.to_owned());
+        let ts_opt = live
+            .tailscale_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pub_opt = live
+            .public_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let pub_host_port = pub_opt
+            .as_deref()
+            .and_then(|s| s.parse::<SocketAddr>().ok());
+        let primary_host = ts_opt
+            .clone()
+            .or_else(|| lan_opt.clone())
+            .or_else(|| pub_host_port.map(|a| a.ip().to_string()))
+            .ok_or_else(|| "Indirizzo di rete non ancora pronto.".to_owned())?;
+        let primary_port = if ts_opt.is_none() && lan_opt.is_none() {
+            pub_host_port.map_or(live.port, |a| a.port())
+        } else {
+            live.port
+        };
+
+        let payload = PairingPayload {
+            host: primary_host,
+            port: primary_port,
+            cert_sha256: live.cert_sha256.clone(),
+            pairing_code: live.pairing_code.clone(),
+        };
+        let mut uri = encode_pairing_uri(&payload)
+            .map_err(|e| format!("Link non disponibile: {e}"))?;
+        if let Some(ref lan) = lan_opt {
+            uri.push_str("&lan=");
+            uri.push_str(&percent_encode_query_component(lan));
+        }
+        if let Some(ref ts) = ts_opt {
+            uri.push_str("&ts=");
+            uri.push_str(&percent_encode_query_component(ts));
+        }
+        if let Some(ref pub_ep) = pub_opt {
+            uri.push_str("&pub=");
+            uri.push_str(&percent_encode_query_component(pub_ep));
+        }
+        if is_valid_cloud_velox_id(&live.velox_id) {
+            let vid_upper = live.velox_id.trim().to_ascii_uppercase();
+            uri.push_str("&id=");
+            uri.push_str(&percent_encode_query_component(&vid_upper));
+        }
+        if let Some(tag) = own_tag.map(str::trim).filter(|s| parse_user_tag(s).is_some()) {
+            uri.push_str("&tag=");
+            uri.push_str(&percent_encode_query_component(tag));
+        }
+        Ok(uri)
     }
 
     struct InviteBuildParams<'a> {
@@ -1692,6 +1965,7 @@ mod platform {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             mac_address: discover_primary_lan_mac(params.lan_ip),
+            inbox_pubkey: None,
         };
         let uri = encode_friend_code(&share_entry).map_err(|e| format!("codice invito: {e}"))?;
 
@@ -1710,6 +1984,7 @@ mod platform {
             tailscale_ip: None,
             signaling_server: None,
             mac_address: None,
+            inbox_pubkey: None,
         };
         upsert_and_save_friend(store, local_guest.clone(), friends_path)?;
         Ok((uri, local_guest))
@@ -2150,11 +2425,24 @@ mod platform {
         Some((meta.len(), meta.modified().ok()?))
     }
 
+    #[derive(Debug, Clone)]
+    struct CodeConnectLaunch {
+        label: String,
+        args: Vec<String>,
+        extra_env: ViewerExtraEnv,
+    }
+
     struct DashboardState {
         combo_items: Vec<ComboEntry>,
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
         online_friend_ids: HashSet<String>,
+        pending_cloud_requests: Vec<PendingCloudFriendRequest>,
+        alerted_cloud_request_ids: HashSet<String>,
+        last_pending_fr_stamp: Option<(u64, std::time::SystemTime)>,
+        cloud_search_results: Vec<CloudPeerSummary>,
+        cloud_search_loading: bool,
+        cloud_search_seq: u64,
         search_query: String,
         search_focused: bool,
         suppress_search_change: bool,
@@ -2163,6 +2451,8 @@ mod platform {
         show_qr_modal: bool,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
+        qr_feedback: String,
+        qr_feedback_is_err: bool,
         pending_approval: Option<PendingApprovalRequest>,
         last_decided_approval_id: Option<String>,
         selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
@@ -2191,6 +2481,8 @@ mod platform {
         last_non_off_kvm_edge: KvmEdge,
     }
 
+    type CloudSearchSlot = Arc<Mutex<Option<(u64, Vec<CloudPeerSummary>)>>>;
+
     struct DashboardContext {
         config: TrayConfig,
         dpi: Cell<u32>,
@@ -2210,6 +2502,12 @@ mod platform {
         friend_req_in_flight: Arc<AtomicBool>,
         friend_req_progress: Arc<Mutex<Option<String>>>,
         friend_req_result: Arc<Mutex<Option<FriendRequestUiResult>>>,
+        cloud_search_slot: CloudSearchSlot,
+        cloud_fresp_in_flight: Arc<AtomicBool>,
+        cloud_fresp_result: Arc<Mutex<Option<(String, bool)>>>,
+        code_connect_in_flight: Arc<AtomicBool>,
+        code_connect_result: Arc<Mutex<Option<Result<CodeConnectLaunch, String>>>>,
+        cloud_registered_target: Arc<Mutex<Option<(String, String)>>>,
         gdi: RefCell<DashboardGdi>,
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<DashboardHit>>>,
@@ -2359,10 +2657,27 @@ mod platform {
             .user_tag
             .clone()
             .or_else(|| st.settings.current_user_tag());
-        let has_tag_cta =
-            resolve_direct_tag_search_cta(&st.search_query, &items, own_tag.as_deref()).is_some();
-        let max_scroll =
-            compute_grid_max_scroll_with_banner(cards.len(), has_active_client, has_tag_cta);
+        let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+        let has_tag_cta = !has_universal
+            && resolve_direct_tag_search_cta(&st.search_query, &items, own_tag.as_deref())
+                .is_some_and(|cand| {
+                    !st.cloud_search_results
+                        .iter()
+                        .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
+                });
+        let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
+            card_count: cards.len(),
+            has_active_client,
+            has_universal_cta: has_universal,
+            pending_friend_count: st.pending_cloud_requests.len(),
+            cloud_search_count: if has_universal {
+                0
+            } else {
+                st.cloud_search_results.len()
+            },
+            cloud_search_loading: st.cloud_search_loading && !has_universal,
+            has_tag_cta,
+        });
         st.grid_scroll_y = st.grid_scroll_y.clamp(0.0, max_scroll);
         let max_set_scroll = compute_settings_max_scroll(st.show_advanced_settings, guests.len());
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set_scroll);
@@ -2621,6 +2936,11 @@ mod platform {
         if starts_with_ignore_ascii_case(target, "velox://") {
             args.push("--pair".to_owned());
             args.push(target.to_owned());
+            let pin = pin_raw.trim();
+            if starts_with_ignore_ascii_case(target, "velox://qr?") && !pin.is_empty() {
+                args.push("--pin".to_owned());
+                args.push(pin.to_owned());
+            }
         } else {
             let endpoint = if target.starts_with('[') {
                 if target.contains("]:") {
@@ -2900,12 +3220,16 @@ mod platform {
             }
         }
 
-        let (self_lan_ip, self_ts_ip, fallback_sig) = {
+        let (self_lan_ip, self_ts_ip, fallback_sig, own_velox_id, cloud_url_opt) = {
             let st = ctx.state.borrow();
             (
                 st.live.lan_ip.clone(),
                 st.live.tailscale_ip.clone(),
                 st.live.signaling_server.clone(),
+                st.live.velox_id.clone(),
+                st.settings
+                    .effective_cloud_signaling_url()
+                    .map(ToOwned::to_owned),
             )
         };
         let remote_friends: Vec<FriendEntry> = ctx
@@ -2924,6 +3248,7 @@ mod platform {
         let refresh_state = Arc::clone(&ctx.peer_refresh_state);
         let in_flight = Arc::clone(&ctx.peer_refresh_in_flight);
         let friends_store = Arc::clone(&ctx.config.friends_store);
+        let config_dir_for_cloud = ctx.config.config_dir.clone();
         let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
         let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
         let hwnd_raw = hwnd.0 as isize;
@@ -2986,8 +3311,70 @@ mod platform {
                 }
 
                 // 3. Query P2P signaling presence for saved devices.
-                let online_ids =
+                let mut online_ids =
                     query_signaling_online_friends(&remote_friends, fallback_sig.as_deref());
+
+                // 4. Query Global Cloud Signaling presence (`cloud_presence`) so saved friends
+                //    anywhere in the world show live green `Online` dots!
+                if let Some(ref cloud_url) = cloud_url_opt {
+                    if !remote_friends.is_empty() && !own_velox_id.trim().is_empty() {
+                        if let Ok(owner_token) =
+                            load_or_create_cloud_owner_token(&config_dir_for_cloud)
+                        {
+                            let peer_ids: Vec<String> = remote_friends
+                                .iter()
+                                .map(|f| f.velox_id.clone())
+                                .collect();
+                            if let Ok(statuses) = cloud_presence(
+                                cloud_url,
+                                &own_velox_id,
+                                &owner_token,
+                                &peer_ids,
+                            ) {
+                                let mut pubkey_updates: Vec<(String, String)> = Vec::new();
+                                for (vid, summary) in statuses {
+                                    if summary.online {
+                                        online_ids.insert(vid.clone());
+                                    }
+                                    if let Ok(valid_pk) =
+                                        validate_inbox_pubkey_b64(&summary.inbox_pubkey)
+                                    {
+                                        pubkey_updates.push((vid, valid_pk));
+                                    }
+                                }
+                                if !pubkey_updates.is_empty() {
+                                    let _ = with_locked_friends_store(&friends_store, |store| {
+                                        let mut staged = if friends_path.is_file() {
+                                            FriendsStore::load(&friends_path)
+                                        } else {
+                                            store.clone()
+                                        };
+                                        let mut changed = false;
+                                        for (vid, pk) in &pubkey_updates {
+                                            for entry in &mut staged.entries {
+                                                if entry.velox_id.eq_ignore_ascii_case(vid)
+                                                    && entry.inbox_pubkey.as_deref()
+                                                        != Some(pk.as_str())
+                                                {
+                                                    entry.inbox_pubkey = Some(pk.clone());
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                        if changed {
+                                            staged
+                                                .save(&friends_path)
+                                                .map_err(|e| format_config_write_error(&e))?;
+                                            apply_shared_secret_acl_if_needed(&friends_path);
+                                            *store = staged;
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if let Ok(mut guard) = refresh_state.lock() {
                     guard.tailscale_peers = ts_peers;
@@ -3244,11 +3631,34 @@ mod platform {
         }
     }
 
+    const CLOUD_ADMIN_REQUIRED_MSG: &str =
+        "Avvia Velox come Amministratore per usare Directory Globale e Amici.";
+
+    fn requires_admin_for_cloud_actions(ctx: &DashboardContext) -> bool {
+        ctx.config.companion_service_mode && !crate::service::is_running_as_admin()
+    }
+
+    fn extract_cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
     fn spawn_viewer_process(
         hwnd: HWND,
         ctx: &DashboardContext,
         target_label: &str,
         args: Vec<String>,
+    ) {
+        spawn_viewer_process_with_env(hwnd, ctx, target_label, args, ViewerExtraEnv::default());
+    }
+
+    fn spawn_viewer_process_with_env(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_label: &str,
+        args: Vec<String>,
+        extra_env: ViewerExtraEnv,
     ) {
         let Some((viewer_exe, viewer_args)) = resolve_viewer_command(args.clone()) else {
             tracing::warn!("current_exe unavailable on disk; launching embedded viewer in-process");
@@ -3256,12 +3666,133 @@ mod platform {
             return;
         };
 
-        let spawn_res = Command::new(&viewer_exe)
-            .args(&viewer_args)
+        // [A8] Before spawning `velox-client` with `--cloud-target-id`, if `--system-host` is not
+        // running or we are in portable mode, ensure `cloud_register` has been invoked at least
+        // once for `(cloud_url, cloud_from_id)` so `POST /api/v1/punch` never receives 404.
+        let cloud_url_arg = extract_cli_flag_value(&args, "--cloud-url").map(ToOwned::to_owned);
+        let cloud_from_arg = extract_cli_flag_value(&args, "--cloud-from-id")
+            .map(|s| s.trim().to_ascii_uppercase());
+        let has_cloud_target = extract_cli_flag_value(&args, "--cloud-target-id").is_some();
+        let needs_cloud_prereg = has_cloud_target
+            && cloud_url_arg.is_some()
+            && cloud_from_arg.is_some()
+            && extra_env.cloud_owner_token.is_some()
+            && (!ctx.config.companion_service_mode || !crate::service::is_system_host_running())
+            && !requires_admin_for_cloud_actions(ctx)
+            && ctx
+                .cloud_registered_target
+                .lock()
+                .ok()
+                .is_none_or(|g| {
+                    g.as_ref()
+                        != Some(&(
+                            cloud_url_arg.clone().unwrap_or_default(),
+                            cloud_from_arg.clone().unwrap_or_default(),
+                        ))
+                });
+
+        if needs_cloud_prereg {
+            let (live, own_tag, my_device_name) = {
+                let st = ctx.state.borrow();
+                let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
+                let my_name = st.settings.effective_device_name(&ctx.config.host_name);
+                (st.live.clone(), own_tag, my_name)
+            };
+            let config_dir = ctx.config.config_dir.clone();
+            let reg_slot = Arc::clone(&ctx.cloud_registered_target);
+            let fb_arc = Arc::clone(&ctx.client_feedback);
+            let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+            let hwnd_raw = hwnd.0 as isize;
+            let cloud_url = cloud_url_arg.unwrap_or_default();
+            let cloud_from_id = cloud_from_arg.unwrap_or_default();
+            let target_label_owned = target_label.to_owned();
+
+            set_home_feedback(ctx, format!("Connessione a {target_label}..."), false);
+            let _ = std::thread::Builder::new()
+                .name("velox-client-cloud-launch".to_owned())
+                .spawn(move || {
+                    if let (Some(ref tok), Ok(kp)) = (
+                        &extra_env.cloud_owner_token,
+                        load_or_create_inbox_keypair(&config_dir),
+                    ) {
+                        if !live.cert_sha256.trim().is_empty()
+                            && cloud_register(
+                                &cloud_url,
+                                &cloud_from_id,
+                                &own_tag,
+                                &my_device_name,
+                                "windows",
+                                &live.cert_sha256,
+                                &kp.public_key_b64,
+                                tok,
+                                live.host_accepting_connections,
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(mut slot) = reg_slot.lock() {
+                                *slot = Some((cloud_url.clone(), cloud_from_id.clone()));
+                            }
+                        }
+                    }
+
+                    let mut cmd = Command::new(&viewer_exe);
+                    cmd.args(&viewer_args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    if let Some(ref tok) = extra_env.cloud_owner_token {
+                        cmd.env("VELOX_CLOUD_OWNER_TOKEN", tok);
+                    }
+                    if let Some(ref sec) = extra_env.cloud_punch_secret {
+                        cmd.env("VELOX_CLOUD_PUNCH_SECRET", sec);
+                    }
+                    match cmd.spawn() {
+                        Ok(child) => {
+                            if let Ok(output) = child.wait_with_output() {
+                                if !output.status.success() {
+                                    let mut combined =
+                                        String::from_utf8_lossy(&output.stdout).into_owned();
+                                    if !output.stderr.is_empty() {
+                                        combined.push('\n');
+                                        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                                    }
+                                    let summary = summarize_client_failure(&combined);
+                                    if let Ok(mut fb) = fb_arc.lock() {
+                                        fb.message = summary;
+                                        fb.is_err = true;
+                                    }
+                                } else if let Ok(mut fb) = fb_arc.lock() {
+                                    fb.message.clear();
+                                    fb.is_err = false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut fb) = fb_arc.lock() {
+                                fb.message =
+                                    format!("Errore avvio viewer per {target_label_owned}: {err}");
+                                fb.is_err = true;
+                            }
+                        }
+                    }
+                    let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_REFRESH_STATUS);
+                });
+            return;
+        }
+
+        let mut cmd = Command::new(&viewer_exe);
+        cmd.args(&viewer_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            .creation_flags(CREATE_NO_WINDOW);
+        // Pass sensitive Cloud Punch token & secret ONLY via environment variables (NEVER in argv!).
+        if let Some(ref tok) = extra_env.cloud_owner_token {
+            cmd.env("VELOX_CLOUD_OWNER_TOKEN", tok);
+        }
+        if let Some(ref sec) = extra_env.cloud_punch_secret {
+            cmd.env("VELOX_CLOUD_PUNCH_SECRET", sec);
+        }
+        let spawn_res = cmd.spawn();
 
         match spawn_res {
             Ok(child) => {
@@ -3319,20 +3850,384 @@ mod platform {
         (profile, codec)
     }
 
+    fn is_valid_cloud_velox_id(raw: &str) -> bool {
+        let t = raw.trim();
+        if t.len() != 13 {
+            return false;
+        }
+        let upper = t.to_ascii_uppercase();
+        let b = upper.as_bytes();
+        &b[0..4] == b"VLX-"
+            && b[4..8].iter().all(|c| c.is_ascii_hexdigit())
+            && b[8] == b'-'
+            && b[9..13].iter().all(|c| c.is_ascii_hexdigit())
+    }
+
     fn launch_saved_friend_viewer(hwnd: HWND, ctx: &DashboardContext, friend: &FriendEntry) {
+        sync_live_status_from_sources(ctx);
         let settings = load_effective_settings(
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
-        let fallback_sig = {
+        let (fallback_sig, own_velox_id) = {
             let mut st = ctx.state.borrow_mut();
             st.settings = settings.clone();
-            st.live.signaling_server.clone()
+            (st.live.signaling_server.clone(), st.live.velox_id.clone())
         };
         let (profile, codec) = current_stream_profile_and_codec(ctx);
-        match build_friend_launch_args(friend, fallback_sig.as_deref(), profile, codec, &settings) {
-            Ok(args) => spawn_viewer_process(hwnd, ctx, &friend.name, args),
+
+        let cloud_url_opt = settings
+            .effective_cloud_signaling_url()
+            .map(ToOwned::to_owned);
+        let ids_valid =
+            is_valid_cloud_velox_id(&own_velox_id) && is_valid_cloud_velox_id(&friend.velox_id);
+        let owner_token_opt = if cloud_url_opt.is_some() && ids_valid {
+            load_or_create_cloud_owner_token(&ctx.config.config_dir).ok()
+        } else {
+            None
+        };
+        let own_vid_upper = own_velox_id.trim().to_ascii_uppercase();
+        let target_vid_upper = friend.velox_id.trim().to_ascii_uppercase();
+        let cloud_ctx = match (cloud_url_opt.as_deref(), owner_token_opt.as_deref()) {
+            (Some(url), Some(_)) if ids_valid => Some(CloudLaunchContext {
+                cloud_url: url,
+                from_velox_id: &own_vid_upper,
+                target_velox_id: &target_vid_upper,
+            }),
+            _ => None,
+        };
+        if cloud_ctx.is_none()
+            && ordered_connect_candidates(friend).is_empty()
+            && friend
+                .signaling_server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && fallback_sig
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && requires_admin_for_cloud_actions(ctx)
+        {
+            set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            return;
+        }
+        let extra_env = if cloud_ctx.is_some() {
+            ViewerExtraEnv {
+                cloud_owner_token: owner_token_opt,
+                cloud_punch_secret: Some(friend.friend_secret.clone()),
+            }
+        } else {
+            ViewerExtraEnv::default()
+        };
+
+        match build_friend_launch_args_with_cloud(
+            friend,
+            fallback_sig.as_deref(),
+            cloud_ctx,
+            profile,
+            codec,
+            &settings,
+        ) {
+            Ok(args) => spawn_viewer_process_with_env(hwnd, ctx, &friend.name, args, extra_env),
             Err(msg) => set_home_feedback(ctx, msg, true),
+        }
+    }
+
+    unsafe fn launch_universal_target_viewer(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        raw_input: &str,
+    ) -> bool {
+        let Some(target) = parse_home_search_connect_input(raw_input) else {
+            return false;
+        };
+        match target {
+            UniversalConnectTarget::PairUri(_) | UniversalConnectTarget::QrUri(_) => {
+                launch_manual_target_viewer(hwnd, ctx, raw_input.trim(), "");
+                true
+            }
+            UniversalConnectTarget::FriendCode(friend) => {
+                launch_saved_friend_viewer(hwnd, ctx, &friend);
+                true
+            }
+            UniversalConnectTarget::AccessCode(code) => {
+                spawn_background_access_code_connect(hwnd, ctx, code);
+                true
+            }
+        }
+    }
+
+    unsafe fn spawn_background_access_code_connect(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        code: String,
+    ) {
+        spawn_background_access_code_connect_with_fallback(hwnd, ctx, code, None);
+    }
+
+    unsafe fn spawn_background_access_code_connect_with_fallback(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        code: String,
+        fallback_ext: Option<ExtendedPairingUri>,
+    ) {
+        if fallback_ext.is_none() && requires_admin_for_cloud_actions(ctx) {
+            set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        if ctx
+            .code_connect_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            set_active_view_feedback(
+                ctx,
+                "Risoluzione codice di accesso già in corso...".to_owned(),
+                false,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+
+        sync_live_status_from_sources(ctx);
+        let settings = load_effective_settings(
+            &ctx.config.config_dir,
+            user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
+        );
+        let (profile, codec) = current_stream_profile_and_codec(ctx);
+        let cloud_url = match settings.effective_cloud_signaling_url() {
+            Some(url) => url.to_owned(),
+            None => {
+                ctx.code_connect_in_flight.store(false, Ordering::Release);
+                if let Some(ext) = fallback_ext {
+                    match build_extended_pair_launch_args(&ext, None, profile, codec, &settings) {
+                        Ok(args) => {
+                            let label = ext
+                                .user_tag
+                                .as_deref()
+                                .unwrap_or(ext.base.host.as_str());
+                            spawn_viewer_process(hwnd, ctx, label, args);
+                        }
+                        Err(msg) => set_active_view_feedback(ctx, msg, true),
+                    }
+                } else {
+                    set_active_view_feedback(
+                        ctx,
+                        "Attiva 'Directory Globale' in Impostazioni → Avanzate per usare i codici di accesso.".to_owned(),
+                        true,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+        };
+        let (live, own_tag, my_device_name) = {
+            let mut st = ctx.state.borrow_mut();
+            st.settings = settings.clone();
+            let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
+            let my_name = st.settings.effective_device_name(&ctx.config.host_name);
+            (st.live.clone(), own_tag, my_name)
+        };
+        let profile_owned = profile.to_owned();
+        let codec_owned = codec.to_owned();
+
+        set_active_view_feedback(ctx, format!("Ricerca codice {code} nel cloud..."), false);
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let config_dir = ctx.config.config_dir.clone();
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let in_flight = Arc::clone(&ctx.code_connect_in_flight);
+        let result_slot = Arc::clone(&ctx.code_connect_result);
+        let reg_slot = Arc::clone(&ctx.cloud_registered_target);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-code-lookup".to_owned())
+            .spawn(move || {
+                let _reset = AtomicBoolResetGuard(in_flight);
+                let cloud_outcome: Result<CodeConnectLaunch, String> = (|| {
+                    let norm = normalize_access_code(&code)
+                        .ok_or_else(|| "Codice di accesso non valido (attesi 8 caratteri).".to_owned())?;
+                    let code_hash = hash_connect_code(&norm);
+                    let entry = cloud_lookup_connect_code(&cloud_url, &code_hash).map_err(|e| {
+                        if e.contains("404") || e.contains("code_not_found") {
+                            format!("Codice {norm} non trovato o scaduto.")
+                        } else {
+                            format!("Errore ricerca codice {norm}: {e}")
+                        }
+                    })?;
+                    let payload = decrypt_connect_code_payload(&norm, &entry.encrypted_payload)
+                        .map_err(|_| format!("Codice {norm} non valido o corrotto."))?;
+                    // [L2] Strictly verify cert_sha256, velox_id, and inner PIN against lookup metadata.
+                    if !payload
+                        .cert_sha256
+                        .eq_ignore_ascii_case(&entry.cert_sha256)
+                    {
+                        return Err("Verifica crittografica codice fallita (cert mismatch).".to_owned());
+                    }
+                    if !payload.velox_id.eq_ignore_ascii_case(&entry.velox_id) {
+                        return Err("Verifica crittografica codice fallita (velox_id mismatch).".to_owned());
+                    }
+                    if normalize_access_code(&payload.pin).as_deref() != Some(norm.as_str()) {
+                        return Err("Verifica crittografica codice fallita (pin mismatch).".to_owned());
+                    }
+                    if let Some(ref ext) = fallback_ext {
+                        if !payload
+                            .cert_sha256
+                            .eq_ignore_ascii_case(&ext.base.cert_sha256)
+                        {
+                            return Err("Certificato del codice non corrisponde al link Velox.".to_owned());
+                        }
+                    }
+
+                    // Ensure our own node has a valid owner_token and is registered so Cloud Punch works.
+                    let owner_token_opt = load_or_create_cloud_owner_token(&config_dir).ok();
+                    if let (Some(ref tok), Ok(kp)) =
+                        (&owner_token_opt, load_or_create_inbox_keypair(&config_dir))
+                    {
+                        if !live.velox_id.trim().is_empty()
+                            && !live.cert_sha256.trim().is_empty()
+                            && cloud_register(
+                                &cloud_url,
+                                &live.velox_id,
+                                &own_tag,
+                                &my_device_name,
+                                "windows",
+                                &live.cert_sha256,
+                                &kp.public_key_b64,
+                                tok,
+                                live.host_accepting_connections,
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(mut slot) = reg_slot.lock() {
+                                *slot = Some((
+                                    cloud_url.clone(),
+                                    live.velox_id.trim().to_ascii_uppercase(),
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut endpoints: Vec<String> = Vec::with_capacity(6);
+                    let port = if payload.port == 0 {
+                        velox_core::DEFAULT_PORT
+                    } else {
+                        payload.port
+                    };
+                    if let Some(ref ts) = payload.tailscale_ip {
+                        push_formatted_endpoint(&mut endpoints, ts, port, true);
+                    }
+                    if let Some(ref lan) = payload.lan_ip {
+                        push_formatted_endpoint(&mut endpoints, lan, port, true);
+                    }
+                    if let Some(ref pub_ep) = payload.pub_addr {
+                        push_formatted_endpoint(&mut endpoints, pub_ep, port, false);
+                    }
+                    if let Some(ref ext) = fallback_ext {
+                        let ext_port = if ext.base.port == 0 {
+                            velox_core::DEFAULT_PORT
+                        } else {
+                            ext.base.port
+                        };
+                        if let Some(ref ts) = ext.tailscale_ip {
+                            push_formatted_endpoint(&mut endpoints, ts, ext_port, true);
+                        }
+                        if let Some(ref lan) = ext.lan_ip {
+                            push_formatted_endpoint(&mut endpoints, lan, ext_port, true);
+                        }
+                        push_formatted_endpoint(&mut endpoints, &ext.base.host, ext_port, true);
+                        if let Some(ref pub_ep) = ext.public_endpoint {
+                            push_formatted_endpoint(&mut endpoints, pub_ep, ext_port, false);
+                        }
+                    }
+
+                    let mut args = Vec::with_capacity(28);
+                    if !endpoints.is_empty() {
+                        args.push("--endpoints".to_owned());
+                        args.push(endpoints.join(","));
+                    }
+                    args.push("--fp".to_owned());
+                    args.push(payload.cert_sha256.clone());
+                    args.push("--pin".to_owned());
+                    args.push(payload.pin.clone());
+                    args.push("--peer-id".to_owned());
+                    args.push(payload.velox_id.clone());
+
+                    let use_cloud_punch = owner_token_opt.is_some()
+                        && is_valid_cloud_velox_id(&live.velox_id)
+                        && is_valid_cloud_velox_id(&payload.velox_id);
+                    if use_cloud_punch {
+                        args.push("--cloud-url".to_owned());
+                        args.push(cloud_url.clone());
+                        args.push("--cloud-from-id".to_owned());
+                        args.push(live.velox_id.trim().to_ascii_uppercase());
+                        args.push("--cloud-target-id".to_owned());
+                        args.push(payload.velox_id.trim().to_ascii_uppercase());
+                    }
+                    args.push("--codec".to_owned());
+                    args.push(normalize_codec_arg(&codec_owned).to_owned());
+                    args.push("--profile".to_owned());
+                    args.push(profile_owned.clone());
+                    append_client_settings_args(&mut args, &settings);
+
+                    let extra_env = if use_cloud_punch {
+                        ViewerExtraEnv {
+                            cloud_owner_token: owner_token_opt,
+                            cloud_punch_secret: Some(payload.pin.clone()),
+                        }
+                    } else {
+                        ViewerExtraEnv::default()
+                    };
+
+                    let label = if !payload.host_name.trim().is_empty() {
+                        payload.host_name
+                    } else {
+                        norm
+                    };
+                    Ok(CodeConnectLaunch {
+                        label,
+                        args,
+                        extra_env,
+                    })
+                })();
+
+                // [B4] For legacy `velox://pair?...` links without `&id=`, if Cloud code resolution
+                // fails (offline/expired), seamlessly fall back to connecting directly via `ext.base`.
+                let outcome = match (cloud_outcome, fallback_ext) {
+                    (Ok(launch), _) => Ok(launch),
+                    (Err(_), Some(ext)) => build_extended_pair_launch_args(
+                        &ext,
+                        None,
+                        &profile_owned,
+                        &codec_owned,
+                        &settings,
+                    )
+                    .map(|args| CodeConnectLaunch {
+                        label: ext
+                            .user_tag
+                            .clone()
+                            .unwrap_or_else(|| ext.base.host.clone()),
+                        args,
+                        extra_env: ViewerExtraEnv::default(),
+                    }),
+                    (Err(err), None) => Err(err),
+                };
+
+                if let Ok(mut slot) = result_slot.lock() {
+                    *slot = Some(outcome);
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_CODE_CONNECT_READY);
+            });
+
+        if spawn_res.is_err() {
+            ctx.code_connect_in_flight.store(false, Ordering::Release);
+            set_active_view_feedback(ctx, "Impossibile avviare la ricerca del codice.".to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
 
@@ -3342,14 +4237,19 @@ mod platform {
         target_raw: &str,
         pin_raw: &str,
     ) {
+        sync_live_status_from_sources(ctx);
         let settings = load_effective_settings(
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
-        let (fallback_sig, saved_key) = {
+        let (fallback_sig, saved_key, own_velox_id) = {
             let mut st = ctx.state.borrow_mut();
             st.settings = settings.clone();
-            (st.live.signaling_server.clone(), st.saved_access_key.clone())
+            (
+                st.live.signaling_server.clone(),
+                st.saved_access_key.clone(),
+                st.live.velox_id.clone(),
+            )
         };
         let (profile, codec) = current_stream_profile_and_codec(ctx);
         let trimmed_target = target_raw.trim();
@@ -3357,16 +4257,7 @@ mod platform {
         if starts_with_ignore_ascii_case(trimmed_target, "velox://friend?") {
             match decode_friend_code(trimmed_target) {
                 Ok(friend) => {
-                    match build_friend_launch_args(
-                        &friend,
-                        fallback_sig.as_deref(),
-                        profile,
-                        codec,
-                        &settings,
-                    ) {
-                        Ok(args) => spawn_viewer_process(hwnd, ctx, &friend.name, args),
-                        Err(msg) => set_active_view_feedback(ctx, msg, true),
-                    }
+                    launch_saved_friend_viewer(hwnd, ctx, &friend);
                     return;
                 }
                 Err(err) => {
@@ -3376,6 +4267,179 @@ mod platform {
             }
         }
 
+        // [B4] Shareable `velox://pair?...` URI: use `parse_extended_pairing_uri` to pass Cloud
+        // Punch context when `&id=` is present, or resolve via Cloud Access Code with direct
+        // fallback on `ext.base` when `&id=` is absent (legacy links).
+        if starts_with_ignore_ascii_case(trimmed_target, "velox://pair?") {
+            let ext = match parse_extended_pairing_uri(trimmed_target) {
+                Ok(ext) => ext,
+                Err(err) => {
+                    set_active_view_feedback(ctx, format!("Link Velox non valido: {err}"), true);
+                    return;
+                }
+            };
+            save_last_target(&ctx.config.config_dir, trimmed_target);
+            let cloud_url_opt = settings
+                .effective_cloud_signaling_url()
+                .map(ToOwned::to_owned);
+            let own_vid_upper = own_velox_id.trim().to_ascii_uppercase();
+
+            if let Some(ref target_vid) = ext.velox_id {
+                let target_vid_upper = target_vid.trim().to_ascii_uppercase();
+                let ids_valid = is_valid_cloud_velox_id(&own_vid_upper)
+                    && is_valid_cloud_velox_id(&target_vid_upper);
+                let owner_token_opt = if cloud_url_opt.is_some()
+                    && ids_valid
+                    && !requires_admin_for_cloud_actions(ctx)
+                {
+                    load_or_create_cloud_owner_token(&ctx.config.config_dir).ok()
+                } else {
+                    None
+                };
+                let cloud_ctx = match (cloud_url_opt.as_deref(), owner_token_opt.as_deref()) {
+                    (Some(url), Some(_)) if ids_valid => Some(CloudLaunchContext {
+                        cloud_url: url,
+                        from_velox_id: &own_vid_upper,
+                        target_velox_id: &target_vid_upper,
+                    }),
+                    _ => None,
+                };
+                let extra_env = if cloud_ctx.is_some() {
+                    let punch_secret = normalize_access_code(&ext.base.pairing_code)
+                        .unwrap_or_else(|| ext.base.pairing_code.clone());
+                    ViewerExtraEnv {
+                        cloud_owner_token: owner_token_opt,
+                        cloud_punch_secret: Some(punch_secret),
+                    }
+                } else {
+                    ViewerExtraEnv::default()
+                };
+                match build_extended_pair_launch_args(&ext, cloud_ctx, profile, codec, &settings) {
+                    Ok(args) => {
+                        let label = ext
+                            .user_tag
+                            .as_deref()
+                            .unwrap_or(ext.base.host.as_str());
+                        spawn_viewer_process_with_env(hwnd, ctx, label, args, extra_env);
+                    }
+                    Err(msg) => set_active_view_feedback(ctx, msg, true),
+                }
+                return;
+            }
+
+            if cloud_url_opt.is_some() && !requires_admin_for_cloud_actions(ctx) {
+                if let Some(code) = normalize_access_code(&ext.base.pairing_code) {
+                    unsafe {
+                        spawn_background_access_code_connect_with_fallback(
+                            hwnd,
+                            ctx,
+                            code,
+                            Some(ext),
+                        );
+                    }
+                    return;
+                }
+            }
+
+            match build_extended_pair_launch_args(&ext, None, profile, codec, &settings) {
+                Ok(args) => {
+                    let label = ext
+                        .user_tag
+                        .as_deref()
+                        .unwrap_or(ext.base.host.as_str());
+                    spawn_viewer_process(hwnd, ctx, label, args);
+                }
+                Err(msg) => set_active_view_feedback(ctx, msg, true),
+            }
+            return;
+        }
+
+        // [B4] `velox://qr?...` URI: pass Cloud Punch flags & env when Cloud Signaling is active.
+        if starts_with_ignore_ascii_case(trimmed_target, "velox://qr?") {
+            let qr = match parse_universal_connect_input(trimmed_target) {
+                Ok(UniversalConnectTarget::QrUri(qr)) => qr,
+                Ok(_) => {
+                    set_active_view_feedback(ctx, "Link QR Velox non valido.".to_owned(), true);
+                    return;
+                }
+                Err(err) => {
+                    set_active_view_feedback(ctx, format!("Link QR non valido: {err}"), true);
+                    return;
+                }
+            };
+            save_last_target(&ctx.config.config_dir, trimmed_target);
+            let effective_pin = if pin_raw.trim().is_empty() {
+                saved_key.unwrap_or_default()
+            } else {
+                pin_raw.trim().to_owned()
+            };
+            let cloud_url_opt = settings
+                .effective_cloud_signaling_url()
+                .map(ToOwned::to_owned);
+            let own_vid_upper = own_velox_id.trim().to_ascii_uppercase();
+            let target_vid_upper = qr.velox_id.trim().to_ascii_uppercase();
+            let ids_valid = is_valid_cloud_velox_id(&own_vid_upper)
+                && is_valid_cloud_velox_id(&target_vid_upper);
+            let owner_token_opt = if cloud_url_opt.is_some()
+                && ids_valid
+                && !requires_admin_for_cloud_actions(ctx)
+            {
+                load_or_create_cloud_owner_token(&ctx.config.config_dir).ok()
+            } else {
+                None
+            };
+            let cloud_ctx = match (cloud_url_opt.as_deref(), owner_token_opt.as_deref()) {
+                (Some(url), Some(_)) if ids_valid => Some(CloudLaunchContext {
+                    cloud_url: url,
+                    from_velox_id: &own_vid_upper,
+                    target_velox_id: &target_vid_upper,
+                }),
+                _ => None,
+            };
+            if cloud_ctx.is_none()
+                && qr.lan_ip.is_none()
+                && qr.tailscale_ip.is_none()
+                && requires_admin_for_cloud_actions(ctx)
+            {
+                set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+                return;
+            }
+            let extra_env = if cloud_ctx.is_some() {
+                ViewerExtraEnv {
+                    cloud_owner_token: owner_token_opt,
+                    cloud_punch_secret: (!effective_pin.is_empty()).then(|| {
+                        normalize_access_code(&effective_pin)
+                            .unwrap_or_else(|| effective_pin.clone())
+                    }),
+                }
+            } else {
+                ViewerExtraEnv::default()
+            };
+            match build_qr_launch_args_with_cloud(
+                trimmed_target,
+                &effective_pin,
+                cloud_ctx,
+                profile,
+                codec,
+                &settings,
+            ) {
+                Ok(args) => spawn_viewer_process_with_env(hwnd, ctx, &qr.name, args, extra_env),
+                Err(msg) => set_active_view_feedback(ctx, msg, true),
+            }
+            return;
+        }
+
+        // Universal 8-char Cloud Access Code (`XXXX-XXXX` or `XXXXXXXX`) entered in Manual Connect modal.
+        if let Ok(UniversalConnectTarget::AccessCode(code)) =
+            parse_universal_connect_input(trimmed_target)
+        {
+            unsafe {
+                spawn_background_access_code_connect(hwnd, ctx, code);
+            }
+            return;
+        }
+
+        let _ = fallback_sig;
         let effective_pin = if pin_raw.trim().is_empty() {
             saved_key.unwrap_or_default()
         } else {
@@ -3628,8 +4692,8 @@ mod platform {
                 },
                 ModalKind::ManualConnect => ModalRenderVm {
                     kind: ModalVmKind::ManualConnect,
-                    title: "Connessione manuale".to_owned(),
-                    subtitle: "Inserisci un indirizzo IP, un link velox:// e il PIN o Chiave"
+                    title: "Connetti con Codice / Link".to_owned(),
+                    subtitle: "Incolla un codice 8 caratteri (XXXX-XXXX), un link velox:// o un IP"
                         .to_owned(),
                     extra_info: String::new(),
                     selected_access: 0,
@@ -3816,7 +4880,8 @@ mod platform {
                     let pin = read_window_text(mctx.edit_secondary).trim().to_owned();
                     if target.is_empty() {
                         mctx.state.borrow_mut().feedback = (
-                            "Inserisci un indirizzo IP oppure un link velox://.".to_owned(),
+                            "Inserisci un codice XXXX-XXXX, un link velox:// oppure un IP."
+                                .to_owned(),
                             true,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -4589,7 +5654,7 @@ mod platform {
                 id: ID_EDIT_SEARCH,
                 text: "",
                 font: gdi.font_ui,
-                limit: 64,
+                limit: 512,
             },
         );
         unsafe {
@@ -4631,8 +5696,21 @@ mod platform {
         let friend_req_in_flight = Arc::new(AtomicBool::new(false));
         let friend_req_progress = Arc::new(Mutex::new(None));
         let friend_req_result = Arc::new(Mutex::new(None));
+        let cloud_search_slot = Arc::new(Mutex::new(None));
+        let cloud_fresp_in_flight = Arc::new(AtomicBool::new(false));
+        let cloud_fresp_result = Arc::new(Mutex::new(None));
+        let code_connect_in_flight = Arc::new(AtomicBool::new(false));
+        let code_connect_result = Arc::new(Mutex::new(None));
         let initial_friends_stamp = file_mtime_stamp(&config.config_dir.join(FRIENDS_FILENAME));
         let initial_settings_stamp = file_mtime_stamp(&config.config_dir.join(SETTINGS_FILENAME));
+        let initial_pending_fr_stamp =
+            file_mtime_stamp(&config.config_dir.join(PENDING_FRIEND_REQUESTS_FILENAME));
+        let initial_pending_cloud_requests =
+            crate::service::load_pending_cloud_friend_requests(&config.config_dir);
+        let initial_alerted_cloud_ids: HashSet<String> = initial_pending_cloud_requests
+            .iter()
+            .map(|r| r.request_id.clone())
+            .collect();
 
         let badge_disconnect_cb: crate::session_badge::BadgeDisconnectCallback = config
             .on_disconnect_client
@@ -4668,6 +5746,12 @@ mod platform {
             friend_req_in_flight,
             friend_req_progress,
             friend_req_result,
+            cloud_search_slot,
+            cloud_fresp_in_flight,
+            cloud_fresp_result,
+            code_connect_in_flight,
+            code_connect_result,
+            cloud_registered_target: Arc::new(Mutex::new(None)),
             gdi: RefCell::new(gdi),
             d2d: RefCell::new(d2d),
             hits: RefCell::new(Vec::new()),
@@ -4678,6 +5762,12 @@ mod platform {
                 tailscale_peers: Vec::new(),
                 discovered_velox_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
+                pending_cloud_requests: initial_pending_cloud_requests,
+                alerted_cloud_request_ids: initial_alerted_cloud_ids,
+                last_pending_fr_stamp: initial_pending_fr_stamp,
+                cloud_search_results: Vec::new(),
+                cloud_search_loading: false,
+                cloud_search_seq: 0,
                 search_query: String::new(),
                 search_focused: false,
                 suppress_search_change: false,
@@ -4686,6 +5776,8 @@ mod platform {
                 show_qr_modal: false,
                 qr_code: None,
                 qr_error: None,
+                qr_feedback: String::new(),
+                qr_feedback_is_err: false,
                 pending_approval: None,
                 last_decided_approval_id: None,
                 selected_quality: 1, // Auto 1080p default
@@ -5208,6 +6300,11 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             QuickCommandAction::ConnectTopResult => {
+                // 1. Universal Link (`velox://pair`, `velox://qr`, `velox://friend`) or explicit 8-char Access Code.
+                if parse_home_search_connect_input(&query).is_some() {
+                    handle_dashboard_hit(hwnd, ctx, DashboardHit::ConnectUniversalInput);
+                    return;
+                }
                 if let Some((u, c)) = parse_user_tag(&query) {
                     let canonical = format_user_tag(&u, &c);
                     let (saved_card_idx, is_own_tag) = {
@@ -5255,13 +6352,22 @@ mod platform {
                     }
                     return;
                 }
-                let top_idx = {
+                let (top_idx, has_cloud_results, cloud_enabled) = {
                     let st = ctx.state.borrow();
                     let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &query);
-                    select_top_search_card_index(&cards)
+                    (
+                        select_top_search_card_index(&cards),
+                        !st.cloud_search_results.is_empty(),
+                        st.settings.effective_cloud_signaling_url().is_some(),
+                    )
                 };
                 if let Some(card_idx) = top_idx {
                     handle_dashboard_hit(hwnd, ctx, DashboardHit::CardConnect(card_idx));
+                } else if has_cloud_results {
+                    handle_dashboard_hit(hwnd, ctx, DashboardHit::CloudAddFriend(0));
+                } else if cloud_enabled && query.trim().len() >= 3 {
+                    let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
+                    spawn_background_cloud_search(hwnd, ctx, query.trim().to_owned());
                 } else {
                     set_home_feedback(
                         ctx,
@@ -5417,8 +6523,49 @@ mod platform {
                 .user_tag
                 .clone()
                 .or_else(|| st.settings.current_user_tag());
-            let search_tag_cta =
-                resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag_opt.as_deref());
+            let universal_connect_cta = resolve_universal_connect_cta(&st.search_query);
+            let has_universal_cta = universal_connect_cta.is_some();
+            let cloud_search_results: Vec<CloudSearchResultVm> = if has_universal_cta
+            {
+                Vec::new()
+            } else {
+                st.cloud_search_results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| CloudSearchResultVm {
+                        index: i,
+                        display_name: p.display_name.clone(),
+                        user_tag: p.user_tag.clone(),
+                        icon: if p.os.eq_ignore_ascii_case("android") {
+                            DeviceIconKind::AndroidPhone
+                        } else {
+                            DeviceIconKind::WindowsPc
+                        },
+                        online: p.online,
+                    })
+                    .collect()
+            };
+            let search_tag_cta = if universal_connect_cta.is_some() {
+                None
+            } else {
+                resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag_opt.as_deref())
+                    .filter(|cand| {
+                        !st.cloud_search_results
+                            .iter()
+                            .any(|p| p.user_tag.eq_ignore_ascii_case(cand))
+                    })
+            };
+            let pending_cloud_friends: Vec<PendingCloudFriendVm> = st
+                .pending_cloud_requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| PendingCloudFriendVm {
+                    index: i,
+                    from_name: r.from_name.clone(),
+                    from_tag: r.from_tag.clone(),
+                    security_code: r.security_code.clone(),
+                })
+                .collect();
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -5433,6 +6580,8 @@ mod platform {
                 already_known: req.already_known,
                 seconds_left: req.expires_unix.saturating_sub(now_unix).min(999) as u32,
             });
+            let qr_access_code = normalize_access_code(&live.pairing_code)
+                .unwrap_or_else(|| live.pairing_code.clone());
 
             DashboardRenderVm {
                 active_view: st.active_view,
@@ -5442,10 +6591,17 @@ mod platform {
                 active_client_name,
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
+                universal_connect_cta,
                 search_tag_cta,
+                pending_cloud_friends,
+                cloud_search_results,
+                cloud_search_loading: st.cloud_search_loading && !has_universal_cta,
                 show_qr_modal: st.show_qr_modal,
                 qr_code: st.qr_code.clone(),
                 qr_error: st.qr_error.clone(),
+                qr_access_code,
+                qr_feedback: st.qr_feedback.clone(),
+                qr_feedback_is_err: st.qr_feedback_is_err,
                 pending_approval,
                 header_update_label,
                 header_update_clickable,
@@ -5795,6 +6951,7 @@ mod platform {
                                 mac_address: target_mac
                                     .as_deref()
                                     .and_then(velox_core::wol::normalize_mac_address),
+                                inbox_pubkey: None,
                             };
                             // Security invariant: inbound access stays AskApproval until locally elevated.
                             let local_invite = FriendEntry {
@@ -5811,6 +6968,7 @@ mod platform {
                                 tailscale_ip: resolved_ts_ip,
                                 signaling_server: None,
                                 mac_address: None,
+                                inbox_pubkey: None,
                             };
 
                             let friends_path = config_dir.join(FRIENDS_FILENAME);
@@ -5891,6 +7049,11 @@ mod platform {
         ctx: &DashboardContext,
         target_tag: String,
     ) {
+        if requires_admin_for_cloud_actions(ctx) {
+            set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
         if ctx
             .friend_req_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -5906,12 +7069,16 @@ mod platform {
         }
 
         sync_live_status_from_sources(ctx);
-        let (live, own_tag, my_device_name, known_ts_ips) = {
+        let (live, own_tag, my_device_name, known_ts_ips, cloud_url_opt) = {
             let st = ctx.state.borrow();
             let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
             let my_name = st.settings.effective_device_name(&ctx.config.host_name);
             let ts_ips: Vec<String> = st.tailscale_peers.iter().map(|p| p.ip.clone()).collect();
-            (st.live.clone(), own_tag, my_name, ts_ips)
+            let cloud_url = st
+                .settings
+                .effective_cloud_signaling_url()
+                .map(ToOwned::to_owned);
+            (st.live.clone(), own_tag, my_name, ts_ips, cloud_url)
         };
 
         if live.cert_sha256.trim().is_empty() || live.velox_id.trim().is_empty() {
@@ -5950,6 +7117,178 @@ mod platform {
             .name("velox-friend-req".to_owned())
             .spawn(move || {
                 let _reset_guard = AtomicBoolResetGuard(in_flight);
+
+                // 0. Global Cloud Signaling path (works worldwide across any NAT/Internet!).
+                //    Keeps the direct LAN/Tailscale path below as automatic offline fallback.
+                if let Some(ref cloud_url) = cloud_url_opt {
+                    if let (Ok(owner_token), Ok(inbox_kp), Ok(request_id)) = (
+                        load_or_create_cloud_owner_token(&config_dir),
+                        load_or_create_inbox_keypair(&config_dir),
+                        generate_cloud_id(),
+                    ) {
+                        if let Ok(found_peers) = cloud_search(cloud_url, &target_tag) {
+                            if let Some(target_peer) = found_peers
+                                .into_iter()
+                                .find(|p| p.user_tag.eq_ignore_ascii_case(&target_tag))
+                            {
+                                if !target_peer.velox_id.eq_ignore_ascii_case(&live.velox_id) {
+                                    if let Ok(target_pub) =
+                                        validate_inbox_pubkey_b64(&target_peer.inbox_pubkey)
+                                    {
+                                        let lan_opt = (!live.lan_ip.trim().is_empty()
+                                            && live.lan_ip.trim() != "127.0.0.1")
+                                            .then(|| live.lan_ip.trim().to_owned());
+                                        let fr_payload = CloudFriendRequestPayload {
+                                            proposed_secret: proposed_secret.clone(),
+                                            lan_ip: lan_opt,
+                                            tailscale_ip: live.tailscale_ip.clone(),
+                                            pub_addr: live.public_endpoint.clone(),
+                                            port: if live.port == 0 {
+                                                velox_core::DEFAULT_PORT
+                                            } else {
+                                                live.port
+                                            },
+                                        };
+                                        if let Ok(ct) = encrypt_friend_request_payload(
+                                            &target_pub,
+                                            &live.velox_id,
+                                            &target_peer.velox_id,
+                                            &request_id,
+                                            &fr_payload,
+                                        ) {
+                                            // [B3] Record `(request_id, target_velox_id)` BEFORE sending so
+                                            // even an immediate response can be authenticated against injection.
+                                            let _ = crate::service::record_sent_cloud_friend_request(
+                                                &config_dir,
+                                                &request_id,
+                                                &target_peer.velox_id,
+                                            );
+                                            let mut send_res = cloud_send_friend_request(
+                                                cloud_url,
+                                                &request_id,
+                                                &live.velox_id,
+                                                &owner_token,
+                                                &target_peer.user_tag,
+                                                &ct,
+                                            );
+                                            if let Err(ref e) = send_res {
+                                                if e.contains("peer_not_registered") || e.contains("404") {
+                                                    let _ = cloud_register(
+                                                        cloud_url,
+                                                        &live.velox_id,
+                                                        &own_tag,
+                                                        &my_device_name,
+                                                        "windows",
+                                                        &live.cert_sha256,
+                                                        &inbox_kp.public_key_b64,
+                                                        &owner_token,
+                                                        live.host_accepting_connections,
+                                                    );
+                                                    send_res = cloud_send_friend_request(
+                                                        cloud_url,
+                                                        &request_id,
+                                                        &live.velox_id,
+                                                        &owner_token,
+                                                        &target_peer.user_tag,
+                                                        &ct,
+                                                    );
+                                                }
+                                            }
+                                            if send_res.is_err() {
+                                                let _ = crate::service::consume_sent_cloud_friend_request(
+                                                    &config_dir,
+                                                    &request_id,
+                                                    &target_peer.velox_id,
+                                                );
+                                            }
+                                            if let Ok(confirmed) = send_res {
+                                                if !confirmed
+                                                    .velox_id
+                                                    .eq_ignore_ascii_case(&target_peer.velox_id)
+                                                {
+                                                    let _ =
+                                                        crate::service::record_sent_cloud_friend_request(
+                                                            &config_dir,
+                                                            &request_id,
+                                                            &confirmed.velox_id,
+                                                        );
+                                                }
+                                                let sec_code = derive_mutual_security_code(
+                                                    &live.cert_sha256,
+                                                    &confirmed.cert_sha256,
+                                                );
+                                                // Pre-stage inbound `INV-*` (strictly AskApproval!)
+                                                // so mutual connect works seamlessly once accepted.
+                                                let inv_suffix: String = confirmed
+                                                    .velox_id
+                                                    .trim()
+                                                    .strip_prefix("VLX-")
+                                                    .unwrap_or(confirmed.velox_id.trim())
+                                                    .chars()
+                                                    .take(60)
+                                                    .collect();
+                                                let inv_entry = FriendEntry {
+                                                    velox_id: format!("INV-{inv_suffix}"),
+                                                    user_tag: Some(confirmed.user_tag.clone()),
+                                                    name: confirmed.display_name.clone(),
+                                                    cert_sha256: confirmed
+                                                        .cert_sha256
+                                                        .trim()
+                                                        .to_ascii_lowercase(),
+                                                    friend_secret: proposed_secret.clone(),
+                                                    access: FriendAccess::AskApproval,
+                                                    os: "invite".to_owned(),
+                                                    port: velox_core::DEFAULT_PORT,
+                                                    lan_ip: None,
+                                                    public_endpoint: None,
+                                                    tailscale_ip: None,
+                                                    signaling_server: None,
+                                                    mac_address: None,
+                                                    inbox_pubkey: Some(target_pub),
+                                                };
+                                                let friends_path = config_dir.join(FRIENDS_FILENAME);
+                                                let _ = with_locked_friends_store(
+                                                    &friends_store,
+                                                    |store| {
+                                                        if store
+                                                            .find_by_id(&confirmed.velox_id)
+                                                            .is_none()
+                                                        {
+                                                            upsert_and_save_friend(
+                                                                store,
+                                                                inv_entry,
+                                                                &friends_path,
+                                                            )?;
+                                                        }
+                                                        Ok(())
+                                                    },
+                                                );
+
+                                                if let Ok(mut slot) = result_slot.lock() {
+                                                    *slot = Some(FriendRequestUiResult {
+                                                        message: format!(
+                                                            "Richiesta di amicizia inviata a {} · Codice {} — apparirà nella sua Home Velox",
+                                                            confirmed.user_tag, sec_code
+                                                        ),
+                                                        is_err: false,
+                                                        added_velox_id: None,
+                                                        auto_connect: false,
+                                                    });
+                                                }
+                                                let _ = post_message_if_alive(
+                                                    &hwnd_slot,
+                                                    hwnd_raw,
+                                                    WM_VELOX_FRIEND_REQ_DONE,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let mut ts_ips = known_ts_ips;
                 for fresh in super::discover_tailscale_status_peers(live.tailscale_ip.as_deref()) {
@@ -6216,6 +7555,7 @@ mod platform {
                                 tailscale_ip: resolved_ts_ip.clone(),
                                 signaling_server: live.signaling_server.clone(),
                                 mac_address: None,
+                                inbox_pubkey: None,
                             };
                             let local_invite = FriendEntry {
                                 velox_id: format!("INV-{inv_suffix}"),
@@ -6231,6 +7571,7 @@ mod platform {
                                 tailscale_ip: resolved_ts_ip,
                                 signaling_server: None,
                                 mac_address: None,
+                                inbox_pubkey: None,
                             };
 
                             let friends_path = config_dir.join(FRIENDS_FILENAME);
@@ -6292,9 +7633,13 @@ mod platform {
                         auto_connect: false,
                     },
                     None => {
-                        let msg = if live.signaling_server.is_none() {
+                        let msg = if cloud_url_opt.is_some() {
                             format!(
-                                "{target_tag} non trovato su questa rete Wi-Fi/LAN. Se l'altro PC è su un'altra rete Internet senza Tailscale, attivate Tailscale oppure usate un server Signaling in Impostazioni → Avanzate."
+                                "{target_tag} non trovato nella Directory Globale né in rete locale (verifica il Tag #XXXXX e che Velox sia stato aperto sull'altro dispositivo)."
+                            )
+                        } else if live.signaling_server.is_none() {
+                            format!(
+                                "{target_tag} non trovato su questa rete Wi-Fi/LAN. Attiva 'Directory Globale' in Impostazioni → Avanzate oppure usa Tailscale."
                             )
                         } else {
                             format!(
@@ -6319,6 +7664,400 @@ mod platform {
         if spawn_res.is_err() {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
             set_active_view_feedback(ctx, "Impossibile inviare la richiesta.".to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    unsafe fn spawn_background_cloud_search(hwnd: HWND, ctx: &DashboardContext, query: String) {
+        let (cloud_url, own_velox_id, seq) = {
+            let mut st = ctx.state.borrow_mut();
+            let Some(url) = st
+                .settings
+                .effective_cloud_signaling_url()
+                .map(ToOwned::to_owned)
+            else {
+                st.cloud_search_results.clear();
+                st.cloud_search_loading = false;
+                return;
+            };
+            if requires_admin_for_cloud_actions(ctx) {
+                st.cloud_search_results.clear();
+                st.cloud_search_loading = false;
+                drop(st);
+                set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+            st.cloud_search_seq = st.cloud_search_seq.wrapping_add(1);
+            st.cloud_search_loading = true;
+            (url, st.live.velox_id.clone(), st.cloud_search_seq)
+        };
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let saved_ids: HashSet<String> = ctx
+            .config
+            .friends_store
+            .read()
+            .map(|s| {
+                s.entries
+                    .iter()
+                    .filter(|e| !is_local_invite_entry(e))
+                    .map(|e| e.velox_id.to_ascii_uppercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let slot = Arc::clone(&ctx.cloud_search_slot);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("velox-cloud-search".to_owned())
+            .spawn(move || {
+                let own_upper = own_velox_id.trim().to_ascii_uppercase();
+                let results = cloud_search(&cloud_url, &query)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| {
+                        let pid = p.velox_id.trim().to_ascii_uppercase();
+                        pid != own_upper && !saved_ids.contains(&pid)
+                    })
+                    .collect::<Vec<_>>();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some((seq, results));
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_CLOUD_SEARCH_DONE);
+            });
+    }
+
+    unsafe fn spawn_background_cloud_friend_response(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        req: PendingCloudFriendRequest,
+        accepted: bool,
+        access: FriendAccess,
+    ) {
+        if requires_admin_for_cloud_actions(ctx) {
+            set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        if ctx
+            .cloud_fresp_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            set_home_feedback(ctx, "Elaborazione richiesta già in corso...".to_owned(), false);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+
+        sync_live_status_from_sources(ctx);
+        let (live, own_tag, my_device_name, cloud_url) = {
+            let st = ctx.state.borrow();
+            let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
+            let my_name = st.settings.effective_device_name(&ctx.config.host_name);
+            let url = st
+                .settings
+                .effective_cloud_signaling_url()
+                .unwrap_or(DEFAULT_CLOUD_SIGNALING_URL)
+                .to_owned();
+            (st.live.clone(), own_tag, my_name, url)
+        };
+
+        set_home_feedback(
+            ctx,
+            if accepted {
+                format!("Accettazione richiesta di {}...", req.from_name)
+            } else {
+                format!("Rifiuto richiesta di {}...", req.from_name)
+            },
+            false,
+        );
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let config_dir = ctx.config.config_dir.clone();
+        let friends_store = Arc::clone(&ctx.config.friends_store);
+        let in_flight = Arc::clone(&ctx.cloud_fresp_in_flight);
+        let result_slot = Arc::clone(&ctx.cloud_fresp_result);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+
+        let spawn_res = std::thread::Builder::new()
+            .name("velox-cloud-fresp".to_owned())
+            .spawn(move || {
+                let _reset = AtomicBoolResetGuard(in_flight);
+                let outcome: (String, bool) = (|| -> Result<String, String> {
+                    let owner_token = load_or_create_cloud_owner_token(&config_dir)?;
+                    let inbox_kp = load_or_create_inbox_keypair(&config_dir)?;
+                    let own_vid = live.velox_id.trim().to_ascii_uppercase();
+                    if own_vid.is_empty() {
+                        return Err("Identità host non pronta.".to_owned());
+                    }
+
+                    let granted_secret_opt = if accepted {
+                        let granted = generate_friend_secret()
+                            .map_err(|e| format!("generazione segreto: {e}"))?;
+                        let lan_opt = (!live.lan_ip.trim().is_empty()
+                            && live.lan_ip.trim() != "127.0.0.1")
+                            .then(|| live.lan_ip.trim().to_owned());
+                        let resp_payload = CloudFriendResponsePayload {
+                            granted_secret: granted.clone(),
+                            lan_ip: lan_opt,
+                            tailscale_ip: live.tailscale_ip.clone(),
+                            pub_addr: live.public_endpoint.clone(),
+                            port: if live.port == 0 {
+                                velox_core::DEFAULT_PORT
+                            } else {
+                                live.port
+                            },
+                        };
+                        let ct = encrypt_friend_response_payload(
+                            &req.from_inbox_pubkey,
+                            &own_vid,
+                            &req.from_velox_id,
+                            &req.request_id,
+                            &resp_payload,
+                        )?;
+                        let mut send_res = cloud_send_friend_response(
+                            &cloud_url,
+                            &req.request_id,
+                            &own_vid,
+                            &owner_token,
+                            &req.from_velox_id,
+                            true,
+                            access.as_str(),
+                            &ct,
+                        );
+                        if let Err(ref e) = send_res {
+                            if e.contains("peer_not_registered")
+                                || (e.contains("404") && !e.contains("request_not_found"))
+                            {
+                                let _ = cloud_register(
+                                    &cloud_url,
+                                    &own_vid,
+                                    &own_tag,
+                                    &my_device_name,
+                                    "windows",
+                                    &live.cert_sha256,
+                                    &inbox_kp.public_key_b64,
+                                    &owner_token,
+                                    live.host_accepting_connections,
+                                );
+                                send_res = cloud_send_friend_response(
+                                    &cloud_url,
+                                    &req.request_id,
+                                    &own_vid,
+                                    &owner_token,
+                                    &req.from_velox_id,
+                                    true,
+                                    access.as_str(),
+                                    &ct,
+                                );
+                            }
+                        }
+                        send_res.map_err(|e| format!("Invio risposta cloud fallito: {e}"))?;
+                        Some(granted)
+                    } else {
+                        // [A4] Handle Deny errors cleanly (retry `peer_not_registered`/`404` after
+                        // registering; keep local request on offline/server errors except `request_not_found`).
+                        let mut send_res = cloud_send_friend_response(
+                            &cloud_url,
+                            &req.request_id,
+                            &own_vid,
+                            &owner_token,
+                            &req.from_velox_id,
+                            false,
+                            "ask_approval",
+                            "",
+                        );
+                        if let Err(ref e) = send_res {
+                            if e.contains("peer_not_registered")
+                                || (e.contains("404") && !e.contains("request_not_found"))
+                            {
+                                let _ = cloud_register(
+                                    &cloud_url,
+                                    &own_vid,
+                                    &own_tag,
+                                    &my_device_name,
+                                    "windows",
+                                    &live.cert_sha256,
+                                    &inbox_kp.public_key_b64,
+                                    &owner_token,
+                                    live.host_accepting_connections,
+                                );
+                                send_res = cloud_send_friend_response(
+                                    &cloud_url,
+                                    &req.request_id,
+                                    &own_vid,
+                                    &owner_token,
+                                    &req.from_velox_id,
+                                    false,
+                                    "ask_approval",
+                                    "",
+                                );
+                            }
+                        }
+                        if let Err(err) = send_res {
+                            if !err.contains("request_not_found") {
+                                return Err(format!(
+                                    "Impossibile rifiutare la richiesta (verifica la connessione): {err}"
+                                ));
+                            }
+                        }
+                        None
+                    };
+
+                    let friends_path = config_dir.join(FRIENDS_FILENAME);
+                    if let Some(granted_secret) = granted_secret_opt {
+                        let from_vid = req.from_velox_id.trim().to_ascii_uppercase();
+                        let inv_suffix: String = from_vid
+                            .strip_prefix("VLX-")
+                            .unwrap_or(&from_vid)
+                            .chars()
+                            .take(60)
+                            .collect();
+                        let valid_pub = validate_inbox_pubkey_b64(&req.from_inbox_pubkey).ok();
+                        let clean_tag = parse_user_tag(&req.from_tag)
+                            .map(|(u, c)| format_user_tag(&u, &c));
+                        let clean_port = if req.from_port == 0 {
+                            velox_core::DEFAULT_PORT
+                        } else {
+                            req.from_port
+                        };
+                        // [M4] Inbound `local_invite` receives the chosen `access`, while outbound
+                        // `remote_friend` defaults strictly to `AskApproval` (their pre-staged INV-*).
+                        let local_invite = FriendEntry {
+                            velox_id: format!("INV-{inv_suffix}"),
+                            user_tag: clean_tag.clone(),
+                            name: req.from_name.clone(),
+                            cert_sha256: req.from_cert_sha256.clone(),
+                            friend_secret: granted_secret,
+                            access,
+                            os: "invite".to_owned(),
+                            port: clean_port,
+                            lan_ip: req.from_lan_ip.clone(),
+                            public_endpoint: req.from_pub_addr.clone(),
+                            tailscale_ip: req.from_tailscale_ip.clone(),
+                            signaling_server: None,
+                            mac_address: None,
+                            inbox_pubkey: valid_pub.clone(),
+                        };
+                        let remote_friend = FriendEntry {
+                            velox_id: from_vid,
+                            user_tag: clean_tag,
+                            name: req.from_name.clone(),
+                            cert_sha256: req.from_cert_sha256.clone(),
+                            friend_secret: req.proposed_secret.clone(),
+                            access: FriendAccess::AskApproval,
+                            os: req.from_os.clone(),
+                            port: clean_port,
+                            lan_ip: req.from_lan_ip.clone(),
+                            public_endpoint: req.from_pub_addr.clone(),
+                            tailscale_ip: req.from_tailscale_ip.clone(),
+                            signaling_server: None,
+                            mac_address: None,
+                            inbox_pubkey: valid_pub,
+                        };
+                        with_locked_friends_store(&friends_store, |store| {
+                            upsert_pair_and_save_friends(
+                                store,
+                                local_invite,
+                                remote_friend,
+                                &friends_path,
+                            )
+                        })?;
+                    }
+
+                    // [A4] Record handled ID and remove from local `pending_friend_requests.json`
+                    // atomically under the shared friends lock to prevent in-flight poll resurrection.
+                    let _ = crate::service::with_friends_store_lock(|| {
+                        let _ = crate::service::record_handled_cloud_friend_request(
+                            &config_dir,
+                            &req.request_id,
+                        );
+                        let mut current =
+                            crate::service::load_pending_cloud_friend_requests(&config_dir);
+                        current.retain(|r| r.request_id != req.request_id);
+                        crate::service::save_pending_cloud_friend_requests(&config_dir, &current)
+                    });
+
+                    if accepted {
+                        Ok(format!("{} aggiunto alla Lista Amici!", req.from_name))
+                    } else {
+                        Ok(format!("Richiesta di {} rifiutata.", req.from_name))
+                    }
+                })()
+                .map_or_else(|e| (e, true), |msg| (msg, !accepted));
+
+                if let Ok(mut slot) = result_slot.lock() {
+                    *slot = Some(outcome);
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_CLOUD_FRESP_DONE);
+            });
+
+        if spawn_res.is_err() {
+            ctx.cloud_fresp_in_flight.store(false, Ordering::Release);
+            set_home_feedback(ctx, "Impossibile rispondere alla richiesta.".to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    unsafe fn sync_pending_cloud_requests_and_toasts(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        alert_on_new: bool,
+    ) {
+        let mut needs_repaint = false;
+
+        // 1. Reload persistent incoming cloud friend requests when file mtime/size changes.
+        let pending_path = ctx.config.config_dir.join(PENDING_FRIEND_REQUESTS_FILENAME);
+        let new_stamp = file_mtime_stamp(&pending_path);
+        let stamp_changed = ctx.state.borrow().last_pending_fr_stamp != new_stamp;
+        if stamp_changed {
+            let loaded = crate::service::load_pending_cloud_friend_requests(&ctx.config.config_dir);
+            let mut has_brand_new = false;
+            {
+                let mut st = ctx.state.borrow_mut();
+                st.last_pending_fr_stamp = new_stamp;
+                for r in &loaded {
+                    if st.alerted_cloud_request_ids.insert(r.request_id.clone()) {
+                        has_brand_new = true;
+                    }
+                }
+                if st.pending_cloud_requests != loaded {
+                    st.pending_cloud_requests = loaded;
+                    needs_repaint = true;
+                }
+            }
+            if has_brand_new && alert_on_new {
+                let fw = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                    uCount: 4,
+                    dwTimeout: 0,
+                };
+                let _ = FlashWindowEx(&fw);
+                play_approval_beep();
+                if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                needs_repaint = true;
+            }
+        }
+
+        // 2. Consume any cloud friend response toast (e.g. "{tag} ha accettato la tua richiesta!").
+        if let Some((msg, is_err)) =
+            crate::service::take_cloud_friend_toast(&ctx.config.config_dir)
+        {
+            sync_live_status_from_sources(ctx);
+            rebuild_combo_from_store(ctx);
+            set_home_feedback(ctx, msg, is_err);
+            spawn_background_peer_refresh(hwnd, ctx, false);
+            needs_repaint = true;
+        }
+
+        if needs_repaint {
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -6577,6 +8316,153 @@ mod platform {
                     }
                 }
             }
+            DashboardHit::CopyMyTag => {
+                sync_live_status_from_sources(ctx);
+                let tag = {
+                    let st = ctx.state.borrow();
+                    st.live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag())
+                        .unwrap_or_else(|| st.live.velox_id.clone())
+                };
+                let ok = write_clipboard_text(&tag);
+                set_home_feedback(
+                    ctx,
+                    if ok {
+                        format!("Tag {tag} copiato negli appunti!")
+                    } else {
+                        "Errore copia negli appunti.".to_owned()
+                    },
+                    !ok,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QrCopyTag => {
+                let tag = {
+                    let st = ctx.state.borrow();
+                    st.live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag())
+                        .unwrap_or_else(|| st.live.velox_id.clone())
+                };
+                let ok = write_clipboard_text(&tag);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = if ok {
+                        format!("Tag {tag} copiato!")
+                    } else {
+                        "Errore copia negli appunti.".to_owned()
+                    };
+                    st.qr_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QrCopyCode => {
+                sync_live_status_from_sources(ctx);
+                let code = {
+                    let st = ctx.state.borrow();
+                    normalize_access_code(&st.live.pairing_code)
+                        .unwrap_or_else(|| st.live.pairing_code.clone())
+                };
+                let ok = !code.trim().is_empty() && write_clipboard_text(&code);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = if ok {
+                        format!("Codice di accesso {code} copiato!")
+                    } else {
+                        "Codice di accesso non ancora pronto.".to_owned()
+                    };
+                    st.qr_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QrCopyLink => {
+                sync_live_status_from_sources(ctx);
+                let link_res = {
+                    let st = ctx.state.borrow();
+                    let own_tag = st
+                        .live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag());
+                    build_shareable_pair_link(&st.live, own_tag.as_deref())
+                };
+                match link_res {
+                    Ok(uri) => {
+                        let ok = write_clipboard_text(&uri);
+                        let mut st = ctx.state.borrow_mut();
+                        st.qr_feedback = if ok {
+                            "Link di accesso completo copiato negli appunti!".to_owned()
+                        } else {
+                            "Errore copia negli appunti.".to_owned()
+                        };
+                        st.qr_feedback_is_err = !ok;
+                    }
+                    Err(err) => {
+                        let mut st = ctx.state.borrow_mut();
+                        st.qr_feedback = err;
+                        st.qr_feedback_is_err = true;
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ConnectUniversalInput => {
+                let query = ctx.state.borrow().search_query.clone();
+                if launch_universal_target_viewer(hwnd, ctx, &query) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        "Link o codice di accesso non riconosciuto.".to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::AcceptCloudFriendAlways(idx) => {
+                let maybe_req = ctx.state.borrow().pending_cloud_requests.get(idx).cloned();
+                if let Some(req) = maybe_req {
+                    spawn_background_cloud_friend_response(
+                        hwnd,
+                        ctx,
+                        req,
+                        true,
+                        FriendAccess::Unattended,
+                    );
+                }
+            }
+            DashboardHit::AcceptCloudFriendAsk(idx) => {
+                let maybe_req = ctx.state.borrow().pending_cloud_requests.get(idx).cloned();
+                if let Some(req) = maybe_req {
+                    spawn_background_cloud_friend_response(
+                        hwnd,
+                        ctx,
+                        req,
+                        true,
+                        FriendAccess::AskApproval,
+                    );
+                }
+            }
+            DashboardHit::DenyCloudFriend(idx) => {
+                let maybe_req = ctx.state.borrow().pending_cloud_requests.get(idx).cloned();
+                if let Some(req) = maybe_req {
+                    spawn_background_cloud_friend_response(
+                        hwnd,
+                        ctx,
+                        req,
+                        false,
+                        FriendAccess::AskApproval,
+                    );
+                }
+            }
+            DashboardHit::CloudAddFriend(idx) => {
+                let maybe_peer = ctx.state.borrow().cloud_search_results.get(idx).cloned();
+                if let Some(peer) = maybe_peer {
+                    spawn_background_friend_request(hwnd, ctx, peer.user_tag);
+                }
+            }
             DashboardHit::NavSelect(view) => {
                 set_active_view(hwnd, ctx, view);
             }
@@ -6584,10 +8470,13 @@ mod platform {
                 focus_search_edit(hwnd, ctx);
             }
             DashboardHit::ClearSearch => {
+                let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.suppress_search_change = true;
                     st.search_query.clear();
+                    st.cloud_search_results.clear();
+                    st.cloud_search_loading = false;
                     st.grid_scroll_y = 0.0;
                 }
                 set_window_text(ctx.edit_search, "");
@@ -6738,6 +8627,8 @@ mod platform {
                         }
                     }
                     st.show_qr_modal = true;
+                    st.qr_feedback.clear();
+                    st.qr_feedback_is_err = false;
                     st.hovered = None;
                     st.pressed = None;
                 }
@@ -7096,6 +8987,16 @@ mod platform {
                 let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
                     s.host_allow_public_wan = allow;
                 });
+            }
+            DashboardHit::SettingCloudSignalingEnabled(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.cloud_signaling_enabled = enabled;
+                });
+                if !enabled {
+                    let mut st = ctx.state.borrow_mut();
+                    st.cloud_search_results.clear();
+                    st.cloud_search_loading = false;
+                }
             }
             DashboardHit::OpenManualConnectModal => {
                 let last_target = load_last_target(&ctx.config.config_dir).unwrap_or_default();
@@ -7733,6 +9634,7 @@ mod platform {
                     let ctx = &*ptr;
                     sync_live_status_from_sources(ctx);
                     sync_pending_approval_from_disk(hwnd, ctx, true);
+                    sync_pending_cloud_requests_and_toasts(hwnd, ctx, true);
                     if is_window_visible_and_active(hwnd) {
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
@@ -7747,15 +9649,94 @@ mod platform {
                 }
                 LRESULT(0)
             }
+            WM_VELOX_CLOUD_SEARCH_DONE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some((seq, results)) = ctx
+                        .cloud_search_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        if st.cloud_search_seq == seq {
+                            st.cloud_search_results = results;
+                            st.cloud_search_loading = false;
+                            st.grid_scroll_y = 0.0;
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_CLOUD_FRESP_DONE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some((msg, is_err)) = ctx
+                        .cloud_fresp_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                    {
+                        set_home_feedback(ctx, msg, is_err);
+                    }
+                    ctx.state.borrow_mut().last_pending_fr_stamp = None;
+                    sync_pending_cloud_requests_and_toasts(hwnd, ctx, false);
+                    sync_live_status_from_sources(ctx);
+                    rebuild_combo_from_store(ctx);
+                    spawn_background_peer_refresh(hwnd, ctx, false);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_CODE_CONNECT_READY => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(res) = ctx
+                        .code_connect_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                    {
+                        match res {
+                            Ok(launch) => {
+                                spawn_viewer_process_with_env(
+                                    hwnd,
+                                    ctx,
+                                    &launch.label,
+                                    launch.args,
+                                    launch.extra_env,
+                                );
+                            }
+                            Err(msg) => {
+                                set_active_view_feedback(ctx, msg, true);
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
-                if wparam.0 == TIMER_LIVE_STATUS_ID && !ptr.is_null() {
+                if wparam.0 == TIMER_CLOUD_SEARCH_ID && !ptr.is_null() {
+                    let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
+                    let ctx = &*ptr;
+                    let q = ctx.state.borrow().search_query.trim().to_owned();
+                    if q.len() >= 3
+                        && !q.starts_with('/')
+                        && parse_home_search_connect_input(&q).is_none()
+                    {
+                        spawn_background_cloud_search(hwnd, ctx, q);
+                    }
+                } else if wparam.0 == TIMER_LIVE_STATUS_ID && !ptr.is_null() {
                     let ctx = &*ptr;
                     if crate::service::poll_show_existing_ui_event() && !ctx.modal_open.get() {
                         show_dashboard_window(hwnd);
                     }
-                    // Always check for pending in-app approvals (backup to kernel event watcher),
+                    // Always check for pending in-app approvals AND incoming cloud friend requests,
                     // even while hidden/minimized in Tray.
                     sync_pending_approval_from_disk(hwnd, ctx, true);
+                    sync_pending_cloud_requests_and_toasts(hwnd, ctx, true);
                     let visible_now = is_window_visible_and_active(hwnd);
                     if !visible_now {
                         // Quiet-When-Idle battery optimization: 0 discovery refreshes and 0 GPU
@@ -8115,17 +10096,32 @@ mod platform {
                                 .user_tag
                                 .clone()
                                 .or_else(|| st.settings.current_user_tag());
-                            let has_tag_cta = resolve_direct_tag_search_cta(
-                                &st.search_query,
-                                &st.combo_items,
-                                own_tag.as_deref(),
-                            )
-                            .is_some();
-                            let max_scroll = compute_grid_max_scroll_with_banner(
-                                cards.len(),
+                            let has_universal =
+                                resolve_universal_connect_cta(&st.search_query).is_some();
+                            let has_tag_cta = !has_universal
+                                && resolve_direct_tag_search_cta(
+                                    &st.search_query,
+                                    &st.combo_items,
+                                    own_tag.as_deref(),
+                                )
+                                .is_some_and(|cand| {
+                                    !st.cloud_search_results
+                                        .iter()
+                                        .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
+                                });
+                            let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
+                                card_count: cards.len(),
                                 has_active_client,
+                                has_universal_cta: has_universal,
+                                pending_friend_count: st.pending_cloud_requests.len(),
+                                cloud_search_count: if has_universal {
+                                    0
+                                } else {
+                                    st.cloud_search_results.len()
+                                },
+                                cloud_search_loading: st.cloud_search_loading && !has_universal,
                                 has_tag_cta,
-                            );
+                            });
                             if max_scroll > 0.0 {
                                 let next = (st.grid_scroll_y - (delta as f32 / 120.0) * 44.0)
                                     .clamp(0.0, max_scroll);
@@ -8181,10 +10177,30 @@ mod platform {
                             let suppressed = ctx.state.borrow().suppress_search_change;
                             if !suppressed {
                                 let new_q = read_window_text(ctx.edit_search);
-                                {
+                                let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
+                                let trimmed = new_q.trim().to_owned();
+                                let should_cloud_search = {
                                     let mut st = ctx.state.borrow_mut();
                                     st.search_query = new_q;
                                     st.grid_scroll_y = 0.0;
+                                    let eligible = trimmed.len() >= 3
+                                        && !trimmed.starts_with('/')
+                                        && parse_home_search_connect_input(&trimmed).is_none()
+                                        && st.settings.effective_cloud_signaling_url().is_some();
+                                    if !eligible {
+                                        st.cloud_search_seq = st.cloud_search_seq.wrapping_add(1);
+                                        st.cloud_search_results.clear();
+                                        st.cloud_search_loading = false;
+                                    }
+                                    eligible
+                                };
+                                if should_cloud_search {
+                                    let _ = SetTimer(
+                                        hwnd,
+                                        TIMER_CLOUD_SEARCH_ID,
+                                        CLOUD_SEARCH_DEBOUNCE_MS,
+                                        None,
+                                    );
                                 }
                                 sync_dashboard_edit_visibility(hwnd, ctx);
                                 let _ = InvalidateRect(hwnd, None, false);
@@ -8277,6 +10293,7 @@ mod platform {
             }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
+                let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     cancel_pending_approval_if_open(ctx);
@@ -8386,6 +10403,7 @@ mod platform {
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: Some("sig.example:47985".to_owned()),
                 mac_address: None,
+                inbox_pubkey: None,
             };
 
             let args = build_friend_launch_args(&friend, None, "ultra", "hevc", &defaults)
@@ -8525,6 +10543,7 @@ mod platform {
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let lan_velox = DiscoveredNamePeer {
                 name: "Portatile-Lavoro".to_owned(),
@@ -8716,6 +10735,7 @@ mod platform {
                 tailscale_ip: None,
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let mut store = FriendsStore {
                 entries: vec![existing.clone()],
@@ -8820,11 +10840,145 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 18, 2));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 19, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.18.0")
+                    > parse_velox_window_version("Velox v0.18.2")
             );
+        }
+
+        #[test]
+        fn cloud_launch_args_shareable_link_and_universal_connect_cta() {
+            let defaults = VeloxSettings::default();
+            let friend = FriendEntry {
+                velox_id: "VLX-7F3A-9C1B".to_owned(),
+                user_tag: Some("MarcoPC#12345".to_owned()),
+                name: "Marco-PC".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "SECRET-FRIEND-TOKEN-99".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let cloud_ctx = super::CloudLaunchContext {
+                cloud_url: "https://velox-signaling.vercel.app",
+                from_velox_id: "VLX-1111-2222",
+                target_velox_id: "VLX-7F3A-9C1B",
+            };
+            let args = super::build_friend_launch_args_with_cloud(
+                &friend,
+                None,
+                Some(cloud_ctx),
+                "auto",
+                "h264",
+                &defaults,
+            )
+            .expect("cloud-only friend args must succeed without LAN/TS IPs");
+            assert!(args.contains(&"--cloud-url".to_owned()));
+            assert!(args.contains(&"https://velox-signaling.vercel.app".to_owned()));
+            assert!(args.contains(&"--cloud-from-id".to_owned()));
+            assert!(args.contains(&"VLX-1111-2222".to_owned()));
+            assert!(args.contains(&"--cloud-target-id".to_owned()));
+            assert!(args.contains(&"VLX-7F3A-9C1B".to_owned()));
+            // Owner token must NEVER appear in argv.
+            assert!(!args.iter().any(|a| a.contains("VELOX_CLOUD_OWNER_TOKEN")));
+
+            // Shareable pair link contains lan, ts, pub, tag, pin and parses cleanly universally.
+            let live = super::LiveDisplayInfo {
+                port: 47984,
+                pairing_code: "AB23-CD45".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                velox_id: "VLX-1111-2222".to_owned(),
+                user_tag: Some("Alice#12345".to_owned()),
+                device_name: "Alice-PC".to_owned(),
+                host_accepting_connections: true,
+                lan_ip: "192.168.1.50".to_owned(),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
+                public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                pairing_uri: String::new(),
+                tailscale_uri: None,
+                signaling_server: None,
+                running_as_system: false,
+                service_online: true,
+                active_client: None,
+            };
+            let link = super::build_shareable_pair_link(&live, Some("Alice#12345"))
+                .expect("build shareable link");
+            assert!(link.contains("&lan=192.168.1.50"));
+            assert!(link.contains("&ts=100.64.0.10"));
+            assert!(link.contains("&pub=203.0.113.8%3A47984"));
+            assert!(link.contains("&id=VLX-1111-2222"));
+            assert!(link.contains("&tag=Alice%2312345"));
+            assert!(super::resolve_universal_connect_cta(&link).is_some());
+
+            // [B4] Extended pair URI parses `&id=` and forwards Cloud Punch args cleanly.
+            let ext = velox_core::security::parse_extended_pairing_uri(&link)
+                .expect("parse extended shareable link");
+            assert_eq!(ext.velox_id.as_deref(), Some("VLX-1111-2222"));
+            let pair_cloud_args = super::build_extended_pair_launch_args(
+                &ext,
+                Some(super::CloudLaunchContext {
+                    cloud_url: "https://velox-signaling.vercel.app",
+                    from_velox_id: "VLX-9999-8888",
+                    target_velox_id: "VLX-1111-2222",
+                }),
+                "auto",
+                "h264",
+                &defaults,
+            )
+            .expect("build extended pair args");
+            assert!(pair_cloud_args.contains(&"--endpoints".to_owned()));
+            assert!(pair_cloud_args.contains(&"--cloud-url".to_owned()));
+            assert!(pair_cloud_args.contains(&"--cloud-from-id".to_owned()));
+            assert!(pair_cloud_args.contains(&"VLX-9999-8888".to_owned()));
+            assert!(pair_cloud_args.contains(&"--cloud-target-id".to_owned()));
+            assert!(pair_cloud_args.contains(&"VLX-1111-2222".to_owned()));
+
+            // [B4] `velox://qr?...` launch args forward Cloud Punch flags and optional PIN.
+            let qr_uri = velox_core::qr::build_velox_qr_uri(&velox_core::qr::QrPairTarget {
+                velox_id: "VLX-1111-2222".to_owned(),
+                user_tag: Some("Alice#12345".to_owned()),
+                name: "Alice-PC".to_owned(),
+                lan_ip: Some("192.168.1.50".to_owned()),
+                tailscale_ip: None,
+                port: 47984,
+                cert_sha256: TEST_SHA.to_owned(),
+            })
+            .expect("build qr uri");
+            let qr_args = super::build_qr_launch_args_with_cloud(
+                &qr_uri,
+                "AB23-CD45",
+                Some(super::CloudLaunchContext {
+                    cloud_url: "https://velox-signaling.vercel.app",
+                    from_velox_id: "VLX-9999-8888",
+                    target_velox_id: "VLX-1111-2222",
+                }),
+                "auto",
+                "h264",
+                &defaults,
+            )
+            .expect("build qr cloud args");
+            assert!(qr_args.contains(&"--pair".to_owned()));
+            assert!(qr_args.contains(&"--pin".to_owned()));
+            assert!(qr_args.contains(&"AB23-CD45".to_owned()));
+            assert!(qr_args.contains(&"--cloud-target-id".to_owned()));
+            assert!(qr_args.contains(&"VLX-1111-2222".to_owned()));
+
+            // [A3] Explicit 8-char Access Code triggers universal connect CTA in Home,
+            // while normal 8-letter names like "Computer" or "Giovanni" must NOT be hijacked!
+            let code_cta = super::resolve_universal_connect_cta("ab23-cd45")
+                .expect("8-char code CTA");
+            assert!(code_cta.title.contains("AB23-CD45"));
+            assert!(super::resolve_universal_connect_cta("AB23CD45").is_some());
+            assert!(super::resolve_universal_connect_cta("Computer").is_none());
+            assert!(super::resolve_universal_connect_cta("Giovanni").is_none());
+            assert!(super::resolve_universal_connect_cta("Notebook").is_none());
         }
 
         #[test]
@@ -8844,6 +10998,7 @@ mod platform {
                     tailscale_ip: None,
                     signaling_server: None,
                     mac_address: None,
+                    inbox_pubkey: None,
                 },
                 online: true,
             };
@@ -8915,6 +11070,7 @@ mod platform {
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let local_inv = FriendEntry {
                 velox_id: "INV-7391-ABCD".to_owned(),
@@ -8930,6 +11086,7 @@ mod platform {
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
 
             upsert_pair_and_save_friends(&mut store, local_inv, remote, &friends_path)
@@ -8970,6 +11127,7 @@ mod platform {
                 tailscale_ip: None,
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let discovered_b = crate::discovery::DiscoveredNamePeer {
                 name: "PC-Fisso-Casa".to_owned(),
@@ -9098,6 +11256,7 @@ mod platform {
                         tailscale_ip: None,
                         signaling_server: None,
                         mac_address: None,
+                        inbox_pubkey: None,
                     },
                     FriendEntry {
                         velox_id: "VLX-NOMAC-2222".to_owned(),
@@ -9113,6 +11272,7 @@ mod platform {
                         tailscale_ip: None,
                         signaling_server: None,
                         mac_address: None,
+                        inbox_pubkey: None,
                     },
                 ],
             };
@@ -9230,6 +11390,7 @@ mod platform {
                 super::DeviceCardVm {
                     index: 0,
                     title: "Offline-PC".to_owned(),
+                    user_tag: None,
                     icon: super::DeviceIconKind::WindowsPc,
                     online: false,
                     saved: true,
@@ -9238,6 +11399,7 @@ mod platform {
                 super::DeviceCardVm {
                     index: 3,
                     title: "Online-PC".to_owned(),
+                    user_tag: None,
                     icon: super::DeviceIconKind::WindowsPc,
                     online: true,
                     saved: true,
@@ -9270,6 +11432,7 @@ mod platform {
                 tailscale_ip: None,
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let f2 = FriendEntry {
                 velox_id: "VLX-2222-2222".to_owned(),

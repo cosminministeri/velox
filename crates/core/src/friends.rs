@@ -252,6 +252,8 @@ pub struct FriendEntry {
     pub signaling_server: Option<String>,
     #[serde(default)]
     pub mac_address: Option<String>,
+    #[serde(default)]
+    pub inbox_pubkey: Option<String>,
 }
 
 fn clean_opt_field(value: Option<String>) -> Option<String> {
@@ -333,6 +335,10 @@ impl FriendEntry {
                 return Err("invalid mac_address".to_owned());
             }
         }
+        if let Some(ref ipk) = self.inbox_pubkey {
+            crate::cloud_signaling::validate_inbox_pubkey_b64(ipk)
+                .map_err(|_| "invalid inbox_pubkey".to_owned())?;
+        }
         Ok(())
     }
 
@@ -352,6 +358,7 @@ impl FriendEntry {
             .mac_address
             .as_deref()
             .and_then(crate::wol::normalize_mac_address);
+        self.inbox_pubkey = clean_opt_field(self.inbox_pubkey);
         self.validate()?;
         Ok(self)
     }
@@ -434,9 +441,17 @@ impl FriendsStore {
                 .and_then(|e| e.mac_address.as_deref())
                 .and_then(crate::wol::normalize_mac_address);
         }
+        if clean.inbox_pubkey.is_none() {
+            clean.inbox_pubkey = self
+                .entries
+                .iter()
+                .find(|e| e.velox_id.eq_ignore_ascii_case(&clean.velox_id))
+                .and_then(|e| e.inbox_pubkey.clone());
+        }
 
         if !incoming_is_invite && clean.access == FriendAccess::Unattended {
             let mut preserved_mac = clean.mac_address.clone();
+            let mut preserved_inbox_pubkey = clean.inbox_pubkey.clone();
             // Deduplicate lower-privilege RemoteFriend duplicates for the exact same remote device
             // (preserving `INV-*` LocalInvite auth secrets so incoming peers are never broken).
             self.entries.retain(|existing| {
@@ -458,15 +473,21 @@ impl FriendsStore {
                     || same_tag;
                 let drop_entry =
                     same_device && access_rank(existing.access) <= access_rank(clean.access);
-                if drop_entry && preserved_mac.is_none() {
-                    preserved_mac = existing
-                        .mac_address
-                        .as_deref()
-                        .and_then(crate::wol::normalize_mac_address);
+                if drop_entry {
+                    if preserved_mac.is_none() {
+                        preserved_mac = existing
+                            .mac_address
+                            .as_deref()
+                            .and_then(crate::wol::normalize_mac_address);
+                    }
+                    if preserved_inbox_pubkey.is_none() {
+                        preserved_inbox_pubkey = existing.inbox_pubkey.clone();
+                    }
                 }
                 !drop_entry
             });
             clean.mac_address = preserved_mac;
+            clean.inbox_pubkey = preserved_inbox_pubkey;
         }
 
         if let Some(existing) = self
@@ -565,6 +586,9 @@ pub fn encode_friend_code(entry: &FriendEntry) -> Result<String, SecurityError> 
     if let Some(ref mac) = clean.mac_address {
         let _ = write!(&mut uri, "&mac={}", percent_encode_component(mac));
     }
+    if let Some(ref ipk) = clean.inbox_pubkey {
+        let _ = write!(&mut uri, "&ipk={}", percent_encode_component(ipk));
+    }
     if clean.access != FriendAccess::AskApproval {
         let _ = write!(&mut uri, "&access={}", clean.access.as_str());
     }
@@ -606,6 +630,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
     let mut ts: Option<String> = None;
     let mut sig: Option<String> = None;
     let mut mac: Option<String> = None;
+    let mut ipk: Option<String> = None;
     let mut access = FriendAccess::AskApproval;
     let mut seen_keys = HashSet::new();
 
@@ -646,6 +671,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
             "sig" => sig = Some(percent_decode_component(v)?),
             "tag" => tag = Some(percent_decode_component(v)?),
             "mac" => mac = Some(percent_decode_component(v)?),
+            "ipk" => ipk = Some(percent_decode_component(v)?),
             "access" => {
                 let decoded = percent_decode_component(v)?;
                 access = FriendAccess::parse_str(&decoded).ok_or_else(|| {
@@ -673,6 +699,7 @@ pub fn decode_friend_code(uri: &str) -> Result<FriendEntry, SecurityError> {
         tailscale_ip: ts,
         signaling_server: sig,
         mac_address: mac,
+        inbox_pubkey: ipk,
     };
     entry
         .normalized()
@@ -879,7 +906,8 @@ fn serialize_friends_store_json(store: &FriendsStore) -> String {
             true,
         );
         push_json_opt_str_field(&mut out, "user_tag", entry.user_tag.as_deref(), true);
-        push_json_opt_str_field(&mut out, "mac_address", entry.mac_address.as_deref(), false);
+        push_json_opt_str_field(&mut out, "mac_address", entry.mac_address.as_deref(), true);
+        push_json_opt_str_field(&mut out, "inbox_pubkey", entry.inbox_pubkey.as_deref(), false);
         out.push_str("    }");
         if idx + 1 < store.entries.len() {
             out.push(',');
@@ -1152,6 +1180,7 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
     let mut tailscale_ip = None;
     let mut signaling_server = None;
     let mut mac_address = None;
+    let mut inbox_pubkey = None;
 
     for (k, v) in fields {
         match (k.as_str(), v) {
@@ -1179,6 +1208,8 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
             ("user_tag", JsonValue::Null) => user_tag = None,
             ("mac_address", JsonValue::Str(s)) => mac_address = Some(s),
             ("mac_address", JsonValue::Null) => mac_address = None,
+            ("inbox_pubkey", JsonValue::Str(s)) => inbox_pubkey = Some(s),
+            ("inbox_pubkey", JsonValue::Null) => inbox_pubkey = None,
             (
                 _,
                 JsonValue::Null
@@ -1205,6 +1236,7 @@ fn json_entry_from_object(fields: Vec<(String, JsonValue)>) -> Result<FriendEntr
         tailscale_ip,
         signaling_server,
         mac_address,
+        inbox_pubkey,
     };
     entry.normalized()
 }
@@ -1267,6 +1299,7 @@ mod tests {
             tailscale_ip: Some("100.64.10.20".to_owned()),
             signaling_server: Some("sig.velox.example:47985".to_owned()),
             mac_address: Some("02:1A:2B:3C:4D:5E".to_owned()),
+            inbox_pubkey: Some("hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=".to_owned()),
         }
     }
 
@@ -1307,6 +1340,7 @@ mod tests {
             tailscale_ip: None,
             signaling_server: None,
             mac_address: None,
+            inbox_pubkey: None,
             ..entry
         };
         let min_uri = encode_friend_code(&minimal).expect("encode minimal");
@@ -1511,6 +1545,7 @@ mod tests {
         assert_eq!(store.entries.len(), 1);
         assert_eq!(store.entries[0].user_tag, None);
         assert_eq!(store.entries[0].mac_address, None);
+        assert_eq!(store.entries[0].inbox_pubkey, None);
 
         // Upsert entry with user_tag and verify case-insensitive lookup.
         let mut tagged = sample_entry();
@@ -1594,14 +1629,29 @@ mod tests {
         );
 
         // Direct validate rejects raw unnormalized/invalid MAC.
-        let mut raw_bad = entry;
+        let mut raw_bad = entry.clone();
         raw_bad.mac_address = Some("01:00:5E:00:00:01".to_owned());
         assert!(raw_bad.validate().is_err());
 
-        // JSON persistence preserves mac_address cleanly.
+        // JSON persistence preserves mac_address and inbox_pubkey cleanly.
         let json = serialize_friends_store_json(&store);
         assert!(json.contains("\"mac_address\": \"D8:BB:C1:AA:BB:CC\""));
+        assert!(json.contains("\"inbox_pubkey\": \"hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=\""));
         let reparsed = parse_friends_store_json(&json).expect("reparse json");
         assert_eq!(reparsed, store);
+
+        // inbox_pubkey preservation across upsert(None) and invalid key rejection.
+        let mut no_ipk = entry.clone();
+        no_ipk.inbox_pubkey = None;
+        store.upsert(no_ipk).expect("upsert without inbox_pubkey");
+        assert_eq!(
+            store
+                .find_by_id(&entry.velox_id)
+                .and_then(|e| e.inbox_pubkey.as_deref()),
+            entry.inbox_pubkey.as_deref()
+        );
+        let mut bad_ipk = entry;
+        bad_ipk.inbox_pubkey = Some("not-a-32-byte-key".to_owned());
+        assert!(store.upsert(bad_ipk).is_err());
     }
 }

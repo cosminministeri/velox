@@ -34,6 +34,7 @@ import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
 import com.velox.remote.ffi.VeloxClientHandle
+import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.ffi.validateHttpUrlFfi
 import com.velox.remote.tile.VeloxTileBridge
@@ -2093,6 +2094,54 @@ class ActiveClientSession private constructor(
                 initialProfile = profile,
             )
             val clientHandle = VeloxClientHandle.connect(
+                host = host,
+                port = port.coerceIn(1, 65_535).toUShort(),
+                certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
+                pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                clientName = clientName.trim().ifEmpty { "Velox Android" },
+                preferredCodec = preferredCodec,
+                profile = profile,
+                callback = session.callback,
+            )
+            return finalizeConnectedSession(
+                session = session,
+                clientHandle = clientHandle,
+                target = profileTarget(profile),
+                appCtx = resolvedAppCtx,
+                preResolvedReceiveDir = preResolvedReceiveDir,
+            )
+        }
+
+        /**
+         * Connects synchronously to a Velox host using a pre-bound [VeloxPunchSocketHandle]
+         * (STUN + UDP hole-punch + QUIC on the exact same NAT port pinhole).
+         * Must be invoked off the main thread (`Dispatchers.IO`).
+         */
+        @Throws(FfiException::class)
+        fun connectWithPunchSocket(
+            punchSocket: VeloxPunchSocketHandle,
+            host: String,
+            port: Int,
+            certSha256: String?,
+            pairingCode: String?,
+            clientName: String,
+            preferredCodec: FfiCodec,
+            profile: FfiQualityProfile,
+            context: Context? = null,
+        ): ActiveClientSession {
+            val resolvedAppCtx = (context ?: defaultAppContext)?.applicationContext
+            val preResolvedReceiveDir = resolvedAppCtx?.let { FileSyncStorage.resolveReceiveDir(it) }
+            val hostLabel = if (host.contains(':') && !host.startsWith('[')) {
+                "[$host]:$port"
+            } else {
+                "$host:$port"
+            }
+            val session = ActiveClientSession(
+                hostLabel = hostLabel,
+                initialProfile = profile,
+            )
+            val clientHandle = VeloxClientHandle.connectWithPunchSocket(
+                punchSocket = punchSocket,
                 host = host,
                 port = port.coerceIn(1, 65_535).toUShort(),
                 certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },

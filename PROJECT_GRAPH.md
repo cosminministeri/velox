@@ -3,7 +3,10 @@
 > Mappa di navigazione del progetto (aggiornare a ogni aggiunta/spostamento di moduli, simboli pubblici o dipendenze).
 
 ## 0. Stato Progetto & Matrice Dispositivi
-- **Stato attuale:** **TUTTE LE FASI 1–5 + PARSEC KILLER + AG-SYNC BIDIREZIONALE + HOSTING OPT-IN + FORTRESS SECURITY + ALWAYS-ADMIN ZERO-UAC + DIRECTX 12 OPZIONALE + KICK/BLOCCA DAL BADGE + SISTEMA AMICI `Username#12345` + ZERO-FRICTION UI PC/ANDROID + QR CODE NATIVO + mDNS/UDP RICERCA PER NOME + TWINDESK KILLER (`fx2` RESUMABLE, EDGE-KVM, `tdv2`, WoL, MEDIA, REZUME, CRONOLOGIA APPUNTI, QUICK TILE, STYLUS, `Ctrl+K`, QUIET-WHEN-IDLE) + IN-APP DIRECT2D APPROVAL MODAL & PUBLIC-WIFI PER-NIC LAN DISCOVERY (`v0.18.2`) IMPLEMENTATE, VERIFICATE & AUDITATE (`v0.18.2`, `313/313` test Rust OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`, zero riferimenti personali hardcoded)**
+- **Stato attuale:** **TUTTE LE FASI 1–5 + PARSEC KILLER + AG-SYNC BIDIREZIONALE + HOSTING OPT-IN + FORTRESS SECURITY + ALWAYS-ADMIN ZERO-UAC + DIRECTX 12 OPZIONALE + KICK/BLOCCA DAL BADGE + SISTEMA AMICI `Username#12345` + ZERO-FRICTION UI PC/ANDROID + QR CODE NATIVO + mDNS/UDP RICERCA PER NOME + TWINDESK KILLER + IN-APP DIRECT2D APPROVAL MODAL & PUBLIC-WIFI PER-NIC LAN + GLOBAL CLOUD SIGNALING ZERO-KNOWLEDGE (`https://velox-signaling.vercel.app`), RICERCA MONDIALE AMICI IN HOME, NOTIFICHE PERSISTENTI AMICIZIA, TAG `#XXXXX` IN HOME, CODICE ACCESSO 8-CHAR & LINK UNIVERSALI (`v0.19.0`) IMPLEMENTATE, VERIFICATE & AUDITATE (2 ROUND AUDIT OSTILE ISOLATO PASS — `v0.19.0`, `341/341` test Rust OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`)**
+  - **Global Cloud Signaling Zero-Knowledge, Ricerca Mondiale Amici & Notifiche Persistenti (`v0.19.0`, `signaling-cloud/`, `cloud_signaling.rs`, `cloud_punch.rs`, `CloudSignalingClient.kt`, `security.rs`, `transport.rs`, `lib.rs`, `service.rs`, `ui_d2d.rs`, `tray.rs`, `ConnectScreen.kt`, `VeloxScreenHostService.kt`):**
+    - **Micro-server Globale 24/7 su Vercel (`signaling-cloud/`, `https://velox-signaling.vercel.app`, `fra1`):** zero video/audio/input sul server, 100% E2E zero-knowledge con **RFC 7748 X25519 constant-time pure-Rust + `ring` HKDF-SHA256 + AES-256-GCM** (`Drop` zeroize su `InboxKeypair`) condiviso byte-per-byte via UniFFI tra Windows e Android. Chiavi dedicate `pack:<target>:<punchId>` (`GET /api/v1/punch-ack`) anti-race cross-processo, verifica server+client `sent_friend_requests.json` anti-injection, anti-replay `±60s` + `recentPunchIds`, validazione letterale IP zero-DNS (`validate_punch_target_addr` / `isSafePunchTargetAddr`), rate-limit `x-vercel-forwarded-for`, e **live STUN `:47984`** demuxato su `VeloxMuxUdpSocket` senza indebolire il Stealth Blackhole WAN.
+    - **Home PC & Android (`v0.19.0`):** ripristinato **`Username#12345`** + 1-click **`Copia Tag`** in evidenza nella Home; barra di ricerca rapida mondiale (`LAN` + `Tailscale` + `Trovati nel mondo` per `Nome#12345` o prefisso `>= 3` char); banner notifiche persistenti **`Richieste di amicizia in attesa (N)`** in cima alla Home (con `handled_friend_requests.json` anti-resurrezione + notifica Android di sistema); Lista Amici con presenza `Online` globale; QR Modal con **Tag + Codice di Accesso 8-char (`XXXX-XXXX`) + `Copia Link` (`velox://pair?...&lan=&ts=&pub=&id=&tag=`)**; bottone **`Codice / Link`** in Home e supporto universale `velox://pair`, `velox://qr`, `velox://friend` e codice 8-char con **Cloud STUN Hole-Punching P2P** automatico (`VeloxPunchSocketHandle` / `prepare_cloud_punched_socket`).
   - **In-App Approval Modal, Public Wi-Fi LAN Firewall & Per-NIC Discovery (`v0.18.1`, `service.rs`, `discovery.rs`, `lib.rs`, `ui_d2d.rs`, `tray.rs`, `updater.rs`, `TailscalePeerDiscovery.kt`, `ConnectScreen.kt`, `install-host-elevated.ps1`):**
     - **Modale Direct2D In-App di Approvazione (`480×360` DIP, `ui_d2d.rs` + `tray.rs` + `service.rs` + `lib.rs`):** sostituisce i popup invisibili `WTSSendMessageW` con un modal nativo dentro `Velox.exe` (`CODICE DI SICUREZZA` in Consolas 28pt, badge semantico separato per provenienza `LAN`/`Tailscale`/`WAN` non oscurabile, 3 pulsanti chiari, `ESC` -> Rifiuta, `SW_RESTORE` + foreground + flash + beep). IPC blindato `SYSTEM + Administrators` (`pending_approval.json` / `pending_decision.json` creati via `CreateFileW`+`SECURITY_ATTRIBUTES` anti-TOCTOU/reparse + eventi `Global\VeloxApprovalRequest/Ack/Decision`), ACK esclusivamente sul thread UI dopo verifica `is_input_desktop_default()` (`OpenInputDesktop` + `CloseDesktop` RAII) e `ModalOpenGuard` (incluso `TrackPopupMenu`), fallback automatico a `WTSSendMessageW` dopo `1.5s` su Lock Screen / UAC / Dashboard chiusa.
     - **LAN Discovery su Wi-Fi/Ethernet "Pubblica" & Per-NIC reale (`service.rs`, `lib.rs`, `discovery.rs`, `TailscalePeerDiscovery.kt`):** regole Firewall LAN (`UDP 47984`, `UDP 47986`, `UDP 5353`) passate a `profile=any` mantenendo stretto `remoteip=LocalSubnet` (zero esposizione WAN); enumerazione reale NIC Windows via `iphlpapi.dll!GetAdaptersAddresses` (`discover_local_lan_ifaces()` con `OnLinkPrefixLength` reale e `compute_subnet_broadcast`) e socket per-NIC LAN paralleli su Android (`255.255.255.255` + directed subnet broadcast, escludendo VPN/Tailscale/virtuali) così Tailscale/Hyper-V/WSL non bloccano mai il discovery locale.
@@ -84,15 +87,17 @@ Parsec ma Meglio/
 ├── PROJECT_GRAPH.md                            # Questa mappa
 ├── docs/assets/                                # `hero-banner.png`, `velox-icon.png`, `windows-dashboard.png`, `android-connect.png`, `android-share.png`
 ├── installer/
-│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 (`Velox-Setup.exe`, `v0.18.2`, `AppPublisher=Velox`)**: `PrivilegesRequired=admin`, pagina custom *"Scegli il tuo Username Velox"* (`--username`, saltata in `/VERYSILENT`), stop pulito `VeloxService`, installa `%ProgramFiles%\Velox\Velox.exe`, `--install-service --silent --no-relaunch --no-desktop-shortcut`, `[UninstallRun]` `--uninstall-service --silent`, 0 warning
+│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 (`Velox-Setup.exe`, `v0.19.0`, `AppPublisher=Velox`)**: `PrivilegesRequired=admin`, pagina custom *"Scegli il tuo Username Velox"* (`--username`, saltata in `/VERYSILENT`), stop pulito `VeloxService`, installa `%ProgramFiles%\Velox\Velox.exe`, `--install-service --silent --no-relaunch --no-desktop-shortcut`, `[UninstallRun]` `--uninstall-service --silent`, 0 warning
+├── signaling-cloud/                            # **Micro-server Globale HTTPS 24/7 Vercel (`fra1`, `https://velox-signaling.vercel.app`)**: `api/v1/index.mjs` (Fluid Compute + `@vercel/functions` Runtime Cache: `/register`, `/unregister`, `/search`, `/presence`, `/friend-request`, `/friend-response` anti-injection, `/inbox`, `/inbox-ack`, `/punch`, `GET/POST /punch-ack` per-punchId, `/connect-code`), `vercel.json`, `test/signaling.test.mjs`
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 │   ├── build-installer.ps1                     # Compila release `Velox.exe` + `ISCC.exe installer\velox.iss` -> `target\release\Velox-Setup.exe` + SHA-256
 │   └── install-host-elevated.ps1               # Script CLI opzionale dev/enterprise (sostituito nelle release da `Velox-Setup.exe`)
 ├── crates/
-│   ├── core/                                   # Crate `velox-core` (113 unit/integration test)
+│   ├── core/                                   # Crate `velox-core` (127 unit/integration test)
 │   │   └── src/
-│   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984), export `fec`, `file_sync`, `settings`, `friends`, `nat`, `qr`, `mdns`, `wol`, `clipboard_history`
+│   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984), export `cloud_signaling`, `fec`, `file_sync`, `settings`, `friends`, `nat`, `qr`, `mdns`, `wol`, `clipboard_history`
+│   │       ├── cloud_signaling.rs              # **E2E Zero-Knowledge Cloud Crypto (`v0.19.0`)**: `DEFAULT_CLOUD_SIGNALING_URL`, RFC 7748 X25519 constant-time pure-Rust + `ring` HKDF-SHA256 + AES-256-GCM, `InboxKeypair` (zeroize on `Drop`), `validate_punch_target_addr` (literal-only zero-DNS), `parse_universal_connect_input` & `parse_home_search_connect_input`, `hash_connect_code`, `derive_mutual_security_code`
 │   │       ├── clipboard_history.rs            # **Cronologia Appunti Sicura (`v0.18.0`, zero-dep)**: `ClipboardHistory` cap 20, 64 KiB, dedup SHA-256, preview single-line 96 char anti-Bidi
 │   │       ├── qr.rs                           # Pure-Rust ISO/IEC 18004 QR Encoder (zero-dep): v1..=16 Byte EC-M, GF(256) RS, `build_velox_qr_uri`/`parse_velox_qr_uri`
 │   │       ├── mdns.rs                         # Pure-Rust mDNS Codec (zero-dep): `_velox._udp.local.` (`224.0.0.251:5353`), PTR/SRV/TXT/A, anti-compression-loop
@@ -100,19 +105,19 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # VideoPacketHeader(16B BE), ControlMessage(Hello..SetHostVolume + **`MediaAction(RemoteMediaAction)` [17]**, **`OpenUrl` [18] `validate_safe_http_url` strict US-ASCII `%[0-9A-Fa-f]{2}`**, **`SetSessionMode { kvm_only }` [19]**), `tdv2` 13B Mouse Datagram (`0x49`), Rich `ClipboardPayload`
 │   │       ├── file_sync.rs                    # **Ag-Sync `fx2`-Beater Resumable Engine (`v0.18.0`)**: `.velox-resume/<sha256>.part` con handle `File` anti-TOCTOU/reparse (`VerifiedLocalResume`), prefix+full SHA-256, `PushStartResumable`/`PullStartResumable` + fallback `v0.17` (`send_push_stream_legacy`/`request_pull_stream_legacy`), Smart Exclude, `StagingCommitter`
 │   │       ├── fec.rs                          # Reed-Solomon sistematico GF(256) (`0x11D`, matrice di Cauchy, Gauss-Jordan 0-RTT recovery)
-│   │       ├── settings.rs                     # `VeloxSettings` (+ **`kvm_edge: KvmEdge`**, **`kvm_target_velox_id`**, `device_name`, `host_accepting_connections`, `client_show_stats_hud = false`, `user_name`, `client_graphics_engine`, `auto_start_windows`, `close_to_tray`, `host_allow_public_wan`), JSON atomico zero-dep
-│   │       ├── nat.rs                          # RFC 5389 STUN + UPnP IGD SSDP/SOAP (opt-in solo con `host_allow_public_wan=true`)
-│   │       ├── friends.rs                      # Lista Amici (`Username#12345`, `FriendEntry` + `mac_address` WoL, `FriendsStore`, `velox://friend?...`)
+│   │       ├── settings.rs                     # `VeloxSettings` (+ **`cloud_signaling_enabled`**, **`cloud_signaling_url`**, `kvm_edge`, `kvm_target_velox_id`, `device_name`, `host_accepting_connections`, `client_show_stats_hud = false`, `user_name`, `client_graphics_engine`, `auto_start_windows`, `close_to_tray`, `host_allow_public_wan`), JSON atomico zero-dep
+│   │       ├── nat.rs                          # RFC 5389 STUN (+ helper pubblici packet/response) + UPnP IGD SSDP/SOAP (opt-in solo con `host_allow_public_wan=true`)
+│   │       ├── friends.rs                      # Lista Amici (`Username#12345`, `FriendEntry` + **`inbox_pubkey`** + `mac_address` WoL, `FriendsStore`, `velox://friend?...`)
 │   │       ├── packetizer.rs                   # packetize_frame, FrameReassembler (anti-DoS 16MiB)
-│   │       ├── security.rs                     # HostIdentity ECDSA P-256, TLS 1.3 cert pinning, BBR, finestre QUIC 2/4 MiB
+│   │       ├── security.rs                     # HostIdentity ECDSA P-256, TLS 1.3 cert pinning, BBR, **`ExtendedPairingUri` / `parse_extended_pairing_uri`** (`&lan`/`&ts`/`&pub`/`&id`/`&tag`)
 │   │       ├── abr.rs                          # QualityProfile (Auto/4G/Balanced/Ultra 1440p), AbrController Queuing-Delay
 │   │       ├── audio.rs                        # OpusAudioEncoder/Decoder (`mousiki` pure-Rust 48kHz), clipboard_hash
 │   │       ├── stats.rs                        # SessionStats
-│   │       └── transport.rs                    # `VeloxMuxUdpSocket` (Stealth Blackhole WAN + DSCP CS4 `0x80`), `QuicHostServer::set_accepting_connections`, `tdv2` 13B Mouse Datagram Lane (+8ms/+24ms retransmit + click FIFO fence), **`HostEvent::{PowerAction, SetHostVolume, MediaAction, OpenUrl, SessionModeChanged}`** (`ViewOnly`-blocked), `QuicClientSession::{send_media_action, send_open_url, set_kvm_only_mode}`
-│   ├── core-ffi/                               # Crate `velox-core-ffi` (UniFFI 0.28, android_cleaner = true, 8 test)
+│   │       └── transport.rs                    # `VeloxMuxUdpSocket` (Stealth Blackhole WAN + **demux STUN sicuro TTL 12s** + DSCP CS4), `QuicHostServer::{discover_live_stun_endpoint_with_rx, is_ip_locked_out, set_accepting_connections}`, `QuicClientSession::connect_on_socket`, `tdv2` 13B Mouse Datagram Lane, `HostEvent`
+│   ├── core-ffi/                               # Crate `velox-core-ffi` (UniFFI 0.28, android_cleaner = true, 9 test)
 │   │   ├── uniffi.toml                         # package com.velox.remote.ffi, android = true, android_cleaner = true
 │   │   └── src/
-│   │       ├── lib.rs                          # **`v0.18.0` FFI**: `FfiRemoteMediaAction`, `validate_http_url_ffi`, `VeloxClientHandle::{send_media_action, send_open_url, set_kvm_only_mode, send_power_action, set_host_volume}`, `parse_velox_qr_uri_ffi`, mDNS/WoL FFI, `VeloxFriendInboxHandle`, Ag-Sync resumable + fallback v0.17
+│   │       ├── lib.rs                          # **`v0.19.0` FFI**: `FfiInboxKeypair`, `FfiExtendedPairingUri`, `VeloxPunchSocketHandle`, `VeloxClientHandle::connect_with_punch_socket`, `VeloxPhoneHostHandle::{send_punch_to_peer, discover_live_stun_endpoint}`, 10 funzioni E2E X25519/AES-GCM/AccessCode, `parse_extended_pairing_uri_ffi`, Media/OpenUrl/KVM/QR/mDNS/WoL/Ag-Sync resumable
 │   │       └── bin/uniffi_bindgen.rs           # Runner CLI (`--features cli`)
 │   ├── signaling/                              # Crate `velox-signaling` (bin `velox-signaling`, 16 test)
 │   │   └── src/
@@ -120,30 +125,32 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register..PresenceStatus + **`RegisterTag`, `TagRegistered`, `LookupByTag`, `PeerFoundByTag`** `v0.15.0`)
 │   │       ├── server.rs                       # SignalingServer (subtle::ConstantTimeEq, **TagOwner legato a `owner_token` anti-hijack, `ever_issued_tags` non ripetibile, rate-limit rename 3/10m & anti-enumerazione 10/5m**)
 │   │       └── client.rs                       # register_peer, `register_peer_with_tag`, lookup_peer, `lookup_peer_by_tag`, `punch_and_lookup_by_tag_on_socket`, send_udp_punch_burst, check_presence
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 119 test)
-│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.2.0) via `llvm-windres`
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 126 test)
+│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.19.0.0) via `llvm-windres`
 │   │   └── src/
+│   │       ├── cloud_signaling.rs              # **Client WinHTTP TLS 1.3 Cloud Signaling (`v0.19.0`)**: register/unregister/search/presence/friend-request/response/inbox/punch/connect-code + identità persistente `inbox_ecdh.key` & `cloud_owner.token`
 │   │       ├── kvm.rs                          # **Native Software KVM Edge-Crossing (`v0.18.0`)**: `EdgeKvmController`, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` con `catch_unwind` + `PeekMessageW` anti-deadlock + `virtual_screen_rect()` multi-monitor + `SetCursorPos` verificato + `KvmModifierState` (`Ctrl+Alt+S` anti-AltGr) + `Esc×3` + `CoalescedMouseSlot` lock-free + canale discreto unbounded + `tdv2` 0% GPU
-│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, `discover_local_lan_ifaces()` via `iphlpapi.dll!GetAdaptersAddresses`, `prompt_via_in_app_dashboard_or_wts`, `HostEvent::{PowerAction, SetHostVolume, MediaAction, OpenUrl, SessionModeChanged}`, Zero-Copy VRAM, `HostClipboardDaemon`, `file_sync_host`)
+│   │       ├── lib.rs                          # Core host runtime (`run_cli`, `run_gui_app`, **`spawn_cloud_signaling_task` con live STUN `:47984`, anti-injection `sent_friend_requests`, anti-resurrezione `handled_friend_requests`, punch solo inbound `INV-*`/PIN + check `is_ip_locked_out`**, `discover_local_lan_ifaces()`, `prompt_via_in_app_dashboard_or_wts`, Zero-Copy VRAM, `HostClipboardDaemon`, `file_sync_host`)
 │   │       ├── file_sync_host.rs               # Ag-Sync Host Windows + fallback `ResumeHandshakeUnsupported` -> `send_push_stream_legacy` (`v0.18.0`)
 │   │       ├── display_mgr.rs                  # Multi-monitor Win32 (`enumerate_displays`, `resolve_dxgi_output`, `apply_display_mode` + RAII `DisplayResolutionGuard`)
-│   │       ├── service.rs                      # Servizio Windows `VeloxService` (`LocalSystem`) opt-in standby, Always-Admin Zero-UAC, Firewall LAN `profile=any` + `LocalSubnet`, IPC In-App Approval `SYSTEM+Admins` (`PendingApprovalRequest`/`PendingApprovalDecision`, `CreateFileW`+`SECURITY_ATTRIBUTES`, `is_input_desktop_default()`), `VeloxAutostart`, `ServiceLiveStatus`
+│   │       ├── service.rs                      # Servizio Windows `VeloxService` (`LocalSystem`) opt-in standby, Always-Admin Zero-UAC, Firewall LAN `profile=any` + `LocalSubnet`, IPC `SYSTEM+Admins` (`pending_approval`, `pending_friend_requests`, `sent_friend_requests`, `handled_friend_requests`, `cloud_friend_toast` rename-atomico, `inbox_ecdh.key`, `cloud_owner.token`), `VeloxAutostart`, `ServiceLiveStatus`
 │   │       ├── session_badge.rs                # Badge Flottante PC Controllato (`312×34` pillola con `Kick` + scheda espansa `Kick & Blocca (5m)`)
 │   │       ├── main.rs / bin/velox_app.rs      # Entrypoint CLI `velox-host.exe` & GUI/Service `Velox.exe`
 │   │       ├── discovery.rs                    # Responder UDP `:47986` (`VLXDISC1` + `mac` via `SendARP`) + mDNS `_velox._udp.local.` (`224.0.0.251:5353`) + socket per-NIC LAN con `compute_subnet_broadcast(ip, prefix_len)` + `discover_lan_and_mdns_peers` + `resolve_peer_by_user_tag_lan_ts`
-│   │       ├── updater.rs                      # In-App Auto-Updater Windows (`0.18.2`, `DEFAULT_ANDROID_VERSION_CODE=26`), `resolve_windows_serve_binary` (`current_exe()` first), `android_meta.json` SHA-256 su Peer `<tailscale_ip>:47987`
+│   │       ├── updater.rs                      # In-App Auto-Updater Windows (`0.19.0`, `DEFAULT_ANDROID_VERSION_CODE=27`), `resolve_windows_serve_binary` (`current_exe()` first), `android_meta.json` SHA-256 su Peer `<tailscale_ip>:47987`
 │   │       ├── probe.rs                        # DPI v2, nvEncodeAPI64.dll probe
 │   │       ├── capture/dxgi.rs                 # DxgiCapturer Zero-Copy VRAM ring 8-slot HDR/SDR
 │   │       ├── encode/mf_hw.rs                 # MfHardwareEncoder NVENC Zero-Copy VRAM (H.264 High / HEVC)
 │   │       ├── input/win32.rs                  # SendInput (`MOUSEEVENTF_VIRTUALDESK` + `MouseMoveRel`, Secure Desktop `SYSTEM`, `SendSAS`)
 │   │       ├── audio/wasapi.rs                 # WASAPI Loopback + Process Loopback Exclude -> Opus
 │   │       ├── clipboard.rs                    # `HostClipboardDaemon` + **Password-Manager Safe Clipboard fail-closed** (`read_privacy_safe_clipboard_text()` single-lock per KVM)
-│   │       ├── ui_d2d.rs                       # Zero-Friction UI GPU Direct2D (`v0.18.1`, `860×560` DIP, **Modal Approvazione In-App `480×360` con codice `XXXX-XXXX` & badge rete**, CTA ricerca Tag in Home, hint `Ctrl+K`, KVM settings, Modal QR)
-│   │       └── tray.rs                         # Controller Dashboard Direct2D (`v0.18.1`, `velox-approval-watch` + ACK sul thread UI con `is_input_desktop_default()` + `ModalOpenGuard`, ricerca diretta Tag `Username#12345` in Home, `Ctrl+K`, Quiet-When-Idle, `EdgeKvmController`, WoL)
-│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 57 test)
-│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.18.2.0) via `llvm-windres`
+│   │       ├── ui_d2d.rs                       # Zero-Friction UI GPU Direct2D (`v0.19.0`, `860×560` DIP: **`#XXXXX` + `Copia Tag` in `QUESTO PC`**, bottone **`Codice / Link`**, banner **`RICHIESTE DI AMICIZIA IN ATTESA`**, sezione **`TROVATI NEL MONDO`**, Modal QR `480×512` con Tag + Codice Accesso + 3 bottoni, Modal Approvazione `480×360`, toggle `Directory Globale`)
+│   │       └── tray.rs                         # Controller Dashboard Direct2D (`v0.19.0`: ricerca mondiale debounced `cloud_search`, `parse_home_search_connect_input`, notifiche persistenti amicizia + Accetta/Rifiuta E2E, `cloud_presence` Quiet-When-Idle, link condivisibile `&id=` + codice 8-char + env `VELOX_CLOUD_OWNER_TOKEN`/`VELOX_CLOUD_PUNCH_SECRET` per viewer Cloud Punch)
+│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 63 test)
+│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.19.0.0) via `llvm-windres`
 │       └── src/
-│           ├── lib.rs                          # Core viewer runtime (windowed default, `--renderer d3d11|d3d12`, **fallback `fx2` resumable v0.17**, `PullRemotePath` -> auto-clipboard `CF_HDROP`)
+│           ├── cloud_punch.rs                  # **Client WinHTTP Cloud STUN Hole-Punch (`v0.19.0`)**: `prepare_cloud_punched_socket`, `GET /api/v1/punch-ack?punch_id=`, validazione `validate_punch_target_addr` + `ts_unix ±60s`
+│           ├── lib.rs                          # Core viewer runtime (windowed default, `--pair` universale `velox://pair` + `velox://qr` via `parse_extended_pairing_uri`, `--cloud-url`/`--cloud-from-id`/`--cloud-target-id` + env segreti + `connect_on_socket` punchato, `--renderer d3d11|d3d12`, `fx2` resumable)
 │           ├── file_dialog.rs                  # Dialoghi COM Win32 (`pick_files_to_send`, `pick_folder_to_send`)
 │           ├── main.rs / target.rs / probe.rs  # CLI, TargetEndpoint, DXGI/DPI probe
 │           ├── decode/mf_hw.rs                 # MfVideoDecoder Zero-Copy VRAM D3D11
@@ -153,7 +160,7 @@ Parsec ma Meglio/
 │           ├── audio.rs                        # WASAPI Render + `audio_mute_flag` + Opus
 │           ├── clipboard.rs                    # Rich Clipboard Client + **Password-Manager Safe fail-closed (`v0.18.0`)**
 │           └── window.rs                       # Win32 Viewer (`ClipboardHistory`, `OpenHistoryUrl` bloccato su Android host, `WM_MOUSEWHEEL` su Files & Clipboard, `WM_DROPFILES`, `WM_INPUT`, `WH_KEYBOARD_LL`)
-└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.18.2` `versionCode = 26`)
+└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.19.0` `versionCode = 27`)
     └── app/
         ├── build.gradle.kts / proguard-rules.pro
         └── src/main/
@@ -176,11 +183,11 @@ Parsec ma Meglio/
                 ├── input/
                 │   ├── KeyMapper.kt            # Set-1 scancodes
                 │   └── TouchController.kt      # Trackpad 1/2/3 dita, Direct Touch, Pinch-to-Zoom 1x–5x + **Stylus/S-Pen nativo (`v0.18.0`: precisione 1:1, barrel right-click, palm rejection 220ms)**
-                ├── host/{AndroidFriendInbox.kt,VeloxAccessibilityService.kt,ScreenEncoder.kt,VeloxScreenHostService.kt,NetworkAddressProbe.kt,TailscalePeerDiscovery.kt}
+                ├── host/{AndroidFriendInbox.kt,CloudSignalingClient.kt,VeloxAccessibilityService.kt,ScreenEncoder.kt,VeloxScreenHostService.kt,NetworkAddressProbe.kt,TailscalePeerDiscovery.kt}
                 └── ui/
                     ├── theme/VeloxTheme.kt     # Midnight Obsidian + Electric Cyan WCAG AA+
                     ├── QrScannerDialog.kt      # Scanner QR Nativo Camera2 + ZXing offline
-                    ├── ConnectScreen.kt        # Home Zero-Friction + **ricerca diretta Tag `Username#12345` in Home (`SearchTagRequestCard`)** + Quiet-When-Idle + banner ReZume URL + `Accendi`/`Connetti` WoL + `Impostazioni → Avanzate`
+                    ├── ConnectScreen.kt        # Home Zero-Friction + **pillola `Il tuo Tag: Nome#12345`**, **ricerca mondiale `Trovati nel mondo`**, **notifiche persistenti `Richieste di amicizia` + notifica Android**, bottone **`Codice`**, link `velox://pair|qr|friend` + Cloud STUN Punch, Quiet-When-Idle, WoL, `Impostazioni → Avanzate`
                     ├── FileTransferSheet.kt    # Bottom Sheet Ag-Sync Compose
                     ├── StreamScreen.kt         # Schermo Pulito + Safe-Area Notch (`displayCutout` + `safeDrawing`) + unico bottone flottante draggabile
                     └── QuickKeyBar.kt          # `QuickControlsPanel`: Tastiera, Trackpad/Touch, File, Appunti, Audio, Monitor, Tasti PC/Android, **`Azioni PC` (Media Remote `⏮ ⏯ ⏭` + Volume/Muto + Blocca/Sospendi)**, **`Cronologia Appunti` + ReZume `Apri`**, Avanzate, Disconnetti
@@ -213,7 +220,7 @@ client-android (Viewer + Phone Host)      crates/client-windows (PC Viewer)
 ## 3. Comandi Principali (Verificati)
 - **Lint & Test Rust:** `cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 - **Build Release Windows:** `cargo build -p velox-host-windows -p velox-client-windows -p velox-signaling --release`
-- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.18.2`
+- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.19.0`
 - **Avvio Host PC (Tray + DXGI + NVENC + Audio + Clipboard):** `.\target\release\velox-host.exe --serve`
 - **Smoke Test Live DXGI + NVENC:** `.\target\release\velox-host.exe --encode-test`
 - **Avvio Viewer PC (PC->PC o PC->Android):** `.\target\release\velox-client.exe --pair "velox://pair?..."` (oppure `--connect <ip[:port]> --pin <XXXX-XXXX>`)

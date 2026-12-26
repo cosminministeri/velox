@@ -1,4 +1,4 @@
-; Velox 0.18.2 — Single-File Windows Wizard Installer (Inno Setup 6)
+; Velox 0.19.0 — Single-File Windows Wizard Installer (Inno Setup 6)
 ; Installa e configura tutto in un unico wizard pulito (zero .zip, zero .bat, zero .ps1):
 ;   1. Arresta in modo pulito VeloxService (senza ritardi su PC nuovi e senza innescare SC_ACTION_RESTART)
 ;   2. Installa Velox.exe in C:\Program Files\Velox\Velox.exe
@@ -8,7 +8,7 @@
 ;   5. Avvia Velox automaticamente al termine (sia in modalità wizard sia in aggiornamento silenzioso)
 
 #ifndef VeloxVersion
-  #define VeloxVersion "0.18.2"
+  #define VeloxVersion "0.19.0"
 #endif
 
 [Setup]

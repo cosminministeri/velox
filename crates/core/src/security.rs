@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -273,6 +274,211 @@ pub fn decode_pairing_uri(uri: &str) -> Result<PairingPayload, SecurityError> {
     };
     payload.validate()?;
     Ok(payload)
+}
+
+/// Extended `velox://pair?...` URI carrying the mandatory base [`PairingPayload`] plus
+/// optional validated reachability and identity metadata (`lan`, `ts`, `pub`, `id`, `tag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedPairingUri {
+    pub base: PairingPayload,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub public_endpoint: Option<String>,
+    pub velox_id: Option<String>,
+    pub user_tag: Option<String>,
+}
+
+/// Parses a `velox://pair?...` URI via [`decode_pairing_uri`] for mandatory base validation and
+/// safely extracts optional `&lan=`, `&ts=`, `&pub=`, `&id=`, `&tag=` parameters. Malformed
+/// optional parameters are discarded (`None`) without failing the base pairing URI.
+pub fn parse_extended_pairing_uri(uri: &str) -> Result<ExtendedPairingUri, SecurityError> {
+    if uri.len() > MAX_PAIRING_URI_BYTES {
+        return Err(SecurityError::InvalidPairingUri(format!(
+            "pairing URI exceeds {MAX_PAIRING_URI_BYTES} bytes"
+        )));
+    }
+    let trimmed = uri.trim();
+    let (base, query) = if let Some(rest) = trimmed.strip_prefix("velox://pair?") {
+        (decode_pairing_uri(uri)?, rest)
+    } else if trimmed
+        .get(..13)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("velox://pair?"))
+    {
+        let rest = &trimmed[13..];
+        let canonical = format!("velox://pair?{rest}");
+        (decode_pairing_uri(&canonical)?, rest)
+    } else {
+        return Err(SecurityError::InvalidPairingUri(
+            "missing velox://pair? prefix".to_owned(),
+        ));
+    };
+
+    let mut lan_ip = None;
+    let mut tailscale_ip = None;
+    let mut public_endpoint = None;
+    let mut velox_id = None;
+    let mut user_tag = None;
+
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "lan" => {
+                lan_ip = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| sanitize_opt_ip(&decoded));
+            }
+            "ts" => {
+                tailscale_ip = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| sanitize_opt_ip(&decoded));
+            }
+            "pub" => {
+                public_endpoint = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| sanitize_opt_public_endpoint(&decoded));
+            }
+            "id" => {
+                velox_id = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| sanitize_opt_velox_id(&decoded));
+            }
+            "tag" => {
+                user_tag = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| sanitize_opt_user_tag(&decoded));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ExtendedPairingUri {
+        base,
+        lan_ip,
+        tailscale_ip,
+        public_endpoint,
+        velox_id,
+        user_tag,
+    })
+}
+
+fn is_disallowed_ip_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast();
+            }
+            false
+        }
+    }
+}
+
+fn sanitize_opt_ip(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip = unbracketed.parse::<IpAddr>().ok()?;
+    if is_disallowed_ip_address(ip) {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    !last_label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sanitize_opt_public_endpoint(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        if sock.port() == 0 || is_disallowed_ip_address(sock.ip()) {
+            return None;
+        }
+        return Some(sock.to_string());
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if host.contains(':')
+        || port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 || !is_valid_hostname(host) {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+fn sanitize_opt_velox_id(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() != 13 {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let valid = &bytes[0..4] == b"VLX-"
+        && bytes[4..8].iter().all(|b| b.is_ascii_hexdigit())
+        && bytes[8] == b'-'
+        && bytes[9..13].iter().all(|b| b.is_ascii_hexdigit());
+    valid.then_some(upper)
+}
+
+fn sanitize_opt_user_tag(raw: &str) -> Option<String> {
+    let (username, code5) = crate::friends::parse_user_tag(raw)?;
+    Some(crate::friends::format_user_tag(&username, &code5))
 }
 
 fn percent_encode_component(input: &str) -> String {
@@ -552,5 +758,88 @@ mod tests {
         assert_eq!(reloaded.cert_sha256, regenerated.cert_sha256);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_extended_pairing_uri_with_all_base_only_and_malformed_optionals() {
+        let fp = "a1b2c3d4".to_owned() + &"f".repeat(56);
+        let base_payload = PairingPayload {
+            host: "100.64.0.10".to_owned(),
+            port: 47984,
+            cert_sha256: fp.clone(),
+            pairing_code: "ABCD-EFGH".to_owned(),
+        };
+        let base_uri = encode_pairing_uri(&base_payload).expect("encode base");
+
+        // 1. Base-only URI: all optional fields are None.
+        let base_only = parse_extended_pairing_uri(&base_uri).expect("parse base-only");
+        assert_eq!(base_only.base, base_payload);
+        assert_eq!(base_only.lan_ip, None);
+        assert_eq!(base_only.tailscale_ip, None);
+        assert_eq!(base_only.public_endpoint, None);
+        assert_eq!(base_only.velox_id, None);
+        assert_eq!(base_only.user_tag, None);
+
+        // 2. Full extended URI with IPv4/IPv6, SocketAddr pub, lowercase vlx id, encoded tag.
+        let full_uri = format!(
+            "{base_uri}&lan=192.168.1.50&ts=%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D&pub=203.0.113.8%3A51234&id=vlx-a1b2-c3d4&tag=Alice%2312345"
+        );
+        let full = parse_extended_pairing_uri(&full_uri).expect("parse full");
+        assert_eq!(full.base, base_payload);
+        assert_eq!(full.lan_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(full.tailscale_ip.as_deref(), Some("fd7a:115c:a1e0::1"));
+        assert_eq!(full.public_endpoint.as_deref(), Some("203.0.113.8:51234"));
+        assert_eq!(full.velox_id.as_deref(), Some("VLX-A1B2-C3D4"));
+        assert_eq!(full.user_tag.as_deref(), Some("Alice#12345"));
+
+        // 2b. Extended URI with IPv6 SocketAddr and hostname:port pub endpoint.
+        let v6_pub_uri = format!(
+            "{base_uri}&pub=%5B2001%3Adb8%3A%3A1%5D%3A47984&ts=100.64.0.10"
+        );
+        let v6_pub = parse_extended_pairing_uri(&v6_pub_uri).expect("parse ipv6 pub");
+        assert_eq!(
+            v6_pub.public_endpoint.as_deref(),
+            Some("[2001:db8::1]:47984")
+        );
+        assert_eq!(v6_pub.tailscale_ip.as_deref(), Some("100.64.0.10"));
+
+        let dns_pub_uri = format!("{base_uri}&pub=home.velox.example%3A47984");
+        let dns_pub = parse_extended_pairing_uri(&dns_pub_uri).expect("parse host:port pub");
+        assert_eq!(
+            dns_pub.public_endpoint.as_deref(),
+            Some("home.velox.example:47984")
+        );
+
+        // 3. Malformed optional fields are discarded cleanly without failing base parsing.
+        let bad_opts_uri = format!(
+            "{base_uri}&lan=not-an-ip&ts=0.0.0.0&pub=203.0.113.8%3A0&id=VLX-ZZZZ-1234&tag=bad_tag"
+        );
+        let bad_opts = parse_extended_pairing_uri(&bad_opts_uri).expect("bad optionals ignored");
+        assert_eq!(bad_opts.base, base_payload);
+        assert_eq!(bad_opts.lan_ip, None);
+        assert_eq!(bad_opts.tailscale_ip, None);
+        assert_eq!(bad_opts.public_endpoint, None);
+        assert_eq!(bad_opts.velox_id, None);
+        assert_eq!(bad_opts.user_tag, None);
+
+        // Broken percent escapes, invalid numeric host, and control chars in optionals also discarded.
+        let broken_pct_uri = format!(
+            "{base_uri}&lan=%ZZ&ts=224.0.0.1&pub=999.999.999.999%3A47984&id=INVALID&tag=Alice%2312345%0A"
+        );
+        let broken_pct =
+            parse_extended_pairing_uri(&broken_pct_uri).expect("broken percent optionals ignored");
+        assert_eq!(broken_pct.base, base_payload);
+        assert_eq!(broken_pct.lan_ip, None);
+        assert_eq!(broken_pct.tailscale_ip, None);
+        assert_eq!(broken_pct.public_endpoint, None);
+        assert_eq!(broken_pct.velox_id, None);
+        assert_eq!(broken_pct.user_tag, None);
+
+        // 4. Invalid base URI still fails via decode_pairing_uri validation.
+        assert!(parse_extended_pairing_uri("https://example.com").is_err());
+        assert!(
+            parse_extended_pairing_uri(&format!("{base_uri}&lan=192.168.1.50&lan=192.168.1.51"))
+                .is_err()
+        );
     }
 }

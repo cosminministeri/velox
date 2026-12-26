@@ -60,7 +60,8 @@ pub const RECT_BTN_BACK: DipRect = DipRect::new(24.0, 13.0, 108.0, 32.0);
 
 /// Compact "Questo PC" strip directly below header (`y: 68..144`, `76 DIP`).
 pub const STRIP_RECT: DipRect = DipRect::new(PAD_X, 68.0, CONTENT_W, 76.0);
-pub const RECT_BTN_RENAME: DipRect = DipRect::new(286.0, 95.0, 78.0, 26.0);
+pub const RECT_BTN_RENAME: DipRect = DipRect::new(286.0, 86.0, 78.0, 24.0);
+pub const RECT_BTN_COPY_MY_TAG: DipRect = DipRect::new(286.0, 114.0, 78.0, 24.0);
 pub const RECT_TOGGLE_READY: DipRect = DipRect::new(594.0, 88.0, 94.0, 36.0);
 pub const RECT_BTN_QR: DipRect = DipRect::new(714.0, 88.0, 108.0, 36.0);
 
@@ -75,9 +76,13 @@ pub const CARD_GAP_X: f32 = 16.0;
 pub const CARD_GAP_Y: f32 = 12.0;
 pub const GRID_BOTTOM_Y: f32 = 524.0;
 
-/// Centered QR Code overlay modal inside the main `860 × 560` canvas.
-pub const QR_MODAL_RECT: DipRect = DipRect::new(242.0, 56.0, 376.0, 448.0);
-pub const QR_CLOSE_BTN_RECT: DipRect = DipRect::new(362.0, 452.0, 136.0, 36.0);
+/// Centered QR Code & Access Code overlay modal inside the main `860 × 560` canvas.
+pub const QR_MODAL_RECT: DipRect = DipRect::new(190.0, 24.0, 480.0, 512.0);
+pub const QR_INFO_BOX_RECT: DipRect = DipRect::new(214.0, 320.0, 432.0, 98.0);
+pub const QR_COPY_TAG_BTN_RECT: DipRect = DipRect::new(214.0, 428.0, 138.0, 36.0);
+pub const QR_COPY_CODE_BTN_RECT: DipRect = DipRect::new(361.0, 428.0, 138.0, 36.0);
+pub const QR_COPY_LINK_BTN_RECT: DipRect = DipRect::new(508.0, 428.0, 138.0, 36.0);
+pub const QR_CLOSE_BTN_RECT: DipRect = DipRect::new(362.0, 476.0, 136.0, 36.0);
 
 /// Centered In-App Approval overlay modal (`480 × 360` DIP) inside the `860 × 560` canvas.
 pub const APPROVAL_MODAL_RECT: DipRect = DipRect::new(190.0, 100.0, 480.0, 360.0);
@@ -161,9 +166,36 @@ fn compute_approval_modal_layout(
     }
 }
 
-/// Direct Tag Search action banner shown above the Home grid when typing a `Username#12345` tag.
+/// Direct Tag Search & Universal Connect banners inside the Home scrollable viewport.
 const TAG_CTA_BANNER_H: f32 = 64.0;
 const TAG_CTA_BANNER_GAP: f32 = 12.0;
+const SECTION_HEADER_H: f32 = 22.0;
+const PENDING_FRIEND_CARD_H: f32 = 78.0;
+const PENDING_FRIEND_CARD_GAP: f32 = 8.0;
+const CLOUD_RESULT_ROW_H: f32 = 62.0;
+const CLOUD_RESULT_ROW_GAP: f32 = 8.0;
+
+struct PendingFriendCardLayout {
+    badge: DipRect,
+    code_pill: DipRect,
+    name_line: DipRect,
+    tag_line: DipRect,
+    btn_always: DipRect,
+    btn_ask: DipRect,
+    btn_deny: DipRect,
+}
+
+fn compute_pending_friend_card_layout(rc: DipRect) -> PendingFriendCardLayout {
+    PendingFriendCardLayout {
+        badge: DipRect::new(rc.x + 14.0, rc.y + 10.0, 140.0, 20.0),
+        code_pill: DipRect::new(rc.x + 162.0, rc.y + 10.0, 156.0, 20.0),
+        name_line: DipRect::new(rc.x + 14.0, rc.y + 34.0, 484.0, 20.0),
+        tag_line: DipRect::new(rc.x + 14.0, rc.y + 54.0, 484.0, 18.0),
+        btn_always: DipRect::new(rc.x + 510.0, rc.y + 23.0, 118.0, 32.0),
+        btn_ask: DipRect::new(rc.x + 636.0, rc.y + 23.0, 84.0, 32.0),
+        btn_deny: DipRect::new(rc.x + 728.0, rc.y + 23.0, 70.0, 32.0),
+    }
+}
 
 /// Scrollable Settings viewport (`y: 68..544`).
 pub const SETTINGS_VIEWPORT: DipRect = DipRect::new(PAD_X, 68.0, CONTENT_W, 476.0);
@@ -172,7 +204,7 @@ const SETTINGS_ADV_TOGGLE_Y: f32 = 308.0;
 const SETTINGS_ADV_TOGGLE_H: f32 = 48.0;
 const SETTINGS_VIDEO_CARD_Y: f32 = 368.0;
 const SETTINGS_VIDEO_ROW_H: f32 = 46.0;
-const SETTINGS_VIDEO_ROW_COUNT: usize = 13;
+const SETTINGS_VIDEO_ROW_COUNT: usize = 14;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
@@ -216,21 +248,26 @@ pub const fn search_bar_y(has_active_client: bool) -> f32 {
     }
 }
 
-/// Outer rounded rect of the Home search input box (excluding the right refresh button).
+/// Outer rounded rect of the Home search input box (excluding `Codice / Link` and refresh buttons).
 pub const fn search_box_rect(has_active_client: bool) -> DipRect {
-    DipRect::new(PAD_X, search_bar_y(has_active_client), 756.0, 44.0)
+    DipRect::new(PAD_X, search_bar_y(has_active_client), 632.0, 44.0)
 }
 
 /// Inner DIP box for the single native Win32 dark `EDIT` search input on Home.
 pub const fn search_edit_box_dip(has_active_client: bool, has_query: bool) -> (i32, i32, i32, i32) {
     let y = search_bar_y(has_active_client) as i32;
-    let w = if has_query { 682 } else { 712 };
+    let w = if has_query { 558 } else { 588 };
     (58, y + 6, w, 32)
 }
 
 /// Clear (`×`) button rect inside the Home search bar (rendered only when query is non-empty).
 pub const fn search_clear_rect(has_active_client: bool) -> DipRect {
-    DipRect::new(746.0, search_bar_y(has_active_client) + 9.0, 26.0, 26.0)
+    DipRect::new(622.0, search_bar_y(has_active_client) + 9.0, 26.0, 26.0)
+}
+
+/// Compact `Codice / Link` button rect between the Home search bar and the Refresh button.
+pub const fn search_code_link_rect(has_active_client: bool) -> DipRect {
+    DipRect::new(666.0, search_bar_y(has_active_client), 116.0, 44.0)
 }
 
 /// Refresh (`↻`) button rect to the right of the Home search bar.
@@ -244,31 +281,68 @@ pub const fn grid_viewport(has_active_client: bool) -> DipRect {
     DipRect::new(PAD_X, y, CONTENT_W, GRID_BOTTOM_Y - y)
 }
 
+/// Parameters describing dynamic vertical sections inside the Home scrollable area.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HomeScrollMetrics {
+    pub card_count: usize,
+    pub has_active_client: bool,
+    pub has_universal_cta: bool,
+    pub pending_friend_count: usize,
+    pub cloud_search_count: usize,
+    pub cloud_search_loading: bool,
+    pub has_tag_cta: bool,
+}
+
+/// Computes maximum vertical scroll offset in DIPs for the unified Home scrollable viewport.
+pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
+    let mut total_h = 0.0_f32;
+    let mut has_upper_section = false;
+
+    if m.has_universal_cta {
+        total_h += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
+        has_upper_section = true;
+    }
+    if m.pending_friend_count > 0 {
+        total_h += SECTION_HEADER_H
+            + (m.pending_friend_count as f32) * PENDING_FRIEND_CARD_H
+            + (m.pending_friend_count.saturating_sub(1) as f32) * PENDING_FRIEND_CARD_GAP
+            + TAG_CTA_BANNER_GAP;
+        has_upper_section = true;
+    }
+    if m.cloud_search_count > 0 {
+        total_h += SECTION_HEADER_H
+            + (m.cloud_search_count as f32) * CLOUD_RESULT_ROW_H
+            + (m.cloud_search_count.saturating_sub(1) as f32) * CLOUD_RESULT_ROW_GAP
+            + TAG_CTA_BANNER_GAP;
+        has_upper_section = true;
+    } else if m.cloud_search_loading {
+        total_h += SECTION_HEADER_H + 40.0 + TAG_CTA_BANNER_GAP;
+        has_upper_section = true;
+    }
+    if m.has_tag_cta {
+        total_h += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
+        has_upper_section = true;
+    }
+    if m.card_count > 0 {
+        if has_upper_section {
+            total_h += SECTION_HEADER_H;
+        }
+        let rows = m.card_count.div_ceil(2) as f32;
+        total_h += rows * CARD_H + (rows - 1.0).max(0.0) * CARD_GAP_Y;
+    }
+
+    let viewport_h = grid_viewport(m.has_active_client).h.max(1.0);
+    (total_h - viewport_h).max(0.0)
+}
+
 /// Computes maximum vertical scroll offset in DIPs for `card_count` items in the 2-column grid.
 #[cfg(test)]
 pub fn compute_grid_max_scroll(card_count: usize, has_active_client: bool) -> f32 {
-    compute_grid_max_scroll_with_banner(card_count, has_active_client, false)
-}
-
-/// Computes maximum vertical scroll offset in DIPs when an optional direct tag-search CTA banner
-/// sits above the 2-column device grid.
-pub fn compute_grid_max_scroll_with_banner(
-    card_count: usize,
-    has_active_client: bool,
-    has_tag_banner: bool,
-) -> f32 {
-    if card_count == 0 {
-        return 0.0;
-    }
-    let banner_offset = if has_tag_banner {
-        TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP
-    } else {
-        0.0
-    };
-    let viewport_h = (grid_viewport(has_active_client).h - banner_offset).max(1.0);
-    let rows = card_count.div_ceil(2) as f32;
-    let total_h = rows * CARD_H + (rows - 1.0).max(0.0) * CARD_GAP_Y;
-    (total_h - viewport_h).max(0.0)
+    compute_home_max_scroll(HomeScrollMetrics {
+        card_count,
+        has_active_client,
+        ..HomeScrollMetrics::default()
+    })
 }
 
 /// Computes maximum vertical scroll offset in DIPs for the Settings page.
@@ -366,14 +440,23 @@ pub enum NavView {
 pub enum DashboardHit {
     NavSelect(NavView),
     RenameThisPc,
+    CopyMyTag,
     ToggleAcceptingConnections,
     OpenQrModal,
+    QrCopyTag,
+    QrCopyCode,
+    QrCopyLink,
     CloseQrModal,
     ModalBackdropConsume,
     KickActiveClient,
     FocusSearch,
     ClearSearch,
+    ConnectUniversalInput,
     SearchAddByTag,
+    AcceptCloudFriendAlways(usize),
+    AcceptCloudFriendAsk(usize),
+    DenyCloudFriend(usize),
+    CloudAddFriend(usize),
     RefreshPeers,
     ApprovalAcceptAlways,
     ApprovalAcceptOnce,
@@ -402,6 +485,7 @@ pub enum DashboardHit {
     SettingClientRelativeMouse(bool),
     SettingHostAudioExclude(u8), // 0 = None, 1 = discord.exe, 2 = ms-teams.exe
     SettingHostAllowPublicWan(bool),
+    SettingCloudSignalingEnabled(bool),
     // Settings — Advanced (Manual, KVM & Network)
     OpenManualConnectModal,
     CopyVeloxId,
@@ -485,16 +569,41 @@ pub enum DeviceIconKind {
     AndroidPhone,
 }
 
-/// Ultra-clean Home device card view-model: ONLY icon, readable name, online status, and Connect/Wake.
+/// Clean Home device card view-model.
 #[derive(Debug, Clone)]
 pub struct DeviceCardVm {
     pub index: usize,
     pub title: String,
+    pub user_tag: Option<String>,
     pub icon: DeviceIconKind,
     pub online: bool,
     pub saved: bool,
     /// `true` ONLY when this saved device is currently Offline and has a stored LAN MAC for 1-tap WoL.
     pub can_wake: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCloudFriendVm {
+    pub index: usize,
+    pub from_name: String,
+    pub from_tag: String,
+    pub security_code: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudSearchResultVm {
+    pub index: usize,
+    pub display_name: String,
+    pub user_tag: String,
+    pub icon: DeviceIconKind,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UniversalConnectCtaVm {
+    pub title: String,
+    pub subtitle: String,
+    pub button_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -525,10 +634,17 @@ pub struct DashboardRenderVm {
     pub active_client_name: Option<String>,
     pub search_query: String,
     pub search_focused: bool,
+    pub universal_connect_cta: Option<UniversalConnectCtaVm>,
     pub search_tag_cta: Option<String>,
+    pub pending_cloud_friends: Vec<PendingCloudFriendVm>,
+    pub cloud_search_results: Vec<CloudSearchResultVm>,
+    pub cloud_search_loading: bool,
     pub show_qr_modal: bool,
     pub qr_code: Option<QrCode>,
     pub qr_error: Option<String>,
+    pub qr_access_code: String,
+    pub qr_feedback: String,
+    pub qr_feedback_is_err: bool,
     pub pending_approval: Option<PendingApprovalVm>,
     /// Shown in the Home header ONLY when an update is available or actively downloading.
     pub header_update_label: Option<String>,
@@ -933,6 +1049,24 @@ fn advanced_video_rows_spec(
                 },
             ],
         },
+        SettingRowSpec {
+            title: "Directory Globale (Ricerca nel mondo)",
+            subtitle: "Trova amici e connettiti ovunque (E2E zero-knowledge)".to_owned(),
+            options: vec![
+                SettingOptionSpec {
+                    label: "OFF (Solo LAN)",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingCloudSignalingEnabled(false),
+                    active: !settings.cloud_signaling_enabled,
+                },
+                SettingOptionSpec {
+                    label: "ON (Globale)",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingCloudSignalingEnabled(true),
+                    active: settings.cloud_signaling_enabled,
+                },
+            ],
+        },
     ]
 }
 
@@ -1311,18 +1445,24 @@ impl D2dUiRenderer {
         // 2. Compact "Questo PC" Strip (`y: 68..144`, `76 DIP`)
         self.draw_glass_card(STRIP_RECT, 14.0, false);
 
-        // Left: Device Name + discrete Rinomina button
+        // Left: Device Name + Always-Visible `#XXXXX` User Tag + 1-Click Rinomina & Copia Tag
         self.draw_text(
             "QUESTO PC",
             &self.formats.section,
-            DipRect::new(42.0, 77.0, 120.0, 14.0),
+            DipRect::new(42.0, 72.0, 120.0, 14.0),
             C_TEXT_MUTED,
         );
         self.draw_text(
             &vm.device_name,
             &self.formats.device_name,
-            DipRect::new(42.0, 95.0, 236.0, 26.0),
+            DipRect::new(42.0, 86.0, 236.0, 24.0),
             C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            &vm.user_tag_display,
+            &self.formats.mono_small,
+            DipRect::new(42.0, 114.0, 236.0, 22.0),
+            C_CYAN_BRIGHT,
         );
         let ren_rc = RECT_BTN_RENAME;
         let ren_hov = vm.hovered == Some(DashboardHit::RenameThisPc);
@@ -1331,6 +1471,14 @@ impl D2dUiRenderer {
         hits.push(HitRegion {
             rect: ren_rc,
             hit: DashboardHit::RenameThisPc,
+        });
+        let copy_tag_rc = RECT_BTN_COPY_MY_TAG;
+        let copy_tag_hov = vm.hovered == Some(DashboardHit::CopyMyTag);
+        let copy_tag_prs = vm.pressed == Some(DashboardHit::CopyMyTag);
+        self.draw_accent_outline_button(copy_tag_rc, "Copia Tag", copy_tag_hov, copy_tag_prs);
+        hits.push(HitRegion {
+            rect: copy_tag_rc,
+            hit: DashboardHit::CopyMyTag,
         });
 
         // Divider 1
@@ -1503,7 +1651,7 @@ impl D2dUiRenderer {
             });
         }
 
-        // 3. Prominent Full-Width Search Bar + Refresh (`↻`)
+        // 3. Prominent Search Bar + `Codice / Link` + Refresh (`↻`)
         let search_rc = search_box_rect(has_active_client);
         self.draw_input_box(search_rc, vm.search_focused, 12.0);
         self.draw_icon_search(
@@ -1517,21 +1665,21 @@ impl D2dUiRenderer {
         );
         if vm.search_query.is_empty() && !vm.search_focused {
             self.draw_text(
-                "Cerca un dispositivo o digita Nome#12345...",
+                "Cerca amici (Nome#12345 o nome) ovunque, o incolla link / codice...",
                 &self.formats.small,
                 DipRect::new(
                     search_rc.x + 40.0,
                     search_rc.y,
-                    search_rc.w - 116.0,
+                    search_rc.w - 110.0,
                     search_rc.h,
                 ),
                 C_TEXT_MUTED,
             );
             // Discreet `Ctrl+K` shortcut keycap hint on the right inside the empty search bar.
             let hint_rc = DipRect::new(
-                search_rc.x + search_rc.w - 64.0,
+                search_rc.x + search_rc.w - 62.0,
                 search_rc.y + (search_rc.h - 22.0) * 0.5,
-                52.0,
+                50.0,
                 22.0,
             );
             self.fill_and_stroke_rrect(hint_rc, 6.0, C_BG_MAIN, C_CARD_BORDER, 0.9);
@@ -1563,6 +1711,15 @@ impl D2dUiRenderer {
             });
         }
 
+        let code_rc = search_code_link_rect(has_active_client);
+        let code_hov = vm.hovered == Some(DashboardHit::OpenManualConnectModal);
+        let code_prs = vm.pressed == Some(DashboardHit::OpenManualConnectModal);
+        self.draw_accent_outline_button(code_rc, "Codice / Link", code_hov, code_prs);
+        hits.push(HitRegion {
+            rect: code_rc,
+            hit: DashboardHit::OpenManualConnectModal,
+        });
+
         let ref_rc = search_refresh_rect(has_active_client);
         let ref_hov = vm.hovered == Some(DashboardHit::RefreshPeers);
         let ref_prs = vm.pressed == Some(DashboardHit::RefreshPeers);
@@ -1589,60 +1746,169 @@ impl D2dUiRenderer {
             hit: DashboardHit::RefreshPeers,
         });
 
-        // 4. Clean 2-Column Device Grid (+ optional Direct Tag Search CTA banner at top)
-        let full_grid_rc = grid_viewport(has_active_client);
+        // 4. Unified Scrollable Home Content (Universal Connect CTA, Persistent Friend Requests,
+        //    Worldwide Search Results, Direct Tag CTA, and 2-Column Friends & Devices Grid)
+        let vp = grid_viewport(has_active_client);
+        let has_universal = vm.universal_connect_cta.is_some();
+        let has_pending = !vm.pending_cloud_friends.is_empty();
+        let has_cloud_results = !vm.cloud_search_results.is_empty();
         let has_tag_cta = vm.search_tag_cta.is_some();
-        let cards_rc = if let Some(ref target_tag) = vm.search_tag_cta {
-            let banner_rc = DipRect::new(
-                full_grid_rc.x,
-                full_grid_rc.y,
-                full_grid_rc.w,
-                TAG_CTA_BANNER_H,
-            );
-            self.draw_search_tag_cta_banner(banner_rc, target_tag, vm, hits);
-            let y_shift = TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
-            DipRect::new(
-                full_grid_rc.x,
-                full_grid_rc.y + y_shift,
-                full_grid_rc.w,
-                (full_grid_rc.h - y_shift).max(1.0),
-            )
-        } else {
-            full_grid_rc
-        };
+        let has_any_upper = has_universal
+            || has_pending
+            || has_cloud_results
+            || vm.cloud_search_loading
+            || has_tag_cta;
 
-        if vm.cards.is_empty() {
-            if !has_tag_cta {
-                self.draw_empty_devices_state(cards_rc, vm, hits);
-            } else {
+        if vm.cards.is_empty() && !has_any_upper {
+            self.draw_empty_devices_state(vp, vm, hits);
+        } else {
+            rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let mut cursor_y = vp.y - vm.grid_scroll_y;
+
+            // 4a. Universal Link / 8-Char Access Code 1-Click Banner
+            if let Some(ref cta) = vm.universal_connect_cta {
+                let banner_rc = DipRect::new(vp.x, cursor_y, vp.w, TAG_CTA_BANNER_H);
+                if banner_rc.y + banner_rc.h >= vp.y - 2.0 && banner_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_universal_connect_banner(banner_rc, cta, vm, hits, vp);
+                }
+                cursor_y += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
+            }
+
+            // 4b. Persistent Incoming Friend Requests Notification Section
+            if has_pending {
+                let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
+                if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_glow_dot(hdr_rc.x + 6.0, hdr_rc.y + 10.0, 4.0, C_AMBER);
+                    let hdr_txt = format!(
+                        "RICHIESTE DI AMICIZIA IN ATTESA ({})",
+                        vm.pending_cloud_friends.len()
+                    );
+                    self.draw_text(
+                        &hdr_txt,
+                        &self.formats.section,
+                        DipRect::new(hdr_rc.x + 18.0, hdr_rc.y, hdr_rc.w - 18.0, SECTION_HEADER_H),
+                        C_AMBER,
+                    );
+                }
+                cursor_y += SECTION_HEADER_H;
+
+                for (i, req) in vm.pending_cloud_friends.iter().enumerate() {
+                    let row_rc = DipRect::new(vp.x, cursor_y, vp.w, PENDING_FRIEND_CARD_H);
+                    if row_rc.y + row_rc.h >= vp.y - 2.0 && row_rc.y <= vp.y + vp.h + 2.0 {
+                        self.draw_pending_cloud_friend_card(row_rc, req, vm, hits, vp);
+                    }
+                    cursor_y += PENDING_FRIEND_CARD_H;
+                    if i + 1 < vm.pending_cloud_friends.len() {
+                        cursor_y += PENDING_FRIEND_CARD_GAP;
+                    }
+                }
+                cursor_y += TAG_CTA_BANNER_GAP;
+            }
+
+            // 4c. Worldwide Search Results (`Trovati nel mondo`)
+            if has_cloud_results {
+                let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
+                if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_text(
+                        "TROVATI NEL MONDO",
+                        &self.formats.section,
+                        hdr_rc,
+                        C_CYAN,
+                    );
+                }
+                cursor_y += SECTION_HEADER_H;
+
+                for (i, peer) in vm.cloud_search_results.iter().enumerate() {
+                    let row_rc = DipRect::new(vp.x, cursor_y, vp.w, CLOUD_RESULT_ROW_H);
+                    if row_rc.y + row_rc.h >= vp.y - 2.0 && row_rc.y <= vp.y + vp.h + 2.0 {
+                        self.draw_cloud_search_result_row(row_rc, peer, vm, hits, vp);
+                    }
+                    cursor_y += CLOUD_RESULT_ROW_H;
+                    if i + 1 < vm.cloud_search_results.len() {
+                        cursor_y += CLOUD_RESULT_ROW_GAP;
+                    }
+                }
+                cursor_y += TAG_CTA_BANNER_GAP;
+            } else if vm.cloud_search_loading {
+                let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
+                if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_text(
+                        "TROVATI NEL MONDO",
+                        &self.formats.section,
+                        hdr_rc,
+                        C_CYAN,
+                    );
+                }
+                cursor_y += SECTION_HEADER_H;
+                let load_rc = DipRect::new(vp.x, cursor_y, vp.w, 40.0);
+                if load_rc.y + load_rc.h >= vp.y - 2.0 && load_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_glass_card(load_rc, 12.0, false);
+                    self.draw_text(
+                        "Ricerca nella directory globale in corso...",
+                        &self.formats.small_center,
+                        load_rc,
+                        C_TEXT_SECONDARY,
+                    );
+                }
+                cursor_y += 40.0 + TAG_CTA_BANNER_GAP;
+            }
+
+            // 4d. Direct Tag Search CTA (`Cerca e aggiungi "Nome#12345"`)
+            if let Some(ref target_tag) = vm.search_tag_cta {
+                let banner_rc = DipRect::new(vp.x, cursor_y, vp.w, TAG_CTA_BANNER_H);
+                if banner_rc.y + banner_rc.h >= vp.y - 2.0 && banner_rc.y <= vp.y + vp.h + 2.0 {
+                    self.draw_search_tag_cta_banner(banner_rc, target_tag, vm, hits, vp);
+                }
+                cursor_y += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
+            }
+
+            // 4e. Saved Friends & Local Devices 2-Column Grid
+            if !vm.cards.is_empty() {
+                if has_any_upper {
+                    let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
+                    if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
+                        self.draw_text(
+                            "AMICI & I MIEI DISPOSITIVI",
+                            &self.formats.section,
+                            hdr_rc,
+                            C_TEXT_SECONDARY,
+                        );
+                    }
+                    cursor_y += SECTION_HEADER_H;
+                }
+                for (pos, card) in vm.cards.iter().enumerate() {
+                    let col = (pos % 2) as f32;
+                    let row = (pos / 2) as f32;
+                    let cx = vp.x + col * (CARD_W + CARD_GAP_X);
+                    let cy = cursor_y + row * (CARD_H + CARD_GAP_Y);
+                    if cy + CARD_H < vp.y - 2.0 || cy > vp.y + vp.h + 2.0 {
+                        continue;
+                    }
+                    let card_rc = DipRect::new(cx, cy, CARD_W, CARD_H);
+                    self.draw_device_card(card_rc, card, vm, hits, vp);
+                }
+            } else if has_tag_cta && !has_universal && !has_pending && !has_cloud_results {
+                let hint_rc = DipRect::new(vp.x + 20.0, cursor_y + 12.0, vp.w - 40.0, 24.0);
                 self.draw_text(
-                    "Premi Invio nella barra di ricerca o clicca sopra per inviare subito una richiesta di connessione",
+                    "Premi Invio nella barra di ricerca o clicca sopra per inviare subito una richiesta di amicizia",
                     &self.formats.small_center,
-                    DipRect::new(cards_rc.x + 20.0, cards_rc.y + 16.0, cards_rc.w - 40.0, 24.0),
+                    hint_rc,
                     C_TEXT_MUTED,
                 );
             }
-        } else {
-            rt.PushAxisAlignedClip(&cards_rc.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (pos, card) in vm.cards.iter().enumerate() {
-                let col = (pos % 2) as f32;
-                let row = (pos / 2) as f32;
-                let cx = cards_rc.x + col * (CARD_W + CARD_GAP_X);
-                let cy = cards_rc.y + row * (CARD_H + CARD_GAP_Y) - vm.grid_scroll_y;
-                if cy + CARD_H < cards_rc.y - 2.0 || cy > cards_rc.y + cards_rc.h + 2.0 {
-                    continue;
-                }
-                let card_rc = DipRect::new(cx, cy, CARD_W, CARD_H);
-                self.draw_device_card(card_rc, card, vm, hits, cards_rc);
-            }
+
             rt.PopAxisAlignedClip();
 
-            let max_scroll = compute_grid_max_scroll_with_banner(
-                vm.cards.len(),
+            let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
+                card_count: vm.cards.len(),
                 has_active_client,
+                has_universal_cta: has_universal,
+                pending_friend_count: vm.pending_cloud_friends.len(),
+                cloud_search_count: vm.cloud_search_results.len(),
+                cloud_search_loading: vm.cloud_search_loading,
                 has_tag_cta,
-            );
-            self.draw_scrollbar(cards_rc, vm.grid_scroll_y, max_scroll);
+            });
+            self.draw_scrollbar(vp, vm.grid_scroll_y, max_scroll);
         }
 
         // 5. Subtle single-line feedback strip at bottom ONLY when present
@@ -1701,15 +1967,16 @@ impl D2dUiRenderer {
         );
 
         let status_y = rc.y + 54.0;
-        let status_max_w = if dual_offline_btns { 114.0 } else { 162.0 };
+        let status_max_w = if dual_offline_btns { 114.0 } else { 166.0 };
         if card.online {
             self.draw_glow_dot(rc.x + 80.0, status_y + 4.0, 3.8, C_EMERALD);
+            let status_txt = match card.user_tag.as_deref() {
+                Some(tag) if card.saved && !dual_offline_btns => format!("Online · {tag}"),
+                _ if card.saved => "Online".to_owned(),
+                _ => "Online · In rete".to_owned(),
+            };
             self.draw_text(
-                if card.saved {
-                    "Online"
-                } else {
-                    "Online · In rete"
-                },
+                &status_txt,
                 &self.formats.small,
                 DipRect::new(rc.x + 92.0, status_y - 5.0, status_max_w, 18.0),
                 C_EMERALD,
@@ -1730,12 +1997,13 @@ impl D2dUiRenderer {
                     None,
                 );
             }
+            let status_txt = match card.user_tag.as_deref() {
+                Some(tag) if card.saved && !dual_offline_btns => format!("Offline · {tag}"),
+                _ if card.saved => "Offline".to_owned(),
+                _ => "Offline · In rete".to_owned(),
+            };
             self.draw_text(
-                if card.saved {
-                    "Offline"
-                } else {
-                    "Offline · In rete"
-                },
+                &status_txt,
                 &self.formats.small,
                 DipRect::new(rc.x + 92.0, status_y - 5.0, status_max_w, 18.0),
                 C_TEXT_MUTED,
@@ -1981,22 +2249,36 @@ impl D2dUiRenderer {
         });
 
         self.draw_text(
-            "Inquadra dal telefono",
+            "Inquadra o condividi l'accesso",
             &self.formats.h2_center,
-            DipRect::new(card.x + 20.0, card.y + 20.0, card.w - 40.0, 26.0),
+            DipRect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 24.0),
             C_TEXT_PRIMARY,
         );
+        let sub_text = if !vm.qr_feedback.is_empty() {
+            vm.qr_feedback.as_str()
+        } else {
+            "Scansiona dal telefono oppure condividi Tag, Codice o Link"
+        };
+        let sub_color = if !vm.qr_feedback.is_empty() {
+            if vm.qr_feedback_is_err {
+                C_ROSE_TEXT
+            } else {
+                C_EMERALD
+            }
+        } else {
+            C_TEXT_SECONDARY
+        };
         self.draw_text(
-            "Apri Velox sul telefono e tocca l'icona QR",
+            sub_text,
             &self.formats.small_center,
-            DipRect::new(card.x + 20.0, card.y + 50.0, card.w - 40.0, 20.0),
-            C_TEXT_SECONDARY,
+            DipRect::new(card.x + 20.0, card.y + 40.0, card.w - 40.0, 18.0),
+            sub_color,
         );
 
-        // White QR container (`280 × 280` centered) with exact 4-module white quiet zone
-        let box_size = 280.0_f32;
+        // White QR container (`224 × 224` centered) with exact 4-module white quiet zone
+        let box_size = 224.0_f32;
         let box_x = (card.x + (card.w - box_size) * 0.5).floor();
-        let box_y = (card.y + 84.0).floor();
+        let box_y = (card.y + 64.0).floor();
         let qr_box = DipRect::new(box_x, box_y, box_size, box_size);
         self.fill_rrect(qr_box, 12.0, C_WHITE);
 
@@ -2057,19 +2339,72 @@ impl D2dUiRenderer {
                 .unwrap_or("Preparazione QR Code in corso...");
             self.draw_text(
                 err_msg,
-                &self.formats.small_center,
-                DipRect::new(box_x + 16.0, box_y + 110.0, box_size - 32.0, 60.0),
+                &self.formats.small_center_wrap,
+                DipRect::new(box_x + 14.0, box_y + 82.0, box_size - 28.0, 64.0),
                 C_TEXT_MUTED,
             );
         }
 
-        // Device name caption subtly beneath QR
+        // Tag + Prominent Global 8-Char Access Code box beneath QR
+        let info_rc = QR_INFO_BOX_RECT;
+        self.fill_and_stroke_rrect(info_rc, 12.0, rgb(0x09, 0x1D, 0x2A), C_CYAN_BORDER, 1.15);
+        let tag_label = format!("Tag: {}", vm.user_tag_display);
         self.draw_text(
-            &vm.device_name,
-            &self.formats.small_center,
-            DipRect::new(card.x + 20.0, box_y + box_size + 8.0, card.w - 40.0, 18.0),
+            &tag_label,
+            &self.formats.body_center_bold,
+            DipRect::new(info_rc.x + 12.0, info_rc.y + 8.0, info_rc.w - 24.0, 20.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            "CODICE DI ACCESSO (VALE OVUNQUE)",
+            &self.formats.micro_center,
+            DipRect::new(info_rc.x + 12.0, info_rc.y + 30.0, info_rc.w - 24.0, 16.0),
             C_TEXT_MUTED,
         );
+        let code_display = if vm.qr_access_code.trim().is_empty() {
+            "---- ----"
+        } else {
+            vm.qr_access_code.as_str()
+        };
+        self.draw_text(
+            code_display,
+            &self.formats.security_code_big,
+            DipRect::new(info_rc.x + 12.0, info_rc.y + 48.0, info_rc.w - 24.0, 42.0),
+            C_CYAN_BRIGHT,
+        );
+
+        // 3 clean side-by-side copy actions (`Copia Tag`, `Copia Codice`, `Copia Link`)
+        self.draw_accent_outline_button(
+            QR_COPY_TAG_BTN_RECT,
+            "Copia Tag",
+            vm.hovered == Some(DashboardHit::QrCopyTag),
+            vm.pressed == Some(DashboardHit::QrCopyTag),
+        );
+        self.draw_primary_gradient_button(
+            QR_COPY_CODE_BTN_RECT,
+            "Copia Codice",
+            vm.hovered == Some(DashboardHit::QrCopyCode),
+            vm.pressed == Some(DashboardHit::QrCopyCode),
+            false,
+        );
+        self.draw_accent_outline_button(
+            QR_COPY_LINK_BTN_RECT,
+            "Copia Link",
+            vm.hovered == Some(DashboardHit::QrCopyLink),
+            vm.pressed == Some(DashboardHit::QrCopyLink),
+        );
+        hits.push(HitRegion {
+            rect: QR_COPY_TAG_BTN_RECT,
+            hit: DashboardHit::QrCopyTag,
+        });
+        hits.push(HitRegion {
+            rect: QR_COPY_CODE_BTN_RECT,
+            hit: DashboardHit::QrCopyCode,
+        });
+        hits.push(HitRegion {
+            rect: QR_COPY_LINK_BTN_RECT,
+            hit: DashboardHit::QrCopyLink,
+        });
 
         // Close button
         self.draw_secondary_button(
@@ -2085,6 +2420,216 @@ impl D2dUiRenderer {
         });
     }
 
+    // ── Universal Link / 8-Char Access Code 1-Click Banner ───────────────────────────────────
+
+    unsafe fn draw_universal_connect_banner(
+        &self,
+        rc: DipRect,
+        cta: &UniversalConnectCtaVm,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+        clip_bounds: DipRect,
+    ) {
+        let hovered = vm.hovered == Some(DashboardHit::ConnectUniversalInput);
+        let pressed = vm.pressed == Some(DashboardHit::ConnectUniversalInput);
+        self.fill_and_stroke_rrect(
+            rc,
+            14.0,
+            if hovered { C_CYAN_BG_HOVER } else { C_CYAN_BG },
+            if hovered { C_CYAN } else { C_CYAN_BORDER },
+            1.25,
+        );
+
+        let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
+        self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
+        self.draw_icon_qr(badge.x + 11.0, badge.y + 11.0, C_CYAN_BRIGHT);
+
+        self.draw_text(
+            &cta.title,
+            &self.formats.card_title,
+            DipRect::new(rc.x + 66.0, rc.y + 10.0, rc.w - 252.0, 22.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            &cta.subtitle,
+            &self.formats.small,
+            DipRect::new(rc.x + 66.0, rc.y + 34.0, rc.w - 252.0, 18.0),
+            C_TEXT_SECONDARY,
+        );
+
+        let btn_rc = DipRect::new(rc.x + rc.w - 174.0, rc.y + 14.0, 160.0, 36.0);
+        self.draw_primary_gradient_button(btn_rc, &cta.button_label, hovered, pressed, false);
+
+        if let Some(clipped) = intersect_rects(rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: DashboardHit::ConnectUniversalInput,
+            });
+        }
+    }
+
+    // ── Persistent Incoming Cloud Friend Request Notification Card ───────────────────────────
+
+    unsafe fn draw_pending_cloud_friend_card(
+        &self,
+        rc: DipRect,
+        req: &PendingCloudFriendVm,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+        clip_bounds: DipRect,
+    ) {
+        self.fill_and_stroke_rrect(rc, 14.0, rgb(0x13, 0x1F, 0x33), C_AMBER_BORDER, 1.25);
+        let lay = compute_pending_friend_card_layout(rc);
+
+        // Notification badge ("Richiesta di amicizia")
+        self.fill_and_stroke_rrect(lay.badge, 9.0, C_AMBER_BG, C_AMBER_BORDER, 1.0);
+        self.draw_text(
+            "Richiesta di amicizia",
+            &self.formats.micro_center,
+            lay.badge,
+            C_AMBER,
+        );
+
+        // Mutual anti-MITM security code chip (`Codice: XXXX-XXXX`)
+        self.fill_and_stroke_rrect(lay.code_pill, 9.0, C_CYAN_BG, C_CYAN_BORDER, 1.0);
+        let code_txt = format!("Codice: {}", req.security_code);
+        self.draw_text(&code_txt, &self.formats.pill_small, lay.code_pill, C_CYAN_BRIGHT);
+
+        self.draw_text(
+            &req.from_name,
+            &self.formats.card_title,
+            lay.name_line,
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            &req.from_tag,
+            &self.formats.mono_small,
+            lay.tag_line,
+            C_CYAN_BRIGHT,
+        );
+
+        // 3 disjoint action buttons: Accetta (Libero), Conferma, Rifiuta
+        let hit_always = DashboardHit::AcceptCloudFriendAlways(req.index);
+        let hit_ask = DashboardHit::AcceptCloudFriendAsk(req.index);
+        let hit_deny = DashboardHit::DenyCloudFriend(req.index);
+
+        self.draw_primary_gradient_button(
+            lay.btn_always,
+            "Accetta (Libero)",
+            vm.hovered == Some(hit_always),
+            vm.pressed == Some(hit_always),
+            false,
+        );
+        self.draw_compact_secondary_button(
+            lay.btn_ask,
+            "Conferma",
+            vm.hovered == Some(hit_ask),
+            vm.pressed == Some(hit_ask),
+            false,
+        );
+        self.draw_danger_button(
+            lay.btn_deny,
+            "Rifiuta",
+            vm.hovered == Some(hit_deny),
+            vm.pressed == Some(hit_deny),
+        );
+
+        for (btn_rc, hit) in [
+            (lay.btn_always, hit_always),
+            (lay.btn_ask, hit_ask),
+            (lay.btn_deny, hit_deny),
+        ] {
+            if let Some(clipped) = intersect_rects(btn_rc, clip_bounds) {
+                hits.push(HitRegion { rect: clipped, hit });
+            }
+        }
+    }
+
+    // ── Worldwide Search Result Row (`Trovati nel mondo`) ────────────────────────────────────
+
+    unsafe fn draw_cloud_search_result_row(
+        &self,
+        rc: DipRect,
+        peer: &CloudSearchResultVm,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+        clip_bounds: DipRect,
+    ) {
+        let hit = DashboardHit::CloudAddFriend(peer.index);
+        let hovered = vm.hovered == Some(hit);
+        let pressed = vm.pressed == Some(hit);
+        self.draw_glass_card(rc, 12.0, hovered);
+
+        let avatar = DipRect::new(rc.x + 14.0, rc.y + 12.0, 38.0, 38.0);
+        let (av_bg, av_bd, av_fg) = if peer.online {
+            (C_EMERALD_BG, C_EMERALD_BORDER, C_EMERALD)
+        } else {
+            (C_BTN_SEC, C_CARD_BORDER, C_TEXT_MUTED)
+        };
+        self.fill_and_stroke_rrect(avatar, 10.0, av_bg, av_bd, 1.0);
+        match peer.icon {
+            DeviceIconKind::WindowsPc => {
+                self.draw_icon_monitor(avatar.x + 19.0, avatar.y + 19.0, av_fg)
+            }
+            DeviceIconKind::AndroidPhone => {
+                self.draw_icon_phone(avatar.x + 19.0, avatar.y + 19.0, av_fg)
+            }
+        }
+
+        self.draw_text(
+            &peer.display_name,
+            &self.formats.setting_label,
+            DipRect::new(rc.x + 64.0, rc.y + 10.0, 440.0, 20.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            &peer.user_tag,
+            &self.formats.mono_small,
+            DipRect::new(rc.x + 64.0, rc.y + 32.0, 260.0, 20.0),
+            C_CYAN_BRIGHT,
+        );
+
+        let status_x = rc.x + 340.0;
+        let status_y = rc.y + 39.0;
+        if peer.online {
+            self.draw_glow_dot(status_x, status_y, 3.6, C_EMERALD);
+            self.draw_text(
+                "Online",
+                &self.formats.small,
+                DipRect::new(status_x + 10.0, rc.y + 31.0, 90.0, 18.0),
+                C_EMERALD,
+            );
+        } else {
+            if let Ok(b) = solid(&self.rt, C_TEXT_MUTED) {
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: status_x,
+                            y: status_y,
+                        },
+                        radiusX: 3.4,
+                        radiusY: 3.4,
+                    },
+                    &b,
+                    1.5,
+                    None,
+                );
+            }
+            self.draw_text(
+                "Offline",
+                &self.formats.small,
+                DipRect::new(status_x + 10.0, rc.y + 31.0, 90.0, 18.0),
+                C_TEXT_MUTED,
+            );
+        }
+
+        let add_btn = DipRect::new(rc.x + rc.w - 158.0, rc.y + 15.0, 144.0, 32.0);
+        self.draw_primary_gradient_button(add_btn, "+ Aggiungi Amico", hovered, pressed, false);
+        if let Some(clipped) = intersect_rects(add_btn, clip_bounds) {
+            hits.push(HitRegion { rect: clipped, hit });
+        }
+    }
+
     // ── Direct Tag Search CTA Banner (`Cerca e aggiungi "Nome#12345"`) ────────────────────────
 
     unsafe fn draw_search_tag_cta_banner(
@@ -2093,6 +2638,7 @@ impl D2dUiRenderer {
         target_tag: &str,
         vm: &DashboardRenderVm,
         hits: &mut Vec<HitRegion<DashboardHit>>,
+        clip_bounds: DipRect,
     ) {
         let hovered = vm.hovered == Some(DashboardHit::SearchAddByTag);
         let pressed = vm.pressed == Some(DashboardHit::SearchAddByTag);
@@ -2108,7 +2654,7 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
         self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, C_CYAN_BRIGHT);
 
-        let title = format!("Cerca e aggiungi \"{target_tag}\"");
+        let title = format!("Invia richiesta di amicizia a \"{target_tag}\"");
         self.draw_text(
             &title,
             &self.formats.card_title,
@@ -2116,19 +2662,21 @@ impl D2dUiRenderer {
             C_TEXT_PRIMARY,
         );
         self.draw_text(
-            "Invia richiesta diretta su Wi-Fi/LAN, Tailscale o Signaling",
+            "Consegna E2E globale (Internet) e locale (LAN / Tailscale)",
             &self.formats.small,
             DipRect::new(rc.x + 66.0, rc.y + 34.0, rc.w - 252.0, 18.0),
             C_TEXT_SECONDARY,
         );
 
         let btn_rc = DipRect::new(rc.x + rc.w - 174.0, rc.y + 14.0, 160.0, 36.0);
-        self.draw_primary_gradient_button(btn_rc, "Cerca e aggiungi", hovered, pressed, false);
+        self.draw_primary_gradient_button(btn_rc, "+ Aggiungi Amico", hovered, pressed, false);
 
-        hits.push(HitRegion {
-            rect: rc,
-            hit: DashboardHit::SearchAddByTag,
-        });
+        if let Some(clipped) = intersect_rects(rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: DashboardHit::SearchAddByTag,
+            });
+        }
     }
 
     // ── Unmissable Centered In-App Approval Modal (`480 × 360` DIP) ───────────────────────────
@@ -3224,7 +3772,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::ManualConnect => {
                 self.draw_text(
-                    "INDIRIZZO IP O LINK VELOX://",
+                    "CODICE 8 CARATTERI (XXXX-XXXX), LINK VELOX:// O IP",
                     &self.formats.section,
                     DipRect::new(24.0, 60.0, w - 48.0, 16.0),
                     C_CYAN,
@@ -3240,7 +3788,7 @@ impl D2dUiRenderer {
                     9.0,
                 );
                 self.draw_text(
-                    "PIN O CHIAVE PERSONALE (OPZIONALE CON LINK)",
+                    "PIN O CHIAVE PERSONALE (OPZIONALE CON LINK / CODICE)",
                     &self.formats.section,
                     DipRect::new(24.0, 130.0, w - 48.0, 16.0),
                     C_TEXT_SECONDARY,
@@ -4573,7 +5121,7 @@ mod tests {
         );
         // Clicking Chiudi closes it
         assert_eq!(
-            hit_test(&regions, 430.0, 470.0),
+            hit_test(&regions, 430.0, 492.0),
             Some(DashboardHit::CloseQrModal)
         );
     }
@@ -4613,25 +5161,101 @@ mod tests {
         }
         assert!(intersect_rects(header[0], header[1]).is_none());
 
-        let strip = [RECT_BTN_RENAME, RECT_TOGGLE_READY, RECT_BTN_QR];
+        let strip = [
+            RECT_BTN_RENAME,
+            RECT_BTN_COPY_MY_TAG,
+            RECT_TOGGLE_READY,
+            RECT_BTN_QR,
+        ];
         for i in 0..strip.len() {
             assert!(strip[i].x >= STRIP_RECT.x && strip[i].x + strip[i].w <= STRIP_RECT.x + STRIP_RECT.w);
             assert!(strip[i].y >= STRIP_RECT.y && strip[i].y + strip[i].h <= STRIP_RECT.y + STRIP_RECT.h);
             for j in (i + 1)..strip.len() {
-                assert!(intersect_rects(strip[i], strip[j]).is_none());
+                assert!(
+                    intersect_rects(strip[i], strip[j]).is_none(),
+                    "strip controls {i} and {j} overlap"
+                );
             }
         }
+        // Verify QUESTO PC text labels (device name + visible #XXXXX tag) do not overlap Rinomina/Copia Tag
+        let pc_name_rc = DipRect::new(42.0, 86.0, 236.0, 24.0);
+        let pc_tag_rc = DipRect::new(42.0, 114.0, 236.0, 22.0);
+        assert!(intersect_rects(pc_name_rc, pc_tag_rc).is_none());
+        assert!(intersect_rects(pc_name_rc, RECT_BTN_RENAME).is_none());
+        assert!(intersect_rects(pc_tag_rc, RECT_BTN_COPY_MY_TAG).is_none());
 
         for active in [false, true] {
             let s_box = search_box_rect(active);
+            let s_code = search_code_link_rect(active);
             let s_ref = search_refresh_rect(active);
             let s_clr = search_clear_rect(active);
+            assert!(intersect_rects(s_box, s_code).is_none());
+            assert!(intersect_rects(s_code, s_ref).is_none());
             assert!(intersect_rects(s_box, s_ref).is_none());
             assert!(s_clr.x >= s_box.x && s_clr.x + s_clr.w <= s_box.x + s_box.w);
             assert!(s_ref.x + s_ref.w <= PAD_X + CONTENT_W + 0.5);
             let gv = grid_viewport(active);
             assert!(s_box.y + s_box.h < gv.y);
             assert!(gv.y + gv.h <= GRID_BOTTOM_Y + 0.5);
+        }
+
+        // Upgraded QR Modal: QR box, Tag+AccessCode info card, 3 copy buttons, and Close button
+        // must all fit cleanly inside QR_MODAL_RECT (inside 860x560) with zero overlap.
+        let qr_modal = QR_MODAL_RECT;
+        assert!(qr_modal.x >= 0.0 && qr_modal.y >= 0.0);
+        assert!(qr_modal.x + qr_modal.w <= DASHBOARD_W as f32);
+        assert!(qr_modal.y + qr_modal.h <= DASHBOARD_H as f32);
+        let qr_box = DipRect::new(
+            (qr_modal.x + (qr_modal.w - 224.0) * 0.5).floor(),
+            (qr_modal.y + 64.0).floor(),
+            224.0,
+            224.0,
+        );
+        let qr_parts = [
+            qr_box,
+            QR_INFO_BOX_RECT,
+            QR_COPY_TAG_BTN_RECT,
+            QR_COPY_CODE_BTN_RECT,
+            QR_COPY_LINK_BTN_RECT,
+            QR_CLOSE_BTN_RECT,
+        ];
+        for i in 0..qr_parts.len() {
+            assert!(qr_parts[i].x >= qr_modal.x);
+            assert!(qr_parts[i].y >= qr_modal.y);
+            assert!(qr_parts[i].x + qr_parts[i].w <= qr_modal.x + qr_modal.w);
+            assert!(qr_parts[i].y + qr_parts[i].h <= qr_modal.y + qr_modal.h);
+            for j in (i + 1)..qr_parts.len() {
+                assert!(
+                    intersect_rects(qr_parts[i], qr_parts[j]).is_none(),
+                    "QR modal parts {i} and {j} overlap"
+                );
+            }
+        }
+
+        // Persistent Incoming Friend Request notification card has zero overlap across all badges,
+        // labels, and 3 action buttons (Accetta Libero / Conferma / Rifiuta).
+        let req_card = DipRect::new(PAD_X, 220.0, CONTENT_W, PENDING_FRIEND_CARD_H);
+        let req_lay = compute_pending_friend_card_layout(req_card);
+        let req_parts = [
+            req_lay.badge,
+            req_lay.code_pill,
+            req_lay.name_line,
+            req_lay.tag_line,
+            req_lay.btn_always,
+            req_lay.btn_ask,
+            req_lay.btn_deny,
+        ];
+        for i in 0..req_parts.len() {
+            assert!(req_parts[i].x >= req_card.x);
+            assert!(req_parts[i].y >= req_card.y);
+            assert!(req_parts[i].x + req_parts[i].w <= req_card.x + req_card.w);
+            assert!(req_parts[i].y + req_parts[i].h <= req_card.y + req_card.h);
+            for j in (i + 1)..req_parts.len() {
+                assert!(
+                    intersect_rects(req_parts[i], req_parts[j]).is_none(),
+                    "pending friend card parts {i} and {j} overlap"
+                );
+            }
         }
     }
 
@@ -4664,6 +5288,8 @@ mod tests {
             DashboardHit::SettingClientRelativeMouse(true),
             DashboardHit::SettingHostAudioExclude(1),
             DashboardHit::SettingHostAllowPublicWan(true),
+            DashboardHit::SettingCloudSignalingEnabled(true),
+            DashboardHit::SettingCloudSignalingEnabled(false),
         ] {
             assert!(hits.contains(&expected), "missing advanced hit {expected:?}");
         }

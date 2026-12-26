@@ -49,20 +49,27 @@ import com.velox.remote.ffi.PhoneHostCallback
 import com.velox.remote.ffi.VeloxPhoneHostHandle
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
+import com.velox.remote.ffi.normalizeAccessCodeFfi
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlin.math.hypot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -124,6 +131,7 @@ class VeloxScreenHostService : Service() {
         val clipboard: ClipboardSync?,
         val projection: MediaProjection?,
         val discoveryResponder: VeloxUdpDiscoveryResponder?,
+        val cloudJob: Job?,
     )
 
     private var hostHandle: VeloxPhoneHostHandle? = null
@@ -131,6 +139,7 @@ class VeloxScreenHostService : Service() {
     private var clipboardSync: ClipboardSync? = null
     private var mediaProjection: MediaProjection? = null
     private var discoveryResponder: VeloxUdpDiscoveryResponder? = null
+    private var cloudSignalingJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -576,6 +585,7 @@ class VeloxScreenHostService : Service() {
                 clipboardSync = clipSync
                 activeHostHandle = handle
                 activeClipboardSync = clipSync
+                activeAppContext = applicationContext
                 clipSync.start()
                 true
             }
@@ -640,6 +650,31 @@ class VeloxScreenHostService : Service() {
                 if (attachedResponder) {
                     responder.start()
                 }
+
+                if (VeloxPrefs.isCloudSignalingEnabled(applicationContext)) {
+                    val launchedCloudJob = serviceScope.launch {
+                        runPhoneHostCloudSignalingLoop(
+                            generation = generation,
+                            handle = handle,
+                            hostPort = port,
+                            certSha256 = certSha,
+                            hostVeloxId = hostVeloxId.uppercase(Locale.US),
+                            pairingPin = pin,
+                        )
+                    }
+                    val attachedCloudJob = synchronized(sessionLock) {
+                        if (sessionGeneration.get() != generation) {
+                            false
+                        } else {
+                            cloudSignalingJob?.cancel()
+                            cloudSignalingJob = launchedCloudJob
+                            true
+                        }
+                    }
+                    if (!attachedCloudJob) {
+                        launchedCloudJob.cancel()
+                    }
+                }
             }
         }
 
@@ -696,14 +731,18 @@ class VeloxScreenHostService : Service() {
                 clipboard = clipboardSync,
                 projection = mediaProjection,
                 discoveryResponder = discoveryResponder,
+                cloudJob = cloudSignalingJob,
             )
             hostHandle = null
             screenEncoder = null
             clipboardSync = null
             mediaProjection = null
             discoveryResponder = null
+            cloudSignalingJob = null
             if (activeHostHandle === captured.handle) {
                 activeHostHandle = null
+                cachedLiveStunEndpoint = null
+                cachedLiveStunAtMs = 0L
             }
             if (activeClipboardSync === captured.clipboard) {
                 activeClipboardSync = null
@@ -712,6 +751,7 @@ class VeloxScreenHostService : Service() {
         }
 
         touchInjector.reset()
+        detached.cloudJob?.cancel()
         detached.clipboard?.stop()
         detached.discoveryResponder?.stop()
 
@@ -1134,6 +1174,172 @@ class VeloxScreenHostService : Service() {
             .build()
     }
 
+    private suspend fun runPhoneHostCloudSignalingLoop(
+        generation: Long,
+        handle: VeloxPhoneHostHandle,
+        hostPort: Int,
+        certSha256: String,
+        hostVeloxId: String,
+        pairingPin: String,
+    ) {
+        val appCtx = applicationContext
+        val inboxKeypair = try {
+            VeloxPrefs.getOrCreateInboxKeypair(appCtx)
+        } catch (_: FfiException) {
+            return
+        } catch (_: LinkageError) {
+            return
+        } catch (_: RuntimeException) {
+            return
+        }
+        val ownerToken = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx)
+        val notifiedReqIds = HashSet<String>()
+
+        suspend fun registerAndPublishCode(refreshStun: Boolean) {
+            if (sessionGeneration.get() != generation || !_isRunning.value) return
+            if (!VeloxPrefs.isCloudSignalingEnabled(appCtx)) return
+            val baseUrl = VeloxPrefs.getCloudSignalingUrl(appCtx)
+            val hostName = VeloxPrefs.getDeviceName(appCtx)
+            val userTag = VeloxPrefs.getOrCreateUserTag(appCtx, certSha256, hostName)
+
+            CloudSignalingClient.register(
+                baseUrl = baseUrl,
+                veloxId = hostVeloxId,
+                userTag = userTag,
+                displayName = hostName,
+                certSha256 = certSha256,
+                inboxPubkey = inboxKeypair.publicKeyB64,
+                ownerToken = ownerToken,
+                accepting = true,
+                os = "android",
+            )
+
+            val localIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
+            val lanIp = localIps.firstOrNull { isPrivateLanIpv4(it) }
+            val tsIp = localIps.firstOrNull { isTailscaleCgnatIpv4(it) }
+            val pubAddr = if (refreshStun || cachedLiveStunEndpoint.isNullOrBlank()) {
+                val discovered = try {
+                    handle.discoverLiveStunEndpoint(STUN_DISCOVERY_TIMEOUT_MS)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                } catch (_: RuntimeException) {
+                    null
+                }
+                if (discovered != null) {
+                    cachedLiveStunEndpoint = discovered
+                    cachedLiveStunAtMs = SystemClock.elapsedRealtime()
+                }
+                discovered ?: cachedLiveStunEndpoint
+            } else {
+                cachedLiveStunEndpoint
+            }
+
+            if (pairingPin.isNotBlank()) {
+                CloudSignalingClient.publishConnectCode(
+                    baseUrl = baseUrl,
+                    veloxId = hostVeloxId,
+                    ownerToken = ownerToken,
+                    userTag = userTag,
+                    hostName = hostName,
+                    hostOs = "android",
+                    certSha256 = certSha256,
+                    lanIp = lanIp,
+                    tailscaleIp = tsIp,
+                    pubAddr = pubAddr,
+                    port = hostPort,
+                    pin = pairingPin,
+                )
+            }
+        }
+
+        registerAndPublishCode(refreshStun = true)
+        var lastRegisterMs = SystemClock.elapsedRealtime()
+        var lastCodePublishMs = lastRegisterMs
+
+        while (coroutineContext.isActive && sessionGeneration.get() == generation && _isRunning.value) {
+            delay(CLOUD_INBOX_POLL_INTERVAL_MS)
+            if (sessionGeneration.get() != generation || !_isRunning.value) break
+            if (!VeloxPrefs.isCloudSignalingEnabled(appCtx)) continue
+
+            val baseUrl = VeloxPrefs.getCloudSignalingUrl(appCtx)
+            val nowMs = SystemClock.elapsedRealtime()
+
+            val poll = CloudSignalingClient.pollInbox(
+                baseUrl = baseUrl,
+                veloxId = hostVeloxId,
+                ownerToken = ownerToken,
+                myCertSha256 = certSha256,
+                myInboxPrivkeyB64 = inboxKeypair.privateKeyB64,
+            )
+
+            if (poll != null) {
+                if (poll.needsReregister) {
+                    registerAndPublishCode(refreshStun = true)
+                    lastRegisterMs = SystemClock.elapsedRealtime()
+                    lastCodePublishMs = lastRegisterMs
+                    continue
+                }
+
+                for (punch in poll.punches) {
+                    handleIncomingCloudPunch(
+                        fromVeloxId = punch.fromVeloxId,
+                        punchId = punch.punchId,
+                        encryptedPayload = punch.encryptedPayload,
+                        context = appCtx,
+                    )
+                }
+
+                if (poll.friendRequests.isNotEmpty()) {
+                    val handledIds = VeloxPrefs.getHandledCloudFriendRequestIds(appCtx)
+                    val existing = VeloxPrefs.getPendingCloudFriendRequests(appCtx)
+                    val existingIds = existing.map { it.requestId.lowercase(Locale.US) }.toSet()
+                    var changed = false
+                    val merged = ArrayList(existing)
+                    for (req in poll.friendRequests) {
+                        val key = req.requestId.lowercase(Locale.US)
+                        if (key in handledIds) continue
+                        if (key !in existingIds) {
+                            merged.add(0, req)
+                            changed = true
+                            if (notifiedReqIds.add(key)) {
+                                CloudSignalingClient.notifyIncomingFriendRequest(
+                                    context = appCtx,
+                                    fromName = req.fromName,
+                                    fromTag = req.fromTag,
+                                    securityCode = req.securityCode,
+                                )
+                            }
+                        }
+                    }
+                    if (changed) {
+                        VeloxPrefs.savePendingCloudFriendRequests(appCtx, merged)
+                    }
+                }
+            }
+
+            if (nowMs - lastCodePublishMs >= CLOUD_CONNECT_CODE_REFRESH_MS) {
+                registerAndPublishCode(refreshStun = true)
+                lastRegisterMs = SystemClock.elapsedRealtime()
+                lastCodePublishMs = lastRegisterMs
+            } else if (nowMs - lastRegisterMs >= CLOUD_HEARTBEAT_INTERVAL_MS) {
+                val hostName = VeloxPrefs.getDeviceName(appCtx)
+                val userTag = VeloxPrefs.getOrCreateUserTag(appCtx, certSha256, hostName)
+                CloudSignalingClient.register(
+                    baseUrl = baseUrl,
+                    veloxId = hostVeloxId,
+                    userTag = userTag,
+                    displayName = hostName,
+                    certSha256 = certSha256,
+                    inboxPubkey = inboxKeypair.publicKeyB64,
+                    ownerToken = ownerToken,
+                    accepting = true,
+                    os = "android",
+                )
+                lastRegisterMs = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
     private fun formatFfiError(e: FfiException): String {
         val raw = (e as Throwable).message?.trim().orEmpty()
         return raw.removePrefix("detail=").removePrefix("message=").ifBlank { "Phone Host FFI error" }
@@ -1417,9 +1623,20 @@ class VeloxScreenHostService : Service() {
         private const val REQUEST_CODE_DENY_CONN = 1009
         private const val CONNECTION_APPROVAL_WAIT_SECONDS = 30L
         private const val DEFAULT_PORT_FALLBACK = 47_984
+        private const val STUN_DISCOVERY_TIMEOUT_MS = 2_000u
+        private const val STUN_PUNCH_REFRESH_TIMEOUT_MS = 1_500u
+        private const val STUN_CACHE_FRESHNESS_MS = 20_000L
+        private const val CLOUD_INBOX_POLL_INTERVAL_MS = 3_000L
+        private const val CLOUD_HEARTBEAT_INTERVAL_MS = 25_000L
+        private const val CLOUD_CONNECT_CODE_REFRESH_MS = 240_000L
+        private const val RECENT_PUNCH_TTL_MS = 120_000L
+        private const val RECENT_PUNCH_CAP = 64
+        private const val MAX_INBOUND_PUNCH_SECRETS = 32
         private const val IDENTITY_DIR_NAME = VeloxPrefs.PHONE_HOST_IDENTITY_DIR_NAME
 
         private val connectionApprovalLock = Any()
+        private val recentPunchLock = Any()
+        private val recentPunchIds = LinkedHashMap<String, Long>()
         private val connectionApprovalSeq = AtomicLong(0L)
         private var activeApprovalSlot: PendingApprovalSlot? = null
 
@@ -1517,6 +1734,261 @@ class VeloxScreenHostService : Service() {
 
         @Volatile
         private var activeClipboardSync: ClipboardSync? = null
+
+        @Volatile
+        private var activeAppContext: Context? = null
+
+        @Volatile
+        private var cachedLiveStunEndpoint: String? = null
+
+        @Volatile
+        private var cachedLiveStunAtMs: Long = 0L
+
+        /**
+         * Handles an incoming E2E-encrypted Cloud Signaling UDP hole-punch request while Phone Host
+         * is running: enforces anti-replay (`recentPunchIds`, 120s TTL, cap 64), decrypts using ONLY
+         * inbound secrets (`INV-*` / inbound friend grants, max 32) or active ephemeral pairing PIN
+         * (with constant-time PIN check), validates literal target IP safety, punches out from the
+         * live QUIC UDP socket via [VeloxPhoneHostHandle.sendPunchToPeer], and replies with an
+         * encrypted `/api/v1/punch-ack`.
+         */
+        suspend fun handleIncomingCloudPunch(
+            fromVeloxId: String,
+            punchId: String,
+            encryptedPayload: String,
+            context: Context? = null,
+        ): Boolean {
+            val handle = activeHostHandle ?: return false
+            val appCtx = (context ?: activeAppContext)?.applicationContext ?: return false
+            if (!VeloxPrefs.isCloudSignalingEnabled(appCtx)) return false
+
+            val cleanPunchId = punchId.trim().lowercase(Locale.US)
+            if (cleanPunchId.isEmpty()) return false
+
+            val alreadySeen = synchronized(recentPunchLock) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val iter = recentPunchIds.entries.iterator()
+                while (iter.hasNext()) {
+                    if (nowMs - iter.next().value > RECENT_PUNCH_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+                recentPunchIds.containsKey(cleanPunchId)
+            }
+            if (alreadySeen) return false
+
+            val certSha = try {
+                handle.certSha256().trim().lowercase(Locale.US)
+            } catch (_: RuntimeException) {
+                return false
+            }
+            if (certSha.length != 64) return false
+
+            val myVeloxId = try {
+                deriveVeloxId(certSha).trim().uppercase(Locale.US)
+            } catch (_: LinkageError) {
+                return false
+            } catch (_: RuntimeException) {
+                return false
+            }
+
+            val cleanFromId = fromVeloxId.trim().uppercase(Locale.US)
+            val invId = "INV-" + cleanFromId.removePrefix("VLX-")
+
+            // [M2] Inbound secrets ONLY (capped at 32): peer-specific inbound grants first,
+            // then guest invites (`INV-*`, covering both `INV-<suffix>` and `INV-<random>`).
+            // Outbound `VLX-*` saved-friend secrets are NEVER used for incoming punches.
+            val inboundSecrets = ArrayList<String>(MAX_INBOUND_PUNCH_SECRETS)
+            val seenSecrets = HashSet<String>()
+            fun addInboundSecret(raw: String?) {
+                if (inboundSecrets.size >= MAX_INBOUND_PUNCH_SECRETS) return
+                val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
+                if (seenSecrets.add(clean)) {
+                    inboundSecrets.add(clean)
+                }
+            }
+
+            val inboundGrants = VeloxPrefs.getInboundFriendSecrets(appCtx)
+            for (grant in inboundGrants) {
+                if (grant.veloxId.equals(cleanFromId, ignoreCase = true) ||
+                    grant.veloxId.equals(invId, ignoreCase = true)
+                ) {
+                    addInboundSecret(grant.secret)
+                }
+            }
+            for (grant in inboundGrants) {
+                if (grant.veloxId.startsWith("INV-", ignoreCase = true)) {
+                    addInboundSecret(grant.secret)
+                }
+            }
+            val savedFriends = VeloxPrefs.getSavedFriends(appCtx)
+            for (friend in savedFriends) {
+                if (friend.veloxId.equals(invId, ignoreCase = true)) {
+                    addInboundSecret(friend.friendSecret)
+                }
+            }
+            for (friend in savedFriends) {
+                if (friend.veloxId.startsWith("INV-", ignoreCase = true) &&
+                    !friend.veloxId.equals(invId, ignoreCase = true)
+                ) {
+                    addInboundSecret(friend.friendSecret)
+                }
+            }
+
+            val livePinRaw = try {
+                handle.pairingCode().trim()
+            } catch (_: RuntimeException) {
+                ""
+            }
+            val normalizedLivePin = if (livePinRaw.isNotEmpty()) {
+                try {
+                    normalizeAccessCodeFfi(livePinRaw)?.trim()?.takeIf { it.isNotEmpty() }
+                } catch (_: LinkageError) {
+                    null
+                } catch (_: RuntimeException) {
+                    null
+                }
+            } else {
+                null
+            }
+
+            if (inboundSecrets.isEmpty() && normalizedLivePin == null) return false
+
+            var matched: Pair<String, DecryptedPunchPayload>? = if (inboundSecrets.isNotEmpty()) {
+                CloudSignalingClient.decryptIncomingPunch(
+                    fromVeloxId = cleanFromId,
+                    hostVeloxId = myVeloxId,
+                    punchId = punchId,
+                    encryptedPayload = encryptedPayload,
+                    candidateSecrets = inboundSecrets,
+                )
+            } else {
+                null
+            }
+
+            if (matched == null && normalizedLivePin != null) {
+                val pinMatch = CloudSignalingClient.decryptIncomingPunch(
+                    fromVeloxId = cleanFromId,
+                    hostVeloxId = myVeloxId,
+                    punchId = punchId,
+                    encryptedPayload = encryptedPayload,
+                    candidateSecrets = listOf(normalizedLivePin),
+                )
+                if (pinMatch != null) {
+                    val rawPayloadPin = pinMatch.second.pin?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return false
+                    val normalizedPayloadPin = try {
+                        normalizeAccessCodeFfi(rawPayloadPin)?.trim()?.takeIf { it.isNotEmpty() }
+                    } catch (_: LinkageError) {
+                        null
+                    } catch (_: RuntimeException) {
+                        null
+                    } ?: return false
+                    if (!MessageDigest.isEqual(
+                            normalizedPayloadPin.toByteArray(Charsets.UTF_8),
+                            normalizedLivePin.toByteArray(Charsets.UTF_8),
+                        )
+                    ) {
+                        return false
+                    }
+                    matched = pinMatch
+                }
+            }
+
+            val (matchedSecret, payload) = matched ?: return false
+
+            // Record authenticated & fresh punchId atomically to block concurrent/replayed duplicates
+            val acceptedForProcessing = synchronized(recentPunchLock) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val iter = recentPunchIds.entries.iterator()
+                while (iter.hasNext()) {
+                    if (nowMs - iter.next().value > RECENT_PUNCH_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+                if (recentPunchIds.containsKey(cleanPunchId)) {
+                    false
+                } else {
+                    while (recentPunchIds.size >= RECENT_PUNCH_CAP) {
+                        val oldestKey = recentPunchIds.keys.firstOrNull() ?: break
+                        recentPunchIds.remove(oldestKey)
+                    }
+                    recentPunchIds[cleanPunchId] = nowMs
+                    true
+                }
+            }
+            if (!acceptedForProcessing) return false
+
+            val clientPubAddr = payload.pubAddr?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            if (!CloudSignalingClient.isSafePunchTargetAddr(clientPubAddr)) return false
+
+            try {
+                handle.sendPunchToPeer(clientPubAddr)
+            } catch (_: FfiException) {
+                return false
+            } catch (_: RuntimeException) {
+                return false
+            }
+
+            val nowMs = SystemClock.elapsedRealtime()
+            val cachedPub = cachedLiveStunEndpoint
+            val hostPubAddr = if (!cachedPub.isNullOrBlank() && nowMs - cachedLiveStunAtMs <= STUN_CACHE_FRESHNESS_MS) {
+                cachedPub
+            } else {
+                val live = try {
+                    handle.discoverLiveStunEndpoint(STUN_PUNCH_REFRESH_TIMEOUT_MS)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                } catch (_: RuntimeException) {
+                    null
+                }
+                if (live != null) {
+                    cachedLiveStunEndpoint = live
+                    cachedLiveStunAtMs = SystemClock.elapsedRealtime()
+                }
+                live ?: cachedPub
+            }
+
+            val localIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
+            val lanIp = localIps.firstOrNull { isPrivateLanIpv4(it) }
+            val tsIp = localIps.firstOrNull { isTailscaleCgnatIpv4(it) }
+            val port = try {
+                handle.localPort().toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_FALLBACK
+            } catch (_: RuntimeException) {
+                DEFAULT_PORT_FALLBACK
+            }
+            val baseUrl = VeloxPrefs.getCloudSignalingUrl(appCtx)
+            val ownerToken = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx)
+
+            return CloudSignalingClient.sendPunchAck(
+                baseUrl = baseUrl,
+                hostVeloxId = myVeloxId,
+                ownerToken = ownerToken,
+                clientVeloxId = cleanFromId,
+                punchId = punchId,
+                sharedSecret = matchedSecret,
+                hostPubAddr = hostPubAddr,
+                lanIp = lanIp,
+                tailscaleIp = tsIp,
+                port = port,
+            )
+        }
+
+        private fun isPrivateLanIpv4(ip: String): Boolean {
+            val parts = ip.trim().split('.')
+            if (parts.size != 4) return false
+            val b0 = parts[0].toIntOrNull() ?: return false
+            val b1 = parts[1].toIntOrNull() ?: return false
+            return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+        }
+
+        private fun isTailscaleCgnatIpv4(ip: String): Boolean {
+            val parts = ip.trim().split('.')
+            if (parts.size != 4) return false
+            val b0 = parts[0].toIntOrNull() ?: return false
+            val b1 = parts[1].toIntOrNull() ?: return false
+            return b0 == 100 && b1 in 64..127
+        }
 
         fun syncClipboardOnFocus() {
             activeClipboardSync?.syncOnWindowFocus()

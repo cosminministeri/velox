@@ -16,6 +16,7 @@ pub const MAX_SETTINGS_FILE_BYTES: usize = 32 * 1024;
 pub const MAX_AUDIO_EXCLUDE_PROCESS_BYTES: usize = 64;
 pub const MAX_DEVICE_NAME_CHARS: usize = 32;
 pub const MAX_KVM_TARGET_ID_BYTES: usize = 32;
+pub const MAX_CLOUD_SIGNALING_URL_BYTES: usize = 256;
 pub const MAX_RETIRED_TAGS: usize = 32;
 
 fn default_true() -> bool {
@@ -173,6 +174,12 @@ pub struct VeloxSettings {
     pub kvm_edge: KvmEdge,
     #[serde(default)]
     pub kvm_target_velox_id: Option<String>,
+
+    // Global Cloud Signaling (zero-knowledge HTTPS directory & rendezvous)
+    #[serde(default = "default_true")]
+    pub cloud_signaling_enabled: bool,
+    #[serde(default)]
+    pub cloud_signaling_url: Option<String>,
 }
 
 impl Default for VeloxSettings {
@@ -204,6 +211,8 @@ impl Default for VeloxSettings {
             host_accepting_connections: true,
             kvm_edge: KvmEdge::Off,
             kvm_target_velox_id: None,
+            cloud_signaling_enabled: true,
+            cloud_signaling_url: None,
         }
     }
 }
@@ -325,6 +334,42 @@ pub fn sanitize_kvm_target_velox_id(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Validates and sanitizes an optional custom Cloud Signaling HTTPS base URL.
+/// Accepts only `https://<host>[:port][/path]` (max 256 bytes, strips trailing `/`,
+/// normalizes scheme to lowercase `https://`, rejects control/whitespace/`?`/`#`/`@`/`\`).
+pub fn sanitize_cloud_signaling_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() <= 8 || trimmed.len() > MAX_CLOUD_SIGNALING_URL_BYTES {
+        return None;
+    }
+    let scheme = trimmed.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = trimmed.get(8..)?;
+    if !is_valid_cloud_url_rest(rest) {
+        return None;
+    }
+    Some(format!("https://{rest}"))
+}
+
+fn is_valid_cloud_url_rest(rest: &str) -> bool {
+    if rest.is_empty()
+        || !rest.bytes().all(|b| {
+            (0x21..=0x7E).contains(&b) && !matches!(b, b'?' | b'#' | b'@' | b'\\' | b'"' | b'<' | b'>')
+        })
+        || rest.contains("..")
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with('.') && !authority.starts_with(':')
+}
+
 impl VeloxSettings {
     /// Clamps numeric fields to safe bounds and sanitizes optional string fields in place.
     pub fn sanitize(&mut self) {
@@ -344,6 +389,30 @@ impl VeloxSettings {
         self.device_name = sanitize_device_name(&self.device_name);
         self.kvm_target_velox_id =
             sanitize_kvm_target_velox_id(self.kvm_target_velox_id.as_deref());
+        self.cloud_signaling_url =
+            sanitize_cloud_signaling_url(self.cloud_signaling_url.as_deref());
+    }
+
+    /// Returns the effective Cloud Signaling HTTPS base URL, or `None` when disabled.
+    /// Uses a validated custom `https://...` URL when present, otherwise falls back to
+    /// [`crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL`].
+    pub fn effective_cloud_signaling_url(&self) -> Option<&str> {
+        if !self.cloud_signaling_enabled {
+            return None;
+        }
+        if let Some(raw) = self.cloud_signaling_url.as_deref() {
+            if !raw.chars().any(char::is_control) {
+                let trimmed = raw.trim().trim_end_matches('/');
+                if trimmed.len() <= MAX_CLOUD_SIGNALING_URL_BYTES
+                    && trimmed
+                        .strip_prefix("https://")
+                        .is_some_and(is_valid_cloud_url_rest)
+                {
+                    return Some(trimmed);
+                }
+            }
+        }
+        Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
     }
 
     /// Returns the effective sanitized device name, falling back to `os_fallback` when
@@ -775,6 +844,17 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         Some(target_id) => push_json_escaped(&mut out, target_id),
         None => out.push_str("null"),
     }
+    out.push_str(",\n");
+    let _ = writeln!(
+        &mut out,
+        "  \"cloud_signaling_enabled\": {},",
+        s.cloud_signaling_enabled
+    );
+    out.push_str("  \"cloud_signaling_url\": ");
+    match s.cloud_signaling_url.as_deref() {
+        Some(url) => push_json_escaped(&mut out, url),
+        None => out.push_str("null"),
+    }
     out.push('\n');
     out.push_str("}\n");
     out
@@ -1119,6 +1199,15 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             ("kvm_target_velox_id", JsonValue::Null) => {
                 out.kvm_target_velox_id = None;
             }
+            ("cloud_signaling_enabled", JsonValue::Bool(b)) => {
+                out.cloud_signaling_enabled = b;
+            }
+            ("cloud_signaling_url", JsonValue::Str(s)) => {
+                out.cloud_signaling_url = Some(s);
+            }
+            ("cloud_signaling_url", JsonValue::Null) => {
+                out.cloud_signaling_url = None;
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -1154,6 +1243,12 @@ mod tests {
         assert!(def.host_accepting_connections);
         assert_eq!(def.kvm_edge, KvmEdge::Off);
         assert_eq!(def.kvm_target_velox_id, None);
+        assert!(def.cloud_signaling_enabled);
+        assert_eq!(def.cloud_signaling_url, None);
+        assert_eq!(
+            def.effective_cloud_signaling_url(),
+            Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
+        );
         assert_eq!(def.host_fps, 60);
         assert_eq!(def.host_max_bitrate_kbps, 25_000);
         assert_eq!(def.host_resolution_mode, ResolutionMode::KeepHost);
@@ -1195,6 +1290,8 @@ mod tests {
             host_accepting_connections: false,
             kvm_edge: KvmEdge::Right,
             kvm_target_velox_id: Some("VLX-A1B2-C3D4".to_owned()),
+            cloud_signaling_enabled: false,
+            cloud_signaling_url: Some("https://sig.custom.example".to_owned()),
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
@@ -1413,5 +1510,71 @@ mod tests {
             assert!(s.adopt_server_assigned_tag(&format!("UserA#{idx:05}")));
         }
         assert_eq!(s.retired_tags.len(), MAX_RETIRED_TAGS);
+    }
+
+    #[test]
+    fn cloud_signaling_settings_validation_fallback_and_legacy_compat() {
+        let mut s = VeloxSettings::default();
+        assert_eq!(
+            s.effective_cloud_signaling_url(),
+            Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
+        );
+
+        // Disabled -> None regardless of custom URL.
+        s.cloud_signaling_url = Some("https://sig.velox.example/".to_owned());
+        s.cloud_signaling_enabled = false;
+        assert_eq!(s.effective_cloud_signaling_url(), None);
+
+        // Enabled with valid custom HTTPS URL -> trims trailing slash.
+        s.cloud_signaling_enabled = true;
+        assert_eq!(
+            s.effective_cloud_signaling_url(),
+            Some("https://sig.velox.example")
+        );
+
+        // Uppercase HTTPS normalized by sanitize().
+        s.cloud_signaling_url = Some("  HTTPS://My-Relay.Example:8443/v1/  ".to_owned());
+        s.sanitize();
+        assert_eq!(
+            s.cloud_signaling_url.as_deref(),
+            Some("https://My-Relay.Example:8443/v1")
+        );
+        assert_eq!(
+            s.effective_cloud_signaling_url(),
+            Some("https://My-Relay.Example:8443/v1")
+        );
+
+        // Rejects insecure/malformed URLs and falls back to DEFAULT_CLOUD_SIGNALING_URL.
+        for bad in [
+            "http://velox-signaling.vercel.app",
+            "https://",
+            "https://user@evil.example",
+            "https://evil.example?a=1",
+            "https://evil.example#frag",
+            "https://evil.example/a/../b",
+            "https://evil.example\n",
+            "ftp://evil.example",
+        ] {
+            assert_eq!(
+                sanitize_cloud_signaling_url(Some(bad)),
+                None,
+                "expected rejection for {bad:?}"
+            );
+            s.cloud_signaling_url = Some(bad.to_owned());
+            assert_eq!(
+                s.effective_cloud_signaling_url(),
+                Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
+            );
+        }
+
+        // Legacy settings JSON without cloud_signaling_* defaults cleanly.
+        let legacy = VeloxSettings::from_json_str(r#"{"version":1,"host_fps":90}"#)
+            .expect("parse legacy");
+        assert!(legacy.cloud_signaling_enabled);
+        assert_eq!(legacy.cloud_signaling_url, None);
+        assert_eq!(
+            legacy.effective_cloud_signaling_url(),
+            Some(crate::cloud_signaling::DEFAULT_CLOUD_SIGNALING_URL)
+        );
     }
 }

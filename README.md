@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.18.2-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.19.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,8 +27,9 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.18.2 ("TwinDesk Killer" — Edge-KVM · `fx2` Resume · In-App Approval · LAN Zero-Attrito)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.19.0 (Ricerca Mondiale Amici · Notifiche E2E · Edge-KVM · `fx2` Resume · Zero-Electron)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
+| **Ricerca Mondiale Amici (`Nome#12345`), Notifiche & Codice 8-char** | **Directory Globale Zero-Knowledge 24/7 (`https://velox-signaling.vercel.app`, `fra1`)**: cerca amici ovunque nel mondo per **`Nome#12345`** o nome direttamente dalla barra Home (zero Tailscale obbligatorio, zero IP esposti), **Tag `#XXXXX` sempre visibile in Home** con copia 1-click, **notifiche persistenti `Richieste di amicizia`** in Home + Modal Direct2D / notifica Android cifrate **E2E X25519 + AES-256-GCM**, **Codice di Accesso 8-char (`XXXX-XXXX`)** & link universali (`velox://pair|qr|friend`) con **STUN Hole-Punching P2P** (zero video sul server!) | Account obbligatori, VPN manuale o relay proprietari |
 | **Approvazione In-App & Discovery Wi-Fi Pubblica/Privata** | **Finestra modale GPU Direct2D nativa dentro Velox** per approvare le connessioni (`CODICE DI SICUREZZA` grande, badge rete `LAN`/`Tailscale`/`WAN`, 3 tasti immediati, restore + flash + beep, fallback `WTSSendMessageW` su Lock Screen/UAC) · **Firewall LAN `LocalSubnet` attivo su Wi-Fi/Ethernet sia Pubbliche sia Private** (zero esposizione WAN) + **broadcast per-NIC reale** (`GetAdaptersAddresses` + Android multi-NIC) + **ricerca diretta `Username#12345` dalla barra Home** | Popup invisibili, blocchi Firewall su Wi-Fi "Pubbliche" o VPN che rompe la LAN |
 | **Software KVM Bordo Schermo & Trasferimenti `fx2` Riprendibili** | **Attraversa il bordo dello schermo** per controllare un altro PC/telefono con **solo Mouse + Tastiera + Appunti (`0%` GPU, `< 1 ms` LAN su `tdv2`, multi-monitor safe, `Ctrl+Alt+S` + `Esc×3`)** · **Ag-Sync `fx2` Riprendibile** (checkpoint `.velox-resume` anti-TOCTOU con SHA-256 prefisso+finale: se un file da GB si interrompe riprende dal byte esatto) · **`Ctrl+K` Quick Command Palette** + **Quiet-When-Idle (0% CPU a riposo)** | Electron 250–500 MB RAM o trasferimenti che ripartono da 0% |
 | **ReZume URL, Media Remote, Cronologia Appunti, Quick Tile & Stylus** | **ReZume `Apri sul PC`** (condividi un link da Chrome/YouTube sul telefono → si apre nel browser del PC, **mai come `SYSTEM`/Admin**, de-elevato al token utente Medium!) · **Media Remote (`⏮ ⏯ ⏭`)** · **Cronologia Appunti (20 clip)** password-safe su Windows Overlay e Android · **Quick Settings Tile Android** (protetto da token CSPRNG single-use) · **Supporto nativo S-Pen / Stylus** (1:1 + tasto destro + palm rejection 220ms) | Nessun ReZume sicuro, nessun Tile Android o browser lanciati da Admin |
@@ -116,7 +117,7 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.18.2 — In-App Approval, Per-NIC LAN, Edge-KVM, `fx2` Resume, ReZume, Media, Tile & Stylus)
+### Scelte tecniche chiave (Velox v0.19.0 — Global Zero-Knowledge Signaling, Notifiche Amicizia E2E, Edge-KVM, `fx2` Resume, ReZume & Stylus)
 - **Software KVM Edge-Crossing (`kvm.rs` — 0% GPU, `< 1 ms` LAN):** in **`⚙ Impostazioni → Avanzate`** imposta un bordo schermo (`Destro / Sinistro / Superiore / Inferiore`) e il PC/telefono target. Spingendo il mouse oltre il bordo esterno (multi-monitor safe via `virtual_screen_rect`, anti-bounce `80ms`), Velox apre una sessione `kvm_only` (**0% encoding video DXGI/NVENC**), trasmette il mouse su datagrammi QUIC `tdv2` da 13 byte con slot atomico `CoalescedMouseSlot` (zero drop a 1000–8000 Hz) + tastiera + clipboard privacy-safe. Rientro istantaneo dal bordo opposto, `Ctrl+Alt+S` (immune ad `AltGr`) o `Esc×3`.
 - **Trasferimenti File Riprendibili `fx2` (`file_sync.rs`):** ogni file `>= 256 KiB` interrotto viene conservato in `.velox-resume/` (handle `File` verificato anti-TOCTOU/reparse); al riavvio mittente e ricevente verificano lo SHA-256 del prefisso e trasmettono solo i byte rimanenti (con fallback automatico per peer `v0.17`).
 - **ReZume URL Handoff (`OpenUrl`) Zero-SYSTEM-Browser & Cronologia Appunti (20 clip):** `validate_safe_http_url` impone US-ASCII stampabile + `%[0-9A-Fa-f]{2}` rigoroso (bloccando Unicode best-fit e `%ENV%`); su Windows l'URL viene aperto **sempre nel token utente Medium** (de-elevato via token Explorer in Companion Mode, o `CreateProcessAsUserW` con `UserEnvBlockGuard` obbligatorio in `SYSTEM` — mai browser elevati). Cronologia degli ultimi 20 appunti accessibile sia su Windows Overlay (`Ctrl+Shift+M` → `Cronologia Appunti`) sia su Android (`QuickControlsPanel`), svuotata automaticamente alla disconnessione e 100% blindata contro password manager.
@@ -174,8 +175,8 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (DirectX 11 / DirectX 12 Zero-Copy)** | **`< 1 ms`** | `IDXGISwapChain1` (DX11) o `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING` + HLSL BT.709 (DX12), VSync ON/OFF |
 | **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~5.32 MB`** | Installer grafico unico Inno Setup 6 (scelta Username + `Velox.exe` compresso LZMA2 + Edge-KVM + `fx2` Resume + Modal Approvazione Direct2D + DX11/DX12 + Firewall LAN `LocalSubnet` Public/Private) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~7.61 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con `fx2` Resume, `tdv2`, ReZume, Media, Tile, Stylus & multi-NIC LAN), Debug firmato `v0.18.2` / `versionCode 26` |
-| **Qualità & Verifica automatica** | **`313/313` test OK** | `0` warning `clippy -D warnings` · test GPU reale DX12, IPC Approvazione, `GetAdaptersAddresses`, `fx2` Resume & Signaling · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione APK Android Release (R8 Full Mode)** | **`~7.8 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con E2E X25519+AES-256-GCM, `VeloxPunchSocketHandle`, `fx2` Resume, `tdv2`, ReZume, Tile, Stylus), Debug firmato `v0.19.0` / `versionCode 27` |
+| **Qualità & Verifica automatica** | **`341/341` test OK** | `0` warning `clippy -D warnings` · test RFC 7748 X25519, E2E Cloud Punch, GPU DX12, IPC Approvazione, `GetAdaptersAddresses` & `fx2` Resume · `0` warning Inno · `0` errori `lintDebug` · 2 Round Audit Ostile `PASS` |
 
 ---
 
@@ -210,7 +211,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.18.2`, `versionCode 26`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.19.0`, `versionCode 27`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -300,7 +301,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.18.2
+.\scripts\build-installer.ps1 -Version 0.19.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service

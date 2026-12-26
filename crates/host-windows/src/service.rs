@@ -46,6 +46,18 @@ pub const SERVICE_MODE_MARKER: &str = "service.mode";
 pub const PENDING_APPROVAL_FILENAME: &str = "pending_approval.json";
 /// IPC file written by the Velox Dashboard containing the user's approval decision.
 pub const PENDING_DECISION_FILENAME: &str = "pending_decision.json";
+/// Protected X25519 inbox keypair file for Global Cloud Signaling E2E envelopes.
+pub const INBOX_KEY_FILENAME: &str = "inbox_ecdh.key";
+/// Protected owner authentication token for Global Cloud Signaling.
+pub const CLOUD_OWNER_TOKEN_FILENAME: &str = "cloud_owner.token";
+/// Protected persistent list of incoming Cloud Signaling friend requests shown in Home.
+pub const PENDING_FRIEND_REQUESTS_FILENAME: &str = "pending_friend_requests.json";
+/// Protected persistent list of outgoing Cloud Signaling friend requests awaiting response (anti-injection).
+pub const SENT_FRIEND_REQUESTS_FILENAME: &str = "sent_friend_requests.json";
+/// Protected persistent list of recently handled incoming Cloud Signaling friend request IDs (anti-resurrection).
+pub const HANDLED_FRIEND_REQUESTS_FILENAME: &str = "handled_friend_requests.json";
+/// Protected transient toast written when a friend accepts/rejects our cloud friend request.
+pub const FRIEND_RESPONSE_TOAST_FILENAME: &str = "cloud_friend_toast.json";
 /// Named kernel event signaled when a new in-app approval request is waiting in `pending_approval.json`.
 pub const EVENT_APPROVAL_REQUEST: &str = "Global\\VeloxApprovalRequest";
 /// Named kernel event signaled by the live Velox Dashboard as soon as it displays the approval modal.
@@ -56,7 +68,13 @@ pub const EVENT_APPROVAL_DECISION: &str = "Global\\VeloxApprovalDecision";
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
 const MAX_APPROVAL_IPC_BYTES: usize = 8 * 1024;
+const MAX_CLOUD_SECRET_IPC_BYTES: usize = 64 * 1024;
+const MAX_CLOUD_TOAST_BYTES: usize = 4 * 1024;
 const MAX_JSON_SKIP_DEPTH: usize = 8;
+const SENT_FRIEND_REQUEST_TTL_SECS: u64 = 48 * 3600;
+const SENT_FRIEND_REQUEST_CAP: usize = 64;
+const HANDLED_FRIEND_REQUEST_TTL_SECS: u64 = 24 * 3600;
+const HANDLED_FRIEND_REQUEST_CAP: usize = 64;
 
 static LIVE_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static IN_PROCESS_APPROVAL_ACK: AtomicBool = AtomicBool::new(false);
@@ -1442,10 +1460,37 @@ fn write_admin_only_json_atomic(
     filename: &str,
     payload: &str,
 ) -> Result<(), String> {
-    if payload.len() > MAX_APPROVAL_IPC_BYTES {
-        return Err(format!(
-            "approval IPC payload exceeds {MAX_APPROVAL_IPC_BYTES} bytes"
-        ));
+    write_admin_only_file_atomic_bounded(config_dir, filename, payload, MAX_APPROVAL_IPC_BYTES)
+}
+
+/// Atomically writes a secret or IPC file protected with `SYSTEM + Administrators`-only DACL
+/// (`CreateFileW` + `SECURITY_ATTRIBUTES`, zero TOCTOU, anti-symlink/reparse).
+pub fn write_admin_only_secret_file_atomic(
+    config_dir: &Path,
+    filename: &str,
+    payload: &str,
+) -> Result<(), String> {
+    write_admin_only_file_atomic_bounded(
+        config_dir,
+        filename,
+        payload,
+        MAX_CLOUD_SECRET_IPC_BYTES,
+    )
+}
+
+/// Reads a bounded UTF-8 secret/IPC file without following symlinks or NTFS reparse points.
+pub fn read_bounded_secret_file(path: &Path, max_bytes: usize) -> Option<String> {
+    read_bounded_ipc_file(path, max_bytes)
+}
+
+fn write_admin_only_file_atomic_bounded(
+    config_dir: &Path,
+    filename: &str,
+    payload: &str,
+    max_bytes: usize,
+) -> Result<(), String> {
+    if payload.len() > max_bytes {
+        return Err(format!("protected IPC payload exceeds {max_bytes} bytes"));
     }
     if is_symlink_or_reparse_path(config_dir) {
         return Err("refusing to write approval IPC into symlink/reparse directory".to_owned());
@@ -1768,6 +1813,501 @@ pub fn read_pending_decision(config_dir: &Path) -> Option<PendingApprovalDecisio
     let path = config_dir.join(PENDING_DECISION_FILENAME);
     let text = read_bounded_ipc_file(&path, MAX_APPROVAL_IPC_BYTES)?;
     parse_pending_decision_json(&text)
+}
+
+/// Loads persisted incoming Global Cloud Signaling friend requests (`pending_friend_requests.json`).
+/// Anti-reparse and bounded to 64 KiB.
+pub fn load_pending_cloud_friend_requests(
+    config_dir: &Path,
+) -> Vec<velox_core::cloud_signaling::PendingCloudFriendRequest> {
+    let path = config_dir.join(PENDING_FRIEND_REQUESTS_FILENAME);
+    let Some(text) = read_bounded_ipc_file(&path, MAX_CLOUD_SECRET_IPC_BYTES) else {
+        return Vec::new();
+    };
+    velox_core::cloud_signaling::deserialize_pending_friend_requests(&text).unwrap_or_default()
+}
+
+/// Atomically persists incoming Global Cloud Signaling friend requests (`pending_friend_requests.json`)
+/// with a protected `SYSTEM + Administrators` DACL (zero TOCTOU).
+pub fn save_pending_cloud_friend_requests(
+    config_dir: &Path,
+    items: &[velox_core::cloud_signaling::PendingCloudFriendRequest],
+) -> Result<(), String> {
+    let json = velox_core::cloud_signaling::serialize_pending_friend_requests(items);
+    write_admin_only_secret_file_atomic(config_dir, PENDING_FRIEND_REQUESTS_FILENAME, &json)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SentCloudFriendRequestRecord {
+    request_id: String,
+    target_velox_id: String,
+    ts: u64,
+}
+
+fn serialize_sent_friend_requests_json(items: &[SentCloudFriendRequestRecord]) -> String {
+    let mut out = String::with_capacity(items.len() * 96 + 2);
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "request_id", true);
+        push_json_str(&mut out, &item.request_id);
+        push_json_key(&mut out, "target_velox_id", false);
+        push_json_str(&mut out, &item.target_velox_id);
+        push_json_key(&mut out, "ts", false);
+        out.push_str(&item.ts.to_string());
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_sent_friend_requests_json(text: &str) -> Vec<SentCloudFriendRequestRecord> {
+    let mut parser = JsonParser::new(text);
+    parser.skip_ws();
+    if parser.expect_byte(b'[').is_none() {
+        return Vec::new();
+    }
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b']') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        parser.skip_ws();
+        if parser.expect_byte(b'{').is_none() {
+            return Vec::new();
+        }
+        let mut request_id = String::new();
+        let mut target_velox_id = String::new();
+        let mut ts = 0u64;
+        parser.skip_ws();
+        if parser.peek_byte() != Some(b'}') {
+            loop {
+                parser.skip_ws();
+                let Some(key) = parser.parse_string() else {
+                    return Vec::new();
+                };
+                parser.skip_ws();
+                if parser.expect_byte(b':').is_none() {
+                    return Vec::new();
+                }
+                parser.skip_ws();
+                match key.as_str() {
+                    "request_id" => {
+                        let Some(v) = parser.parse_string() else {
+                            return Vec::new();
+                        };
+                        request_id = v.trim().to_owned();
+                    }
+                    "target_velox_id" => {
+                        let Some(v) = parser.parse_string() else {
+                            return Vec::new();
+                        };
+                        target_velox_id = v.trim().to_ascii_uppercase();
+                    }
+                    "ts" => {
+                        let Some(v) = parser.parse_u64() else {
+                            return Vec::new();
+                        };
+                        ts = v;
+                    }
+                    _ => {
+                        if parser.skip_value(0).is_none() {
+                            return Vec::new();
+                        }
+                    }
+                }
+                parser.skip_ws();
+                match parser.peek_byte() {
+                    Some(b',') => parser.pos += 1,
+                    Some(b'}') => {
+                        parser.pos += 1;
+                        break;
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+        } else {
+            parser.pos += 1;
+        }
+        if is_valid_request_id(&request_id) && !target_velox_id.is_empty() && ts > 0 {
+            out.push(SentCloudFriendRequestRecord {
+                request_id,
+                target_velox_id,
+                ts,
+            });
+        }
+        parser.skip_ws();
+        match parser.peek_byte() {
+            Some(b',') => parser.pos += 1,
+            Some(b']') => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Vec::new();
+    }
+    out
+}
+
+/// Records an outgoing Global Cloud Signaling friend request in `sent_friend_requests.json`
+/// (TTL 48h, capped at 64 entries, atomic `SYSTEM + Administrators` DACL) so only solicited
+/// responses from the matching `target_velox_id` are ever accepted.
+pub fn record_sent_cloud_friend_request(
+    config_dir: &Path,
+    request_id: &str,
+    target_velox_id: &str,
+) -> Result<(), String> {
+    let rid = request_id.trim();
+    let target_vid = target_velox_id.trim().to_ascii_uppercase();
+    if !is_valid_request_id(rid) {
+        return Err("invalid sent cloud friend request_id".to_owned());
+    }
+    if target_vid.is_empty() || target_vid.len() > 32 || target_vid.chars().any(char::is_control) {
+        return Err("invalid sent cloud friend target_velox_id".to_owned());
+    }
+
+    with_friends_store_lock(|| {
+        let now = current_unix_secs();
+        let path = config_dir.join(SENT_FRIEND_REQUESTS_FILENAME);
+        let mut entries = read_bounded_ipc_file(&path, MAX_CLOUD_SECRET_IPC_BYTES)
+            .map(|text| parse_sent_friend_requests_json(&text))
+            .unwrap_or_default();
+        entries.retain(|e| {
+            now.saturating_sub(e.ts) <= SENT_FRIEND_REQUEST_TTL_SECS && e.request_id != rid
+        });
+        entries.insert(
+            0,
+            SentCloudFriendRequestRecord {
+                request_id: rid.to_owned(),
+                target_velox_id: target_vid,
+                ts: now,
+            },
+        );
+        entries.truncate(SENT_FRIEND_REQUEST_CAP);
+        let json = serialize_sent_friend_requests_json(&entries);
+        write_admin_only_secret_file_atomic(config_dir, SENT_FRIEND_REQUESTS_FILENAME, &json)
+    })
+}
+
+/// Atomically verifies and consumes a previously recorded outgoing cloud friend request.
+/// Returns `true` ONLY when an unexpired entry exists whose `request_id` AND
+/// `target_velox_id.eq_ignore_ascii_case(host_velox_id)` both match (removing that entry so it
+/// can never be replayed). Mismatched `host_velox_id` entries are NOT removed.
+pub fn consume_sent_cloud_friend_request(
+    config_dir: &Path,
+    request_id: &str,
+    host_velox_id: &str,
+) -> bool {
+    let rid = request_id.trim();
+    let host_vid = host_velox_id.trim();
+    if !is_valid_request_id(rid) || host_vid.is_empty() {
+        return false;
+    }
+
+    with_friends_store_lock(|| {
+        let now = current_unix_secs();
+        let path = config_dir.join(SENT_FRIEND_REQUESTS_FILENAME);
+        let Some(text) = read_bounded_ipc_file(&path, MAX_CLOUD_SECRET_IPC_BYTES) else {
+            return false;
+        };
+        let mut entries = parse_sent_friend_requests_json(&text);
+        let before_len = entries.len();
+        entries.retain(|e| now.saturating_sub(e.ts) <= SENT_FRIEND_REQUEST_TTL_SECS);
+        let pruned = entries.len() != before_len;
+
+        let matched_pos = entries.iter().position(|e| {
+            e.request_id == rid && e.target_velox_id.eq_ignore_ascii_case(host_vid)
+        });
+        if let Some(pos) = matched_pos {
+            entries.remove(pos);
+            let json = serialize_sent_friend_requests_json(&entries);
+            let _ = write_admin_only_secret_file_atomic(
+                config_dir,
+                SENT_FRIEND_REQUESTS_FILENAME,
+                &json,
+            );
+            true
+        } else {
+            if pruned {
+                let json = serialize_sent_friend_requests_json(&entries);
+                let _ = write_admin_only_secret_file_atomic(
+                    config_dir,
+                    SENT_FRIEND_REQUESTS_FILENAME,
+                    &json,
+                );
+            }
+            false
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandledCloudFriendRequestRecord {
+    request_id: String,
+    ts: u64,
+}
+
+fn serialize_handled_friend_requests_json(items: &[HandledCloudFriendRequestRecord]) -> String {
+    let mut out = String::with_capacity(items.len() * 64 + 2);
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "request_id", true);
+        push_json_str(&mut out, &item.request_id);
+        push_json_key(&mut out, "ts", false);
+        out.push_str(&item.ts.to_string());
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_handled_friend_requests_json(text: &str) -> Vec<HandledCloudFriendRequestRecord> {
+    let mut parser = JsonParser::new(text);
+    parser.skip_ws();
+    if parser.expect_byte(b'[').is_none() {
+        return Vec::new();
+    }
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b']') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        parser.skip_ws();
+        if parser.expect_byte(b'{').is_none() {
+            return Vec::new();
+        }
+        let mut request_id = String::new();
+        let mut ts = 0u64;
+        parser.skip_ws();
+        if parser.peek_byte() != Some(b'}') {
+            loop {
+                parser.skip_ws();
+                let Some(key) = parser.parse_string() else {
+                    return Vec::new();
+                };
+                parser.skip_ws();
+                if parser.expect_byte(b':').is_none() {
+                    return Vec::new();
+                }
+                parser.skip_ws();
+                match key.as_str() {
+                    "request_id" => {
+                        let Some(v) = parser.parse_string() else {
+                            return Vec::new();
+                        };
+                        request_id = v.trim().to_owned();
+                    }
+                    "ts" => {
+                        let Some(v) = parser.parse_u64() else {
+                            return Vec::new();
+                        };
+                        ts = v;
+                    }
+                    _ => {
+                        if parser.skip_value(0).is_none() {
+                            return Vec::new();
+                        }
+                    }
+                }
+                parser.skip_ws();
+                match parser.peek_byte() {
+                    Some(b',') => parser.pos += 1,
+                    Some(b'}') => {
+                        parser.pos += 1;
+                        break;
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+        } else {
+            parser.pos += 1;
+        }
+        if is_valid_request_id(&request_id) && ts > 0 {
+            out.push(HandledCloudFriendRequestRecord { request_id, ts });
+        }
+        parser.skip_ws();
+        match parser.peek_byte() {
+            Some(b',') => parser.pos += 1,
+            Some(b']') => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Vec::new();
+    }
+    out
+}
+
+/// Records an incoming Global Cloud Signaling friend request as handled (accepted or denied)
+/// in `handled_friend_requests.json` (TTL 24h, cap 64, atomic `SYSTEM + Administrators` DACL)
+/// to prevent resurrection from in-flight inbox polls.
+pub fn record_handled_cloud_friend_request(
+    config_dir: &Path,
+    request_id: &str,
+) -> Result<(), String> {
+    let rid = request_id.trim();
+    if !is_valid_request_id(rid) {
+        return Err("invalid handled cloud friend request_id".to_owned());
+    }
+
+    with_friends_store_lock(|| {
+        let now = current_unix_secs();
+        let path = config_dir.join(HANDLED_FRIEND_REQUESTS_FILENAME);
+        let mut entries = read_bounded_ipc_file(&path, MAX_CLOUD_SECRET_IPC_BYTES)
+            .map(|text| parse_handled_friend_requests_json(&text))
+            .unwrap_or_default();
+        entries.retain(|e| {
+            now.saturating_sub(e.ts) <= HANDLED_FRIEND_REQUEST_TTL_SECS && e.request_id != rid
+        });
+        entries.insert(
+            0,
+            HandledCloudFriendRequestRecord {
+                request_id: rid.to_owned(),
+                ts: now,
+            },
+        );
+        entries.truncate(HANDLED_FRIEND_REQUEST_CAP);
+        let json = serialize_handled_friend_requests_json(&entries);
+        write_admin_only_secret_file_atomic(config_dir, HANDLED_FRIEND_REQUESTS_FILENAME, &json)
+    })
+}
+
+/// Returns `true` when `request_id` was already accepted or denied within the last 24 hours.
+pub fn is_cloud_friend_request_handled(config_dir: &Path, request_id: &str) -> bool {
+    let rid = request_id.trim();
+    if !is_valid_request_id(rid) {
+        return false;
+    }
+
+    with_friends_store_lock(|| {
+        let now = current_unix_secs();
+        let path = config_dir.join(HANDLED_FRIEND_REQUESTS_FILENAME);
+        let Some(text) = read_bounded_ipc_file(&path, MAX_CLOUD_SECRET_IPC_BYTES) else {
+            return false;
+        };
+        parse_handled_friend_requests_json(&text)
+            .into_iter()
+            .any(|e| now.saturating_sub(e.ts) <= HANDLED_FRIEND_REQUEST_TTL_SECS && e.request_id == rid)
+    })
+}
+
+/// Atomically writes a transient Global Cloud friend response toast (`cloud_friend_toast.json`)
+/// with a protected `SYSTEM + Administrators` DACL so the Dashboard can surface it in Home.
+pub fn write_cloud_friend_toast(
+    config_dir: &Path,
+    message: &str,
+    is_err: bool,
+) -> Result<(), String> {
+    let clean_msg = sanitize_ipc_field(message, 256);
+    if clean_msg.is_empty() {
+        return Err("empty cloud friend toast message".to_owned());
+    }
+    let mut out = String::with_capacity(clean_msg.len() + 64);
+    out.push('{');
+    push_json_key(&mut out, "message", true);
+    push_json_str(&mut out, &clean_msg);
+    push_json_key(&mut out, "is_err", false);
+    out.push_str(if is_err { "true" } else { "false" });
+    push_json_key(&mut out, "ts", false);
+    out.push_str(&current_unix_secs().to_string());
+    out.push('}');
+    write_admin_only_file_atomic_bounded(
+        config_dir,
+        FRIEND_RESPONSE_TOAST_FILENAME,
+        &out,
+        MAX_CLOUD_TOAST_BYTES,
+    )
+}
+
+/// Reads and atomically consumes `cloud_friend_toast.json` (if present), returning `(message, is_err)`.
+/// Atomically renames the toast to a unique `.reading` sibling before reading and deleting it so
+/// a concurrently written newer toast is never lost.
+pub fn take_cloud_friend_toast(config_dir: &Path) -> Option<(String, bool)> {
+    let path = config_dir.join(FRIEND_RESPONSE_TOAST_FILENAME);
+    if is_symlink_or_reparse_path(&path) {
+        return None;
+    }
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let reading_path = config_dir.join(format!(
+        "{FRIEND_RESPONSE_TOAST_FILENAME}.reading.{}.{seq}",
+        std::process::id()
+    ));
+    if std::fs::rename(&path, &reading_path).is_err() {
+        return None;
+    }
+
+    let text = read_bounded_ipc_file(&reading_path, MAX_CLOUD_TOAST_BYTES);
+
+    // Always clean up the claimed `.reading` file without following symlinks/reparse points.
+    if let Ok(meta) = std::fs::symlink_metadata(&reading_path) {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if !meta.file_type().is_symlink() && !is_reparse && meta.file_type().is_file() {
+            let _ = std::fs::remove_file(&reading_path);
+        }
+    }
+
+    let text = text?;
+
+    let mut parser = JsonParser::new(&text);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut message = String::new();
+    let mut is_err = false;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "message" => message = sanitize_ipc_field(&parser.parse_string()?, 256),
+            "is_err" => is_err = parser.parse_bool()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || message.is_empty() {
+        return None;
+    }
+    Some((message, is_err))
 }
 
 /// Creates or opens a `SYSTEM + Administrators`-only named Win32 kernel auto-reset event.
@@ -2131,12 +2671,14 @@ mod win {
         extract_flag_u16, fill_default_service_args, filter_safe_service_args,
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
-        UninstallServiceOptions, AUTOSTART_TASK_NAME, EVENT_APPROVAL_ACK, EVENT_APPROVAL_DECISION,
-        EVENT_APPROVAL_REQUEST, FRIENDS_LOCK_MUTEX, KICK_ACTIVE_CLIENT_EVENT,
-        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, PENDING_APPROVAL_FILENAME,
-        PENDING_DECISION_FILENAME, SERVICE_MODE_MARKER, SERVICE_NAME,
-        SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT, UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT,
-        UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
+        UninstallServiceOptions, AUTOSTART_TASK_NAME, CLOUD_OWNER_TOKEN_FILENAME,
+        EVENT_APPROVAL_ACK, EVENT_APPROVAL_DECISION, EVENT_APPROVAL_REQUEST,
+        FRIEND_RESPONSE_TOAST_FILENAME, FRIENDS_LOCK_MUTEX, HANDLED_FRIEND_REQUESTS_FILENAME,
+        INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT, KICK_AND_BLOCK_CLIENT_EVENT,
+        LIVE_STATUS_FILENAME, PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
+        PENDING_FRIEND_REQUESTS_FILENAME, SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
+        SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
+        UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
@@ -4236,6 +4778,8 @@ mod win {
             "signaling.conf",
             "last_target.txt",
             "github.token",
+            INBOX_KEY_FILENAME,
+            CLOUD_OWNER_TOKEN_FILENAME,
             velox_core::settings::SETTINGS_FILENAME,
         ];
         const SECRET_FILES: &[&str] = &[
@@ -4248,6 +4792,12 @@ mod win {
             "security_audit.log.1",
             PENDING_APPROVAL_FILENAME,
             PENDING_DECISION_FILENAME,
+            INBOX_KEY_FILENAME,
+            CLOUD_OWNER_TOKEN_FILENAME,
+            PENDING_FRIEND_REQUESTS_FILENAME,
+            SENT_FRIEND_REQUESTS_FILENAME,
+            HANDLED_FRIEND_REQUESTS_FILENAME,
+            FRIEND_RESPONSE_TOAST_FILENAME,
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -5192,6 +5742,10 @@ mod win {
                     "live_pin.secret",
                     PENDING_APPROVAL_FILENAME,
                     PENDING_DECISION_FILENAME,
+                    PENDING_FRIEND_REQUESTS_FILENAME,
+                    SENT_FRIEND_REQUESTS_FILENAME,
+                    HANDLED_FRIEND_REQUESTS_FILENAME,
+                    FRIEND_RESPONSE_TOAST_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
@@ -7001,6 +7555,113 @@ mod tests {
         clear_pending_approval_files(&base);
         assert!(!base.join(PENDING_APPROVAL_FILENAME).exists());
         assert!(!base.join(PENDING_DECISION_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_cloud_friend_requests_and_toast_ipc_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-cloud-ipc-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let req = velox_core::cloud_signaling::PendingCloudFriendRequest {
+            request_id: "abcdef1234567890".to_owned(),
+            from_velox_id: "VLX-AAAA-BBBB".to_owned(),
+            from_tag: "Alice#12345".to_owned(),
+            from_name: "Alice PC".to_owned(),
+            from_os: "windows".to_owned(),
+            from_cert_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            from_inbox_pubkey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            security_code: "AB23-CD45".to_owned(),
+            proposed_secret: "QRST-UVWX-2345-6789".to_owned(),
+            from_lan_ip: Some("192.168.1.50".to_owned()),
+            from_tailscale_ip: None,
+            from_pub_addr: Some("203.0.113.4:47984".to_owned()),
+            from_port: 47984,
+            created_at: 1_700_000_000,
+        };
+        save_pending_cloud_friend_requests(&base, std::slice::from_ref(&req))
+            .expect("save pending cloud requests");
+        let loaded = load_pending_cloud_friend_requests(&base);
+        assert_eq!(loaded, vec![req]);
+
+        write_cloud_friend_toast(&base, "Alice#12345 ha accettato la tua richiesta!", false)
+            .expect("write toast");
+        let toast = take_cloud_friend_toast(&base).expect("take toast");
+        assert_eq!(
+            toast,
+            ("Alice#12345 ha accettato la tua richiesta!".to_owned(), false)
+        );
+        // Second take must return None (consumed atomically).
+        assert!(take_cloud_friend_toast(&base).is_none());
+
+        // [B3] Sent cloud friend request record/consume anti-injection checks.
+        record_sent_cloud_friend_request(&base, "req-0001-abcd", "VLX-1111-2222")
+            .expect("record sent friend request");
+        // Mismatched host_velox_id must NOT match AND must NOT consume the legitimate pending entry.
+        assert!(!consume_sent_cloud_friend_request(
+            &base,
+            "req-0001-abcd",
+            "VLX-9999-8888"
+        ));
+        // Unsolicited request_id must be rejected.
+        assert!(!consume_sent_cloud_friend_request(
+            &base,
+            "req-forged-9999",
+            "VLX-1111-2222"
+        ));
+        // Matching request_id + target_velox_id (case-insensitive) succeeds exactly once.
+        assert!(consume_sent_cloud_friend_request(
+            &base,
+            "req-0001-abcd",
+            "vlx-1111-2222"
+        ));
+        // Replay must fail (already consumed).
+        assert!(!consume_sent_cloud_friend_request(
+            &base,
+            "req-0001-abcd",
+            "VLX-1111-2222"
+        ));
+        // Expired sent request (>48h) must be pruned and rejected.
+        let expired_sent = serialize_sent_friend_requests_json(&[SentCloudFriendRequestRecord {
+            request_id: "req-expired-001".to_owned(),
+            target_velox_id: "VLX-AAAA-BBBB".to_owned(),
+            ts: current_unix_secs().saturating_sub(SENT_FRIEND_REQUEST_TTL_SECS + 10),
+        }]);
+        write_admin_only_secret_file_atomic(&base, SENT_FRIEND_REQUESTS_FILENAME, &expired_sent)
+            .expect("write expired sent request");
+        assert!(!consume_sent_cloud_friend_request(
+            &base,
+            "req-expired-001",
+            "VLX-AAAA-BBBB"
+        ));
+
+        // [A4] Handled cloud friend request anti-resurrection checks.
+        assert!(!is_cloud_friend_request_handled(&base, "in-req-0001"));
+        record_handled_cloud_friend_request(&base, "in-req-0001")
+            .expect("record handled request");
+        assert!(is_cloud_friend_request_handled(&base, "in-req-0001"));
+        assert!(!is_cloud_friend_request_handled(&base, "in-req-other"));
+        // Expired handled entry (>24h) is no longer treated as handled.
+        let expired_handled =
+            serialize_handled_friend_requests_json(&[HandledCloudFriendRequestRecord {
+                request_id: "in-req-old".to_owned(),
+                ts: current_unix_secs().saturating_sub(HANDLED_FRIEND_REQUEST_TTL_SECS + 10),
+            }]);
+        write_admin_only_secret_file_atomic(
+            &base,
+            HANDLED_FRIEND_REQUESTS_FILENAME,
+            &expired_handled,
+        )
+        .expect("write expired handled request");
+        assert!(!is_cloud_friend_request_handled(&base, "in-req-old"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

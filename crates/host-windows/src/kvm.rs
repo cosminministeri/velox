@@ -1904,6 +1904,7 @@ mod tests {
             tailscale_ip: Some("100.70.10.20".to_owned()),
             signaling_server: None,
             mac_address: None,
+            inbox_pubkey: None,
         };
         let ordered = ordered_kvm_candidate_addrs(&friend);
         assert_eq!(ordered.len(), 3);

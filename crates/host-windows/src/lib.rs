@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 pub mod clipboard;
+pub mod cloud_signaling;
 mod discovery;
 pub(crate) mod display_mgr;
 mod encode;
@@ -3414,6 +3415,910 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
     })
 }
 
+const CLOUD_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
+const CLOUD_STUN_INTERVAL: Duration = Duration::from_secs(45);
+const CLOUD_INBOX_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const CLOUD_CONNECT_CODE_PUBLISH_INTERVAL: Duration = Duration::from_secs(180);
+const CLOUD_PUNCH_MAX_CLOCK_SKEW_SECS: u64 = 60;
+const CLOUD_RECENT_PUNCH_CAP: usize = 64;
+
+struct CloudSignalingTaskConfig {
+    server: Arc<QuicHostServer>,
+    stun_rx: Option<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    id_dir: PathBuf,
+    friends_path: PathBuf,
+    friends_store: Arc<RwLock<FriendsStore>>,
+    velox_id: String,
+    cert_sha256: String,
+    user_tag: Arc<RwLock<Option<String>>>,
+    device_name: Arc<RwLock<String>>,
+    fallback_host_name: String,
+    host_port: u16,
+    cloud_signaling_url_cfg: Arc<Mutex<Option<String>>>,
+    network_snapshot: Arc<Mutex<HostNetworkSnapshot>>,
+    live_status_dirty: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn current_unix_secs_host() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use std::collections::{HashSet, VecDeque};
+        use velox_core::cloud_signaling::{
+            derive_mutual_security_code, normalize_access_code, validate_inbox_pubkey_b64,
+            CloudConnectCodePayload, CloudPunchPayload, PendingCloudFriendRequest,
+        };
+        use velox_core::friends::{format_user_tag, parse_user_tag, FriendAccess, FriendEntry};
+        use velox_core::nat::DEFAULT_STUN_SERVERS;
+        use velox_core::security::constant_time_eq;
+        use velox_core::settings::sanitize_device_name;
+
+        let CloudSignalingTaskConfig {
+            server,
+            mut stun_rx,
+            id_dir,
+            friends_path,
+            friends_store,
+            velox_id,
+            cert_sha256,
+            user_tag,
+            device_name,
+            fallback_host_name,
+            host_port,
+            cloud_signaling_url_cfg,
+            network_snapshot,
+            live_status_dirty,
+            shutdown,
+            notify_ui,
+        } = cfg;
+
+        let id_dir_init = id_dir.clone();
+        let init_res = tokio::task::spawn_blocking(move || {
+            let kp = cloud_signaling::load_or_create_inbox_keypair(&id_dir_init)?;
+            let tok = cloud_signaling::load_or_create_cloud_owner_token(&id_dir_init)?;
+            let existing_pending = service::load_pending_cloud_friend_requests(&id_dir_init);
+            Ok::<_, String>((kp, tok, existing_pending))
+        })
+        .await;
+
+        let (inbox_keypair, owner_token, existing_pending) = match init_res {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Global Cloud Signaling identity init failed; disabled");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Global Cloud Signaling init task failed; disabled");
+                return;
+            }
+        };
+
+        let mut seen_request_ids: HashSet<String> = existing_pending
+            .into_iter()
+            .map(|r| r.request_id)
+            .collect();
+        let mut recent_punch_ids: VecDeque<String> = VecDeque::with_capacity(CLOUD_RECENT_PUNCH_CAP);
+
+        let mut registered_url: Option<String> = None;
+        let mut last_reg_at: Option<Instant> = None;
+        let mut last_reg_sig: Option<(String, String, String, bool)> = None;
+        let mut last_stun_at: Option<Instant> = None;
+        let mut last_code_pub_at: Option<Instant> = None;
+        let mut last_code_pub_sig: Option<String> = None;
+        let mut last_poll_at: Option<Instant> = None;
+
+        let server_is_v6 = server.local_addr().is_ipv6();
+        let velox_id_upper = velox_id.trim().to_ascii_uppercase();
+        let cert_lower = cert_sha256.trim().to_ascii_lowercase();
+
+        let unregister_best_effort = |prev_url: String, vid: String, tok: String| async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    let _ = cloud_signaling::cloud_unregister(&prev_url, &vid, &tok);
+                }),
+            )
+            .await;
+        };
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let cloud_url = cloud_signaling_url_cfg.lock().ok().and_then(|g| g.clone());
+            let accepting = server.is_accepting_connections();
+
+            let Some(url) = cloud_url else {
+                if let Some(prev_url) = registered_url.take() {
+                    unregister_best_effort(prev_url, velox_id_upper.clone(), owner_token.clone())
+                        .await;
+                }
+                last_reg_at = None;
+                last_reg_sig = None;
+                last_code_pub_at = None;
+                last_code_pub_sig = None;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            };
+
+            if registered_url.as_deref() != Some(url.as_str()) {
+                if let Some(prev_url) = registered_url.take() {
+                    unregister_best_effort(prev_url, velox_id_upper.clone(), owner_token.clone())
+                        .await;
+                }
+                last_reg_at = None;
+                last_reg_sig = None;
+                last_code_pub_at = None;
+                last_code_pub_sig = None;
+            }
+
+            // 1. Live STUN on the real active QUIC UDP socket (:47984) at startup and every 45s
+            //    (only needed while accepting connections).
+            if accepting && last_stun_at.is_none_or(|t| t.elapsed() >= CLOUD_STUN_INTERVAL) {
+                last_stun_at = Some(Instant::now());
+                if let Some(ref mut rx) = stun_rx {
+                    match server
+                        .discover_live_stun_endpoint_with_rx(
+                            rx,
+                            DEFAULT_STUN_SERVERS,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        Ok(mapped)
+                            if !mapped.ip().is_unspecified()
+                                && !mapped.ip().is_loopback()
+                                && mapped.port() != 0 =>
+                        {
+                            let pub_str = mapped.to_string();
+                            let changed = network_snapshot.lock().is_ok_and(|mut snap| {
+                                if snap.public_endpoint.as_deref() != Some(pub_str.as_str()) {
+                                    snap.public_endpoint = Some(pub_str.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if changed {
+                                tracing::info!(
+                                    public_endpoint = %pub_str,
+                                    "live STUN on active QUIC socket discovered public endpoint"
+                                );
+                                live_status_dirty.store(true, Ordering::Release);
+                                notify_ui();
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::debug!(error = %err, "live STUN on active QUIC socket unavailable");
+                        }
+                    }
+                }
+            }
+
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 2. Register / heartbeat in Global Cloud Directory (every 25s or on name/tag change).
+            let current_tag_opt = user_tag
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|raw| parse_user_tag(&raw).map(|(u, c)| format_user_tag(&u, &c)));
+            let current_name = device_name
+                .read()
+                .ok()
+                .map(|g| sanitize_device_name(&g))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let s = sanitize_device_name(&fallback_host_name);
+                    if s.is_empty() {
+                        "Velox PC".to_owned()
+                    } else {
+                        s
+                    }
+                });
+
+            if let Some(ref tag_str) = current_tag_opt {
+                let reg_sig = (url.clone(), tag_str.clone(), current_name.clone(), accepting);
+                let reg_due = last_reg_at.is_none_or(|t| t.elapsed() >= CLOUD_REGISTER_INTERVAL)
+                    || last_reg_sig.as_ref() != Some(&reg_sig);
+                if reg_due {
+                    let u = url.clone();
+                    let vid = velox_id_upper.clone();
+                    let tag = tag_str.clone();
+                    let dname = current_name.clone();
+                    let cert = cert_lower.clone();
+                    let pubk = inbox_keypair.public_key_b64.clone();
+                    let tok = owner_token.clone();
+                    let reg_res = tokio::task::spawn_blocking(move || {
+                        cloud_signaling::cloud_register(
+                            &u, &vid, &tag, &dname, "windows", &cert, &pubk, &tok, accepting,
+                        )
+                    })
+                    .await;
+                    match reg_res {
+                        Ok(Ok(())) => {
+                            registered_url = Some(url.clone());
+                            last_reg_at = Some(Instant::now());
+                            last_reg_sig = Some(reg_sig);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "Global Cloud register failed");
+                            last_reg_at =
+                                Some(Instant::now() - CLOUD_REGISTER_INTERVAL + Duration::from_secs(10));
+                        }
+                        Err(_) => {
+                            last_reg_at =
+                                Some(Instant::now() - CLOUD_REGISTER_INTERVAL + Duration::from_secs(10));
+                        }
+                    }
+                }
+            }
+
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 3. Publish active 8-char pairing PIN encrypted with itself so anyone worldwide can
+            //    connect by typing the Access Code shown in the QR modal (only while accepting).
+            if !accepting {
+                last_code_pub_at = None;
+                last_code_pub_sig = None;
+            } else if registered_url.is_some() {
+                if let Some(norm_pin) = normalize_access_code(server.pairing_code()) {
+                    let snap = network_snapshot
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let lan_ip = (!snap.lan_ip.trim().is_empty()
+                        && snap.lan_ip.trim() != "127.0.0.1")
+                        .then(|| snap.lan_ip.trim().to_owned());
+                    let cc_payload = CloudConnectCodePayload {
+                        velox_id: velox_id_upper.clone(),
+                        user_tag: current_tag_opt.clone(),
+                        host_name: current_name.clone(),
+                        host_os: "windows".to_owned(),
+                        cert_sha256: cert_lower.clone(),
+                        lan_ip,
+                        tailscale_ip: snap.tailscale_ip.clone(),
+                        pub_addr: snap.public_endpoint.clone(),
+                        port: host_port,
+                        pin: norm_pin.clone(),
+                    };
+                    let code_sig = cc_payload.to_json_string();
+                    let code_due = last_code_pub_at
+                        .is_none_or(|t| t.elapsed() >= CLOUD_CONNECT_CODE_PUBLISH_INTERVAL)
+                        || last_code_pub_sig.as_deref() != Some(code_sig.as_str());
+                    if code_due {
+                        if let Ok((code_hash, ct)) =
+                            cloud_signaling::encrypt_connect_code_payload(&norm_pin, &cc_payload)
+                        {
+                            let u = url.clone();
+                            let vid = velox_id_upper.clone();
+                            let tok = owner_token.clone();
+                            let pub_res = tokio::task::spawn_blocking(move || {
+                                cloud_signaling::cloud_publish_connect_code(
+                                    &u, &vid, &tok, &code_hash, &ct,
+                                )
+                            })
+                            .await;
+                            match pub_res {
+                                Ok(Ok(())) => {
+                                    last_code_pub_at = Some(Instant::now());
+                                    last_code_pub_sig = Some(code_sig);
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(error = %err, "Global Cloud connect-code publish failed");
+                                    last_code_pub_at = Some(
+                                        Instant::now()
+                                            - CLOUD_CONNECT_CODE_PUBLISH_INTERVAL
+                                            + Duration::from_secs(20),
+                                    );
+                                }
+                                Err(_) => {
+                                    last_code_pub_at = Some(
+                                        Instant::now()
+                                            - CLOUD_CONNECT_CODE_PUBLISH_INTERVAL
+                                            + Duration::from_secs(20),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 4. Poll authenticated Cloud Inbox every 3s (friend_requests, friend_responses, punches).
+            if registered_url.is_some()
+                && last_poll_at.is_none_or(|t| t.elapsed() >= CLOUD_INBOX_POLL_INTERVAL)
+            {
+                last_poll_at = Some(Instant::now());
+                let u = url.clone();
+                let vid = velox_id_upper.clone();
+                let tok = owner_token.clone();
+                let poll_res = tokio::task::spawn_blocking(move || {
+                    cloud_signaling::cloud_poll_inbox(&u, &vid, &tok)
+                })
+                .await;
+
+                if let Ok(Ok(poll)) = poll_res {
+                    // 4a. Incoming E2E-encrypted Friend Requests -> persist into pending_friend_requests.json
+                    //     (NEVER auto-removed; remain visible in Home banner until user accepts or denies).
+                    let mut new_pending: Vec<PendingCloudFriendRequest> = Vec::new();
+                    for req in poll.friend_requests {
+                        if seen_request_ids.contains(&req.request_id)
+                            || req.from_velox_id.eq_ignore_ascii_case(&velox_id_upper)
+                        {
+                            continue;
+                        }
+                        let dir_handled = id_dir.clone();
+                        let rid_handled = req.request_id.clone();
+                        let already_handled = tokio::task::spawn_blocking(move || {
+                            service::is_cloud_friend_request_handled(&dir_handled, &rid_handled)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if already_handled {
+                            if seen_request_ids.len() >= 256 {
+                                seen_request_ids.clear();
+                            }
+                            seen_request_ids.insert(req.request_id);
+                            continue;
+                        }
+                        let Ok(valid_from_pub) = validate_inbox_pubkey_b64(&req.from_inbox_pubkey)
+                        else {
+                            continue;
+                        };
+                        let Ok(decrypted) = cloud_signaling::decrypt_friend_request_payload(
+                            &inbox_keypair.private_key_b64,
+                            &req.from_velox_id,
+                            &velox_id_upper,
+                            &req.request_id,
+                            &req.encrypted_payload,
+                        ) else {
+                            tracing::debug!(
+                                request_id = %req.request_id,
+                                from = %req.from_velox_id,
+                                "failed to decrypt incoming cloud friend request"
+                            );
+                            continue;
+                        };
+
+                        let sec_code =
+                            derive_mutual_security_code(&req.from_cert_sha256, &cert_lower);
+                        let clean_name = {
+                            let s = sanitize_device_name(&req.from_name);
+                            if s.is_empty() {
+                                req.from_tag.clone()
+                            } else {
+                                s
+                            }
+                        };
+                        let port = if decrypted.port == 0 {
+                            velox_core::DEFAULT_PORT
+                        } else {
+                            decrypted.port
+                        };
+                        new_pending.push(PendingCloudFriendRequest {
+                            request_id: req.request_id.clone(),
+                            from_velox_id: req.from_velox_id.trim().to_ascii_uppercase(),
+                            from_tag: req.from_tag,
+                            from_name: clean_name,
+                            from_os: if req.from_os.trim().is_empty() {
+                                "unknown".to_owned()
+                            } else {
+                                req.from_os
+                            },
+                            from_cert_sha256: req.from_cert_sha256.trim().to_ascii_lowercase(),
+                            from_inbox_pubkey: valid_from_pub,
+                            security_code: sec_code,
+                            proposed_secret: decrypted.proposed_secret,
+                            from_lan_ip: decrypted.lan_ip,
+                            from_tailscale_ip: decrypted.tailscale_ip,
+                            from_pub_addr: decrypted.pub_addr,
+                            from_port: port,
+                            created_at: req.created_at,
+                        });
+                        if seen_request_ids.len() >= 256 {
+                            seen_request_ids.clear();
+                        }
+                        seen_request_ids.insert(req.request_id);
+                    }
+
+                    if !new_pending.is_empty() {
+                        let dir_for_save = id_dir.clone();
+                        let save_ok = tokio::task::spawn_blocking(move || {
+                            service::with_friends_store_lock(|| {
+                                let mut current =
+                                    service::load_pending_cloud_friend_requests(&dir_for_save);
+                                let mut added = false;
+                                for item in new_pending {
+                                    if service::is_cloud_friend_request_handled(
+                                        &dir_for_save,
+                                        &item.request_id,
+                                    ) {
+                                        continue;
+                                    }
+                                    if current.iter().any(|p| p.request_id == item.request_id) {
+                                        continue;
+                                    }
+                                    current.retain(|p| {
+                                        !p.from_velox_id.eq_ignore_ascii_case(&item.from_velox_id)
+                                    });
+                                    current.insert(0, item);
+                                    added = true;
+                                }
+                                if added {
+                                    service::save_pending_cloud_friend_requests(
+                                        &dir_for_save,
+                                        &current,
+                                    )?;
+                                }
+                                Ok::<bool, String>(added)
+                            })
+                        })
+                        .await;
+                        if matches!(save_ok, Ok(Ok(true))) {
+                            tracing::info!("persisted new incoming Global Cloud friend request(s)");
+                            live_status_dirty.store(true, Ordering::Release);
+                            notify_ui();
+                        }
+                    }
+
+                    // 4b. Incoming Friend Responses -> auto-save accepted friend into friends.json,
+                    //     ack on server, and emit toast so Dashboard refreshes immediately.
+                    if !poll.friend_responses.is_empty() {
+                        let mut ack_ids: Vec<String> =
+                            Vec::with_capacity(poll.friend_responses.len());
+                        let mut any_toast = false;
+
+                        for resp in poll.friend_responses {
+                            ack_ids.push(resp.request_id.clone());
+
+                            // [B3] Anti-injection: ONLY accept responses for request_ids we actually
+                            // sent to this exact host_velox_id (recorded in sent_friend_requests.json).
+                            let dir_sent = id_dir.clone();
+                            let rid_sent = resp.request_id.clone();
+                            let host_vid_sent = resp.host_velox_id.clone();
+                            let was_solicited = tokio::task::spawn_blocking(move || {
+                                service::consume_sent_cloud_friend_request(
+                                    &dir_sent,
+                                    &rid_sent,
+                                    &host_vid_sent,
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !was_solicited {
+                                tracing::warn!(
+                                    request_id = %resp.request_id,
+                                    host_velox_id = %resp.host_velox_id,
+                                    "discarded unsolicited or mismatched cloud friend_response (anti-injection)"
+                                );
+                                continue;
+                            }
+
+                            let host_label = if !resp.host_tag.trim().is_empty() {
+                                resp.host_tag.trim().to_owned()
+                            } else if !resp.host_name.trim().is_empty() {
+                                resp.host_name.trim().to_owned()
+                            } else {
+                                resp.host_velox_id.clone()
+                            };
+
+                            if resp.accepted {
+                                let Ok(decrypted) =
+                                    cloud_signaling::decrypt_friend_response_payload(
+                                        &inbox_keypair.private_key_b64,
+                                        &resp.host_velox_id,
+                                        &velox_id_upper,
+                                        &resp.request_id,
+                                        &resp.encrypted_payload,
+                                    )
+                                else {
+                                    tracing::debug!(
+                                        request_id = %resp.request_id,
+                                        "failed to decrypt cloud friend response"
+                                    );
+                                    continue;
+                                };
+
+                                let access = FriendAccess::parse_str(&resp.access)
+                                    .unwrap_or(FriendAccess::AskApproval);
+                                let canonical_tag = parse_user_tag(&resp.host_tag)
+                                    .map(|(u, c)| format_user_tag(&u, &c));
+                                let clean_name = {
+                                    let s = sanitize_device_name(&resp.host_name);
+                                    if s.is_empty() {
+                                        host_label.clone()
+                                    } else {
+                                        s
+                                    }
+                                };
+                                let host_vid = resp.host_velox_id.trim().to_ascii_uppercase();
+                                let entry_port = if decrypted.port == 0 {
+                                    velox_core::DEFAULT_PORT
+                                } else {
+                                    decrypted.port
+                                };
+                                let valid_host_pub =
+                                    validate_inbox_pubkey_b64(&resp.host_inbox_pubkey).ok();
+
+                                let new_entry = FriendEntry {
+                                    velox_id: host_vid.clone(),
+                                    user_tag: canonical_tag,
+                                    name: clean_name,
+                                    cert_sha256: resp.host_cert_sha256.trim().to_ascii_lowercase(),
+                                    friend_secret: decrypted.granted_secret,
+                                    access,
+                                    os: if resp.host_os.trim().is_empty() {
+                                        "windows".to_owned()
+                                    } else {
+                                        resp.host_os.trim().to_ascii_lowercase()
+                                    },
+                                    port: entry_port,
+                                    lan_ip: decrypted.lan_ip,
+                                    public_endpoint: decrypted.pub_addr,
+                                    tailscale_ip: decrypted.tailscale_ip,
+                                    signaling_server: None,
+                                    mac_address: None,
+                                    inbox_pubkey: valid_host_pub,
+                                };
+
+                                let fpath = friends_path.clone();
+                                let fstore = Arc::clone(&friends_store);
+                                let dir_toast = id_dir.clone();
+                                let toast_msg = format!(
+                                    "{host_label} ha accettato la tua richiesta di amicizia!"
+                                );
+                                let save_res = tokio::task::spawn_blocking(move || {
+                                    service::with_friends_store_lock(|| {
+                                        let mut staged = if fpath.is_file() {
+                                            FriendsStore::load(&fpath)
+                                        } else {
+                                            fstore
+                                                .read()
+                                                .map(|g| g.clone())
+                                                .unwrap_or_default()
+                                        };
+                                        let mut merged = new_entry;
+                                        if let Some(prev) = staged.find_by_id(&merged.velox_id) {
+                                            if merged.mac_address.is_none() {
+                                                merged.mac_address = prev.mac_address.clone();
+                                            }
+                                            if merged.signaling_server.is_none() {
+                                                merged.signaling_server =
+                                                    prev.signaling_server.clone();
+                                            }
+                                        }
+                                        staged.upsert(merged)?;
+                                        staged
+                                            .save(&fpath)
+                                            .map_err(|e| format_config_write_error(&e))?;
+                                        apply_shared_secret_acl_if_needed(&fpath);
+                                        if let Ok(mut guard) = fstore.write() {
+                                            *guard = staged;
+                                        }
+                                        let _ = service::write_cloud_friend_toast(
+                                            &dir_toast, &toast_msg, false,
+                                        );
+                                        Ok::<(), String>(())
+                                    })
+                                })
+                                .await;
+                                if matches!(save_res, Ok(Ok(()))) {
+                                    tracing::info!(
+                                        host = %host_vid,
+                                        "saved accepted Global Cloud friend into friends.json"
+                                    );
+                                    any_toast = true;
+                                }
+                            } else {
+                                let dir_toast = id_dir.clone();
+                                let fpath = friends_path.clone();
+                                let fstore = Arc::clone(&friends_store);
+                                let host_vid = resp.host_velox_id.trim().to_ascii_uppercase();
+                                let toast_msg = format!(
+                                    "{host_label} ha rifiutato la tua richiesta di amicizia."
+                                );
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = service::with_friends_store_lock(|| {
+                                        let mut staged = if fpath.is_file() {
+                                            FriendsStore::load(&fpath)
+                                        } else {
+                                            fstore.read().map(|g| g.clone()).unwrap_or_default()
+                                        };
+                                        let inv_id = format!(
+                                            "INV-{}",
+                                            host_vid.strip_prefix("VLX-").unwrap_or(&host_vid)
+                                        );
+                                        // Only clean up pre-staged INV-* if not already a saved friend.
+                                        if staged.find_by_id(&host_vid).is_none()
+                                            && staged.remove(&inv_id)
+                                        {
+                                            let _ = staged.save(&fpath);
+                                            apply_shared_secret_acl_if_needed(&fpath);
+                                            if let Ok(mut guard) = fstore.write() {
+                                                *guard = staged;
+                                            }
+                                        }
+                                        let _ = service::write_cloud_friend_toast(
+                                            &dir_toast, &toast_msg, true,
+                                        );
+                                        Ok::<(), String>(())
+                                    });
+                                })
+                                .await;
+                                any_toast = true;
+                            }
+                        }
+
+                        if !ack_ids.is_empty() {
+                            let u = url.clone();
+                            let vid = velox_id_upper.clone();
+                            let tok = owner_token.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = cloud_signaling::cloud_ack_responses(
+                                    &u, &vid, &tok, &ack_ids,
+                                );
+                            })
+                            .await;
+                        }
+                        if any_toast {
+                            live_status_dirty.store(true, Ordering::Release);
+                            notify_ui();
+                        }
+                    }
+
+                    // 4c. Incoming E2E-encrypted UDP Hole-Punch requests:
+                    //     decrypt with matching inbound INV-* secret OR active pairing PIN, verify ±60s
+                    //     anti-replay timestamp, validate target IP & lockout, fire 4 punch bursts on
+                    //     real QUIC socket (auto allowlisting ONLY client_pub.ip() on Stealth Blackhole),
+                    //     and reply PunchAck! Ignored completely while `!accepting`.
+                    if accepting && !poll.punches.is_empty() {
+                        let now_unix = current_unix_secs_host();
+                        let active_pin_norm = normalize_access_code(server.pairing_code());
+
+                        for punch in poll.punches {
+                            if recent_punch_ids.iter().any(|id| id == &punch.punch_id) {
+                                continue;
+                            }
+                            let from_vid_upper = punch.from_velox_id.trim().to_ascii_uppercase();
+                            let inv_id = format!(
+                                "INV-{}",
+                                from_vid_upper
+                                    .strip_prefix("VLX-")
+                                    .unwrap_or(&from_vid_upper)
+                            );
+
+                            // [M2] Inbound secrets ONLY: all `INV-*` entries (peer-specific `INV-<suffix>`
+                            // first, then guest invites `INV-<random>`, capped at 32) + active PIN.
+                            // Outbound `VLX-*` entries are NEVER used to authenticate incoming punches.
+                            let mut candidate_secrets: Vec<(String, bool)> = friends_store
+                                .read()
+                                .map(|store| {
+                                    let mut secrets: Vec<(String, bool)> = Vec::new();
+                                    for e in store
+                                        .entries
+                                        .iter()
+                                        .filter(|e| e.velox_id.eq_ignore_ascii_case(&inv_id))
+                                    {
+                                        if secrets.len() >= 32 {
+                                            break;
+                                        }
+                                        secrets.push((e.friend_secret.clone(), false));
+                                    }
+                                    for e in store.entries.iter().filter(|e| {
+                                        e.velox_id.starts_with("INV-")
+                                            && !e.velox_id.eq_ignore_ascii_case(&inv_id)
+                                    }) {
+                                        if secrets.len() >= 32 {
+                                            break;
+                                        }
+                                        secrets.push((e.friend_secret.clone(), false));
+                                    }
+                                    secrets
+                                })
+                                .unwrap_or_default();
+                            if let Some(ref pin) = active_pin_norm {
+                                candidate_secrets.push((pin.clone(), true));
+                            }
+
+                            let mut matched: Option<(String, CloudPunchPayload)> = None;
+                            for (secret, is_pin) in candidate_secrets {
+                                let Ok(payload) = cloud_signaling::decrypt_punch_payload(
+                                    &secret,
+                                    &from_vid_upper,
+                                    &velox_id_upper,
+                                    &punch.punch_id,
+                                    &punch.encrypted_payload,
+                                ) else {
+                                    continue;
+                                };
+                                if is_pin {
+                                    let Some(ref expected_pin) = active_pin_norm else {
+                                        continue;
+                                    };
+                                    let Some(provided_pin) = payload
+                                        .pin
+                                        .as_deref()
+                                        .and_then(normalize_access_code)
+                                    else {
+                                        continue;
+                                    };
+                                    if !constant_time_eq(
+                                        provided_pin.as_bytes(),
+                                        expected_pin.as_bytes(),
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                matched = Some((secret, payload));
+                                break;
+                            }
+
+                            let Some((matched_secret, payload)) = matched else {
+                                tracing::debug!(
+                                    punch_id = %punch.punch_id,
+                                    from = %from_vid_upper,
+                                    "rejected unauthenticated cloud punch request"
+                                );
+                                continue;
+                            };
+
+                            if now_unix.abs_diff(payload.ts_unix) > CLOUD_PUNCH_MAX_CLOCK_SKEW_SECS
+                            {
+                                tracing::debug!(
+                                    punch_id = %punch.punch_id,
+                                    ts_unix = payload.ts_unix,
+                                    now_unix,
+                                    "rejected stale/replayed cloud punch outside ±60s window"
+                                );
+                                continue;
+                            }
+
+                            if recent_punch_ids.len() >= CLOUD_RECENT_PUNCH_CAP {
+                                recent_punch_ids.pop_front();
+                            }
+                            recent_punch_ids.push_back(punch.punch_id.clone());
+
+                            let Some(pub_str) = payload.pub_addr.as_deref() else {
+                                continue;
+                            };
+                            let client_pub = match velox_core::cloud_signaling::validate_punch_target_addr(
+                                pub_str,
+                                false,
+                            ) {
+                                Ok(addr) if addr.is_ipv6() == server_is_v6 => addr,
+                                Ok(_) => continue,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        punch_id = %punch.punch_id,
+                                        from = %from_vid_upper,
+                                        error = %err,
+                                        "rejected invalid cloud punch target address"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if server.is_ip_locked_out(client_pub.ip()) {
+                                tracing::warn!(
+                                    punch_id = %punch.punch_id,
+                                    from = %from_vid_upper,
+                                    client_ip = %client_pub.ip(),
+                                    "rejected cloud punch from locked-out/blocked IP"
+                                );
+                                continue;
+                            }
+
+                            tracing::info!(
+                                from = %from_vid_upper,
+                                client_pub = %client_pub,
+                                "received authenticated Global Cloud punch; firing 4 UDP bursts on active QUIC socket"
+                            );
+                            for idx in 0..4u8 {
+                                if !server.is_accepting_connections()
+                                    || shutdown.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let _ = server.send_raw_udp(client_pub, PUNCH_DATAGRAM_MAGIC);
+                                if idx < 3 {
+                                    tokio::time::sleep(Duration::from_millis(35)).await;
+                                }
+                            }
+                            if !server.is_accepting_connections()
+                                || shutdown.load(Ordering::Relaxed)
+                            {
+                                continue;
+                            }
+
+                            let mut snap = network_snapshot
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            // If startup STUN had failed transiently, perform a fast on-demand
+                            // live STUN probe right now so punch_ack carries a fresh public endpoint.
+                            if snap.public_endpoint.is_none() {
+                                if let Some(ref mut rx) = stun_rx {
+                                    if let Ok(mapped) = server
+                                        .discover_live_stun_endpoint_with_rx(
+                                            rx,
+                                            DEFAULT_STUN_SERVERS,
+                                            Duration::from_millis(1200),
+                                        )
+                                        .await
+                                    {
+                                        if !mapped.ip().is_unspecified()
+                                            && !mapped.ip().is_loopback()
+                                            && mapped.port() != 0
+                                        {
+                                            let pub_str = mapped.to_string();
+                                            snap.public_endpoint = Some(pub_str.clone());
+                                            if let Ok(mut guard) = network_snapshot.lock() {
+                                                guard.public_endpoint = Some(pub_str);
+                                            }
+                                            last_stun_at = Some(Instant::now());
+                                            live_status_dirty.store(true, Ordering::Release);
+                                            notify_ui();
+                                        }
+                                    }
+                                }
+                            }
+                            if snap.public_endpoint.is_some() {
+                                let ack_payload = CloudPunchPayload {
+                                    pub_addr: snap.public_endpoint.clone(),
+                                    lan_ip: (!snap.lan_ip.trim().is_empty()
+                                        && snap.lan_ip.trim() != "127.0.0.1")
+                                        .then(|| snap.lan_ip.trim().to_owned()),
+                                    tailscale_ip: snap.tailscale_ip.clone(),
+                                    port: host_port,
+                                    ts_unix: current_unix_secs_host(),
+                                    pin: None,
+                                };
+                                if let Ok(ct_ack) = cloud_signaling::encrypt_punch_ack_payload(
+                                    &matched_secret,
+                                    &velox_id_upper,
+                                    &from_vid_upper,
+                                    &punch.punch_id,
+                                    &ack_payload,
+                                ) {
+                                    let u = url.clone();
+                                    let pid = punch.punch_id.clone();
+                                    let vid = velox_id_upper.clone();
+                                    let tok = owner_token.clone();
+                                    let target = from_vid_upper.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = cloud_signaling::cloud_send_punch_ack(
+                                            &u, &pid, &vid, &tok, &target, &ct_ack,
+                                        );
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        if let Some(prev_url) = registered_url.take() {
+            unregister_best_effort(prev_url, velox_id_upper, owner_token).await;
+        }
+    })
+}
+
 #[cfg(windows)]
 fn set_display_keep_awake(active: bool) {
     use windows::Win32::System::Power::{
@@ -4664,6 +5569,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 tailscale_ip: effective_ts_ip.clone(),
                 signaling_server: None,
                 mac_address: None,
+                inbox_pubkey: None,
             };
             let remote_friend = FriendEntry {
                 velox_id: req.from_velox_id.clone(),
@@ -4679,6 +5585,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 tailscale_ip: effective_ts_ip,
                 signaling_server: current_sig,
                 mac_address: None,
+                inbox_pubkey: None,
             };
 
             let save_res = service::with_friends_store_lock(|| {
@@ -4849,18 +5756,63 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             None
         };
 
-        let signaling_rx = server.take_signaling_rx();
+        let raw_signaling_rx = server.take_signaling_rx();
+        let (legacy_signaling_rx, stun_rx, signaling_demux_task) = match raw_signaling_rx {
+            Some(mut raw_rx) => {
+                let (legacy_tx, legacy_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+                let (stun_tx, stun_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
+                let demux_shutdown = Arc::clone(&shutdown);
+                let demux_handle = tokio::spawn(async move {
+                    while let Some((src, data)) = raw_rx.recv().await {
+                        if demux_shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if velox_core::nat::is_stun_binding_success(&data) {
+                            let _ = stun_tx.try_send((src, data));
+                        } else {
+                            let _ = legacy_tx.try_send((src, data));
+                        }
+                    }
+                });
+                (Some(legacy_rx), Some(stun_rx), Some(demux_handle))
+            }
+            None => (None, None, None),
+        };
         let signaling_auth_token = derive_persistent_signaling_auth_token(&id_dir)
             .unwrap_or([0xA5u8; SIGNAL_AUTH_TOKEN_LEN]);
         let signaling_task = spawn_signaling_task(SignalingTaskConfig {
             server: Arc::clone(&server),
-            signaling_rx,
+            signaling_rx: legacy_signaling_rx,
             velox_id: velox_id.clone(),
             auth_token: signaling_auth_token,
             user_tag: Arc::clone(&active_user_tag),
             settings_path: settings_path.clone(),
             host_port: server.local_addr().port(),
             signaling_server_cfg: Arc::clone(&signaling_server_cfg),
+            network_snapshot: Arc::clone(&network_snapshot),
+            live_status_dirty: Arc::clone(&live_status_dirty),
+            shutdown: Arc::clone(&shutdown),
+            notify_ui: Arc::clone(&notify_ui),
+        });
+
+        let cloud_signaling_url_cfg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(
+            current_settings
+                .effective_cloud_signaling_url()
+                .map(ToOwned::to_owned),
+        ));
+        let cloud_signaling_task = spawn_cloud_signaling_task(CloudSignalingTaskConfig {
+            server: Arc::clone(&server),
+            stun_rx,
+            id_dir: id_dir.clone(),
+            friends_path: friends_path.clone(),
+            friends_store: Arc::clone(&friends_store),
+            velox_id: velox_id.clone(),
+            cert_sha256: server.cert_sha256().to_owned(),
+            user_tag: Arc::clone(&active_user_tag),
+            device_name: Arc::clone(&active_device_name),
+            fallback_host_name: host_name.clone(),
+            host_port: server.local_addr().port(),
+            cloud_signaling_url_cfg: Arc::clone(&cloud_signaling_url_cfg),
             network_snapshot: Arc::clone(&network_snapshot),
             live_status_dirty: Arc::clone(&live_status_dirty),
             shutdown: Arc::clone(&shutdown),
@@ -5238,6 +6190,12 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             let prev_user_tag = current_settings.current_user_tag();
 
                             current_settings = new_settings;
+
+                            if let Ok(mut cloud_slot) = cloud_signaling_url_cfg.lock() {
+                                *cloud_slot = current_settings
+                                    .effective_cloud_signaling_url()
+                                    .map(ToOwned::to_owned);
+                            }
 
                             if new_user_tag != prev_user_tag {
                                 if let Ok(mut slot) = active_user_tag.write() {
@@ -6067,6 +7025,17 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         server.set_file_sync_handler(None);
         server.shutdown().await;
 
+        // Allow cloud_signaling_task up to 2.5s to send clean /api/v1/unregister on shutdown.
+        let mut cloud_signaling_task = cloud_signaling_task;
+        if tokio::time::timeout(Duration::from_millis(2500), &mut cloud_signaling_task)
+            .await
+            .is_err()
+        {
+            cloud_signaling_task.abort();
+        }
+        if let Some(demux_task) = signaling_demux_task {
+            demux_task.abort();
+        }
         signaling_task.abort();
         clipboard_task.abort();
         drop(audio_tx_template);

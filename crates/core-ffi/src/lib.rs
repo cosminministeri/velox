@@ -11,6 +11,12 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use velox_core::abr::QualityProfile;
 use velox_core::audio::{clipboard_hash, OpusAudioDecoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use velox_core::cloud_signaling::{
+    decrypt_with_inbox_privkey, decrypt_with_shared_secret, derive_mutual_security_code,
+    encrypt_to_inbox_pubkey, encrypt_with_shared_secret, generate_inbox_keypair,
+    generate_owner_token, hash_connect_code, normalize_access_code, validate_punch_target_addr,
+    DEFAULT_CLOUD_SIGNALING_URL,
+};
 use velox_core::file_sync::{
     generate_transfer_id, handle_incoming_file_sync_stream, is_excluded_project_dir,
     request_list_dir, request_pull_stream, request_pull_stream_legacy, sanitize_rel_path,
@@ -25,7 +31,9 @@ use velox_core::friends::{
     parse_user_tag, sanitize_username, validate_username, FriendAccess, FriendEntry,
 };
 use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
-use velox_core::nat::discover_public_endpoint_stun;
+use velox_core::nat::{
+    discover_public_endpoint_on_socket, discover_public_endpoint_stun, DEFAULT_STUN_SERVERS,
+};
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
     validate_safe_http_url, AndroidAction, ClipboardPayload, CodecId, ControlMessage,
@@ -33,7 +41,9 @@ use velox_core::protocol::{
     RemotePowerAction, SystemCommand, TouchPhase,
 };
 use velox_core::qr::parse_velox_qr_uri;
-use velox_core::security::{constant_time_eq, decode_pairing_uri, HostIdentity};
+use velox_core::security::{
+    constant_time_eq, decode_pairing_uri, parse_extended_pairing_uri, HostIdentity,
+};
 use velox_core::settings::sanitize_device_name;
 use velox_core::transport::{
     is_trusted_local_or_tailscale_ip, ClientEvent, FriendRequestDecision, HostAuthDecision,
@@ -285,6 +295,8 @@ pub enum FfiError {
     HostError { detail: String },
     #[error("file sync error: {detail}")]
     FileSyncError { detail: String },
+    #[error("crypto error: {detail}")]
+    CryptoError { detail: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -467,6 +479,12 @@ impl From<FfiRemoteMediaAction> for RemoteMediaAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInboxKeypair {
+    pub private_key_b64: String,
+    pub public_key_b64: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ProbeReport {
     pub ok: bool,
@@ -481,6 +499,19 @@ pub struct FfiPairingInfo {
     pub port: u16,
     pub cert_sha256: String,
     pub pairing_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExtendedPairingUri {
+    pub host: String,
+    pub port: u16,
+    pub cert_sha256: String,
+    pub pairing_code: String,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub public_endpoint: Option<String>,
+    pub velox_id: Option<String>,
+    pub user_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -776,6 +807,114 @@ pub trait PhoneConnectionApprovalCallback: Send + Sync {
         remote_addr: String,
         security_hint: String,
     ) -> String;
+}
+
+/// Pre-bound UDP socket with STUN public endpoint discovery & hole-punching that can be
+/// handed off directly into [`VeloxClientHandle::connect_with_punch_socket`] to preserve the
+/// exact local NAT port pinhole for QUIC P2P connections.
+#[derive(uniffi::Object)]
+pub struct VeloxPunchSocketHandle {
+    socket: Mutex<Option<std::net::UdpSocket>>,
+    public_addr: String,
+    local_port: u16,
+}
+
+const VELOX_PUNCH_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
+
+impl VeloxPunchSocketHandle {
+    fn take_socket(&self, target_is_v6: bool) -> Result<std::net::UdpSocket, FfiError> {
+        let mut guard = self.socket.lock().map_err(|_| FfiError::ConnectionFailed {
+            detail: "punch socket lock poisoned".to_owned(),
+        })?;
+        let sock_ref = guard.as_ref().ok_or_else(|| FfiError::ConnectionFailed {
+            detail: "punch socket was already consumed by a connection".to_owned(),
+        })?;
+        let local_is_v6 = sock_ref
+            .local_addr()
+            .map(|a| a.is_ipv6())
+            .unwrap_or(false);
+        if local_is_v6 != target_is_v6 {
+            return Err(FfiError::InvalidAddress {
+                detail: "target IP family does not match pre-bound punch socket".to_owned(),
+            });
+        }
+        guard.take().ok_or_else(|| FfiError::ConnectionFailed {
+            detail: "punch socket unavailable".to_owned(),
+        })
+    }
+}
+
+#[uniffi::export]
+impl VeloxPunchSocketHandle {
+    /// Binds `0.0.0.0:0` and discovers the public NAT-mapped `ip:port` via `DEFAULT_STUN_SERVERS`
+    /// (2 second timeout), keeping the exact bound UDP socket ready for hole-punching + QUIC.
+    #[uniffi::constructor]
+    pub fn new() -> Result<Arc<Self>, FfiError> {
+        Self::new_with_timeout(2_000)
+    }
+
+    /// Binds `0.0.0.0:0` and discovers the public NAT-mapped `ip:port` via `DEFAULT_STUN_SERVERS`
+    /// with a configurable timeout in milliseconds (clamped to `200..=15_000` ms).
+    #[uniffi::constructor]
+    pub fn new_with_timeout(timeout_ms: u32) -> Result<Arc<Self>, FfiError> {
+        let socket = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: format!("failed to bind punch UDP socket: {e}"),
+            })?;
+        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+        let clamped_ms = u64::from(timeout_ms.clamp(200, 15_000));
+        let mapped = discover_public_endpoint_on_socket(
+            &socket,
+            DEFAULT_STUN_SERVERS,
+            Duration::from_millis(clamped_ms),
+        )
+        .map_err(|detail| FfiError::ConnectionFailed { detail })?;
+        Ok(Arc::new(Self {
+            socket: Mutex::new(Some(socket)),
+            public_addr: mapped.to_string(),
+            local_port,
+        }))
+    }
+
+    /// Returns the discovered public NAT endpoint (`"ip:port"`).
+    pub fn public_addr(&self) -> String {
+        self.public_addr.clone()
+    }
+
+    /// Returns the bound local ephemeral UDP port.
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Sends 4 `VELOX_PUNCH_V1` UDP hole-punch datagrams to `target_addr` (`"ip:port"`) from
+    /// this pre-bound socket to open the NAT pinhole before calling
+    /// [`VeloxClientHandle::connect_with_punch_socket`].
+    pub fn send_punch_burst(&self, target_addr: String) -> Result<(), FfiError> {
+        let target = validate_punch_target_addr(&target_addr, false)
+            .map_err(|detail| FfiError::InvalidAddress { detail })?;
+        let sock_clone = {
+            let guard = self.socket.lock().map_err(|_| FfiError::ConnectionFailed {
+                detail: "punch socket lock poisoned".to_owned(),
+            })?;
+            let sock = guard.as_ref().ok_or_else(|| FfiError::ConnectionFailed {
+                detail: "punch socket was already consumed".to_owned(),
+            })?;
+            sock.try_clone().map_err(|e| FfiError::ConnectionFailed {
+                detail: format!("failed to clone punch socket: {e}"),
+            })?
+        };
+        for idx in 0..4 {
+            sock_clone
+                .send_to(VELOX_PUNCH_MAGIC, target)
+                .map_err(|e| FfiError::ConnectionFailed {
+                    detail: format!("punch send_to failed: {e}"),
+                })?;
+            if idx < 3 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -1120,6 +1259,70 @@ impl VeloxClientHandle {
 
         let (session, events) = rt
             .block_on(QuicClientSession::connect(
+                server_addr,
+                cert_sha256.as_deref(),
+                hello,
+                prof,
+            ))
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })?;
+
+        finish_client_session(rt, session, events, callback)
+    }
+
+    /// Connects a QUIC session using a pre-bound [`VeloxPunchSocketHandle`] (STUN + UDP
+    /// hole-punch + QUIC on the exact same NAT port pinhole).
+    #[uniffi::constructor]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_punch_socket(
+        punch_socket: Arc<VeloxPunchSocketHandle>,
+        host: String,
+        port: u16,
+        cert_sha256: Option<String>,
+        pairing_code: Option<String>,
+        client_name: String,
+        preferred_codec: FfiCodec,
+        profile: FfiQualityProfile,
+        callback: Box<dyn ClientSessionCallback>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let rt = shared_runtime()?;
+        let server_addr = resolve_socket_addr(&host, port)?;
+        let std_sock = punch_socket.take_socket(server_addr.is_ipv6())?;
+
+        // Final short punch burst immediately before QUIC Initial packets on the same UDP socket.
+        for idx in 0..3 {
+            let _ = std_sock.send_to(VELOX_PUNCH_MAGIC, server_addr);
+            if idx < 2 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let prof: QualityProfile = profile.into();
+        let params = prof.params();
+        let sanitized_name = if client_name.trim().is_empty() {
+            "Android-Client".to_owned()
+        } else {
+            client_name.trim().chars().take(64).collect()
+        };
+        let clean_pin = pairing_code
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+
+        let hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_platform: PlatformKind::Android,
+            client_name: sanitized_name,
+            preferred_codec: preferred_codec.into(),
+            max_width: params.target_width,
+            max_height: params.target_height,
+            max_fps: params.target_fps,
+            pairing_code: clean_pin,
+        };
+
+        let (session, events) = rt
+            .block_on(QuicClientSession::connect_on_socket(
+                std_sock,
                 server_addr,
                 cert_sha256.as_deref(),
                 hello,
@@ -1926,12 +2129,15 @@ impl Drop for VeloxClientHandle {
     }
 }
 
+type SignalingRxSlot = Arc<tokio::sync::Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>>;
+
 #[derive(uniffi::Object)]
 pub struct VeloxPhoneHostHandle {
     local_port: u16,
     cert_sha256: String,
     pairing_code: String,
     server: RwLock<Option<Arc<QuicHostServer>>>,
+    signaling_rx: Option<SignalingRxSlot>,
     video_tx: mpsc::Sender<OutboundVideoFrame>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     file_receive_dir: Arc<RwLock<Option<PathBuf>>>,
@@ -1986,6 +2192,9 @@ impl VeloxPhoneHostHandle {
             })?;
 
         let server = Arc::new(server);
+        let signaling_rx = server
+            .take_signaling_rx()
+            .map(|rx| Arc::new(tokio::sync::Mutex::new(rx)));
         let file_receive_dir: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
         let inbound_grants: Arc<RwLock<Vec<FfiInboundFriendGrant>>> =
             Arc::new(RwLock::new(Vec::new()));
@@ -2308,6 +2517,7 @@ impl VeloxPhoneHostHandle {
             cert_sha256,
             pairing_code,
             server: RwLock::new(Some(server)),
+            signaling_rx,
             video_tx,
             clipboard_tx,
             file_receive_dir,
@@ -2522,6 +2732,64 @@ impl VeloxPhoneHostHandle {
             .unwrap_or_else(|_| FfiFileTransferStatus::idle())
     }
 
+    /// Sends a burst of 4 `VELOX_PUNCH_V1` UDP hole-punch datagrams directly from this Phone
+    /// Host's live QUIC UDP socket to `target_addr` (`"ip:port"`), opening the NAT pinhole and
+    /// allowlisting that peer IP in the pre-QUIC stealth blackhole filter.
+    pub fn send_punch_to_peer(&self, target_addr: String) -> Result<(), FfiError> {
+        let target = validate_punch_target_addr(&target_addr, false)
+            .map_err(|detail| FfiError::InvalidAddress { detail })?;
+        let srv = self
+            .server
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| FfiError::HostError {
+                detail: "phone host is stopped".to_owned(),
+            })?;
+        for idx in 0..4 {
+            if *self.shutdown_tx.borrow() {
+                return Err(FfiError::HostError {
+                    detail: "phone host is stopped".to_owned(),
+                });
+            }
+            srv.send_raw_udp(target, VELOX_PUNCH_MAGIC)
+                .map_err(|e| FfiError::HostError {
+                    detail: format!("failed to send punch datagram: {e}"),
+                })?;
+            if idx < 3 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
+
+    /// Discovers this Phone Host's live public NAT `ip:port` via RFC 5389 STUN directly on
+    /// its active QUIC UDP socket without interrupting streams or disabling the WAN blackhole.
+    pub fn discover_live_stun_endpoint(&self, timeout_ms: u32) -> Option<String> {
+        if *self.shutdown_tx.borrow() {
+            return None;
+        }
+        let srv = self.server.read().ok().and_then(|g| g.clone())?;
+        let rx_slot = self.signaling_rx.as_ref().map(Arc::clone)?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let rt = shared_runtime().ok()?;
+        let clamped_ms = u64::from(timeout_ms.clamp(200, 15_000));
+        rt.block_on(async move {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                res = async {
+                    let mut rx = rx_slot.lock().await;
+                    srv.discover_live_stun_endpoint_with_rx(
+                        &mut rx,
+                        DEFAULT_STUN_SERVERS,
+                        Duration::from_millis(clamped_ms),
+                    )
+                    .await
+                } => res.ok().map(|addr| addr.to_string()),
+            }
+        })
+    }
+
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
         let taken = self.server.write().ok().and_then(|mut g| g.take());
@@ -2695,6 +2963,24 @@ pub fn parse_pairing_uri(uri: String) -> Result<FfiPairingInfo, FfiError> {
 }
 
 #[uniffi::export]
+pub fn parse_extended_pairing_uri_ffi(uri: String) -> Result<FfiExtendedPairingUri, FfiError> {
+    let parsed = parse_extended_pairing_uri(&uri).map_err(|e| FfiError::InvalidPairingUri {
+        detail: e.to_string(),
+    })?;
+    Ok(FfiExtendedPairingUri {
+        host: parsed.base.host,
+        port: parsed.base.port,
+        cert_sha256: parsed.base.cert_sha256,
+        pairing_code: parsed.base.pairing_code,
+        lan_ip: parsed.lan_ip,
+        tailscale_ip: parsed.tailscale_ip,
+        public_endpoint: parsed.public_endpoint,
+        velox_id: parsed.velox_id,
+        user_tag: parsed.user_tag,
+    })
+}
+
+#[uniffi::export]
 pub fn parse_velox_qr_uri_ffi(uri: String) -> Result<FfiQrPairTarget, FfiError> {
     let parsed = parse_velox_qr_uri(&uri).map_err(|e| FfiError::InvalidPairingUri {
         detail: e.to_string(),
@@ -2850,6 +3136,7 @@ pub fn encode_friend_code_ffi(info: FfiFriendInfo) -> Result<String, FfiError> {
         tailscale_ip: info.tailscale_ip,
         signaling_server: info.signaling_server,
         mac_address: None,
+        inbox_pubkey: None,
     };
     encode_friend_code(&entry).map_err(|e| FfiError::InvalidPairingUri {
         detail: e.to_string(),
@@ -3262,6 +3549,88 @@ pub fn send_friend_request_via_signaling_ffi(
             Err(e) => fail(e.to_string()),
         }
     })
+}
+
+#[uniffi::export]
+pub fn default_cloud_signaling_url_ffi() -> String {
+    DEFAULT_CLOUD_SIGNALING_URL.to_owned()
+}
+
+#[uniffi::export]
+pub fn generate_inbox_keypair_ffi() -> Result<FfiInboxKeypair, FfiError> {
+    let kp = generate_inbox_keypair().map_err(|detail| FfiError::CryptoError { detail })?;
+    Ok(FfiInboxKeypair {
+        private_key_b64: kp.private_key_b64.clone(),
+        public_key_b64: kp.public_key_b64.clone(),
+    })
+}
+
+#[uniffi::export]
+pub fn generate_owner_token_ffi() -> Result<String, FfiError> {
+    generate_owner_token().map_err(|detail| FfiError::CryptoError { detail })
+}
+
+#[uniffi::export]
+pub fn encrypt_to_inbox_pubkey_ffi(
+    recipient_pubkey_b64: String,
+    aad: String,
+    plaintext: String,
+) -> Result<String, FfiError> {
+    encrypt_to_inbox_pubkey(&recipient_pubkey_b64, &aad, plaintext.as_bytes())
+        .map_err(|detail| FfiError::CryptoError { detail })
+}
+
+#[uniffi::export]
+pub fn decrypt_with_inbox_privkey_ffi(
+    recipient_privkey_b64: String,
+    aad: String,
+    ciphertext_b64: String,
+) -> Result<String, FfiError> {
+    let bytes = decrypt_with_inbox_privkey(&recipient_privkey_b64, &aad, &ciphertext_b64)
+        .map_err(|detail| FfiError::CryptoError { detail })?;
+    String::from_utf8(bytes).map_err(|e| FfiError::CryptoError {
+        detail: format!("decrypted plaintext is not valid UTF-8: {e}"),
+    })
+}
+
+#[uniffi::export]
+pub fn encrypt_with_shared_secret_ffi(
+    secret: String,
+    context: String,
+    aad: String,
+    plaintext: String,
+) -> Result<String, FfiError> {
+    encrypt_with_shared_secret(&secret, &context, &aad, plaintext.as_bytes())
+        .map_err(|detail| FfiError::CryptoError { detail })
+}
+
+#[uniffi::export]
+pub fn decrypt_with_shared_secret_ffi(
+    secret: String,
+    context: String,
+    aad: String,
+    ciphertext_b64: String,
+) -> Result<String, FfiError> {
+    let bytes = decrypt_with_shared_secret(&secret, &context, &aad, &ciphertext_b64)
+        .map_err(|detail| FfiError::CryptoError { detail })?;
+    String::from_utf8(bytes).map_err(|e| FfiError::CryptoError {
+        detail: format!("decrypted plaintext is not valid UTF-8: {e}"),
+    })
+}
+
+#[uniffi::export]
+pub fn hash_connect_code_ffi(pin: String) -> String {
+    hash_connect_code(&pin)
+}
+
+#[uniffi::export]
+pub fn normalize_access_code_ffi(raw: String) -> Option<String> {
+    normalize_access_code(&raw)
+}
+
+#[uniffi::export]
+pub fn derive_mutual_security_code_ffi(cert_a: String, cert_b: String) -> String {
+    derive_mutual_security_code(&cert_a, &cert_b)
 }
 
 #[uniffi::export]
@@ -4220,6 +4589,24 @@ mod tests {
         assert!(rec_host_files.iter().any(|f| f.0 == "AndroidApp" && f.2 == 2));
         assert!(rec_host_files.iter().any(|f| f.0 == "SafBundle" && f.2 == 1));
 
+        // [A2] PhoneHost send_punch_to_peer MUST reject DNS/loopback/unspecified/multicast/broadcast.
+        for bad_target in [
+            "127.0.0.1:47984",
+            "evil.example:47984",
+            "0.0.0.0:47984",
+            "224.0.0.1:47984",
+            "255.255.255.255:47984",
+            "203.0.113.10:0",
+        ] {
+            assert!(
+                matches!(
+                    host.send_punch_to_peer(bad_target.to_owned()),
+                    Err(FfiError::InvalidAddress { .. })
+                ),
+                "expected InvalidAddress from send_punch_to_peer for {bad_target:?}"
+            );
+        }
+
         client.disconnect();
         host.stop();
         let _ = std::fs::remove_dir_all(&base);
@@ -4412,6 +4799,196 @@ mod tests {
         assert!(saw_media, "expected HostEvent::MediaAction(NextTrack)");
         assert!(saw_url, "expected HostEvent::OpenUrl(https://velox.app/open)");
         assert!(saw_kvm, "expected HostEvent::SessionModeChanged(true)");
+
+        client.disconnect();
+        server.shutdown_nonblocking();
+    }
+
+    #[test]
+    fn v019_cloud_signaling_crypto_and_punch_socket_ffi_roundtrip() {
+        assert_eq!(
+            default_cloud_signaling_url_ffi(),
+            "https://velox-signaling.vercel.app"
+        );
+
+        let kp = generate_inbox_keypair_ffi().expect("inbox keypair");
+        let token = generate_owner_token_ffi().expect("owner token");
+        assert_eq!(token.len(), 48);
+
+        let ct_asym = encrypt_to_inbox_pubkey_ffi(
+            kp.public_key_b64.clone(),
+            "aad-test".to_owned(),
+            "{\"secret\":\"ABCD-1234\"}".to_owned(),
+        )
+        .expect("asym encrypt");
+        let pt_asym = decrypt_with_inbox_privkey_ffi(
+            kp.private_key_b64.clone(),
+            "aad-test".to_owned(),
+            ct_asym.clone(),
+        )
+        .expect("asym decrypt");
+        assert_eq!(pt_asym, "{\"secret\":\"ABCD-1234\"}");
+        assert!(decrypt_with_inbox_privkey_ffi(
+            kp.private_key_b64,
+            "wrong-aad".to_owned(),
+            ct_asym
+        )
+        .is_err());
+
+        let ct_sym = encrypt_with_shared_secret_ffi(
+            "ABCD-1234".to_owned(),
+            "connect-code".to_owned(),
+            "aad-sym".to_owned(),
+            "hello-cloud".to_owned(),
+        )
+        .expect("sym encrypt");
+        let pt_sym = decrypt_with_shared_secret_ffi(
+            "ABCD-1234".to_owned(),
+            "connect-code".to_owned(),
+            "aad-sym".to_owned(),
+            ct_sym,
+        )
+        .expect("sym decrypt");
+        assert_eq!(pt_sym, "hello-cloud");
+
+        assert_eq!(
+            normalize_access_code_ffi("ab12 34cd".to_owned()).as_deref(),
+            Some("AB12-34CD")
+        );
+        assert_eq!(normalize_access_code_ffi("bad".to_owned()), None);
+        assert_eq!(
+            hash_connect_code_ffi("ab1234cd".to_owned()),
+            hash_connect_code_ffi("AB12-34CD".to_owned())
+        );
+
+        let fp_a = "a1b2c3d4".to_owned() + &"1".repeat(56);
+        let fp_b = "f0e1d2c3".to_owned() + &"9".repeat(56);
+        assert_eq!(
+            derive_mutual_security_code_ffi(fp_a.clone(), fp_b.clone()),
+            derive_mutual_security_code_ffi(fp_b, fp_a)
+        );
+
+        // Verify VeloxPunchSocketHandle handoff into VeloxClientHandle::connect_with_punch_socket
+        // preserves the exact bound local UDP port!
+        let rt = shared_runtime().expect("runtime");
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = rt.block_on(async {
+            QuicHostServer::bind(
+                "127.0.0.1:0".parse().expect("addr"),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host")
+        });
+        let host_port = server.local_addr().port();
+        let pin = server.pairing_code().to_owned();
+
+        let prebound = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind punch sock");
+        let prebound_port = prebound.local_addr().expect("local addr").port();
+        let punch_handle = Arc::new(VeloxPunchSocketHandle {
+            socket: Mutex::new(Some(prebound)),
+            public_addr: format!("127.0.0.1:{prebound_port}"),
+            local_port: prebound_port,
+        });
+        assert_eq!(punch_handle.local_port(), prebound_port);
+        assert_eq!(punch_handle.public_addr(), format!("127.0.0.1:{prebound_port}"));
+        // [A2] Punch target validation MUST reject loopback, DNS, unspecified, multicast, broadcast.
+        for bad_target in [
+            format!("127.0.0.1:{host_port}"),
+            "evil.example:47984".to_owned(),
+            "0.0.0.0:47984".to_owned(),
+            "224.0.0.1:47984".to_owned(),
+            "255.255.255.255:47984".to_owned(),
+            "203.0.113.10:0".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    punch_handle.send_punch_burst(bad_target.clone()),
+                    Err(FfiError::InvalidAddress { .. })
+                ),
+                "expected InvalidAddress for punch target {bad_target:?}"
+            );
+        }
+
+        // [B4] Extended pairing URI FFI roundtrip + malformed optional discard.
+        let ext_uri = format!(
+            "velox://pair?host=100.64.0.10&port={host_port}&fp={fp}&code={pin}&lan=192.168.1.50&ts=100.64.0.10&pub=203.0.113.10%3A51234&id=vlx-a1b2-c3d4&tag=Alice%2312345"
+        );
+        let parsed_ext = parse_extended_pairing_uri_ffi(ext_uri).expect("parse extended uri ffi");
+        assert_eq!(parsed_ext.host, "100.64.0.10");
+        assert_eq!(parsed_ext.port, host_port);
+        assert_eq!(parsed_ext.cert_sha256, fp);
+        assert_eq!(parsed_ext.pairing_code, pin);
+        assert_eq!(parsed_ext.lan_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(parsed_ext.tailscale_ip.as_deref(), Some("100.64.0.10"));
+        assert_eq!(
+            parsed_ext.public_endpoint.as_deref(),
+            Some("203.0.113.10:51234")
+        );
+        assert_eq!(parsed_ext.velox_id.as_deref(), Some("VLX-A1B2-C3D4"));
+        assert_eq!(parsed_ext.user_tag.as_deref(), Some("Alice#12345"));
+        assert!(parse_extended_pairing_uri_ffi("https://bad".to_owned()).is_err());
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let client = VeloxClientHandle::connect_with_punch_socket(
+            Arc::clone(&punch_handle),
+            "127.0.0.1".to_owned(),
+            host_port,
+            Some(fp),
+            Some(pin),
+            "Punch-Android".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect_with_punch_socket");
+
+        // Second reuse of the same punch handle MUST fail cleanly with ConnectionFailed
+        // (using a valid literal target so we prove the consumed-socket check triggers).
+        assert!(matches!(
+            punch_handle.send_punch_burst("203.0.113.10:47984".to_owned()),
+            Err(FfiError::ConnectionFailed { .. })
+        ));
+
+        // Host must have seen the connection coming from the EXACT prebound_port!
+        let mut saw_same_port = false;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if let Ok(Some(HostEvent::ClientConnected(peer))) =
+                    tokio::time::timeout(rem, host_events.recv()).await
+                {
+                    assert_eq!(peer.remote_addr.port(), prebound_port);
+                    saw_same_port = true;
+                    break;
+                }
+            }
+        });
+        assert!(saw_same_port, "host must observe QUIC from exact prebound punch port");
 
         client.disconnect();
         server.shutdown_nonblocking();

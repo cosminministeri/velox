@@ -1,5 +1,6 @@
 mod audio;
 mod clipboard;
+pub mod cloud_punch;
 mod decode;
 mod file_dialog;
 mod input_map;
@@ -25,6 +26,9 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use velox_core::abr::QualityProfile;
+use velox_core::cloud_signaling::{
+    parse_universal_connect_input, UniversalConnectTarget, DEFAULT_CLOUD_SIGNALING_URL,
+};
 use velox_core::file_sync::{
     generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir, request_pull_stream,
     request_pull_stream_legacy, scan_paths_for_transfer, send_push_stream, send_push_stream_legacy,
@@ -38,7 +42,7 @@ use velox_core::protocol::{
     InputEvent, MediaKind, PlatformKind, ProtocolError, ResolutionRequestMode, SystemCommand,
     TouchPhase,
 };
-use velox_core::security::{decode_pairing_uri, normalize_fingerprint, SecurityError};
+use velox_core::security::{normalize_fingerprint, parse_extended_pairing_uri, SecurityError};
 use velox_core::settings::GraphicsEngine;
 use velox_core::transport::{ClientConnectOptions, ClientEvent, QuicClientSession, TransportError};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
@@ -69,6 +73,7 @@ const KEYFRAME_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
 const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1000);
 const MAX_CANDIDATE_ENDPOINTS: usize = 8;
 const LAN_FAST_TIMEOUT: Duration = Duration::from_millis(2_500);
+const TAILSCALE_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
 const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
 
 const USAGE: &str = "\
@@ -83,7 +88,12 @@ OPTIONS:
     --endpoints <ep1,ep2,...>     Ordered comma-separated fallback endpoints (max 8; LAN tried first)
     --signaling <host[:port]>     Optional P2P signaling server (default port: 47985)
     --peer-id <VLX-XXXX-XXXX>     Remote Velox peer ID for P2P UDP hole-punching via signaling
-    --pair <velox://pair?...>     Connect using a full Velox QR pairing URI
+    --cloud-url <https://...>     Cloud Signaling base URL for global STUN hole-punching
+    --cloud-from-id <VLX-XXXX-XXXX>
+                                  Local Velox ID for Cloud Signaling STUN hole-punching
+    --cloud-target-id <VLX-XXXX-XXXX>
+                                  Remote host Velox ID for Cloud Signaling STUN hole-punching
+    --pair <velox://pair|qr?...>  Connect using a Velox pairing or QR URI
     --pin <XXXX-XXXX>             Pairing code for host authentication
     --fp <64hex>                  Expected host TLS 1.3 SHA-256 certificate fingerprint
     --codec <h264|hevc>           Preferred video codec (default: h264)
@@ -155,6 +165,9 @@ struct ConnectOptions {
     endpoints: Vec<TargetEndpoint>,
     signaling: Option<TargetEndpoint>,
     peer_id: Option<String>,
+    cloud_url: Option<String>,
+    cloud_from_id: Option<String>,
+    cloud_target_id: Option<String>,
     pairing_code: Option<String>,
     cert_sha256: Option<String>,
     preferred_codec: CodecId,
@@ -181,6 +194,9 @@ impl ConnectOptions {
             endpoints: Vec::new(),
             signaling: None,
             peer_id: None,
+            cloud_url: None,
+            cloud_from_id: None,
+            cloud_target_id: None,
             pairing_code: None,
             cert_sha256: None,
             preferred_codec: CodecId::H264,
@@ -208,7 +224,7 @@ impl ConnectOptions {
 enum RunMode {
     Default,
     Check,
-    Connect(ConnectOptions),
+    Connect(Box<ConnectOptions>),
     Help,
 }
 
@@ -254,6 +270,10 @@ enum ClientError {
     TooManyEndpoints { count: usize, max: usize },
     #[error("P2P signaling error: {0}")]
     Signaling(#[from] SignalingError),
+    #[error("invalid cloud signaling option: {0}")]
+    InvalidCloudOption(String),
+    #[error("cloud STUN hole-punching error: {0}")]
+    CloudPunch(String),
     #[error("invalid pairing URI or fingerprint: {0}")]
     Security(#[from] SecurityError),
     #[error("invalid --pin value (must be non-empty without control characters)")]
@@ -361,6 +381,148 @@ fn parse_peer_id_arg(raw: &str) -> Result<String, ClientError> {
     Ok(trimmed.to_owned())
 }
 
+fn has_prefix_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn apply_pair_uri_arg(
+    raw: &str,
+    endpoint: &mut Option<TargetEndpoint>,
+    endpoints: &mut Vec<TargetEndpoint>,
+    cert_sha256: &mut Option<String>,
+    pairing_code: &mut Option<String>,
+    cloud_target_id: &mut Option<String>,
+) -> Result<(), ClientError> {
+    if endpoint.is_some() {
+        return Err(ClientError::ConflictingTarget);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ClientError::Security(SecurityError::InvalidPairingUri(
+            "pairing URI contains control characters".to_owned(),
+        )));
+    }
+    let trimmed = raw.trim();
+    if has_prefix_ignore_ascii_case(trimmed, "velox://pair?") {
+        let ext = parse_extended_pairing_uri(trimmed)?;
+        let mut candidates: Vec<TargetEndpoint> = Vec::with_capacity(4);
+        let mut push_unique = |ep: TargetEndpoint| {
+            if !candidates.contains(&ep) {
+                candidates.push(ep);
+            }
+        };
+
+        if let Some(ref lan) = ext.lan_ip {
+            if let Ok(parsed_ep) = parse_target(lan, ext.base.port) {
+                push_unique(TargetEndpoint {
+                    host: parsed_ep.host,
+                    port: ext.base.port,
+                });
+            }
+        }
+        if let Some(ref ts) = ext.tailscale_ip {
+            if let Ok(parsed_ep) = parse_target(ts, ext.base.port) {
+                push_unique(TargetEndpoint {
+                    host: parsed_ep.host,
+                    port: ext.base.port,
+                });
+            }
+        }
+        if let Some(ref pub_ep) = ext.public_endpoint {
+            if let Ok(parsed_ep) = parse_target(pub_ep, ext.base.port) {
+                push_unique(parsed_ep);
+            }
+        }
+        let base_ep = parse_target(&ext.base.host, ext.base.port)?;
+        push_unique(TargetEndpoint {
+            host: base_ep.host,
+            port: ext.base.port,
+        });
+
+        // Order LAN candidates first, then Tailscale, then Public/WAN while keeping
+        // relative order within each tier.
+        candidates.sort_by_key(|ep| {
+            if is_lan_host(&ep.host) {
+                0u8
+            } else if is_tailscale_host(&ep.host) {
+                1u8
+            } else {
+                2u8
+            }
+        });
+
+        let mut cand_iter = candidates.into_iter();
+        if let Some(primary) = cand_iter.next() {
+            endpoints.retain(|e| e != &primary);
+            *endpoint = Some(primary);
+        }
+        for ep in cand_iter {
+            if endpoint.as_ref() != Some(&ep)
+                && !endpoints.contains(&ep)
+                && endpoints.len() < MAX_CANDIDATE_ENDPOINTS
+            {
+                endpoints.push(ep);
+            }
+        }
+
+        if cert_sha256.is_none() {
+            *cert_sha256 = Some(ext.base.cert_sha256);
+        }
+        if pairing_code.is_none() {
+            *pairing_code = Some(ext.base.pairing_code);
+        }
+        if cloud_target_id.is_none() {
+            if let Some(ref vid) = ext.velox_id {
+                if cloud_punch::is_valid_velox_id(vid) {
+                    *cloud_target_id = Some(vid.to_ascii_uppercase());
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let parsed = parse_universal_connect_input(trimmed)
+        .map_err(|err| ClientError::Security(SecurityError::InvalidPairingUri(err)))?;
+    match parsed {
+        UniversalConnectTarget::QrUri(qr) => {
+            if let Some(ref lan) = qr.lan_ip {
+                let parsed_ep = parse_target(lan, qr.port)?;
+                *endpoint = Some(TargetEndpoint {
+                    host: parsed_ep.host,
+                    port: qr.port,
+                });
+            }
+            if let Some(ref ts) = qr.tailscale_ip {
+                let parsed_ep = parse_target(ts, qr.port)?;
+                let ts_ep = TargetEndpoint {
+                    host: parsed_ep.host,
+                    port: qr.port,
+                };
+                if endpoint.is_none() {
+                    *endpoint = Some(ts_ep);
+                } else if endpoint.as_ref() != Some(&ts_ep)
+                    && !endpoints.contains(&ts_ep)
+                    && endpoints.len() < MAX_CANDIDATE_ENDPOINTS
+                {
+                    endpoints.push(ts_ep);
+                }
+            }
+            if cert_sha256.is_none() {
+                *cert_sha256 = Some(normalize_fingerprint(&qr.cert_sha256)?);
+            }
+            if cloud_target_id.is_none() && cloud_punch::is_valid_velox_id(&qr.velox_id) {
+                *cloud_target_id = Some(qr.velox_id.to_ascii_uppercase());
+            }
+            Ok(())
+        }
+        UniversalConnectTarget::PairUri(_)
+        | UniversalConnectTarget::FriendCode(_)
+        | UniversalConnectTarget::AccessCode(_) => Err(ClientError::Security(
+            SecurityError::InvalidPairingUri("expected velox://pair or velox://qr URI".to_owned()),
+        )),
+    }
+}
+
 fn take_opt_str<I>(
     iter: &mut I,
     flag: &'static str,
@@ -424,6 +586,9 @@ where
     let mut raw_endpoints_count: usize = 0;
     let mut signaling: Option<TargetEndpoint> = None;
     let mut peer_id: Option<String> = None;
+    let mut cloud_url: Option<String> = None;
+    let mut cloud_from_id: Option<String> = None;
+    let mut cloud_target_id: Option<String> = None;
     let mut pairing_code: Option<String> = None;
     let mut cert_sha256: Option<String> = None;
     let mut preferred_codec = CodecId::H264;
@@ -498,39 +663,58 @@ where
             peer_id = Some(parse_peer_id_arg(&raw)?);
         } else if let Some(raw) = arg.strip_prefix("--peer-id=") {
             peer_id = Some(parse_peer_id_arg(raw)?);
+        } else if arg == "--cloud-url" {
+            let raw = take_opt_str(&mut iter, "--cloud-url", false)?;
+            cloud_url = Some(
+                cloud_punch::validate_cloud_base_url(&raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
+        } else if let Some(raw) = arg.strip_prefix("--cloud-url=") {
+            cloud_url = Some(
+                cloud_punch::validate_cloud_base_url(raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
+        } else if arg == "--cloud-from-id" {
+            let raw = take_opt_str(&mut iter, "--cloud-from-id", false)?;
+            cloud_from_id = Some(
+                cloud_punch::normalize_velox_id(&raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
+        } else if let Some(raw) = arg.strip_prefix("--cloud-from-id=") {
+            cloud_from_id = Some(
+                cloud_punch::normalize_velox_id(raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
+        } else if arg == "--cloud-target-id" {
+            let raw = take_opt_str(&mut iter, "--cloud-target-id", false)?;
+            cloud_target_id = Some(
+                cloud_punch::normalize_velox_id(&raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
+        } else if let Some(raw) = arg.strip_prefix("--cloud-target-id=") {
+            cloud_target_id = Some(
+                cloud_punch::normalize_velox_id(raw)
+                    .map_err(ClientError::InvalidCloudOption)?,
+            );
         } else if arg == "--pair" {
-            if endpoint.is_some() {
-                return Err(ClientError::ConflictingTarget);
-            }
             let raw = take_opt_str(&mut iter, "--pair", false)?;
-            let payload = decode_pairing_uri(&raw)?;
-            let parsed_ep = parse_target(&payload.host, payload.port)?;
-            endpoint = Some(TargetEndpoint {
-                host: parsed_ep.host,
-                port: payload.port,
-            });
-            if cert_sha256.is_none() {
-                cert_sha256 = Some(payload.cert_sha256);
-            }
-            if pairing_code.is_none() {
-                pairing_code = Some(payload.pairing_code);
-            }
+            apply_pair_uri_arg(
+                &raw,
+                &mut endpoint,
+                &mut endpoints,
+                &mut cert_sha256,
+                &mut pairing_code,
+                &mut cloud_target_id,
+            )?;
         } else if let Some(raw) = arg.strip_prefix("--pair=") {
-            if endpoint.is_some() {
-                return Err(ClientError::ConflictingTarget);
-            }
-            let payload = decode_pairing_uri(raw)?;
-            let parsed_ep = parse_target(&payload.host, payload.port)?;
-            endpoint = Some(TargetEndpoint {
-                host: parsed_ep.host,
-                port: payload.port,
-            });
-            if cert_sha256.is_none() {
-                cert_sha256 = Some(payload.cert_sha256);
-            }
-            if pairing_code.is_none() {
-                pairing_code = Some(payload.pairing_code);
-            }
+            apply_pair_uri_arg(
+                raw,
+                &mut endpoint,
+                &mut endpoints,
+                &mut cert_sha256,
+                &mut pairing_code,
+                &mut cloud_target_id,
+            )?;
         } else if arg == "--pin" {
             let raw = take_opt_str(&mut iter, "--pin", false)?;
             pairing_code = Some(validate_pin(&raw)?);
@@ -592,15 +776,19 @@ where
 
     let has_direct = endpoint.is_some() || !endpoints.is_empty();
     let has_p2p = signaling.is_some() && peer_id.is_some();
-    if !has_direct && !has_p2p {
+    let has_cloud_punch = cloud_from_id.is_some() && cloud_target_id.is_some();
+    if !has_direct && !has_p2p && !has_cloud_punch {
         return Err(ClientError::MissingConnectTarget);
     }
 
-    Ok(RunMode::Connect(ConnectOptions {
+    Ok(RunMode::Connect(Box::new(ConnectOptions {
         endpoint,
         endpoints,
         signaling,
         peer_id,
+        cloud_url,
+        cloud_from_id,
+        cloud_target_id,
         pairing_code,
         cert_sha256,
         preferred_codec,
@@ -616,7 +804,7 @@ where
         fec_enabled,
         resolution_mode,
         dry_run,
-    }))
+    })))
 }
 
 fn verify_packetizer_roundtrip() -> Result<usize, ClientError> {
@@ -1124,20 +1312,44 @@ fn is_lan_host(host: &str) -> bool {
     false
 }
 
+/// Returns `true` when `host` is a Tailscale CGNAT IPv4 (`100.64.0.0/10`) or
+/// Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`) literal.
+fn is_tailscale_host(host: &str) -> bool {
+    let ip_part = host.split_once('%').map_or(host, |(ip, _)| ip);
+    if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
+        let [a, b, _, _] = v4.octets();
+        return a == 100 && (b & 0xC0) == 64;
+    }
+    if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            let [a, b, _, _] = mapped.octets();
+            return a == 100 && (b & 0xC0) == 64;
+        }
+        let segs = v6.segments();
+        return segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+    }
+    false
+}
+
 /// Ordered multi-path connection plan:
 /// 1. First LAN RFC1918 candidate (fast 2.5s timeout if fallbacks exist)
-/// 2. Optional P2P signaling + UDP hole-punching (`--signaling` + `--peer-id`)
-/// 3. Remaining direct candidates in order (e.g. Public UPnP -> Tailscale)
+/// 2. Optional Cloud STUN hole-punching (`--cloud-url` / `--cloud-from-id` / `--cloud-target-id`,
+///    after any local Tailscale candidate)
+/// 3. Optional P2P signaling + UDP hole-punching (`--signaling` + `--peer-id`)
+/// 4. Remaining direct candidates in order (e.g. Public UPnP -> Tailscale)
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionPlan {
     lan_fast_candidate: Option<TargetEndpoint>,
     p2p_signaling: Option<(TargetEndpoint, String)>,
+    cloud_punch_configured: bool,
     remaining_candidates: Vec<TargetEndpoint>,
 }
 
 impl ConnectionPlan {
     fn has_fallbacks_after_lan(&self) -> bool {
-        self.p2p_signaling.is_some() || !self.remaining_candidates.is_empty()
+        self.p2p_signaling.is_some()
+            || self.cloud_punch_configured
+            || !self.remaining_candidates.is_empty()
     }
 }
 
@@ -1162,9 +1374,12 @@ fn build_connection_plan(opts: &ConnectOptions) -> ConnectionPlan {
         _ => None,
     };
 
+    let cloud_punch_configured = opts.cloud_from_id.is_some() && opts.cloud_target_id.is_some();
+
     ConnectionPlan {
         lan_fast_candidate,
         p2p_signaling,
+        cloud_punch_configured,
         remaining_candidates: direct,
     }
 }
@@ -1210,6 +1425,159 @@ fn detect_local_socket_addr_for(remote: SocketAddr, port: u16) -> Option<SocketA
     probe.connect(remote).ok()?;
     let ip = probe.local_addr().ok()?.ip();
     Some(SocketAddr::new(ip, port))
+}
+
+fn detect_local_lan_ip() -> Option<String> {
+    let addr =
+        detect_local_socket_addr_for(SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)), DEFAULT_PORT)?;
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_private() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+fn detect_local_tailscale_ip() -> Option<String> {
+    let addr = detect_local_socket_addr_for(
+        SocketAddr::from((Ipv4Addr::new(100, 100, 100, 100), 53)),
+        DEFAULT_PORT,
+    )?;
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if a == 100 && (b & 0xC0) == 64 {
+                Some(v4.to_string())
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+enum CloudPunchSetup {
+    NotConfigured,
+    MissingSecrets(&'static str),
+    Ready(cloud_punch::CloudPunchConfig),
+}
+
+fn resolve_cloud_punch_setup_with_env(
+    opts: &ConnectOptions,
+    owner_token_env: Option<&str>,
+    punch_secret_env: Option<&str>,
+) -> CloudPunchSetup {
+    let (Some(ref from_velox_id), Some(ref target_velox_id)) =
+        (&opts.cloud_from_id, &opts.cloud_target_id)
+    else {
+        return CloudPunchSetup::NotConfigured;
+    };
+
+    let Some(owner_token) = owner_token_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return CloudPunchSetup::MissingSecrets(
+            "VELOX_CLOUD_OWNER_TOKEN environment variable is not set",
+        );
+    };
+
+    let normalized_pin = opts
+        .pairing_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let shared_secret = punch_secret_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| normalized_pin.clone());
+    let Some(shared_secret) = shared_secret else {
+        return CloudPunchSetup::MissingSecrets(
+            "VELOX_CLOUD_PUNCH_SECRET environment variable and --pin are both unset",
+        );
+    };
+
+    let cloud_url = opts
+        .cloud_url
+        .as_deref()
+        .unwrap_or(DEFAULT_CLOUD_SIGNALING_URL)
+        .to_owned();
+
+    CloudPunchSetup::Ready(cloud_punch::CloudPunchConfig {
+        cloud_url,
+        from_velox_id: from_velox_id.clone(),
+        owner_token,
+        target_velox_id: target_velox_id.clone(),
+        shared_secret,
+        local_lan_ip: detect_local_lan_ip(),
+        local_tailscale_ip: detect_local_tailscale_ip(),
+        pin_opt: normalized_pin,
+    })
+}
+
+fn resolve_cloud_punch_setup(opts: &ConnectOptions) -> CloudPunchSetup {
+    let owner_token_env = std::env::var("VELOX_CLOUD_OWNER_TOKEN").ok();
+    let punch_secret_env = std::env::var("VELOX_CLOUD_PUNCH_SECRET").ok();
+    resolve_cloud_punch_setup_with_env(
+        opts,
+        owner_token_env.as_deref(),
+        punch_secret_env.as_deref(),
+    )
+}
+
+async fn connect_via_cloud_stun_punch(
+    cfg: cloud_punch::CloudPunchConfig,
+    cert_sha256: Option<&str>,
+    hello: &ControlMessage,
+    profile: QualityProfile,
+    fec_enabled: bool,
+    tried_direct_addrs: &mut HashSet<SocketAddr>,
+) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
+    let target_id = cfg.target_velox_id.clone();
+    let punch_result =
+        tokio::task::spawn_blocking(move || cloud_punch::prepare_cloud_punched_socket(&cfg))
+            .await
+            .map_err(|err| {
+                ClientError::CloudPunch(format!("cloud STUN punch worker aborted: {err}"))
+            })?;
+
+    let (prebound_sock, host_pub_addr) = punch_result.map_err(ClientError::CloudPunch)?;
+    tried_direct_addrs.insert(host_pub_addr);
+
+    tracing::info!(
+        target_velox_id = %target_id,
+        host_pub_addr = %host_pub_addr,
+        pinned_tls = cert_sha256.is_some(),
+        "connecting QUIC over pre-bound cloud STUN hole-punched socket"
+    );
+
+    let attempt = if fec_enabled {
+        QuicClientSession::connect_with_config(
+            Some(prebound_sock),
+            host_pub_addr,
+            cert_sha256,
+            hello.clone(),
+            profile,
+            ClientConnectOptions {
+                fec_enabled: true,
+                ..ClientConnectOptions::default()
+            },
+        )
+        .await
+    } else {
+        QuicClientSession::connect_on_socket(
+            prebound_sock,
+            host_pub_addr,
+            cert_sha256,
+            hello.clone(),
+            profile,
+        )
+        .await
+    };
+
+    attempt.map_err(ClientError::Transport)
 }
 
 async fn connect_via_p2p_signaling(
@@ -1406,7 +1774,110 @@ async fn connect_with_fallbacks(
         }
     }
 
-    // 2. P2P Signaling + UDP hole-punching (if --signaling and --peer-id are both provided).
+    // 2. When Cloud STUN hole-punching is active, try any remaining fast local candidates
+    //    (additional LAN NICs -> Tailscale) BEFORE crossing public WAN via Cloud Signaling.
+    let cloud_setup = resolve_cloud_punch_setup(opts);
+    if let CloudPunchSetup::Ready(cloud_cfg) = cloud_setup {
+        let local_fast_candidates: Vec<&TargetEndpoint> = plan
+            .remaining_candidates
+            .iter()
+            .filter(|ep| is_lan_host(&ep.host))
+            .chain(
+                plan.remaining_candidates
+                    .iter()
+                    .filter(|ep| is_tailscale_host(&ep.host)),
+            )
+            .collect();
+
+        for ep in local_fast_candidates {
+            let addr = match resolve_endpoint(ep).await {
+                Ok(addr) => addr,
+                Err(err) => {
+                    tracing::warn!(
+                        target = %ep,
+                        error = %err,
+                        "local/Tailscale candidate resolution failed; continuing before cloud punch"
+                    );
+                    continue;
+                }
+            };
+            if !tried_direct_addrs.insert(addr) {
+                continue;
+            }
+            let open_timeout = if is_lan_host(&ep.host) {
+                LAN_FAST_TIMEOUT
+            } else {
+                TAILSCALE_FAST_TIMEOUT
+            };
+            tracing::info!(
+                target = %ep,
+                resolved = %addr,
+                open_timeout_ms = open_timeout.as_millis() as u64,
+                pinned_tls = opts.cert_sha256.is_some(),
+                "connecting to Velox host over local/Tailscale QUIC before cloud STUN punch"
+            );
+            match QuicClientSession::connect_with_config(
+                None,
+                addr,
+                opts.cert_sha256.as_deref(),
+                hello.clone(),
+                opts.profile,
+                ClientConnectOptions {
+                    open_timeout,
+                    fec_enabled: opts.fec_enabled,
+                },
+            )
+            .await
+            {
+                Ok(pair) => return Ok(pair),
+                Err(err) => {
+                    if is_non_retryable_auth_error(&err) {
+                        return Err(ClientError::Transport(err));
+                    }
+                    tracing::warn!(
+                        target = %ep,
+                        resolved = %addr,
+                        error = %err,
+                        "local/Tailscale candidate unreachable; continuing to cloud STUN punch"
+                    );
+                }
+            }
+        }
+
+        // 2b. Global Cloud Signaling STUN Hole-Punching (reuses exact punched UDP socket).
+        match connect_via_cloud_stun_punch(
+            cloud_cfg,
+            opts.cert_sha256.as_deref(),
+            hello,
+            opts.profile,
+            opts.fec_enabled,
+            &mut tried_direct_addrs,
+        )
+        .await
+        {
+            Ok(pair) => return Ok(pair),
+            Err(ClientError::Transport(err)) if is_non_retryable_auth_error(&err) => {
+                return Err(ClientError::Transport(err));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "cloud STUN hole-punching failed; trying remaining fallback endpoints"
+                );
+                last_err = Some(err);
+            }
+        }
+    } else if let CloudPunchSetup::MissingSecrets(reason) = cloud_setup {
+        tracing::warn!(
+            reason = %reason,
+            "cloud STUN hole-punching configured but skipped due to missing env credentials"
+        );
+        if last_err.is_none() {
+            last_err = Some(ClientError::CloudPunch(reason.to_owned()));
+        }
+    }
+
+    // 3. P2P Signaling + UDP hole-punching (if --signaling and --peer-id are both provided).
     if let Some((ref signaling_ep, ref target_peer_id)) = plan.p2p_signaling {
         match connect_via_p2p_signaling(
             signaling_ep,
@@ -1504,7 +1975,13 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             .as_ref()
             .or_else(|| opts.endpoints.first())
             .map(ToString::to_string)
-            .unwrap_or_else(|| "p2p-only".to_owned());
+            .unwrap_or_else(|| {
+                if opts.cloud_from_id.is_some() && opts.cloud_target_id.is_some() {
+                    "cloud-punch".to_owned()
+                } else {
+                    "p2p-only".to_owned()
+                }
+            });
         let signaling_str = opts
             .signaling
             .as_ref()
@@ -1519,6 +1996,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             candidate_endpoints = opts.endpoints.len(),
             signaling = %signaling_str,
             peer_id = opts.peer_id.as_deref().unwrap_or("none"),
+            cloud_url = opts.cloud_url.as_deref().unwrap_or("none"),
+            cloud_from_id = opts.cloud_from_id.as_deref().unwrap_or("none"),
+            cloud_target_id = opts.cloud_target_id.as_deref().unwrap_or("none"),
             codec = ?opts.preferred_codec,
             profile = ?opts.profile,
             audio_enabled = opts.enable_audio,
@@ -2290,7 +2770,7 @@ where
     init_tracing();
     let mode = parse_args(args).map_err(|err| err.to_string())?;
     match mode {
-        RunMode::Connect(opts) => run_connect_session(opts).map_err(|err| err.to_string()),
+        RunMode::Connect(opts) => run_connect_session(*opts).map_err(|err| err.to_string()),
         RunMode::Help => {
             print_usage();
             Ok(())
@@ -2365,7 +2845,7 @@ where
                 }
             }
         }
-        RunMode::Connect(opts) => match run_connect_session(opts) {
+        RunMode::Connect(opts) => match run_connect_session(*opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 tracing::error!(mode = mode_name, error = %err, "velox-client session failed");
@@ -2417,10 +2897,10 @@ mod tests {
             parse_args(["velox-client", "--connect", "192.168.1.50"]).expect("--connect IPv4");
         assert_eq!(
             connect_default_port,
-            RunMode::Connect(ConnectOptions::from_endpoint(TargetEndpoint {
+            RunMode::Connect(Box::new(ConnectOptions::from_endpoint(TargetEndpoint {
                 host: "192.168.1.50".to_owned(),
                 port: DEFAULT_PORT,
-            }))
+            })))
         );
         assert_eq!(connect_default_port.as_str(), "connect");
 
@@ -2429,30 +2909,30 @@ mod tests {
                 .expect("--connect bracketed IPv6");
         assert_eq!(
             connect_ipv6,
-            RunMode::Connect(ConnectOptions::from_endpoint(TargetEndpoint {
+            RunMode::Connect(Box::new(ConnectOptions::from_endpoint(TargetEndpoint {
                 host: "fe80::1%wlan0".to_owned(),
                 port: 47984,
-            }))
+            })))
         );
 
         let connect_unbracketed_ipv6 =
             parse_args(["velox-client", "--connect", "::1"]).expect("--connect unbracketed IPv6");
         assert_eq!(
             connect_unbracketed_ipv6,
-            RunMode::Connect(ConnectOptions::from_endpoint(TargetEndpoint {
+            RunMode::Connect(Box::new(ConnectOptions::from_endpoint(TargetEndpoint {
                 host: "::1".to_owned(),
                 port: DEFAULT_PORT,
-            }))
+            })))
         );
 
         let connect_equals = parse_args(["velox-client", "--connect=phone.local:50000"])
             .expect("--connect= form");
         assert_eq!(
             connect_equals,
-            RunMode::Connect(ConnectOptions::from_endpoint(TargetEndpoint {
+            RunMode::Connect(Box::new(ConnectOptions::from_endpoint(TargetEndpoint {
                 host: "phone.local".to_owned(),
                 port: 50000,
-            }))
+            })))
         );
 
         assert!(matches!(
@@ -2515,7 +2995,7 @@ mod tests {
 
         assert_eq!(
             paired,
-            RunMode::Connect(ConnectOptions {
+            RunMode::Connect(Box::new(ConnectOptions {
                 endpoint: Some(TargetEndpoint {
                     host: "192.168.1.77".to_owned(),
                     port: 47984,
@@ -2523,6 +3003,9 @@ mod tests {
                 endpoints: Vec::new(),
                 signaling: None,
                 peer_id: None,
+                cloud_url: None,
+                cloud_from_id: None,
+                cloud_target_id: None,
                 pairing_code: Some("ABCD-2345".to_owned()),
                 cert_sha256: Some(fp.clone()),
                 preferred_codec: CodecId::Hevc,
@@ -2538,7 +3021,7 @@ mod tests {
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: true,
-            })
+            }))
         );
 
         let manual = parse_args([
@@ -2553,7 +3036,7 @@ mod tests {
         .expect("parse manual connect options");
         assert_eq!(
             manual,
-            RunMode::Connect(ConnectOptions {
+            RunMode::Connect(Box::new(ConnectOptions {
                 endpoint: Some(TargetEndpoint {
                     host: "10.0.0.5".to_owned(),
                     port: 48000,
@@ -2561,6 +3044,9 @@ mod tests {
                 endpoints: Vec::new(),
                 signaling: None,
                 peer_id: None,
+                cloud_url: None,
+                cloud_from_id: None,
+                cloud_target_id: None,
                 pairing_code: Some("WXYZ-9876".to_owned()),
                 cert_sha256: Some(fp),
                 preferred_codec: CodecId::H264,
@@ -2576,7 +3062,7 @@ mod tests {
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
-            })
+            }))
         );
 
         assert!(matches!(
@@ -2692,7 +3178,7 @@ mod tests {
 
         assert_eq!(
             multi,
-            RunMode::Connect(ConnectOptions {
+            RunMode::Connect(Box::new(ConnectOptions {
                 endpoint: None,
                 endpoints: vec![
                     TargetEndpoint {
@@ -2713,6 +3199,9 @@ mod tests {
                     port: 47985,
                 }),
                 peer_id: Some("VLX-ABCD-1234".to_owned()),
+                cloud_url: None,
+                cloud_from_id: None,
+                cloud_target_id: None,
                 pairing_code: Some("1234-5678".to_owned()),
                 cert_sha256: None,
                 preferred_codec: CodecId::H264,
@@ -2728,7 +3217,7 @@ mod tests {
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
-            })
+            }))
         );
 
         // Pure P2P signaling mode (no --connect and no --endpoints) with default signaling port.
@@ -2740,7 +3229,7 @@ mod tests {
         .expect("parse pure P2P options");
         assert_eq!(
             p2p_only,
-            RunMode::Connect(ConnectOptions {
+            RunMode::Connect(Box::new(ConnectOptions {
                 endpoint: None,
                 endpoints: Vec::new(),
                 signaling: Some(TargetEndpoint {
@@ -2748,6 +3237,9 @@ mod tests {
                     port: DEFAULT_SIGNALING_PORT,
                 }),
                 peer_id: Some("VLX-9999-AAAA".to_owned()),
+                cloud_url: None,
+                cloud_from_id: None,
+                cloud_target_id: None,
                 pairing_code: None,
                 cert_sha256: None,
                 preferred_codec: CodecId::H264,
@@ -2763,7 +3255,7 @@ mod tests {
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
                 dry_run: false,
-            })
+            }))
         );
 
         // Exactly 8 endpoints succeeds; 9 endpoints fails max limit.
@@ -2882,6 +3374,281 @@ mod tests {
         assert!(is_lan_host("172.16.4.2"));
         assert!(is_lan_host("127.0.0.1"));
         assert!(is_lan_host("fe80::1%wlan0"));
+    }
+
+    #[test]
+    fn parse_args_handles_universal_qr_uri_and_cloud_punch_flags() {
+        use velox_core::qr::{build_velox_qr_uri, QrPairTarget};
+
+        let fp = "a1b2c3d4".repeat(8);
+        let qr_uri = build_velox_qr_uri(&QrPairTarget {
+            velox_id: "VLX-A1B2-C3D4".to_owned(),
+            name: "Studio PC".to_owned(),
+            cert_sha256: fp.clone(),
+            lan_ip: Some("192.168.1.40".to_owned()),
+            tailscale_ip: Some("100.64.12.34".to_owned()),
+            port: 47984,
+            user_tag: Some("Alex#12345".to_owned()),
+        })
+        .expect("build velox://qr URI");
+
+        // 1. `--pair "velox://qr?..."` populates LAN endpoint, Tailscale fallback, cert fingerprint,
+        //    and cloud_target_id (`qr.velox_id`).
+        let RunMode::Connect(qr_opts) = parse_args([
+            "velox-client",
+            "--pair",
+            &qr_uri,
+            "--cloud-url",
+            DEFAULT_CLOUD_SIGNALING_URL,
+            "--cloud-from-id",
+            "vlx-9988-7766",
+            "--pin",
+            "ABCD-1234",
+        ])
+        .expect("parse --pair velox://qr with cloud flags") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            qr_opts.endpoint,
+            Some(TargetEndpoint {
+                host: "192.168.1.40".to_owned(),
+                port: 47984,
+            })
+        );
+        assert_eq!(
+            qr_opts.endpoints,
+            vec![TargetEndpoint {
+                host: "100.64.12.34".to_owned(),
+                port: 47984,
+            }]
+        );
+        assert_eq!(qr_opts.cert_sha256.as_deref(), Some(fp.as_str()));
+        assert_eq!(
+            qr_opts.cloud_url.as_deref(),
+            Some(DEFAULT_CLOUD_SIGNALING_URL)
+        );
+        assert_eq!(qr_opts.cloud_from_id.as_deref(), Some("VLX-9988-7766"));
+        assert_eq!(qr_opts.cloud_target_id.as_deref(), Some("VLX-A1B2-C3D4"));
+        assert_eq!(qr_opts.pairing_code.as_deref(), Some("ABCD-1234"));
+
+        let qr_plan = build_connection_plan(&qr_opts);
+        assert!(qr_plan.cloud_punch_configured);
+        assert!(qr_plan.has_fallbacks_after_lan());
+        assert!(is_tailscale_host("100.64.12.34"));
+        assert!(is_tailscale_host("fd7a:115c:a1e0::1"));
+        assert!(!is_tailscale_host("192.168.1.40"));
+        assert!(!is_tailscale_host("95.245.10.20"));
+
+        // 2. Pure cloud-only mode (two separate homes, zero direct endpoints) using `--flag=value`.
+        let RunMode::Connect(cloud_only) = parse_args([
+            "velox-client",
+            &format!("--cloud-url={DEFAULT_CLOUD_SIGNALING_URL}/"),
+            "--cloud-from-id=VLX-1111-2222",
+            "--cloud-target-id=VLX-3333-4444",
+            &format!("--fp={fp}"),
+            "--pin=9999-8888",
+        ])
+        .expect("parse pure cloud-only args") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert!(cloud_only.endpoint.is_none());
+        assert!(cloud_only.endpoints.is_empty());
+        assert_eq!(
+            cloud_only.cloud_url.as_deref(),
+            Some(DEFAULT_CLOUD_SIGNALING_URL)
+        );
+        assert_eq!(cloud_only.cloud_from_id.as_deref(), Some("VLX-1111-2222"));
+        assert_eq!(cloud_only.cloud_target_id.as_deref(), Some("VLX-3333-4444"));
+        assert!(build_connection_plan(&cloud_only).cloud_punch_configured);
+
+        // 3. Tailscale-only QR URI sets primary endpoint to Tailscale IP and still captures velox_id.
+        let fp_ts = "beefcafe".repeat(8);
+        let qr_ts_only = build_velox_qr_uri(&QrPairTarget {
+            velox_id: "VLX-BEEF-CAFE".to_owned(),
+            name: "Remote Laptop".to_owned(),
+            cert_sha256: fp_ts,
+            lan_ip: None,
+            tailscale_ip: Some("100.100.1.2".to_owned()),
+            port: 47984,
+            user_tag: None,
+        })
+        .expect("build ts-only qr");
+        let RunMode::Connect(ts_opts) =
+            parse_args(["velox-client", &format!("--pair={qr_ts_only}")])
+                .expect("parse ts-only --pair=velox://qr")
+        else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            ts_opts.endpoint,
+            Some(TargetEndpoint {
+                host: "100.100.1.2".to_owned(),
+                port: 47984,
+            })
+        );
+        assert!(ts_opts.endpoints.is_empty());
+        assert_eq!(ts_opts.cloud_target_id.as_deref(), Some("VLX-BEEF-CAFE"));
+
+        // Explicit --cloud-target-id passed before --pair takes precedence over QR velox_id.
+        let RunMode::Connect(override_opts) = parse_args([
+            "velox-client",
+            "--cloud-target-id",
+            "VLX-0000-FFFF",
+            "--pair",
+            &qr_ts_only,
+        ])
+        .expect("explicit --cloud-target-id before --pair") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            override_opts.cloud_target_id.as_deref(),
+            Some("VLX-0000-FFFF")
+        );
+
+        // Non-pair/qr inputs passed to --pair fail cleanly with ClientError::Security.
+        assert!(matches!(
+            parse_args(["velox-client", "--pair", "ABCD-1234"]),
+            Err(ClientError::Security(_))
+        ));
+
+        // 4. Reject invalid cloud URLs (plain external http://), bad Velox IDs, and incomplete flags.
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--cloud-url",
+                "http://evil.example",
+                "--cloud-from-id",
+                "VLX-1111-2222",
+                "--cloud-target-id",
+                "VLX-3333-4444",
+            ]),
+            Err(ClientError::InvalidCloudOption(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "velox-client",
+                "--cloud-url",
+                DEFAULT_CLOUD_SIGNALING_URL,
+                "--cloud-from-id",
+                "NOT-A-VELOX-ID",
+                "--cloud-target-id",
+                "VLX-3333-4444",
+            ]),
+            Err(ClientError::InvalidCloudOption(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--cloud-url", DEFAULT_CLOUD_SIGNALING_URL]),
+            Err(ClientError::MissingConnectTarget)
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--cloud-from-id", "VLX-1111-2222"]),
+            Err(ClientError::MissingConnectTarget)
+        ));
+    }
+
+    #[test]
+    fn parse_args_extracts_extended_pair_uri_endpoints_cloud_target_and_pin_fallback() {
+        let fp = "a1b2c3d4".repeat(8);
+        let extended_uri = format!(
+            "velox://pair?host=100.64.0.10&port=47984&fp={fp}&code=ABCD-1234&lan=192.168.1.20&ts=100.64.0.10&pub=203.0.113.5:51234&id=VLX-BEEF-CAFE&tag=Alice%2312345"
+        );
+
+        let RunMode::Connect(opts) = parse_args([
+            "velox-client",
+            "--pair",
+            &extended_uri,
+            "--cloud-from-id",
+            "vlx-1111-2222",
+        ])
+        .expect("parse extended velox://pair URI") else {
+            panic!("expected RunMode::Connect");
+        };
+
+        // LAN must be ordered first, followed by deduplicated Tailscale, then Public WAN.
+        assert_eq!(
+            opts.endpoint,
+            Some(TargetEndpoint {
+                host: "192.168.1.20".to_owned(),
+                port: 47984,
+            })
+        );
+        assert_eq!(
+            opts.endpoints,
+            vec![
+                TargetEndpoint {
+                    host: "100.64.0.10".to_owned(),
+                    port: 47984,
+                },
+                TargetEndpoint {
+                    host: "203.0.113.5".to_owned(),
+                    port: 51234,
+                },
+            ]
+        );
+        assert_eq!(opts.cert_sha256.as_deref(), Some(fp.as_str()));
+        assert_eq!(opts.pairing_code.as_deref(), Some("ABCD-1234"));
+        assert_eq!(opts.cloud_from_id.as_deref(), Some("VLX-1111-2222"));
+        assert_eq!(opts.cloud_target_id.as_deref(), Some("VLX-BEEF-CAFE"));
+
+        let plan = build_connection_plan(&opts);
+        assert_eq!(
+            plan.lan_fast_candidate,
+            Some(TargetEndpoint {
+                host: "192.168.1.20".to_owned(),
+                port: 47984,
+            })
+        );
+        assert_eq!(
+            plan.remaining_candidates,
+            vec![
+                TargetEndpoint {
+                    host: "100.64.0.10".to_owned(),
+                    port: 47984,
+                },
+                TargetEndpoint {
+                    host: "203.0.113.5".to_owned(),
+                    port: 51234,
+                },
+            ]
+        );
+        assert!(plan.cloud_punch_configured);
+        assert!(plan.has_fallbacks_after_lan());
+
+        // When VELOX_CLOUD_PUNCH_SECRET is unset, Cloud STUN Punch falls back to pairing_code
+        // for both shared_secret and pin_opt whenever VELOX_CLOUD_OWNER_TOKEN is set.
+        match resolve_cloud_punch_setup_with_env(&opts, Some("tok_owner_0123456789abcdef"), None) {
+            CloudPunchSetup::Ready(cfg) => {
+                assert_eq!(cfg.from_velox_id, "VLX-1111-2222");
+                assert_eq!(cfg.target_velox_id, "VLX-BEEF-CAFE");
+                assert_eq!(cfg.owner_token, "tok_owner_0123456789abcdef");
+                assert_eq!(cfg.shared_secret, "ABCD-1234");
+                assert_eq!(cfg.pin_opt.as_deref(), Some("ABCD-1234"));
+            }
+            other => panic!(
+                "expected CloudPunchSetup::Ready, got {}",
+                match other {
+                    CloudPunchSetup::NotConfigured => "NotConfigured",
+                    CloudPunchSetup::MissingSecrets(r) => r,
+                    CloudPunchSetup::Ready(_) => "Ready",
+                }
+            ),
+        }
+
+        // Explicit --cloud-target-id passed before --pair takes precedence over &id=...
+        let RunMode::Connect(override_opts) = parse_args([
+            "velox-client",
+            "--cloud-target-id",
+            "VLX-0000-9999",
+            "--pair",
+            &extended_uri,
+        ])
+        .expect("parse extended pair with explicit cloud-target-id") else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            override_opts.cloud_target_id.as_deref(),
+            Some("VLX-0000-9999")
+        );
     }
 
     #[test]

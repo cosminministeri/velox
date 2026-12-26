@@ -1457,6 +1457,7 @@ dependencies = [
  "postcard",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "sha2",

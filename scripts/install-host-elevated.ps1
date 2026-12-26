@@ -268,7 +268,9 @@ function Copy-UserConfigToSharedDir {
         "access.key",
         "friends.json",
         "github.token",
-        "signaling.conf"
+        "signaling.conf",
+        "inbox_ecdh.key",
+        "cloud_owner.token"
     )
 
     foreach ($fileName in $filesToMigrate) {
@@ -343,7 +345,13 @@ function Set-SharedConfigAcls {
         "security_audit.log",
         "security_audit.log.1",
         "pending_approval.json",
-        "pending_decision.json"
+        "pending_decision.json",
+        "inbox_ecdh.key",
+        "cloud_owner.token",
+        "pending_friend_requests.json",
+        "cloud_friend_toast.json",
+        "sent_friend_requests.json",
+        "handled_friend_requests.json"
     )
     foreach ($name in $secretFiles) {
         $filePath = Join-Path $sharedConfigDir $name

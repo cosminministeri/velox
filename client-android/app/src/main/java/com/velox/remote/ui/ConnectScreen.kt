@@ -11,6 +11,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -111,6 +112,7 @@ import com.velox.remote.bridge.CoreDiagnostics
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.InboundFriendSecret
 import com.velox.remote.bridge.PairingParseResult
+import com.velox.remote.bridge.PendingCloudFriendRequest
 import com.velox.remote.bridge.SavedFriend
 import com.velox.remote.bridge.SavedHostEndpoint
 import com.velox.remote.bridge.SelfTestResult
@@ -121,17 +123,24 @@ import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiFriendInfo
 import com.velox.remote.ffi.FfiFriendRequestOutcome
 import com.velox.remote.ffi.FfiQualityProfile
+import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.decodeFriendCodeFfi
 import com.velox.remote.ffi.deriveSecurityCodeFfi
 import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.encodeFriendCodeFfi
 import com.velox.remote.ffi.generateFriendSecretFfi
+import com.velox.remote.ffi.normalizeAccessCodeFfi
+import com.velox.remote.ffi.parseExtendedPairingUriFfi
 import com.velox.remote.ffi.parseUserTagFfi
 import com.velox.remote.ffi.parseVeloxQrUriFfi
 import com.velox.remote.ffi.sendFriendRequestFfi
 import com.velox.remote.ffi.sendFriendRequestViaSignalingFfi
 import com.velox.remote.ffi.sendWakeOnLanFfi
 import com.velox.remote.host.AndroidFriendInbox
+import com.velox.remote.host.CloudPeerSummary
+import com.velox.remote.host.CloudSendFriendRequestResult
+import com.velox.remote.host.CloudSendFriendResponseResult
+import com.velox.remote.host.CloudSignalingClient
 import com.velox.remote.host.NetworkAddressProbe
 import com.velox.remote.host.PendingConnectionApproval
 import com.velox.remote.host.PendingIncomingFriendRequest
@@ -203,6 +212,31 @@ private data class SavedDeviceUiItem(
     val livePeer: DiscoveredPeer?,
 )
 
+private enum class UniversalInputKind {
+    ACCESS_CODE,
+    QR_URI,
+    PAIR_URI,
+    FRIEND_URI,
+}
+
+private data class DetectedUniversalInput(
+    val kind: UniversalInputKind,
+    val normalizedValue: String,
+    val title: String,
+    val subtitle: String,
+)
+
+private data class CloudSessionIdentity(
+    val baseUrl: String,
+    val veloxId: String,
+    val userTag: String,
+    val displayName: String,
+    val certSha256: String,
+    val inboxPrivkey: String,
+    val inboxPubkey: String,
+    val ownerToken: String,
+)
+
 private data class LoadedConnectPrefs(
     val deviceName: String,
     val savedKey: String?,
@@ -216,6 +250,9 @@ private data class LoadedConnectPrefs(
     val savedTsKey: String?,
     val savedGitHubToken: String?,
     val statsHudEnabled: Boolean,
+    val cloudSignalingEnabled: Boolean,
+    val cloudSignalingUrl: String,
+    val pendingCloudRequests: List<PendingCloudFriendRequest>,
 )
 
 @Composable
@@ -262,12 +299,24 @@ fun ConnectScreen(
     // Home UI state
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showConnectCodeDialog by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(initialModeIndex == 1) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showEditDeviceNameDialog by rememberSaveable { mutableStateOf(false) }
     var showEditUsernameDialog by rememberSaveable { mutableStateOf(false) }
     var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteFriend by remember { mutableStateOf<SavedFriend?>(null) }
+
+    // Global Cloud Signaling state
+    var cloudSignalingEnabled by rememberSaveable { mutableStateOf(true) }
+    var cloudSignalingUrl by rememberSaveable { mutableStateOf(VeloxPrefs.defaultCloudSignalingUrlSafe()) }
+    var pendingCloudRequests by remember { mutableStateOf<List<PendingCloudFriendRequest>>(emptyList()) }
+    var cloudPresence by remember { mutableStateOf<Map<String, CloudPeerSummary>>(emptyMap()) }
+    var cloudSearchResults by remember { mutableStateOf<List<CloudPeerSummary>>(emptyList()) }
+    var cloudSearching by remember { mutableStateOf(false) }
+    var addingCloudPeerId by remember { mutableStateOf<String?>(null) }
+    var respondingCloudRequestId by remember { mutableStateOf<String?>(null) }
+    val notifiedCloudRequestIds = remember { HashSet<String>() }
 
     // Device identity & prefs
     var prefsLoaded by rememberSaveable { mutableStateOf(false) }
@@ -681,6 +730,9 @@ fun ConnectScreen(
                 savedTsKey = VeloxPrefs.getTailscaleApiKey(context),
                 savedGitHubToken = VeloxPrefs.getGitHubToken(context),
                 statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
+                cloudSignalingEnabled = VeloxPrefs.isCloudSignalingEnabled(context),
+                cloudSignalingUrl = VeloxPrefs.getCloudSignalingUrl(context),
+                pendingCloudRequests = VeloxPrefs.getPendingCloudFriendRequests(context),
             )
         }
 
@@ -691,6 +743,12 @@ fun ConnectScreen(
         tailscaleApiKeySaved = loaded.savedTsKey
         githubTokenSaved = loaded.savedGitHubToken
         statsHudEnabled = loaded.statsHudEnabled
+        cloudSignalingEnabled = loaded.cloudSignalingEnabled
+        cloudSignalingUrl = loaded.cloudSignalingUrl
+        pendingCloudRequests = loaded.pendingCloudRequests
+        for (req in loaded.pendingCloudRequests) {
+            notifiedCloudRequestIds.add(req.requestId.lowercase(Locale.US))
+        }
 
         if (initialUserTag == null && loaded.savedUserTag != null) {
             localUserTag = loaded.savedUserTag
@@ -810,6 +868,331 @@ fun ConnectScreen(
         }
     }
 
+    suspend fun ensureCloudRegistered(
+        appCtx: android.content.Context,
+        baseUrlOverride: String = cloudSignalingUrl,
+        accepting: Boolean = VeloxScreenHostService.isRunning.value,
+    ): CloudSessionIdentity? = withContext(Dispatchers.IO) {
+        val cert = effectivePhoneCert?.trim()?.takeIf { it.length == 64 }
+            ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
+            ?: return@withContext null
+        val veloxId = try {
+            deriveVeloxId(cert).trim().uppercase(Locale.US)
+        } catch (_: LinkageError) {
+            return@withContext null
+        } catch (_: RuntimeException) {
+            return@withContext null
+        }
+        val currentName = VeloxPrefs.getDeviceName(appCtx)
+        val currentTag = VeloxPrefs.getSavedUserTag(appCtx)
+            ?: VeloxPrefs.getOrCreateUserTag(appCtx, cert, currentName)
+        val keypair = try {
+            VeloxPrefs.getOrCreateInboxKeypair(appCtx)
+        } catch (_: FfiException) {
+            return@withContext null
+        } catch (_: LinkageError) {
+            return@withContext null
+        } catch (_: RuntimeException) {
+            return@withContext null
+        }
+        val ownerToken = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx)
+        val cleanBase = VeloxPrefs.normalizeCloudSignalingUrl(baseUrlOverride)
+            ?: VeloxPrefs.getCloudSignalingUrl(appCtx)
+
+        CloudSignalingClient.register(
+            baseUrl = cleanBase,
+            veloxId = veloxId,
+            userTag = currentTag,
+            displayName = currentName,
+            certSha256 = cert,
+            inboxPubkey = keypair.publicKeyB64,
+            ownerToken = ownerToken,
+            accepting = accepting,
+            os = "android",
+        )
+
+        CloudSessionIdentity(
+            baseUrl = cleanBase,
+            veloxId = veloxId,
+            userTag = currentTag,
+            displayName = currentName,
+            certSha256 = cert,
+            inboxPrivkey = keypair.privateKeyB64,
+            inboxPubkey = keypair.publicKeyB64,
+            ownerToken = ownerToken,
+        )
+    }
+
+    // Quiet-When-Idle Cloud Signaling loop: ONLY active while Lifecycle is RESUMED
+    // (heartbeat every 25s, saved-friends presence every 20s, encrypted inbox poll every 3s).
+    LaunchedEffect(
+        isLifecycleResumed,
+        isHostRunning,
+        cloudSignalingEnabled,
+        cloudSignalingUrl,
+        diagState,
+        effectivePhoneCert,
+        localUserTag,
+        deviceName,
+    ) {
+        if (!isLifecycleResumed ||
+            !cloudSignalingEnabled ||
+            diagState !is DiagnosticsState.Ready ||
+            initialPeers != null
+        ) {
+            return@LaunchedEffect
+        }
+        val appCtx = context.applicationContext ?: context
+        val initialPending = withContext(Dispatchers.IO) {
+            VeloxPrefs.getPendingCloudFriendRequests(appCtx)
+        }
+        pendingCloudRequests = initialPending
+        for (req in initialPending) {
+            notifiedCloudRequestIds.add(req.requestId.lowercase(Locale.US))
+        }
+
+        val identity = ensureCloudRegistered(
+            appCtx,
+            cloudSignalingUrl,
+            accepting = VeloxScreenHostService.isRunning.value,
+        ) ?: return@LaunchedEffect
+        var lastRegisterMs = SystemClock.elapsedRealtime()
+        var lastPresenceMs = 0L
+
+        while (isActive) {
+            val nowMs = SystemClock.elapsedRealtime()
+
+            // 1. Poll encrypted Cloud Inbox (friend_requests, friend_responses, punches) every 3s
+            val poll = CloudSignalingClient.pollInbox(
+                baseUrl = identity.baseUrl,
+                veloxId = identity.veloxId,
+                ownerToken = identity.ownerToken,
+                myCertSha256 = identity.certSha256,
+                myInboxPrivkeyB64 = identity.inboxPrivkey,
+            )
+            if (poll != null) {
+                if (poll.needsReregister) {
+                    CloudSignalingClient.register(
+                        baseUrl = identity.baseUrl,
+                        veloxId = identity.veloxId,
+                        userTag = localUserTag ?: identity.userTag,
+                        displayName = deviceName.ifBlank { identity.displayName },
+                        certSha256 = identity.certSha256,
+                        inboxPubkey = identity.inboxPubkey,
+                        ownerToken = identity.ownerToken,
+                        accepting = VeloxScreenHostService.isRunning.value,
+                        os = "android",
+                    )
+                    lastRegisterMs = SystemClock.elapsedRealtime()
+                } else {
+                    // Forward any incoming cloud punches if Phone Host is running
+                    if (poll.punches.isNotEmpty() && VeloxScreenHostService.isRunning.value) {
+                        for (punch in poll.punches) {
+                            launch(Dispatchers.IO) {
+                                VeloxScreenHostService.handleIncomingCloudPunch(
+                                    fromVeloxId = punch.fromVeloxId,
+                                    punchId = punch.punchId,
+                                    encryptedPayload = punch.encryptedPayload,
+                                    context = appCtx,
+                                )
+                            }
+                        }
+                    }
+
+                    // Merge incoming cloud friend requests & trigger Android system notification for new ones
+                    if (poll.friendRequests.isNotEmpty()) {
+                        val handledIds = withContext(Dispatchers.IO) {
+                            VeloxPrefs.getHandledCloudFriendRequestIds(appCtx)
+                        }
+                        val existingPersisted = withContext(Dispatchers.IO) {
+                            VeloxPrefs.getPendingCloudFriendRequests(appCtx)
+                        }
+                        val existingIds = existingPersisted.map { it.requestId.lowercase(Locale.US) }.toSet()
+                        val merged = ArrayList(existingPersisted)
+                        var changed = false
+                        for (req in poll.friendRequests) {
+                            val reqKey = req.requestId.lowercase(Locale.US)
+                            if (reqKey in handledIds) continue
+                            if (reqKey !in existingIds) {
+                                merged.add(0, req)
+                                changed = true
+                                if (notifiedCloudRequestIds.add(reqKey)) {
+                                    CloudSignalingClient.notifyIncomingFriendRequest(
+                                        context = appCtx,
+                                        fromName = req.fromName,
+                                        fromTag = req.fromTag,
+                                        securityCode = req.securityCode,
+                                    )
+                                }
+                            }
+                        }
+                        if (changed) {
+                            val persisted = withContext(Dispatchers.IO) {
+                                VeloxPrefs.savePendingCloudFriendRequests(appCtx, merged)
+                            }
+                            pendingCloudRequests = persisted
+                        } else if (existingPersisted != pendingCloudRequests) {
+                            pendingCloudRequests = existingPersisted
+                        }
+                    }
+
+                    // Process accepted/rejected friend responses and ack them on the server
+                    if (poll.friendResponses.isNotEmpty()) {
+                        val ackIds = ArrayList<String>(poll.friendResponses.size)
+                        var latestNotice: String? = null
+                        var friendsChanged = false
+                        for (resp in poll.friendResponses) {
+                            ackIds.add(resp.requestId)
+                            val savedProposedSecret = withContext(Dispatchers.IO) {
+                                VeloxPrefs.consumePendingSentRequest(
+                                    appCtx,
+                                    resp.requestId,
+                                    resp.hostVeloxId,
+                                )
+                            }
+                            if (savedProposedSecret == null) {
+                                // [B3] Unsolicited or hostVeloxId-mismatched response: discard silently.
+                                continue
+                            }
+                            if (resp.accepted && !resp.grantedSecret.isNullOrBlank()) {
+                                val newFriend = SavedFriend(
+                                    veloxId = resp.hostVeloxId,
+                                    name = resp.hostName,
+                                    certSha256 = resp.hostCertSha256,
+                                    friendSecret = resp.grantedSecret,
+                                    access = resp.access,
+                                    os = resp.hostOs,
+                                    port = resp.hostPort,
+                                    lanIp = resp.hostLanIp,
+                                    publicEndpoint = resp.hostPubAddr,
+                                    tailscaleIp = resp.hostTailscaleIp,
+                                    signalingServer = signalingServerSaved.takeIf { it.isNotBlank() },
+                                    userTag = resp.hostTag,
+                                    inboxPubkey = resp.hostInboxPubkey.takeIf { it.isNotBlank() },
+                                )
+                                val updatedFriends = withContext(Dispatchers.IO) {
+                                    val savedList = VeloxPrefs.upsertSavedFriend(appCtx, newFriend)
+                                    VeloxPrefs.saveInboundFriendSecret(
+                                        appCtx,
+                                        InboundFriendSecret(
+                                            veloxId = resp.hostVeloxId,
+                                            userTag = resp.hostTag,
+                                            name = resp.hostName,
+                                            secret = savedProposedSecret,
+                                            access = "ask_approval",
+                                        ),
+                                    )
+                                    VeloxScreenHostService.syncInboundFriendGrants(appCtx)
+                                    savedList
+                                }
+                                friends = updatedFriends
+                                friendsChanged = true
+                                latestNotice = "✓ ${resp.hostName} (${resp.hostTag}) ha accettato la tua richiesta!"
+                            } else if (!resp.accepted) {
+                                latestNotice = "${resp.hostTag} ha rifiutato la richiesta di amicizia."
+                            }
+                        }
+                        if (latestNotice != null) {
+                            homeNotice = latestNotice
+                        }
+                        CloudSignalingClient.ackResponses(
+                            baseUrl = identity.baseUrl,
+                            veloxId = identity.veloxId,
+                            ownerToken = identity.ownerToken,
+                            responseIds = ackIds,
+                        )
+                        if (friendsChanged) {
+                            lastPresenceMs = 0L
+                        }
+                    }
+                }
+            }
+
+            // 2. Refresh worldwide online presence for saved friends every 20s
+            val currentFriendIds = friends
+                .mapNotNull { it.veloxId.trim().uppercase(Locale.US).takeIf { id -> id.isNotEmpty() } }
+                .distinct()
+                .take(32)
+            if (currentFriendIds.isNotEmpty() &&
+                (lastPresenceMs == 0L || nowMs - lastPresenceMs >= 20_000L)
+            ) {
+                val presenceMap = CloudSignalingClient.fetchPresence(
+                    baseUrl = identity.baseUrl,
+                    veloxId = identity.veloxId,
+                    ownerToken = identity.ownerToken,
+                    peerIds = currentFriendIds,
+                )
+                lastPresenceMs = SystemClock.elapsedRealtime()
+                if (presenceMap.isNotEmpty()) {
+                    cloudPresence = presenceMap
+                    val updatedWithPubkeys = withContext(Dispatchers.IO) {
+                        var latest: List<SavedFriend>? = null
+                        for ((vid, summary) in presenceMap) {
+                            val res = VeloxPrefs.updateSavedFriendInboxPubkey(
+                                context = appCtx,
+                                veloxId = vid,
+                                inboxPubkey = summary.inboxPubkey,
+                                userTag = summary.userTag,
+                            )
+                            if (res != null) latest = res
+                        }
+                        latest
+                    }
+                    if (updatedWithPubkeys != null) {
+                        val currentIds = friends.map { it.veloxId.lowercase(Locale.US) }.toSet()
+                        val reconciled = updatedWithPubkeys.filter {
+                            it.veloxId.lowercase(Locale.US) in currentIds
+                        }
+                        if (reconciled != friends) {
+                            friends = reconciled
+                        }
+                    }
+                }
+            }
+
+            // 3. Renew directory presence heartbeat every 25s
+            if (SystemClock.elapsedRealtime() - lastRegisterMs >= 25_000L) {
+                CloudSignalingClient.register(
+                    baseUrl = identity.baseUrl,
+                    veloxId = identity.veloxId,
+                    userTag = localUserTag ?: identity.userTag,
+                    displayName = deviceName.ifBlank { identity.displayName },
+                    certSha256 = identity.certSha256,
+                    inboxPubkey = identity.inboxPubkey,
+                    ownerToken = identity.ownerToken,
+                    accepting = VeloxScreenHostService.isRunning.value,
+                    os = "android",
+                )
+                lastRegisterMs = SystemClock.elapsedRealtime()
+            }
+
+            delay(3_000L)
+        }
+    }
+
+    // Debounced (400ms) worldwide directory search when typing >= 3 chars in Home search bar
+    LaunchedEffect(searchQuery, cloudSignalingEnabled, cloudSignalingUrl, diagState) {
+        val trimmed = searchQuery.trim()
+        if (!cloudSignalingEnabled ||
+            diagState !is DiagnosticsState.Ready ||
+            initialPeers != null ||
+            trimmed.length < 3 ||
+            trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)
+        ) {
+            cloudSearchResults = emptyList()
+            cloudSearching = false
+            return@LaunchedEffect
+        }
+        cloudSearching = true
+        try {
+            delay(400L)
+            val results = CloudSignalingClient.search(cloudSignalingUrl, trimmed)
+            cloudSearchResults = results
+        } finally {
+            cloudSearching = false
+        }
+    }
+
     // Silently persist newly discovered/updated MAC addresses onto matching saved devices for Wake-on-LAN
     LaunchedEffect(peers, friends) {
         if (initialFriends != null || initialPeers != null) return@LaunchedEffect
@@ -926,9 +1309,13 @@ fun ConnectScreen(
         deviceKey: String? = null,
         extraLivePeer: DiscoveredPeer? = null,
         preferredHost: String? = null,
+        extraDirectCandidates: List<Pair<String, Int>> = emptyList(),
+        cloudPunchPinOpt: String? = null,
+        fallbackAccessCodeOnNetworkFailure: String? = null,
+        onFallbackAccessCode: ((String) -> Unit)? = null,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting) return
-        if (activeFriend == null && manualEndpoint == null) return
+        if (activeFriend == null && manualEndpoint == null && extraDirectCandidates.isEmpty()) return
 
         isConnecting = true
         connectingDeviceKey = deviceKey
@@ -938,10 +1325,13 @@ fun ConnectScreen(
         val codecSnapshot = selectedCodec
         val profileSnapshot = selectedProfile
         val globalSignalingSnapshot = signalingServerSaved
+        val cloudEnabledSnapshot = cloudSignalingEnabled
+        val cloudUrlSnapshot = cloudSignalingUrl
         val phoneCertSnapshot = effectivePhoneCert
 
         scope.launch {
             val pendingSession = AtomicReference<ActiveClientSession?>(null)
+            var triggerFallbackAccessCode: String? = null
 
             suspend fun attemptEndpoint(
                 host: String,
@@ -1037,6 +1427,26 @@ fun ConnectScreen(
                         }
                     }
 
+                    // 0b. Explicit ordered candidates (e.g. extended velox://pair: LAN -> Tailscale -> pub -> host)
+                    for ((candHost, candPort) in extraDirectCandidates) {
+                        when (val res = attemptEndpoint(candHost, candPort, friendCode, triedEndpoints)) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                lastSavedHostIp = res.connectedHost
+                                onSessionConnected(res.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = res.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = res.rawMessage
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+
                     // 1. Freshly discovered live LAN IP (handles DHCP IP changes transparently)
                     val liveLanCandidates = listOfNotNull(
                         extraLivePeer?.lanIp?.takeUnless { isTailscaleCgnatIp(it) },
@@ -1064,7 +1474,34 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 2. P2P Signaling + UDP hole-punching
+                    // 2. Tailscale direct path (preferred before public IP / NAT punch)
+                    val tsCandidates = listOfNotNull(
+                        extraLivePeer?.ip?.takeIf { isTailscaleCgnatIp(it) },
+                        extraLivePeer?.lanIp?.takeIf { isTailscaleCgnatIp(it) },
+                        activeFriend.tailscaleIp,
+                    )
+                    for (tsRaw in tsCandidates) {
+                        val tsEp = parseEndpointHostPort(tsRaw, extraLivePeer?.port ?: activeFriend.port)
+                            ?: continue
+                        when (val res = attemptEndpoint(tsEp.first, tsEp.second, friendCode, triedEndpoints)) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                lastSavedHostIp = res.connectedHost
+                                onSessionConnected(res.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = res.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = res.rawMessage
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+
+                    // 3. P2P Signaling + UDP hole-punching
                     val effectiveSignaling = activeFriend.signalingServer?.takeIf { it.isNotBlank() }
                         ?: globalSignalingSnapshot.takeIf { it.isNotBlank() }
                     if (effectiveSignaling != null) {
@@ -1138,7 +1575,7 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 3. Direct public IP endpoint
+                    // 4. Direct public IP endpoint
                     val pubEp = activeFriend.publicEndpoint?.let { parseEndpointHostPort(it, activeFriend.port) }
                     if (pubEp != null) {
                         when (val res = attemptEndpoint(pubEp.first, pubEp.second, friendCode, triedEndpoints)) {
@@ -1159,16 +1596,132 @@ fun ConnectScreen(
                         }
                     }
 
-                    // 4. Tailscale fallback (fresh live TS IP or stored TS IP)
-                    val tsCandidates = listOfNotNull(
-                        extraLivePeer?.ip?.takeIf { isTailscaleCgnatIp(it) },
-                        extraLivePeer?.lanIp?.takeIf { isTailscaleCgnatIp(it) },
-                        activeFriend.tailscaleIp,
-                    )
-                    for (tsRaw in tsCandidates) {
-                        val tsEp = parseEndpointHostPort(tsRaw, extraLivePeer?.port ?: activeFriend.port)
-                            ?: continue
-                        when (val res = attemptEndpoint(tsEp.first, tsEp.second, friendCode, triedEndpoints)) {
+                    // 5. Global Cloud Signaling STUN Hole-Punching P2P (works across separate NATs worldwide)
+                    if (cloudEnabledSnapshot &&
+                        activeFriend.veloxId.isNotBlank() &&
+                        friendCode.isNotBlank()
+                    ) {
+                        val cloudPunchResult = withContext(Dispatchers.IO) {
+                            val appCtx = context.applicationContext ?: context
+                            val identity = ensureCloudRegistered(
+                                appCtx,
+                                cloudUrlSnapshot,
+                                accepting = VeloxScreenHostService.isRunning.value,
+                            ) ?: return@withContext EndpointAttemptResult.Skipped
+                            val localIps = onDiscoverLocalIps()
+                            val myLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                            val myTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+                            val resolvedPunchPin = cloudPunchPinOpt?.trim()?.takeIf { it.isNotEmpty() }
+                                ?.let { parseAccessCodeSafe(it) ?: it }
+                            val punchSharedSecret = resolvedPunchPin ?: friendCode
+                            val punchSocket = try {
+                                VeloxPunchSocketHandle()
+                            } catch (e: FfiException) {
+                                return@withContext EndpointAttemptResult.NetworkFailure(
+                                    VeloxBridge.formatFfiError(e),
+                                )
+                            } catch (_: LinkageError) {
+                                return@withContext EndpointAttemptResult.Skipped
+                            } catch (e: RuntimeException) {
+                                return@withContext EndpointAttemptResult.NetworkFailure(
+                                    VeloxBridge.formatFfiError(e),
+                                )
+                            }
+                            try {
+                                val hostPubAddr = CloudSignalingClient.performClientCloudPunch(
+                                    baseUrl = identity.baseUrl,
+                                    fromId = identity.veloxId,
+                                    ownerToken = identity.ownerToken,
+                                    targetId = activeFriend.veloxId,
+                                    sharedSecret = punchSharedSecret,
+                                    punchSocket = punchSocket,
+                                    pinOpt = resolvedPunchPin,
+                                    lanIp = myLanIp,
+                                    tailscaleIp = myTsIp,
+                                ) ?: return@withContext EndpointAttemptResult.NetworkFailure(
+                                    "Host non raggiungibile tramite Cloud P2P.",
+                                )
+                                val punchedEp = parseEndpointHostPort(hostPubAddr, activeFriend.port)
+                                    ?: return@withContext EndpointAttemptResult.NetworkFailure(
+                                        "Indirizzo P2P remoto non valido.",
+                                    )
+                                val connected = ActiveClientSession.connectWithPunchSocket(
+                                    punchSocket = punchSocket,
+                                    host = punchedEp.first,
+                                    port = punchedEp.second,
+                                    certSha256 = targetCertPin,
+                                    pairingCode = friendCode,
+                                    clientName = clientName,
+                                    preferredCodec = codecSnapshot,
+                                    profile = profileSnapshot,
+                                    context = context,
+                                )
+                                pendingSession.set(connected)
+                                if (!isActive) throw CancellationException("Cancelled")
+                                EndpointAttemptResult.Connected(connected, punchedEp.first)
+                            } catch (e: CancellationException) {
+                                val leaked = pendingSession.getAndSet(null)
+                                if (leaked != null) {
+                                    withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                                }
+                                throw e
+                            } catch (e: FfiException) {
+                                val raw = VeloxBridge.formatFfiError(e)
+                                if (isTerminalAuthOrRejectionError(raw)) {
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                } else {
+                                    EndpointAttemptResult.NetworkFailure(raw)
+                                }
+                            } catch (e: LinkageError) {
+                                EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                            } catch (e: RuntimeException) {
+                                val raw = VeloxBridge.formatFfiError(e)
+                                if (isTerminalAuthOrRejectionError(raw)) {
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                } else {
+                                    EndpointAttemptResult.NetworkFailure(raw)
+                                }
+                            } finally {
+                                try {
+                                    punchSocket.close()
+                                } catch (_: RuntimeException) {
+                                    // Best-effort native handle release.
+                                }
+                            }
+                        }
+                        when (cloudPunchResult) {
+                            is EndpointAttemptResult.Connected -> {
+                                pendingSession.set(null)
+                                onSessionConnected(cloudPunchResult.session)
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.TerminalFailure -> {
+                                connectError = cloudPunchResult.message
+                                return@launch
+                            }
+
+                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = cloudPunchResult.rawMessage
+                            EndpointAttemptResult.Skipped -> Unit
+                        }
+                    }
+
+                    connectError = lastNetworkError?.let { friendlyConnectError(it) }
+                        ?: "${activeFriend.name} non è raggiungibile al momento."
+                } else {
+                    val directList = if (extraDirectCandidates.isNotEmpty()) {
+                        extraDirectCandidates
+                    } else {
+                        listOfNotNull(manualEndpoint)
+                    }
+                    if (directList.isEmpty()) return@launch
+                    val targetCode = explicitPin.trim()
+                        .takeIf { it.isNotEmpty() && !it.startsWith(PAIRING_URI_SCHEME, ignoreCase = true) }
+                        ?: personalKeySaved
+                    val triedEndpoints = HashSet<String>()
+                    var lastNetworkError: String? = null
+                    for ((targetHost, targetPort) in directList) {
+                        when (val res = attemptEndpoint(targetHost, targetPort, targetCode, triedEndpoints)) {
                             is EndpointAttemptResult.Connected -> {
                                 pendingSession.set(null)
                                 lastSavedHostIp = res.connectedHost
@@ -1181,34 +1734,19 @@ fun ConnectScreen(
                                 return@launch
                             }
 
-                            is EndpointAttemptResult.NetworkFailure -> lastNetworkError = res.rawMessage
+                            is EndpointAttemptResult.NetworkFailure -> {
+                                lastNetworkError = res.rawMessage
+                            }
+
                             EndpointAttemptResult.Skipped -> Unit
                         }
                     }
-
-                    connectError = lastNetworkError?.let { friendlyConnectError(it) }
-                        ?: "${activeFriend.name} non è raggiungibile al momento."
-                } else {
-                    val (targetHost, targetPort) = manualEndpoint ?: return@launch
-                    val targetCode = explicitPin.trim()
-                        .takeIf { it.isNotEmpty() && !it.startsWith(PAIRING_URI_SCHEME, ignoreCase = true) }
-                        ?: personalKeySaved
-                    when (val res = attemptEndpoint(targetHost, targetPort, targetCode, HashSet())) {
-                        is EndpointAttemptResult.Connected -> {
-                            pendingSession.set(null)
-                            lastSavedHostIp = res.connectedHost
-                            onSessionConnected(res.session)
-                        }
-
-                        is EndpointAttemptResult.TerminalFailure -> {
-                            connectError = res.message
-                        }
-
-                        is EndpointAttemptResult.NetworkFailure -> {
-                            connectError = friendlyConnectError(res.rawMessage)
-                        }
-
-                        EndpointAttemptResult.Skipped -> Unit
+                    val fallbackCode = fallbackAccessCodeOnNetworkFailure?.trim()?.takeIf { it.isNotEmpty() }
+                    if (fallbackCode != null && cloudEnabledSnapshot && onFallbackAccessCode != null) {
+                        triggerFallbackAccessCode = fallbackCode
+                    } else {
+                        connectError = lastNetworkError?.let { friendlyConnectError(it) }
+                            ?: "Dispositivo non raggiungibile al momento."
                     }
                 }
             } catch (e: CancellationException) {
@@ -1220,6 +1758,10 @@ fun ConnectScreen(
             } finally {
                 isConnecting = false
                 connectingDeviceKey = null
+            }
+            val fallbackToRun = triggerFallbackAccessCode
+            if (fallbackToRun != null && onFallbackAccessCode != null) {
+                onFallbackAccessCode(fallbackToRun)
             }
         }
     }
@@ -1398,6 +1940,454 @@ fun ConnectScreen(
         }
     }
 
+    fun connectWithAccessCode(rawCode: String) {
+        val normalized = parseAccessCodeSafe(rawCode) ?: run {
+            connectError = "Codice di accesso non valido (usa 8 caratteri, es. ABCD-1234)."
+            return
+        }
+        if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
+
+        isConnecting = true
+        connectingDeviceKey = "code:$normalized"
+        connectError = null
+
+        val clientName = deviceName.ifBlank { fallbackDeviceModelName() }
+        val codecSnapshot = selectedCodec
+        val profileSnapshot = selectedProfile
+        val cloudUrlSnapshot = cloudSignalingUrl
+        val cloudEnabledSnapshot = cloudSignalingEnabled
+
+        scope.launch {
+            val pendingSession = AtomicReference<ActiveClientSession?>(null)
+            try {
+                if (!cloudEnabledSnapshot) {
+                    connectError = "Attiva 'Directory Globale' in Impostazioni → Avanzate per usare i codici di accesso."
+                    return@launch
+                }
+                val resolved = CloudSignalingClient.lookupConnectCode(cloudUrlSnapshot, normalized)
+                if (resolved == null) {
+                    connectError = "Codice $normalized non trovato o scaduto. Controlla il codice sull'altro dispositivo."
+                    return@launch
+                }
+
+                val tried = HashSet<String>()
+                var lastNetworkError: String? = null
+
+                // 1. Try direct LAN and Tailscale first for lowest latency
+                val directCandidates = listOfNotNull(
+                    resolved.lanIp?.trim()?.takeIf { it.isNotEmpty() },
+                    resolved.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() },
+                )
+                for (hostRaw in directCandidates) {
+                    val ep = parseEndpointHostPort(hostRaw, resolved.port) ?: continue
+                    val key = "${ep.first.lowercase(Locale.US)}:${ep.second}"
+                    if (!tried.add(key)) continue
+                    val res = withContext(Dispatchers.IO) {
+                        try {
+                            val connected = ActiveClientSession.connect(
+                                host = ep.first,
+                                port = ep.second,
+                                certSha256 = resolved.certSha256,
+                                pairingCode = resolved.pin,
+                                clientName = clientName,
+                                preferredCodec = codecSnapshot,
+                                profile = profileSnapshot,
+                                context = context,
+                            )
+                            pendingSession.set(connected)
+                            if (!isActive) throw CancellationException("Cancelled")
+                            EndpointAttemptResult.Connected(connected, ep.first)
+                        } catch (e: CancellationException) {
+                            val leaked = pendingSession.getAndSet(null)
+                            if (leaked != null) {
+                                withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                            }
+                            throw e
+                        } catch (e: FfiException) {
+                            val raw = VeloxBridge.formatFfiError(e)
+                            if (isTerminalAuthOrRejectionError(raw)) {
+                                EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            } else {
+                                EndpointAttemptResult.NetworkFailure(raw)
+                            }
+                        } catch (e: LinkageError) {
+                            EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                        } catch (e: RuntimeException) {
+                            val raw = VeloxBridge.formatFfiError(e)
+                            if (isTerminalAuthOrRejectionError(raw)) {
+                                EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            } else {
+                                EndpointAttemptResult.NetworkFailure(raw)
+                            }
+                        }
+                    }
+                    when (res) {
+                        is EndpointAttemptResult.Connected -> {
+                            pendingSession.set(null)
+                            searchQuery = ""
+                            onSessionConnected(res.session)
+                            return@launch
+                        }
+
+                        is EndpointAttemptResult.TerminalFailure -> {
+                            connectError = res.message
+                            return@launch
+                        }
+
+                        is EndpointAttemptResult.NetworkFailure -> lastNetworkError = res.rawMessage
+                        EndpointAttemptResult.Skipped -> Unit
+                    }
+                }
+
+                // 2. Fallback to Cloud STUN Hole-Punching P2P using VeloxPunchSocketHandle
+                val punchResult = withContext(Dispatchers.IO) {
+                    val appCtx = context.applicationContext ?: context
+                    val identity = ensureCloudRegistered(
+                        appCtx,
+                        cloudUrlSnapshot,
+                        accepting = VeloxScreenHostService.isRunning.value,
+                    )
+                    val localIps = onDiscoverLocalIps()
+                    val myLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                    val myTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+                    val punchSocket = try {
+                        VeloxPunchSocketHandle()
+                    } catch (e: FfiException) {
+                        return@withContext EndpointAttemptResult.NetworkFailure(VeloxBridge.formatFfiError(e))
+                    } catch (e: LinkageError) {
+                        return@withContext EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                    } catch (e: RuntimeException) {
+                        return@withContext EndpointAttemptResult.NetworkFailure(VeloxBridge.formatFfiError(e))
+                    }
+                    try {
+                        val ackPubAddr = if (identity != null) {
+                            CloudSignalingClient.performClientCloudPunch(
+                                baseUrl = identity.baseUrl,
+                                fromId = identity.veloxId,
+                                ownerToken = identity.ownerToken,
+                                targetId = resolved.veloxId,
+                                sharedSecret = resolved.pin,
+                                punchSocket = punchSocket,
+                                pinOpt = resolved.pin,
+                                lanIp = myLanIp,
+                                tailscaleIp = myTsIp,
+                            )
+                        } else {
+                            null
+                        }
+                        val targetPubAddr = ackPubAddr ?: resolved.pubAddr?.trim()
+                            ?.takeIf { CloudSignalingClient.isSafePunchTargetAddr(it) }
+                            ?.also {
+                            try {
+                                punchSocket.sendPunchBurst(it)
+                            } catch (_: FfiException) {
+                                // Best-effort direct punch burst to advertised STUN endpoint.
+                            } catch (_: LinkageError) {
+                                // Best-effort direct punch burst to advertised STUN endpoint.
+                            } catch (_: RuntimeException) {
+                                // Best-effort direct punch burst to advertised STUN endpoint.
+                            }
+                        } ?: return@withContext EndpointAttemptResult.NetworkFailure(
+                            "${resolved.hostName} non raggiungibile tramite Cloud P2P.",
+                        )
+                        val ep = parseEndpointHostPort(targetPubAddr, resolved.port)
+                            ?: return@withContext EndpointAttemptResult.NetworkFailure("Indirizzo P2P non valido.")
+                        val connected = ActiveClientSession.connectWithPunchSocket(
+                            punchSocket = punchSocket,
+                            host = ep.first,
+                            port = ep.second,
+                            certSha256 = resolved.certSha256,
+                            pairingCode = resolved.pin,
+                            clientName = clientName,
+                            preferredCodec = codecSnapshot,
+                            profile = profileSnapshot,
+                            context = context,
+                        )
+                        pendingSession.set(connected)
+                        if (!isActive) throw CancellationException("Cancelled")
+                        EndpointAttemptResult.Connected(connected, ep.first)
+                    } catch (e: CancellationException) {
+                        val leaked = pendingSession.getAndSet(null)
+                        if (leaked != null) {
+                            withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                        }
+                        throw e
+                    } catch (e: FfiException) {
+                        val raw = VeloxBridge.formatFfiError(e)
+                        if (isTerminalAuthOrRejectionError(raw)) {
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                        } else {
+                            EndpointAttemptResult.NetworkFailure(raw)
+                        }
+                    } catch (e: LinkageError) {
+                        EndpointAttemptResult.TerminalFailure(VeloxBridge.formatFfiError(e))
+                    } catch (e: RuntimeException) {
+                        val raw = VeloxBridge.formatFfiError(e)
+                        if (isTerminalAuthOrRejectionError(raw)) {
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                        } else {
+                            EndpointAttemptResult.NetworkFailure(raw)
+                        }
+                    } finally {
+                        try {
+                            punchSocket.close()
+                        } catch (_: RuntimeException) {
+                            // Best-effort cleanup.
+                        }
+                    }
+                }
+
+                when (punchResult) {
+                    is EndpointAttemptResult.Connected -> {
+                        pendingSession.set(null)
+                        searchQuery = ""
+                        onSessionConnected(punchResult.session)
+                    }
+
+                    is EndpointAttemptResult.TerminalFailure -> {
+                        connectError = punchResult.message
+                    }
+
+                    is EndpointAttemptResult.NetworkFailure -> {
+                        connectError = friendlyConnectError(punchResult.rawMessage)
+                    }
+
+                    EndpointAttemptResult.Skipped -> {
+                        connectError = lastNetworkError?.let { friendlyConnectError(it) }
+                            ?: "${resolved.hostName} non raggiungibile."
+                    }
+                }
+            } catch (e: CancellationException) {
+                val leaked = pendingSession.getAndSet(null)
+                if (leaked != null) {
+                    withContext(NonCancellable + Dispatchers.IO) { leaked.closeSession() }
+                }
+                throw e
+            } finally {
+                isConnecting = false
+                connectingDeviceKey = null
+            }
+        }
+    }
+
+    fun sendCloudFriendRequestToPeer(peer: CloudPeerSummary) {
+        if (diagState !is DiagnosticsState.Ready ||
+            isConnecting ||
+            pendingPairing != null ||
+            addingCloudPeerId != null
+        ) {
+            return
+        }
+        connectError = null
+        addingCloudPeerId = peer.veloxId
+        val phonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+        val cloudUrlSnapshot = cloudSignalingUrl
+
+        scope.launch {
+            try {
+                val appCtx = context.applicationContext ?: context
+                val identity = ensureCloudRegistered(
+                    appCtx,
+                    cloudUrlSnapshot,
+                    accepting = VeloxScreenHostService.isRunning.value,
+                )
+                if (identity == null) {
+                    connectError = "Identità del dispositivo non ancora pronta. Riprova tra un attimo."
+                    return@launch
+                }
+                val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                val myLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                val myTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+
+                when (
+                    val res = CloudSignalingClient.sendFriendRequest(
+                        baseUrl = identity.baseUrl,
+                        fromVeloxId = identity.veloxId,
+                        fromCertSha256 = identity.certSha256,
+                        ownerToken = identity.ownerToken,
+                        targetTag = peer.userTag,
+                        targetPeer = peer,
+                        proposedSecret = proposedSecret,
+                        lanIp = myLanIp,
+                        tailscaleIp = myTsIp,
+                        pubAddr = null,
+                        port = phonePort,
+                    )
+                ) {
+                    is CloudSendFriendRequestResult.Sent -> {
+                        withContext(Dispatchers.IO) {
+                            VeloxPrefs.savePendingSentRequest(
+                                appCtx,
+                                res.requestId,
+                                res.target.veloxId,
+                                proposedSecret,
+                            )
+                        }
+                        homeNotice = "Richiesta inviata a ${res.target.userTag} · Codice ${res.securityCode} — apparirà come notifica sul suo Velox"
+                        searchQuery = ""
+                    }
+
+                    is CloudSendFriendRequestResult.Error -> {
+                        connectError = res.message
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: LinkageError) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: RuntimeException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } finally {
+                if (addingCloudPeerId == peer.veloxId) {
+                    addingCloudPeerId = null
+                }
+            }
+        }
+    }
+
+    fun respondToCloudFriendRequest(
+        req: PendingCloudFriendRequest,
+        accepted: Boolean,
+        access: String = "ask_approval",
+    ) {
+        if (respondingCloudRequestId != null) return
+        respondingCloudRequestId = req.requestId
+        connectError = null
+        val phonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+        val cloudUrlSnapshot = cloudSignalingUrl
+        val globalSigSnapshot = signalingServerSaved
+
+        scope.launch {
+            try {
+                val appCtx = context.applicationContext ?: context
+                val identity = ensureCloudRegistered(
+                    appCtx,
+                    cloudUrlSnapshot,
+                    accepting = VeloxScreenHostService.isRunning.value,
+                )
+                if (identity == null) {
+                    connectError = "Identità del dispositivo non ancora pronta. Riprova tra un attimo."
+                    return@launch
+                }
+
+                val grantedSecret = if (accepted) {
+                    withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+                } else {
+                    null
+                }
+                val localIps = if (accepted) withContext(Dispatchers.IO) { onDiscoverLocalIps() } else emptyList()
+                val myLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                val myTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+
+                val sendResult = CloudSignalingClient.sendFriendResponse(
+                    baseUrl = identity.baseUrl,
+                    hostVeloxId = identity.veloxId,
+                    ownerToken = identity.ownerToken,
+                    requestId = req.requestId,
+                    fromVeloxId = req.fromVeloxId,
+                    fromInboxPubkey = req.fromInboxPubkey,
+                    accepted = accepted,
+                    access = access,
+                    grantedSecret = grantedSecret,
+                    lanIp = myLanIp,
+                    tailscaleIp = myTsIp,
+                    pubAddr = null,
+                    port = phonePort,
+                )
+                when (sendResult) {
+                    is CloudSendFriendResponseResult.Error -> {
+                        connectError = if (accepted) {
+                            "Impossibile inviare la risposta. Verifica la connessione Internet e riprova."
+                        } else {
+                            "Impossibile rifiutare la richiesta. Verifica la connessione Internet e riprova."
+                        }
+                        return@launch
+                    }
+
+                    CloudSendFriendResponseResult.RequestNotFound -> {
+                        val remainingReqs = pendingCloudRequests.filterNot {
+                            it.requestId.equals(req.requestId, ignoreCase = true)
+                        }
+                        val persistedReqs = withContext(Dispatchers.IO) {
+                            VeloxPrefs.recordHandledCloudFriendRequestId(appCtx, req.requestId)
+                            VeloxPrefs.savePendingCloudFriendRequests(appCtx, remainingReqs)
+                        }
+                        pendingCloudRequests = persistedReqs
+                        if (accepted) {
+                            connectError = "La richiesta di ${req.fromTag} è scaduta o già gestita."
+                        } else {
+                            homeNotice = "Richiesta di ${req.fromTag} rifiutata."
+                        }
+                        return@launch
+                    }
+
+                    CloudSendFriendResponseResult.Sent -> Unit
+                }
+
+                val remainingReqs = pendingCloudRequests.filterNot {
+                    it.requestId.equals(req.requestId, ignoreCase = true)
+                }
+                val persistedReqs = withContext(Dispatchers.IO) {
+                    VeloxPrefs.recordHandledCloudFriendRequestId(appCtx, req.requestId)
+                    VeloxPrefs.savePendingCloudFriendRequests(appCtx, remainingReqs)
+                }
+                pendingCloudRequests = persistedReqs
+
+                if (accepted && grantedSecret != null) {
+                    val savedSender = SavedFriend(
+                        veloxId = req.fromVeloxId,
+                        name = req.fromName,
+                        certSha256 = req.fromCertSha256,
+                        friendSecret = req.proposedSecret,
+                        access = "ask_approval",
+                        os = req.fromOs,
+                        port = req.fromPort,
+                        lanIp = req.fromLanIp,
+                        publicEndpoint = req.fromPubAddr,
+                        tailscaleIp = req.fromTailscaleIp,
+                        signalingServer = globalSigSnapshot.takeIf { it.isNotBlank() },
+                        userTag = req.fromTag,
+                        inboxPubkey = req.fromInboxPubkey,
+                    )
+                    val updatedFriends = withContext(Dispatchers.IO) {
+                        val saved = VeloxPrefs.upsertSavedFriend(appCtx, savedSender)
+                        VeloxPrefs.saveInboundFriendSecret(
+                            appCtx,
+                            InboundFriendSecret(
+                                veloxId = req.fromVeloxId,
+                                userTag = req.fromTag,
+                                name = req.fromName,
+                                secret = grantedSecret,
+                                access = access,
+                            ),
+                        )
+                        VeloxScreenHostService.syncInboundFriendGrants(appCtx)
+                        saved
+                    }
+                    friends = updatedFriends
+                    homeNotice = "✓ ${req.fromName} (${req.fromTag}) aggiunto ai tuoi dispositivi"
+                } else {
+                    homeNotice = "Richiesta di ${req.fromTag} rifiutata."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: LinkageError) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } catch (e: RuntimeException) {
+                connectError = VeloxBridge.formatFfiError(e)
+            } finally {
+                if (respondingCloudRequestId == req.requestId) {
+                    respondingCloudRequestId = null
+                }
+            }
+        }
+    }
+
     fun startTagFriendRequestFromHome(rawTag: String) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null || searchingTagInFlight != null) {
             return
@@ -1423,6 +2413,8 @@ fun ConnectScreen(
         searchingTagInFlight = targetTag
         val phonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
         val globalSignalingSnapshot = signalingServerSaved
+        val cloudEnabledSnapshot = cloudSignalingEnabled
+        val cloudUrlSnapshot = cloudSignalingUrl
         val cachedPeersSnapshot = peers
 
         pairingJob = scope.launch {
@@ -1447,6 +2439,58 @@ fun ConnectScreen(
                 }
 
                 val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
+                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
+                val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
+                val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+
+                // 0. Try Global Cloud Signaling E2E first when enabled (works worldwide, even if peer is offline!)
+                if (cloudEnabledSnapshot) {
+                    val identity = ensureCloudRegistered(
+                        appCtx,
+                        cloudUrlSnapshot,
+                        accepting = VeloxScreenHostService.isRunning.value,
+                    )
+                    if (identity != null) {
+                        val cloudRes = CloudSignalingClient.sendFriendRequest(
+                            baseUrl = identity.baseUrl,
+                            fromVeloxId = identity.veloxId,
+                            fromCertSha256 = identity.certSha256,
+                            ownerToken = identity.ownerToken,
+                            targetTag = targetTag,
+                            targetPeer = null,
+                            proposedSecret = proposedSecret,
+                            lanIp = senderLanIp,
+                            tailscaleIp = senderTsIp,
+                            pubAddr = null,
+                            port = phonePort,
+                        )
+                        when (cloudRes) {
+                            is CloudSendFriendRequestResult.Sent -> {
+                                withContext(Dispatchers.IO) {
+                                    VeloxPrefs.savePendingSentRequest(
+                                        appCtx,
+                                        cloudRes.requestId,
+                                        cloudRes.target.veloxId,
+                                        proposedSecret,
+                                    )
+                                }
+                                searchQuery = ""
+                                homeNotice = "Richiesta inviata a ${cloudRes.target.userTag} · Codice ${cloudRes.securityCode} — apparirà come notifica sul suo Velox"
+                                return@launch
+                            }
+
+                            is CloudSendFriendRequestResult.Error -> {
+                                if (cloudRes.code == "cannot_add_self" || cloudRes.code == "rate_limited") {
+                                    connectError = cloudRes.message
+                                    return@launch
+                                }
+                                // Otherwise fall back cleanly to direct LAN / Tailscale / UDP Signaling below.
+                            }
+                        }
+                    }
+                }
+
                 val secCode = withContext(Dispatchers.Default) {
                     try {
                         deriveSecurityCodeFfi(senderCert)
@@ -1456,10 +2500,6 @@ fun ConnectScreen(
                         ""
                     }
                 }
-                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
-                val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
-                val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
-                val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
 
                 suspend fun sendDirect(host: String, port: Int): FfiFriendRequestOutcome =
                     withContext(Dispatchers.IO) {
@@ -1752,31 +2792,133 @@ fun ConnectScreen(
 
             trimmed.startsWith(PAIR_URI_PREFIX, ignoreCase = true) -> {
                 scope.launch {
-                    when (val res = withContext(Dispatchers.Default) { VeloxBridge.parsePairingUriSafe(trimmed) }) {
-                        is PairingParseResult.Success -> {
-                            val info = res.info
-                            hostInput = info.host
-                            portText = info.port.toInt().toString()
-                            certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
-                            pinInput = info.pairingCode
+                    val ext = withContext(Dispatchers.Default) {
+                        try {
+                            parseExtendedPairingUriFfi(trimmed)
+                        } catch (_: FfiException) {
+                            null
+                        } catch (_: LinkageError) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                    }
+                    if (ext != null) {
+                        val basePort = ext.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                        val rawHost = ext.host.trim()
+                        val cleanCert = ext.certSha256.trim().takeIf { it.isNotEmpty() }
+                        val cleanCode = ext.pairingCode.trim()
+                        val cleanLan = ext.lanIp?.trim()?.takeIf { it.isNotEmpty() }
+                        val cleanTs = ext.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }
+                        val cleanPub = ext.publicEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+                        val cleanVeloxId = ext.veloxId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?.uppercase(Locale.US)
+                        val cleanTag = ext.userTag?.trim()?.takeIf { it.isNotEmpty() }
+
+                        val orderedCandidates = ArrayList<Pair<String, Int>>(4)
+                        val seenCandidates = HashSet<String>()
+                        fun addCandidate(raw: String?) {
+                            val ep = raw?.let { parseEndpointHostPort(it, basePort) } ?: return
+                            val key = "${ep.first.lowercase(Locale.US)}:${ep.second}"
+                            if (seenCandidates.add(key)) {
+                                orderedCandidates.add(ep)
+                            }
+                        }
+                        // Ordered multi-path: LAN -> Tailscale -> publicEndpoint -> host:port
+                        addCandidate(cleanLan)
+                        addCandidate(cleanTs)
+                        addCandidate(cleanPub)
+                        addCandidate(rawHost)
+
+                        val primaryEp = orderedCandidates.firstOrNull() ?: (rawHost to basePort)
+                        hostInput = primaryEp.first
+                        portText = primaryEp.second.toString()
+                        certPin = cleanCert
+                        pinInput = cleanCode
+
+                        if (cleanVeloxId != null) {
+                            val ephemeralTarget = SavedFriend(
+                                veloxId = cleanVeloxId,
+                                name = cleanTag ?: rawHost.ifEmpty { cleanVeloxId },
+                                certSha256 = cleanCert.orEmpty(),
+                                friendSecret = cleanCode,
+                                access = "ask_approval",
+                                os = "windows",
+                                port = basePort,
+                                lanIp = cleanLan,
+                                publicEndpoint = cleanPub,
+                                tailscaleIp = cleanTs,
+                                signalingServer = null,
+                                userTag = cleanTag,
+                            )
+                            launchConnection(
+                                activeFriend = ephemeralTarget,
+                                manualEndpoint = null,
+                                targetCertPin = cleanCert,
+                                explicitPin = cleanCode,
+                                extraDirectCandidates = orderedCandidates,
+                                cloudPunchPinOpt = cleanCode,
+                            )
+                        } else {
                             launchConnection(
                                 activeFriend = null,
-                                manualEndpoint = info.host to info.port.toInt(),
-                                targetCertPin = info.certSha256.trim().takeIf { it.isNotEmpty() },
-                                explicitPin = info.pairingCode,
+                                manualEndpoint = primaryEp,
+                                targetCertPin = cleanCert,
+                                explicitPin = cleanCode,
+                                extraDirectCandidates = orderedCandidates,
+                                fallbackAccessCodeOnNetworkFailure = parseAccessCodeSafe(cleanCode),
+                                onFallbackAccessCode = { code -> connectWithAccessCode(code) },
                             )
                         }
+                    } else {
+                        when (val res = withContext(Dispatchers.Default) { VeloxBridge.parsePairingUriSafe(trimmed) }) {
+                            is PairingParseResult.Success -> {
+                                val info = res.info
+                                val port = info.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                                hostInput = info.host
+                                portText = port.toString()
+                                certPin = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                                pinInput = info.pairingCode
+                                launchConnection(
+                                    activeFriend = null,
+                                    manualEndpoint = info.host to port,
+                                    targetCertPin = info.certSha256.trim().takeIf { it.isNotEmpty() },
+                                    explicitPin = info.pairingCode,
+                                    fallbackAccessCodeOnNetworkFailure = parseAccessCodeSafe(info.pairingCode),
+                                    onFallbackAccessCode = { code -> connectWithAccessCode(code) },
+                                )
+                            }
 
-                        is PairingParseResult.Error -> {
-                            connectError = res.message
+                            is PairingParseResult.Error -> {
+                                connectError = res.message
+                            }
                         }
                     }
                 }
             }
 
             else -> {
-                connectError = "Codice QR non riconosciuto. Inquadra il QR Code mostrato in Velox sul PC."
+                val accessCode = parseAccessCodeSafe(trimmed)
+                if (accessCode != null) {
+                    connectWithAccessCode(accessCode)
+                } else {
+                    connectError = "Codice o link non riconosciuto. Usa un codice di 8 caratteri, un link velox:// o il QR Code."
+                }
             }
+        }
+    }
+
+    fun handleUniversalConnectInput(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+        val accessCode = parseAccessCodeSafe(trimmed)
+        if (accessCode != null) {
+            connectWithAccessCode(accessCode)
+            return
+        }
+        if (trimmed.startsWith(PAIRING_URI_SCHEME, ignoreCase = true)) {
+            searchQuery = ""
+            handleScannedQrUri(trimmed)
         }
     }
 
@@ -2153,8 +3295,8 @@ fun ConnectScreen(
         }
     }
 
-    // Deduplicated & sorted "I miei dispositivi" (Online first!)
-    val savedDevices = remember(friends, peers) {
+    // Deduplicated & sorted "I miei dispositivi" (Online first — local LAN/TS OR global Cloud Presence!)
+    val savedDevices = remember(friends, peers, cloudPresence) {
         val deduped = ArrayList<SavedFriend>(friends.size)
         val seenKeys = HashSet<String>()
         for (friend in friends) {
@@ -2167,14 +3309,17 @@ fun ConnectScreen(
         deduped
             .map { friend ->
                 val matched = findLivePeerForFriend(friend, peers)
-                val liveOnline = matched != null && (matched.veloxActive || matched.online)
+                val localOnline = matched != null && (matched.veloxActive || matched.online)
+                val cloudSummary = cloudPresence[friend.veloxId.trim().uppercase(Locale.US)]
+                val cloudOnline = cloudSummary?.online == true
                 val cleanDisplayName = matched?.name?.takeIf { !isRawIpv4String(it) }
+                    ?: cloudSummary?.displayName?.takeIf { it.isNotBlank() && !isRawIpv4String(it) }
                     ?: friend.name.takeIf { it.isNotBlank() }
                     ?: "Dispositivo"
                 SavedDeviceUiItem(
                     friend = friend,
                     displayName = cleanDisplayName,
-                    isOnline = liveOnline,
+                    isOnline = localOnline || cloudOnline,
                     livePeer = matched,
                 )
             }
@@ -2231,7 +3376,53 @@ fun ConnectScreen(
             .toList()
     }
 
-    val quickAddUserTag = remember(searchQuery, savedDevices, visibleNetworkPeers, localUserTag) {
+    val localVeloxIdUpper = remember(effectivePhoneCert) {
+        effectivePhoneCert?.trim()?.takeIf { it.length == 64 }?.let { cert ->
+            try {
+                deriveVeloxId(cert).trim().uppercase(Locale.US)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+    }
+
+    val visibleCloudPeers = remember(cloudSearchResults, friends, localUserTag, localVeloxIdUpper) {
+        val seenIds = HashSet<String>()
+        cloudSearchResults
+            .asSequence()
+            .filter { peer ->
+                val isSelfById = localVeloxIdUpper != null &&
+                    peer.veloxId.equals(localVeloxIdUpper, ignoreCase = true)
+                val isSelfByTag = !localUserTag.isNullOrBlank() &&
+                    peer.userTag.equals(localUserTag, ignoreCase = true)
+                !isSelfById && !isSelfByTag
+            }
+            .filterNot { peer ->
+                friends.any { saved ->
+                    saved.veloxId.equals(peer.veloxId, ignoreCase = true) ||
+                        saved.certSha256.equals(peer.certSha256, ignoreCase = true) ||
+                        (!saved.userTag.isNullOrBlank() && saved.userTag.equals(peer.userTag, ignoreCase = true))
+                }
+            }
+            .filter { seenIds.add(it.veloxId.uppercase(Locale.US)) }
+            .toList()
+    }
+
+    val detectedUniversalInput = remember(searchQuery) {
+        detectUniversalConnectInput(searchQuery, strictHomeBarHeuristic = true)
+    }
+
+    val quickAddUserTag = remember(
+        searchQuery,
+        savedDevices,
+        visibleNetworkPeers,
+        visibleCloudPeers,
+        localUserTag,
+        detectedUniversalInput,
+    ) {
+        if (detectedUniversalInput != null) return@remember null
         val validTag = VeloxPrefs.sanitizeUserTag(searchQuery) ?: return@remember null
         if (localUserTag?.equals(validTag, ignoreCase = true) == true) return@remember null
         val existsInSaved = savedDevices.any {
@@ -2240,13 +3431,17 @@ fun ConnectScreen(
         val existsInNetwork = visibleNetworkPeers.any {
             it.userTag?.equals(validTag, ignoreCase = true) == true
         }
-        if (existsInSaved || existsInNetwork) null else validTag
+        val existsInCloud = visibleCloudPeers.any {
+            it.userTag.equals(validTag, ignoreCase = true)
+        }
+        if (existsInSaved || existsInNetwork || existsInCloud) null else validTag
     }
 
     val canInitiateAction = diagState is DiagnosticsState.Ready &&
         !isConnecting &&
         pendingPairing == null &&
-        searchingTagInFlight == null
+        searchingTagInFlight == null &&
+        addingCloudPeerId == null
     val parsedManualEndpoint = remember(hostInput, portText) { extractHostAndPort(hostInput, portText) }
     val homeScrollState = rememberScrollState()
 
@@ -2291,14 +3486,28 @@ fun ConnectScreen(
                         onOpenSettings = { showSettings = true },
                     )
 
-                    // 2. Prominent Search bar + QR button on the same row
+                    // 1b. Always-visible personal Tag #XXXXX pill (1-tap copy + pencil rename)
+                    MyUserTagHomePill(
+                        userTag = localUserTag,
+                        onCopyTag = copyLocalUserTag,
+                        onEditTag = { showEditUsernameDialog = true },
+                    )
+
+                    // 2. Worldwide Search bar + Codice + QR buttons on the same row
                     SearchAndQrRow(
                         query = searchQuery,
                         onQueryChange = { searchQuery = it },
                         onClearQuery = { searchQuery = "" },
+                        onCodeClick = { showConnectCodeDialog = true },
                         onQrClick = { showQrScanner = true },
-                        onSearchAction = quickAddUserTag?.takeIf { canInitiateAction }?.let { tag ->
-                            { startTagFriendRequestFromHome(tag) }
+                        onSearchAction = when {
+                            detectedUniversalInput != null && canInitiateAction -> {
+                                { handleUniversalConnectInput(detectedUniversalInput.normalizedValue) }
+                            }
+                            quickAddUserTag != null && canInitiateAction -> {
+                                { startTagFriendRequestFromHome(quickAddUserTag) }
+                            }
+                            else -> null
                         },
                     )
 
@@ -2345,12 +3554,79 @@ fun ConnectScreen(
                         )
                     }
 
+                    // Persistent incoming Cloud Friend Requests banner at top of Home
+                    if (pendingCloudRequests.isNotEmpty()) {
+                        PendingCloudFriendRequestsCard(
+                            requests = pendingCloudRequests,
+                            respondingRequestId = respondingCloudRequestId,
+                            onAcceptUnattended = { req ->
+                                respondToCloudFriendRequest(req, accepted = true, access = "unattended")
+                            },
+                            onAcceptAskApproval = { req ->
+                                respondToCloudFriendRequest(req, accepted = true, access = "ask_approval")
+                            },
+                            onReject = { req ->
+                                respondToCloudFriendRequest(req, accepted = false)
+                            },
+                        )
+                    }
+
+                    // 1-tap Connect from pasted Access Code (XXXX-XXXX) or velox:// link
+                    val universalInput = detectedUniversalInput
+                    if (universalInput != null) {
+                        UniversalConnectCard(
+                            input = universalInput,
+                            isConnectingThis = isConnecting && connectingDeviceKey?.startsWith("code:") == true,
+                            enabled = canInitiateAction,
+                            onConnectClick = { handleUniversalConnectInput(universalInput.normalizedValue) },
+                        )
+                    }
+
+                    // Worldwide search results ("Trovati nel mondo")
+                    if (cloudSearching || visibleCloudPeers.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SectionHeaderRow(
+                                title = "Trovati nel mondo",
+                                showRefresh = cloudSearching,
+                                isRefreshing = cloudSearching,
+                                onRefreshClick = {},
+                            )
+                            if (visibleCloudPeers.isNotEmpty()) {
+                                for (cloudPeer in visibleCloudPeers) {
+                                    key("cloud_${cloudPeer.veloxId}") {
+                                        CloudPeerSearchCard(
+                                            peer = cloudPeer,
+                                            isAdding = addingCloudPeerId == cloudPeer.veloxId,
+                                            enabled = canInitiateAction,
+                                            onAddClick = { sendCloudFriendRequestToPeer(cloudPeer) },
+                                        )
+                                    }
+                                }
+                            } else if (cloudSearching) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = VeloxColors.SlateSurface.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                ) {
+                                    Text(
+                                        text = "Ricerca globale in corso...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = VeloxColors.TextMuted,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // 3. Clean device lists OR friendly empty state
                     val hasAnySaved = savedDevices.isNotEmpty()
                     val hasAnyFilteredSaved = filteredSavedDevices.isNotEmpty()
                     val hasAnyNetwork = visibleNetworkPeers.isNotEmpty()
+                    val hasAnyCloud = visibleCloudPeers.isNotEmpty() || cloudSearching
 
-                    if (!hasAnySaved && !hasAnyNetwork && searchQuery.isBlank()) {
+                    if (!hasAnySaved && !hasAnyNetwork && !hasAnyCloud && universalInput == null && searchQuery.isBlank()) {
                         EmptyDevicesState(
                             isScanning = peersLoading,
                             onScanQrClick = { showQrScanner = true },
@@ -2359,6 +3635,8 @@ fun ConnectScreen(
                     } else if (searchQuery.isNotBlank() &&
                         !hasAnyFilteredSaved &&
                         !hasAnyNetwork &&
+                        !hasAnyCloud &&
+                        universalInput == null &&
                         quickAddUserTag == null
                     ) {
                         EmptySearchState(
@@ -2385,6 +3663,7 @@ fun ConnectScreen(
                                             VeloxPrefs.normalizeMacAddress(item.friend.macAddress) != null
                                         DeviceHomeCard(
                                             name = item.displayName,
+                                            userTag = item.friend.userTag,
                                             isMobile = isMobileOs(item.friend.os),
                                             isOnline = item.isOnline,
                                             isConnectingThis = isConnecting && connectingDeviceKey == itemKey,
@@ -2507,6 +3786,35 @@ fun ConnectScreen(
                     statsHudEnabled = enabled
                     scope.launch(Dispatchers.IO) { VeloxPrefs.setStatsHudEnabled(context, enabled) }
                 },
+                cloudSignalingEnabled = cloudSignalingEnabled,
+                onToggleCloudSignaling = { enabled ->
+                    cloudSignalingEnabled = enabled
+                    scope.launch(Dispatchers.IO) {
+                        val appCtx = context.applicationContext ?: context
+                        VeloxPrefs.setCloudSignalingEnabled(appCtx, enabled)
+                        if (!enabled) {
+                            val cert = effectivePhoneCert?.trim()?.takeIf { it.length == 64 }
+                                ?: VeloxPrefs.getPhoneHostCertSha256(appCtx)
+                            val vid = cert?.let {
+                                try {
+                                    deriveVeloxId(it)
+                                } catch (_: LinkageError) {
+                                    null
+                                } catch (_: RuntimeException) {
+                                    null
+                                }
+                            }
+                            if (!vid.isNullOrBlank()) {
+                                val tok = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx)
+                                CloudSignalingClient.unregister(cloudSignalingUrl, vid, tok)
+                            }
+                        }
+                    }
+                    if (!enabled) {
+                        cloudPresence = emptyMap()
+                        cloudSearchResults = emptyList()
+                    }
+                },
                 hostInput = hostInput,
                 onHostInputChange = { next ->
                     val cleaned = next.replace("\r", "").replace("\n", "")
@@ -2607,6 +3915,18 @@ fun ConnectScreen(
                 handleScannedQrUri(scanned)
             },
             onDismiss = { showQrScanner = false },
+        )
+    }
+
+    // Connect by 8-char Access Code or velox:// link Dialog
+    if (showConnectCodeDialog) {
+        ConnectByCodeDialog(
+            enabled = canInitiateAction,
+            onDismiss = { showConnectCodeDialog = false },
+            onConnectInput = { rawInput ->
+                showConnectCodeDialog = false
+                handleUniversalConnectInput(rawInput)
+            },
         )
     }
 
@@ -2713,8 +4033,14 @@ fun ConnectScreen(
             localPhonePort = phoneHostState.localPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT,
             cachedPeers = peers,
             globalSignalingServer = signalingServerSaved,
+            cloudSignalingEnabled = cloudSignalingEnabled,
+            cloudSignalingUrl = cloudSignalingUrl,
             onDiscoverLocalIps = onDiscoverLocalIps,
             onDismiss = { showAddFriendDialog = false },
+            onCloudRequestSent = { banner ->
+                showAddFriendDialog = false
+                homeNotice = banner
+            },
             onSaveFriend = { friend, inboundGrant, banner ->
                 showAddFriendDialog = false
                 scope.launch {
@@ -2852,17 +4178,95 @@ private fun ZeroFrictionHeader(
 }
 
 @Composable
+private fun MyUserTagHomePill(
+    userTag: String?,
+    onCopyTag: () -> Unit,
+    onEditTag: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = VeloxColors.CyanContainer.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                onClick = onCopyTag,
+                enabled = !userTag.isNullOrBlank(),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp)
+                    .semantics { contentDescription = "Copia il tuo Tag Velox" },
+                shape = RoundedCornerShape(10.dp),
+                color = Color.Transparent,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Il tuo Tag:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = userTag ?: "Generazione...",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.2.sp,
+                        ),
+                        color = VeloxColors.Cyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onEditTag,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics { contentDescription = "Modifica il tuo Tag" },
+                shape = RoundedCornerShape(10.dp),
+                color = VeloxColors.Obsidian.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder.copy(alpha = 0.65f)),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    EditPencilIcon(
+                        tint = VeloxColors.Cyan,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SearchAndQrRow(
     query: String,
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
+    onCodeClick: () -> Unit,
     onQrClick: () -> Unit,
     onSearchAction: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         OutlinedTextField(
             value = query,
@@ -2870,7 +4274,7 @@ private fun SearchAndQrRow(
             singleLine = true,
             placeholder = {
                 Text(
-                    text = "Cerca PC per nome o Tag...",
+                    text = "Cerca amici (Nome#12345 o nome), PC, o incolla link / codice...",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -2930,6 +4334,29 @@ private fun SearchAndQrRow(
         )
 
         Surface(
+            onClick = onCodeClick,
+            modifier = Modifier
+                .height(52.dp)
+                .semantics { contentDescription = "Connetti con Codice o Link" },
+            shape = RoundedCornerShape(16.dp),
+            color = VeloxColors.SlateSurface,
+            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = "Codice",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = VeloxColors.Cyan,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
+        Surface(
             onClick = onQrClick,
             modifier = Modifier
                 .size(52.dp)
@@ -2946,6 +4373,520 @@ private fun SearchAndQrRow(
             }
         }
     }
+}
+
+@Composable
+private fun PendingCloudFriendRequestsCard(
+    requests: List<PendingCloudFriendRequest>,
+    respondingRequestId: String?,
+    onAcceptUnattended: (PendingCloudFriendRequest) -> Unit,
+    onAcceptAskApproval: (PendingCloudFriendRequest) -> Unit,
+    onReject: (PendingCloudFriendRequest) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.2.dp, VeloxColors.CyanBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Richieste di amicizia (${requests.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = VeloxColors.Cyan,
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = VeloxColors.CyanContainer,
+                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                ) {
+                    Text(
+                        text = "In attesa",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VeloxColors.Cyan,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            for ((index, req) in requests.withIndex()) {
+                if (index > 0) {
+                    HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+                }
+                val isBusy = respondingRequestId != null
+                val isThisBusy = respondingRequestId == req.requestId
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(VeloxColors.CyanContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            DeviceOsIcon(
+                                isMobile = isMobileOs(req.fromOs),
+                                tint = VeloxColors.Cyan,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = req.fromName,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = req.fromTag,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = VeloxColors.Cyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (req.securityCode.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = VeloxColors.Obsidian,
+                                border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
+                            ) {
+                                Text(
+                                    text = "Codice: ${req.securityCode}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.Emerald,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = { onAcceptUnattended(req) },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.Emerald,
+                                contentColor = VeloxColors.Obsidian,
+                            ),
+                        ) {
+                            if (isThisBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = VeloxColors.Obsidian,
+                                )
+                            } else {
+                                Text(
+                                    text = "Accetta (Libero)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { onAcceptAskApproval(req) },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "Conferma",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = VeloxColors.Cyan,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onReject(req) },
+                        enabled = !isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 40.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Rifiuta",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = VeloxColors.Rose,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UniversalConnectCard(
+    input: DetectedUniversalInput,
+    isConnectingThis: Boolean,
+    enabled: Boolean,
+    onConnectClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.2.dp, VeloxColors.CyanBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "Connetti da Codice / Link",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = VeloxColors.Cyan,
+                )
+                Text(
+                    text = input.title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = VeloxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = input.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VeloxColors.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Button(
+                onClick = onConnectClick,
+                enabled = enabled && !isConnectingThis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                ),
+            ) {
+                if (isConnectingThis) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = VeloxColors.CyanDeep,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Connessione in corso...",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    )
+                } else {
+                    Text(
+                        text = "Connetti",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudPeerSearchCard(
+    peer: CloudPeerSummary,
+    isAdding: Boolean,
+    enabled: Boolean,
+    onAddClick: () -> Unit,
+) {
+    val avatarBg = if (peer.online) VeloxColors.CyanContainer else VeloxColors.SlateElevated
+    val avatarTint = if (peer.online) VeloxColors.Cyan else VeloxColors.TextMuted
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.SlateSurface,
+        border = BorderStroke(1.dp, if (peer.online) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(avatarBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                DeviceOsIcon(
+                    isMobile = isMobileOs(peer.os),
+                    tint = avatarTint,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = peer.displayName,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = VeloxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = peer.userTag,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = VeloxColors.Cyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StatusDot(isOnline = peer.online)
+                    Text(
+                        text = if (peer.online) "Online" else "Offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (peer.online) VeloxColors.Emerald else VeloxColors.TextMuted,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Button(
+                onClick = onAddClick,
+                enabled = enabled && !isAdding,
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                ),
+            ) {
+                if (isAdding) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = VeloxColors.CyanDeep,
+                    )
+                } else {
+                    Text(
+                        text = "+ Aggiungi",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectByCodeDialog(
+    enabled: Boolean,
+    onDismiss: () -> Unit,
+    onConnectInput: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var rawInput by remember { mutableStateOf("") }
+    var clipboardHint by remember { mutableStateOf<String?>(null) }
+    val detected = remember(rawInput) { detectUniversalConnectInput(rawInput) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VeloxColors.SlateSurface,
+        titleContentColor = VeloxColors.TextPrimary,
+        textContentColor = VeloxColors.TextSecondary,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            Text(
+                text = "Connetti da Codice / Link",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Inserisci un Codice di Accesso a 8 caratteri (es. ABCD-1234) oppure incolla un link velox://...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VeloxColors.TextSecondary,
+                )
+
+                OutlinedTextField(
+                    value = rawInput,
+                    onValueChange = {
+                        rawInput = it.replace("\r", "").replace("\n", "")
+                        clipboardHint = null
+                    },
+                    singleLine = false,
+                    maxLines = 3,
+                    label = { Text("Codice o link Velox") },
+                    placeholder = { Text("ABCD-1234 oppure velox://...") },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (enabled && detected != null) {
+                                onConnectInput(detected.normalizedValue)
+                            }
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = veloxFieldColors(),
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        val cb = context.getSystemService(ClipboardManager::class.java)
+                        val pasted = try {
+                            cb?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)
+                                ?.coerceToText(context)
+                                ?.toString()
+                                ?.trim()
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                        if (!pasted.isNullOrEmpty()) {
+                            rawInput = pasted.replace("\r", "").replace("\n", "")
+                            clipboardHint = null
+                        } else {
+                            clipboardHint = "Appunti vuoti o non accessibili."
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                ) {
+                    Text(
+                        text = "Incolla dagli appunti",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.Cyan,
+                    )
+                }
+
+                if (clipboardHint != null) {
+                    Text(
+                        text = clipboardHint.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.Amber,
+                    )
+                }
+
+                if (detected != null) {
+                    Text(
+                        text = "✓ ${detected.title}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = VeloxColors.Emerald,
+                    )
+                } else if (rawInput.trim().isNotEmpty()) {
+                    Text(
+                        text = "Inserisci 8 caratteri alfanumerici (es. ABCD-1234) o un link velox://...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextMuted,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { detected?.let { onConnectInput(it.normalizedValue) } },
+                enabled = enabled && detected != null,
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.Cyan,
+                    contentColor = VeloxColors.CyanDeep,
+                    disabledContainerColor = VeloxColors.SlateElevated,
+                    disabledContentColor = VeloxColors.TextMuted,
+                ),
+            ) {
+                Text(
+                    text = "Connetti",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("Annulla", color = VeloxColors.TextSecondary)
+            }
+        },
+    )
 }
 
 @Composable
@@ -3015,6 +4956,7 @@ private fun DeviceHomeCard(
     connectEnabled: Boolean,
     onConnectClick: () -> Unit,
     onRemoveClick: (() -> Unit)?,
+    userTag: String? = null,
     isWakingThis: Boolean = false,
     onWakeClick: (() -> Unit)? = null,
 ) {
@@ -3080,7 +5022,17 @@ private fun DeviceHomeCard(
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                             color = if (isOnline) VeloxColors.Emerald else VeloxColors.TextMuted,
                             maxLines = 1,
+                            softWrap = false,
                         )
+                        if (!userTag.isNullOrBlank()) {
+                            Text(
+                                text = "· $userTag",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
@@ -3329,7 +5281,7 @@ private fun SearchTagRequestCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Invia richiesta di connessione su Wi-Fi/LAN, Tailscale o Signaling",
+                        text = "Invia richiesta di amicizia via Directory Globale, Wi-Fi/LAN o Tailscale",
                         style = MaterialTheme.typography.bodySmall,
                         color = VeloxColors.TextSecondary,
                         maxLines = 2,
@@ -3773,6 +5725,8 @@ private fun SettingsOverlayScreen(
     onSelectCodec: (FfiCodec) -> Unit,
     statsHudEnabled: Boolean,
     onToggleStatsHud: (Boolean) -> Unit,
+    cloudSignalingEnabled: Boolean,
+    onToggleCloudSignaling: (Boolean) -> Unit,
     hostInput: String,
     onHostInputChange: (String) -> Unit,
     pinInput: String,
@@ -4361,6 +6315,46 @@ private fun SettingsOverlayScreen(
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = VeloxColors.TextPrimary,
                                 )
+
+                                // Directory Globale (Ricerca nel mondo)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Directory Globale (Ricerca nel mondo)",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = VeloxColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Ricerca per Tag/nome, notifiche amicizia E2E e connessione P2P mondiale",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = VeloxColors.TextMuted,
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Switch(
+                                        checked = cloudSignalingEnabled,
+                                        onCheckedChange = onToggleCloudSignaling,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = VeloxColors.CyanDeep,
+                                            checkedTrackColor = VeloxColors.Cyan,
+                                            checkedBorderColor = VeloxColors.Cyan,
+                                            uncheckedThumbColor = VeloxColors.TextSecondary,
+                                            uncheckedTrackColor = VeloxColors.Obsidian,
+                                            uncheckedBorderColor = VeloxColors.SlateBorder,
+                                        ),
+                                    )
+                                }
+
+                                HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
                                 // Signaling P2P
                                 Row(
@@ -5201,8 +7195,11 @@ private fun AddFriendDialog(
     localPhonePort: Int,
     cachedPeers: List<DiscoveredPeer>,
     globalSignalingServer: String,
+    cloudSignalingEnabled: Boolean,
+    cloudSignalingUrl: String,
     onDiscoverLocalIps: () -> List<String>,
     onDismiss: () -> Unit,
+    onCloudRequestSent: (String) -> Unit,
     onSaveFriend: (SavedFriend, InboundFriendSecret?, String?) -> Unit,
 ) {
     val context = LocalContext.current
@@ -5337,6 +7334,77 @@ private fun AddFriendDialog(
                 val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
                 val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
                 val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
+
+                // 0. Try Global Cloud Signaling E2E first when enabled
+                if (cloudSignalingEnabled) {
+                    val cloudSent = withContext(Dispatchers.IO) {
+                        val kp = try {
+                            VeloxPrefs.getOrCreateInboxKeypair(appCtx)
+                        } catch (_: FfiException) {
+                            null
+                        } catch (_: LinkageError) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                        if (kp == null) {
+                            null
+                        } else {
+                            val token = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx)
+                            val myIdUpper = senderVeloxId.trim().uppercase(Locale.US)
+                            CloudSignalingClient.register(
+                                baseUrl = cloudSignalingUrl,
+                                veloxId = myIdUpper,
+                                userTag = senderTag,
+                                displayName = senderName,
+                                certSha256 = senderCert,
+                                inboxPubkey = kp.publicKeyB64,
+                                ownerToken = token,
+                                accepting = VeloxScreenHostService.isRunning.value,
+                                os = "android",
+                            )
+                            CloudSignalingClient.sendFriendRequest(
+                                baseUrl = cloudSignalingUrl,
+                                fromVeloxId = myIdUpper,
+                                fromCertSha256 = senderCert,
+                                ownerToken = token,
+                                targetTag = targetTag,
+                                targetPeer = null,
+                                proposedSecret = proposedSecret,
+                                lanIp = senderLanIp,
+                                tailscaleIp = senderTsIp,
+                                pubAddr = null,
+                                port = senderPort.toInt(),
+                            )
+                        }
+                    }
+                    when (cloudSent) {
+                        is CloudSendFriendRequestResult.Sent -> {
+                            withContext(Dispatchers.IO) {
+                                VeloxPrefs.savePendingSentRequest(
+                                    appCtx,
+                                    cloudSent.requestId,
+                                    cloudSent.target.veloxId,
+                                    proposedSecret,
+                                )
+                            }
+                            onCloudRequestSent(
+                                "Richiesta inviata a ${cloudSent.target.userTag} · Codice ${cloudSent.securityCode} — apparirà come notifica sul suo Velox",
+                            )
+                            return@launch
+                        }
+
+                        is CloudSendFriendRequestResult.Error -> {
+                            if (cloudSent.code == "cannot_add_self" || cloudSent.code == "rate_limited") {
+                                requestError = cloudSent.message
+                                return@launch
+                            }
+                            // Fall back to direct LAN / Tailscale / UDP Signaling below.
+                        }
+
+                        null -> Unit
+                    }
+                }
 
                 suspend fun sendDirect(host: String, port: Int): FfiFriendRequestOutcome =
                     withContext(Dispatchers.IO) {
@@ -5835,6 +7903,39 @@ private fun GearGlyphIcon(
 }
 
 @Composable
+private fun EditPencilIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val stroke = (minOf(w, h) * 0.11f).coerceAtLeast(1.5.dp.toPx())
+        val pencilPath = Path().apply {
+            moveTo(w * 0.18f, h * 0.82f)
+            lineTo(w * 0.24f, h * 0.62f)
+            lineTo(w * 0.68f, h * 0.18f)
+            lineTo(w * 0.82f, h * 0.32f)
+            lineTo(w * 0.38f, h * 0.76f)
+            close()
+        }
+        drawPath(
+            path = pencilPath,
+            color = tint,
+            style = Stroke(width = stroke, join = StrokeJoin.Round, cap = StrokeCap.Round),
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.58f, h * 0.28f),
+            end = Offset(w * 0.72f, h * 0.42f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
 private fun SearchGlyphIcon(
     tint: Color,
     modifier: Modifier = Modifier,
@@ -5996,6 +8097,75 @@ private fun veloxFieldColors() = OutlinedTextFieldDefaults.colors(
 
 private fun fallbackDeviceModelName(): String =
     VeloxPrefs.sanitizeDisplayText(Build.MODEL, 48) ?: "Velox Android"
+
+private fun parseAccessCodeSafe(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.length !in 8..16 || trimmed.contains('#') || trimmed.contains("://")) return null
+    return try {
+        normalizeAccessCodeFfi(trimmed)
+    } catch (_: LinkageError) {
+        val alnum = trimmed.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+        val validChars = trimmed.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == ' '
+        }
+        if (validChars && !trimmed.startsWith('-') && !trimmed.endsWith('-') && alnum.length == 8) {
+            val upper = alnum.uppercase(Locale.US)
+            "${upper.substring(0, 4)}-${upper.substring(4, 8)}"
+        } else {
+            null
+        }
+    } catch (_: RuntimeException) {
+        null
+    }
+}
+
+private fun detectUniversalConnectInput(
+    raw: String,
+    strictHomeBarHeuristic: Boolean = false,
+): DetectedUniversalInput? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    return when {
+        trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> DetectedUniversalInput(
+            kind = UniversalInputKind.QR_URI,
+            normalizedValue = trimmed,
+            title = "Link QR Velox",
+            subtitle = "Tocca Connetti per associare e avviare subito la sessione",
+        )
+
+        trimmed.startsWith(PAIR_URI_PREFIX, ignoreCase = true) -> DetectedUniversalInput(
+            kind = UniversalInputKind.PAIR_URI,
+            normalizedValue = trimmed,
+            title = "Link di collegamento temporaneo",
+            subtitle = "Tocca Connetti per aprire subito il desktop remoto",
+        )
+
+        trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> DetectedUniversalInput(
+            kind = UniversalInputKind.FRIEND_URI,
+            normalizedValue = trimmed,
+            title = "Link invito amico Velox",
+            subtitle = "Salva il dispositivo nei tuoi dispositivi e connettiti subito",
+        )
+
+        else -> {
+            val code = parseAccessCodeSafe(trimmed) ?: return null
+            if (strictHomeBarHeuristic) {
+                val hasSeparator = '-' in trimmed || ' ' in trimmed
+                val hasDigit = trimmed.any { it in '0'..'9' }
+                val allUppercase = trimmed.none { it in 'a'..'z' }
+                if (!hasSeparator && !hasDigit && !allUppercase) {
+                    return null
+                }
+            }
+            DetectedUniversalInput(
+                kind = UniversalInputKind.ACCESS_CODE,
+                normalizedValue = code,
+                title = "Codice di accesso: $code",
+                subtitle = "Connessione cifrata diretta o P2P nel mondo (STUN)",
+            )
+        }
+    }
+}
 
 private fun isMobileOs(os: String): Boolean {
     val lower = os.trim().lowercase(Locale.US)

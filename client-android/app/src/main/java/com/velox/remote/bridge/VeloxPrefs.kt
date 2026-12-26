@@ -3,7 +3,12 @@ package com.velox.remote.bridge
 import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
+import com.velox.remote.ffi.FfiException
+import com.velox.remote.ffi.FfiInboxKeypair
+import com.velox.remote.ffi.defaultCloudSignalingUrlFfi
 import com.velox.remote.ffi.ensureHostIdentityCertSha256Ffi
+import com.velox.remote.ffi.generateInboxKeypairFfi
+import com.velox.remote.ffi.generateOwnerTokenFfi
 import com.velox.remote.ffi.generateUniqueUserTagFfi
 import com.velox.remote.ffi.parseUserTagFfi
 import com.velox.remote.ffi.sanitizeDeviceNameFfi
@@ -13,6 +18,8 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
+import java.net.MalformedURLException
+import java.net.URL
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -30,9 +37,30 @@ data class SavedFriend(
     val signalingServer: String? = null,
     val userTag: String? = null,
     val macAddress: String? = null,
+    val inboxPubkey: String? = null,
 ) {
     override fun toString(): String =
         "SavedFriend(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access, os=$os, port=$port)"
+}
+
+data class PendingCloudFriendRequest(
+    val requestId: String,
+    val fromVeloxId: String,
+    val fromTag: String,
+    val fromName: String,
+    val fromOs: String,
+    val fromCertSha256: String,
+    val fromInboxPubkey: String,
+    val securityCode: String,
+    val proposedSecret: String,
+    val fromLanIp: String? = null,
+    val fromTailscaleIp: String? = null,
+    val fromPubAddr: String? = null,
+    val fromPort: Int = 47984,
+    val createdAt: Long = 0L,
+) {
+    override fun toString(): String =
+        "PendingCloudFriendRequest(requestId=$requestId, fromVeloxId=$fromVeloxId, fromTag=$fromTag, fromName=$fromName)"
 }
 
 data class InboundFriendSecret(
@@ -78,6 +106,8 @@ object VeloxPrefs {
     private val userTagLock = Any()
     private val deviceNameLock = Any()
     private val inboundSecretsLock = Any()
+    private val cloudCredsLock = Any()
+    private val pendingCloudRequestsLock = Any()
     private const val PREFS_NAME = "velox_device_prefs"
     private const val KEY_DEVICE_NAME = "device_name"
     private const val KEY_PERSONAL_ACCESS_KEY = "personal_access_key"
@@ -91,6 +121,14 @@ object VeloxPrefs {
     private const val KEY_SAVED_FRIENDS = "saved_friends"
     private const val KEY_INBOUND_FRIEND_SECRETS = "inbound_friend_secrets"
     private const val KEY_SIGNALING_SERVER = "signaling_server"
+    private const val KEY_CLOUD_SIGNALING_ENABLED = "cloud_signaling_enabled"
+    private const val KEY_CLOUD_SIGNALING_URL = "cloud_signaling_url"
+    private const val KEY_CLOUD_INBOX_PRIVKEY = "cloud_inbox_privkey"
+    private const val KEY_CLOUD_INBOX_PUBKEY = "cloud_inbox_pubkey"
+    private const val KEY_CLOUD_OWNER_TOKEN = "cloud_owner_token"
+    private const val KEY_PENDING_CLOUD_FRIEND_REQUESTS = "pending_cloud_friend_requests"
+    private const val KEY_SENT_CLOUD_REQUEST_SECRETS = "sent_cloud_request_secrets"
+    private const val KEY_HANDLED_CLOUD_FRIEND_REQUEST_IDS = "handled_cloud_friend_request_ids"
     private const val KEY_PHONE_HOST_CERT_SHA256 = "phone_host_cert_sha256"
     private const val KEY_CLIENT_PEER_ID = "client_peer_id"
     private const val KEY_USER_NAME = "user_name"
@@ -103,8 +141,20 @@ object VeloxPrefs {
     private const val MAX_SAVED_PEERS = 32
     private const val MAX_SAVED_FRIENDS = 64
     private const val MAX_INBOUND_SECRETS = 64
+    private const val MAX_PENDING_CLOUD_REQUESTS = 32
+    private const val MAX_SENT_CLOUD_REQUESTS = 64
+    private const val SENT_CLOUD_REQUEST_TTL_SEC = 48L * 3_600L
+    private const val MAX_HANDLED_CLOUD_REQUEST_IDS = 64
+    private const val HANDLED_CLOUD_REQUEST_TTL_SEC = 24L * 3_600L
     private const val MAX_RETIRED_TAGS = 32
+
+    private data class SentCloudRequestEntry(
+        val targetVeloxId: String,
+        val proposedSecret: String,
+        val createdAt: Long,
+    )
     private const val DEFAULT_PORT = 47984
+    private const val FALLBACK_CLOUD_SIGNALING_URL = "https://velox-signaling.vercel.app"
     const val MAX_DEVICE_NAME_CHARS = 32
     const val PHONE_HOST_IDENTITY_DIR_NAME = "velox_phone_host"
     const val DEFAULT_SIGNALING_PORT = 47985
@@ -284,6 +334,459 @@ object VeloxPrefs {
             }
         }.apply()
         return normalized.orEmpty()
+    }
+
+    fun defaultCloudSignalingUrlSafe(): String {
+        val fromCore = try {
+            defaultCloudSignalingUrlFfi()
+        } catch (_: LinkageError) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        return normalizeCloudSignalingUrl(fromCore) ?: FALLBACK_CLOUD_SIGNALING_URL
+    }
+
+    /**
+     * Strictly validates and normalizes an HTTPS-only Cloud Signaling base URL (no credentials,
+     * query string, fragment, dot-dot segments, or whitespace).
+     */
+    fun normalizeCloudSignalingUrl(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 256) return null
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() || it == '\\' }) return null
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return null
+        val canonicalScheme = "https://" + trimmed.substring(8)
+        val noTrailingSlash = canonicalScheme.trimEnd('/')
+        if (noTrailingSlash.length <= "https://".length) return null
+        if ('@' in noTrailingSlash || '?' in noTrailingSlash || '#' in noTrailingSlash) return null
+        val parsed = try {
+            URL(noTrailingSlash)
+        } catch (_: MalformedURLException) {
+            return null
+        }
+        if (!parsed.protocol.equals("https", ignoreCase = true)) return null
+        val host = parsed.host?.trim().orEmpty()
+        if (host.isEmpty() || parsed.userInfo != null || parsed.query != null || parsed.ref != null) {
+            return null
+        }
+        val path = parsed.path.orEmpty()
+        if (path.split('/').any { it == ".." }) return null
+        return noTrailingSlash
+    }
+
+    fun isCloudSignalingEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_CLOUD_SIGNALING_ENABLED, true)
+    }
+
+    fun setCloudSignalingEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_CLOUD_SIGNALING_ENABLED, enabled) }
+    }
+
+    fun getCloudSignalingUrl(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeCloudSignalingUrl(prefs.getString(KEY_CLOUD_SIGNALING_URL, null))
+            ?: defaultCloudSignalingUrlSafe()
+    }
+
+    fun setCloudSignalingUrl(context: Context, rawUrl: String?): String {
+        val normalized = normalizeCloudSignalingUrl(rawUrl)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit {
+            if (normalized != null) {
+                putString(KEY_CLOUD_SIGNALING_URL, normalized)
+            } else {
+                remove(KEY_CLOUD_SIGNALING_URL)
+            }
+        }
+        return normalized ?: defaultCloudSignalingUrlSafe()
+    }
+
+    /**
+     * Loads or generates the persistent X25519 keypair used for zero-knowledge E2E Cloud Inbox
+     * encryption/decryption. Stored exclusively in private app preferences (`MODE_PRIVATE`).
+     */
+    @Throws(FfiException::class)
+    fun getOrCreateInboxKeypair(context: Context): FfiInboxKeypair = synchronized(cloudCredsLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedPriv = sanitizeInboxKeyB64(prefs.getString(KEY_CLOUD_INBOX_PRIVKEY, null))
+        val savedPub = sanitizeInboxKeyB64(prefs.getString(KEY_CLOUD_INBOX_PUBKEY, null))
+        if (savedPriv != null && savedPub != null) {
+            return@synchronized FfiInboxKeypair(
+                privateKeyB64 = savedPriv,
+                publicKeyB64 = savedPub,
+            )
+        }
+        val generated = generateInboxKeypairFfi()
+        prefs.edit {
+            putString(KEY_CLOUD_INBOX_PRIVKEY, generated.privateKeyB64.trim())
+            putString(KEY_CLOUD_INBOX_PUBKEY, generated.publicKeyB64.trim())
+        }
+        generated
+    }
+
+    /**
+     * Loads or generates the 192-bit CSPRNG owner token authenticating this device against
+     * Velox Cloud Signaling (`X-Velox-Token` / `owner_token`).
+     */
+    fun getOrCreateCloudOwnerToken(context: Context): String = synchronized(cloudCredsLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = sanitizeCloudOwnerToken(prefs.getString(KEY_CLOUD_OWNER_TOKEN, null))
+        if (existing != null) return@synchronized existing
+
+        val generated = try {
+            sanitizeCloudOwnerToken(generateOwnerTokenFfi())
+        } catch (_: FfiException) {
+            null
+        } catch (_: LinkageError) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        } ?: generateFallbackHexToken48()
+
+        prefs.edit { putString(KEY_CLOUD_OWNER_TOKEN, generated) }
+        generated
+    }
+
+    fun getPendingCloudFriendRequests(context: Context): List<PendingCloudFriendRequest> =
+        synchronized(pendingCloudRequestsLock) {
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_PENDING_CLOUD_FRIEND_REQUESTS, null)?.trim().orEmpty()
+            if (raw.isEmpty()) return emptyList()
+            val array = try {
+                JSONArray(raw)
+            } catch (_: JSONException) {
+                return emptyList()
+            }
+            val (handledMap, handledPruned) = readHandledCloudRequestIdsLocked(prefs)
+            if (handledPruned) {
+                persistHandledCloudRequestIdsLocked(prefs, handledMap)
+            }
+            val limit = minOf(array.length(), MAX_PENDING_CLOUD_REQUESTS)
+            val out = ArrayList<PendingCloudFriendRequest>(limit)
+            val seenIds = HashSet<String>()
+            for (i in 0 until limit) {
+                val obj = array.optJSONObject(i) ?: continue
+                val candidate = PendingCloudFriendRequest(
+                    requestId = obj.optNonNullString("requestId") ?: continue,
+                    fromVeloxId = obj.optNonNullString("fromVeloxId") ?: continue,
+                    fromTag = obj.optNonNullString("fromTag") ?: continue,
+                    fromName = obj.optNonNullString("fromName") ?: "",
+                    fromOs = obj.optNonNullString("fromOs") ?: "windows",
+                    fromCertSha256 = obj.optNonNullString("fromCertSha256") ?: continue,
+                    fromInboxPubkey = obj.optNonNullString("fromInboxPubkey") ?: continue,
+                    securityCode = obj.optNonNullString("securityCode") ?: "",
+                    proposedSecret = obj.optNonNullString("proposedSecret") ?: continue,
+                    fromLanIp = obj.optNonNullString("fromLanIp"),
+                    fromTailscaleIp = obj.optNonNullString("fromTailscaleIp"),
+                    fromPubAddr = obj.optNonNullString("fromPubAddr"),
+                    fromPort = obj.optInt("fromPort", DEFAULT_PORT),
+                    createdAt = obj.optLong("createdAt", 0L),
+                )
+                val sanitized = sanitizePendingCloudRequest(candidate) ?: continue
+                val key = sanitized.requestId.lowercase(Locale.US)
+                if (key in handledMap) continue
+                if (seenIds.add(key)) {
+                    out.add(sanitized)
+                }
+            }
+            out
+        }
+
+    fun savePendingCloudFriendRequests(
+        context: Context,
+        list: List<PendingCloudFriendRequest>,
+    ): List<PendingCloudFriendRequest> = synchronized(pendingCloudRequestsLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val (handledMap, handledPruned) = readHandledCloudRequestIdsLocked(prefs)
+        if (handledPruned) {
+            persistHandledCloudRequestIdsLocked(prefs, handledMap)
+        }
+        val seenIds = HashSet<String>()
+        val sanitizedList = ArrayList<PendingCloudFriendRequest>(minOf(list.size, MAX_PENDING_CLOUD_REQUESTS))
+        val array = JSONArray()
+        for (item in list) {
+            if (sanitizedList.size >= MAX_PENDING_CLOUD_REQUESTS) break
+            val clean = sanitizePendingCloudRequest(item) ?: continue
+            val key = clean.requestId.lowercase(Locale.US)
+            if (key in handledMap) continue
+            if (!seenIds.add(key)) continue
+            sanitizedList.add(clean)
+            val obj = JSONObject()
+                .put("requestId", clean.requestId)
+                .put("fromVeloxId", clean.fromVeloxId)
+                .put("fromTag", clean.fromTag)
+                .put("fromName", clean.fromName)
+                .put("fromOs", clean.fromOs)
+                .put("fromCertSha256", clean.fromCertSha256)
+                .put("fromInboxPubkey", clean.fromInboxPubkey)
+                .put("securityCode", clean.securityCode)
+                .put("proposedSecret", clean.proposedSecret)
+                .put("fromPort", clean.fromPort)
+                .put("createdAt", clean.createdAt)
+            clean.fromLanIp?.let { obj.put("fromLanIp", it) }
+            clean.fromTailscaleIp?.let { obj.put("fromTailscaleIp", it) }
+            clean.fromPubAddr?.let { obj.put("fromPubAddr", it) }
+            array.put(obj)
+        }
+        prefs.edit {
+            if (array.length() > 0) {
+                putString(KEY_PENDING_CLOUD_FRIEND_REQUESTS, array.toString())
+            } else {
+                remove(KEY_PENDING_CLOUD_FRIEND_REQUESTS)
+            }
+        }
+        sanitizedList
+    }
+
+    /**
+     * Remembers `(requestId, targetVeloxId, proposedSecret, createdAt)` for an outgoing cloud
+     * friend request (TTL 48h, cap 64) so unsolicited or spoofed `friend_responses` from a
+     * different `host_velox_id` can never inject a saved friend or inbound secret.
+     */
+    fun savePendingSentRequest(
+        context: Context,
+        requestId: String,
+        targetVeloxId: String,
+        proposedSecret: String,
+    ) = synchronized(pendingCloudRequestsLock) {
+        val cleanId = sanitizeHexId(requestId)?.lowercase(Locale.US) ?: return
+        val cleanTargetId = sanitizeVeloxId(targetVeloxId)?.uppercase(Locale.US) ?: return
+        val cleanSecret = sanitizeFriendSecret(proposedSecret) ?: return
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val (existing, _) = readSentRequestsLocked(prefs)
+        val nowSec = System.currentTimeMillis() / 1_000L
+        existing.remove(cleanId)
+        existing[cleanId] = SentCloudRequestEntry(
+            targetVeloxId = cleanTargetId,
+            proposedSecret = cleanSecret,
+            createdAt = nowSec,
+        )
+        while (existing.size > MAX_SENT_CLOUD_REQUESTS) {
+            val oldestKey = existing.keys.firstOrNull() ?: break
+            existing.remove(oldestKey)
+        }
+        persistSentRequestsLocked(prefs, existing)
+    }
+
+    /**
+     * Consumes and returns the `proposedSecret` for `requestId` ONLY if BOTH `requestId` and
+     * `targetVeloxId.equals(hostVeloxId, ignoreCase = true)` match an unexpired outgoing request.
+     * Leaves the entry untouched if `hostVeloxId` does not match, preventing third-party DoS.
+     */
+    fun consumePendingSentRequest(
+        context: Context,
+        requestId: String,
+        hostVeloxId: String,
+    ): String? = synchronized(pendingCloudRequestsLock) {
+        val cleanId = sanitizeHexId(requestId)?.lowercase(Locale.US) ?: return null
+        val cleanHostId = sanitizeVeloxId(hostVeloxId)?.uppercase(Locale.US) ?: return null
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val (existing, pruned) = readSentRequestsLocked(prefs)
+        val entry = existing[cleanId]
+        if (entry == null || !entry.targetVeloxId.equals(cleanHostId, ignoreCase = true)) {
+            if (pruned) {
+                persistSentRequestsLocked(prefs, existing)
+            }
+            return null
+        }
+        existing.remove(cleanId)
+        persistSentRequestsLocked(prefs, existing)
+        entry.proposedSecret
+    }
+
+    /**
+     * Records a cloud friend `requestId` as already handled (accepted/denied/expired) with a 24h
+     * TTL (cap 64) so overlapping or stale `/api/v1/inbox` polls can never resurrect it.
+     */
+    fun recordHandledCloudFriendRequestId(context: Context, requestId: String) =
+        synchronized(pendingCloudRequestsLock) {
+            val cleanId = sanitizeHexId(requestId)?.lowercase(Locale.US) ?: return
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val (existing, _) = readHandledCloudRequestIdsLocked(prefs)
+            val nowSec = System.currentTimeMillis() / 1_000L
+            existing.remove(cleanId)
+            existing[cleanId] = nowSec
+            while (existing.size > MAX_HANDLED_CLOUD_REQUEST_IDS) {
+                val oldestKey = existing.keys.firstOrNull() ?: break
+                existing.remove(oldestKey)
+            }
+            persistHandledCloudRequestIdsLocked(prefs, existing)
+        }
+
+    fun getHandledCloudFriendRequestIds(context: Context): Set<String> =
+        synchronized(pendingCloudRequestsLock) {
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val (existing, pruned) = readHandledCloudRequestIdsLocked(prefs)
+            if (pruned) {
+                persistHandledCloudRequestIdsLocked(prefs, existing)
+            }
+            existing.keys.toSet()
+        }
+
+    private fun readSentRequestsLocked(
+        prefs: android.content.SharedPreferences,
+    ): Pair<LinkedHashMap<String, SentCloudRequestEntry>, Boolean> {
+        val raw = prefs.getString(KEY_SENT_CLOUD_REQUEST_SECRETS, null)?.trim().orEmpty()
+        val map = LinkedHashMap<String, SentCloudRequestEntry>()
+        if (raw.isEmpty()) return map to false
+        val obj = try {
+            JSONObject(raw)
+        } catch (_: JSONException) {
+            return map to true
+        }
+        val nowSec = System.currentTimeMillis() / 1_000L
+        var pruned = false
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val rawKey = keys.next()
+            val cleanId = sanitizeHexId(rawKey)?.lowercase(Locale.US)
+            val entryObj = obj.optJSONObject(rawKey)
+            if (cleanId == null || entryObj == null) {
+                pruned = true
+                continue
+            }
+            val targetId = sanitizeVeloxId(entryObj.optNonNullString("targetVeloxId"))
+                ?.uppercase(Locale.US)
+            val secret = sanitizeFriendSecret(entryObj.optNonNullString("proposedSecret"))
+            val createdAt = entryObj.optLong("createdAt", 0L)
+            if (targetId == null ||
+                secret == null ||
+                createdAt <= 0L ||
+                nowSec - createdAt > SENT_CLOUD_REQUEST_TTL_SEC
+            ) {
+                pruned = true
+                continue
+            }
+            if (map.size >= MAX_SENT_CLOUD_REQUESTS) {
+                pruned = true
+                continue
+            }
+            map[cleanId] = SentCloudRequestEntry(
+                targetVeloxId = targetId,
+                proposedSecret = secret,
+                createdAt = createdAt,
+            )
+        }
+        return map to pruned
+    }
+
+    private fun persistSentRequestsLocked(
+        prefs: android.content.SharedPreferences,
+        map: Map<String, SentCloudRequestEntry>,
+    ) {
+        if (map.isEmpty()) {
+            prefs.edit { remove(KEY_SENT_CLOUD_REQUEST_SECRETS) }
+            return
+        }
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(
+                k,
+                JSONObject()
+                    .put("targetVeloxId", v.targetVeloxId)
+                    .put("proposedSecret", v.proposedSecret)
+                    .put("createdAt", v.createdAt),
+            )
+        }
+        prefs.edit { putString(KEY_SENT_CLOUD_REQUEST_SECRETS, obj.toString()) }
+    }
+
+    private fun readHandledCloudRequestIdsLocked(
+        prefs: android.content.SharedPreferences,
+    ): Pair<LinkedHashMap<String, Long>, Boolean> {
+        val raw = prefs.getString(KEY_HANDLED_CLOUD_FRIEND_REQUEST_IDS, null)?.trim().orEmpty()
+        val map = LinkedHashMap<String, Long>()
+        if (raw.isEmpty()) return map to false
+        val obj = try {
+            JSONObject(raw)
+        } catch (_: JSONException) {
+            return map to true
+        }
+        val nowSec = System.currentTimeMillis() / 1_000L
+        var pruned = false
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val rawKey = keys.next()
+            val cleanId = sanitizeHexId(rawKey)?.lowercase(Locale.US)
+            val handledAt = obj.optLong(rawKey, 0L)
+            if (cleanId == null ||
+                handledAt <= 0L ||
+                nowSec - handledAt > HANDLED_CLOUD_REQUEST_TTL_SEC
+            ) {
+                pruned = true
+                continue
+            }
+            if (map.size >= MAX_HANDLED_CLOUD_REQUEST_IDS) {
+                pruned = true
+                continue
+            }
+            map[cleanId] = handledAt
+        }
+        return map to pruned
+    }
+
+    private fun persistHandledCloudRequestIdsLocked(
+        prefs: android.content.SharedPreferences,
+        map: Map<String, Long>,
+    ) {
+        if (map.isEmpty()) {
+            prefs.edit { remove(KEY_HANDLED_CLOUD_FRIEND_REQUEST_IDS) }
+            return
+        }
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        prefs.edit { putString(KEY_HANDLED_CLOUD_FRIEND_REQUEST_IDS, obj.toString()) }
+    }
+
+    fun updateSavedFriendInboxPubkey(
+        context: Context,
+        veloxId: String,
+        inboxPubkey: String,
+        userTag: String? = null,
+    ): List<SavedFriend>? = synchronized(friendsLock) {
+        val cleanId = veloxId.trim()
+        val cleanPubkey = sanitizeInboxKeyB64(inboxPubkey) ?: return null
+        val cleanTag = sanitizeUserTag(userTag)
+        if (cleanId.isEmpty()) return null
+        val existing = getSavedFriends(context)
+        var changed = false
+        val updated = existing.map { item ->
+            if (item.veloxId.equals(cleanId, ignoreCase = true)) {
+                val needPubkey = item.inboxPubkey != cleanPubkey
+                val needTag = cleanTag != null && item.userTag != cleanTag
+                if (needPubkey || needTag) {
+                    changed = true
+                    item.copy(
+                        inboxPubkey = cleanPubkey,
+                        userTag = cleanTag ?: item.userTag,
+                    )
+                } else {
+                    item
+                }
+            } else {
+                item
+            }
+        }
+        if (!changed) return null
+        persistFriendsLocked(context, updated)
+        updated
     }
 
     fun getPhoneHostCertSha256(context: Context): String? {
@@ -547,6 +1050,7 @@ object VeloxPrefs {
                 signalingServer = obj.optNonNullString("signalingServer"),
                 userTag = obj.optNonNullString("userTag"),
                 macAddress = obj.optNonNullString("macAddress") ?: obj.optNonNullString("mac"),
+                inboxPubkey = obj.optNonNullString("inboxPubkey"),
             )
             val sanitized = sanitizeFriend(candidate) ?: continue
             if (seenIds.add(sanitized.veloxId.lowercase(Locale.US))) {
@@ -590,6 +1094,7 @@ object VeloxPrefs {
                         publicEndpoint = mergedSanitized.publicEndpoint ?: item.publicEndpoint,
                         signalingServer = mergedSanitized.signalingServer ?: item.signalingServer,
                         macAddress = mergedSanitized.macAddress ?: item.macAddress,
+                        inboxPubkey = mergedSanitized.inboxPubkey ?: item.inboxPubkey,
                     )
                     if (replacedIndex < 0) {
                         updated.add(mergedSanitized)
@@ -609,10 +1114,15 @@ object VeloxPrefs {
                     if ((sameTs || sameName) && accessRank(item.access) <= incomingRank) {
                         val mergedTag = mergedSanitized.userTag ?: item.userTag
                         val mergedMac = mergedSanitized.macAddress ?: item.macAddress
-                        if (mergedTag != mergedSanitized.userTag || mergedMac != mergedSanitized.macAddress) {
+                        val mergedInbox = mergedSanitized.inboxPubkey ?: item.inboxPubkey
+                        if (mergedTag != mergedSanitized.userTag ||
+                            mergedMac != mergedSanitized.macAddress ||
+                            mergedInbox != mergedSanitized.inboxPubkey
+                        ) {
                             mergedSanitized = mergedSanitized.copy(
                                 userTag = mergedTag,
                                 macAddress = mergedMac,
+                                inboxPubkey = mergedInbox,
                             )
                             if (replacedIndex >= 0) {
                                 updated[replacedIndex] = mergedSanitized
@@ -968,6 +1478,7 @@ object VeloxPrefs {
             friend.signalingServer?.let { obj.put("signalingServer", it) }
             friend.userTag?.let { obj.put("userTag", it) }
             friend.macAddress?.let { obj.put("macAddress", it) }
+            friend.inboxPubkey?.let { obj.put("inboxPubkey", it) }
             array.put(obj)
         }
         prefs.edit().apply {
@@ -1202,8 +1713,86 @@ object VeloxPrefs {
             },
             userTag = sanitizeUserTag(friend.userTag),
             macAddress = normalizeMacAddress(friend.macAddress),
+            inboxPubkey = sanitizeInboxKeyB64(friend.inboxPubkey),
         )
     }
+
+    private fun sanitizePendingCloudRequest(
+        req: PendingCloudFriendRequest,
+    ): PendingCloudFriendRequest? {
+        val cleanReqId = sanitizeHexId(req.requestId) ?: return null
+        val cleanFromId = sanitizeVeloxId(req.fromVeloxId) ?: return null
+        val cleanTag = sanitizeUserTag(req.fromTag) ?: return null
+        val cleanCert = sanitizeFingerprint(req.fromCertSha256) ?: return null
+        val cleanPubkey = sanitizeInboxKeyB64(req.fromInboxPubkey) ?: return null
+        val cleanSecret = sanitizeFriendSecret(req.proposedSecret) ?: return null
+        val cleanName = sanitizeLabel(req.fromName, 64) ?: cleanTag
+        val cleanOs = sanitizeLabel(req.fromOs, 24)?.lowercase(Locale.US) ?: "windows"
+        val cleanSecCode = sanitizeDisplayText(req.securityCode, 24).orEmpty()
+        val cleanPort = req.fromPort.takeIf { it in 1..65_535 } ?: DEFAULT_PORT
+        return PendingCloudFriendRequest(
+            requestId = cleanReqId,
+            fromVeloxId = cleanFromId,
+            fromTag = cleanTag,
+            fromName = cleanName,
+            fromOs = cleanOs,
+            fromCertSha256 = cleanCert,
+            fromInboxPubkey = cleanPubkey,
+            securityCode = cleanSecCode,
+            proposedSecret = cleanSecret,
+            fromLanIp = sanitizeEndpointToken(req.fromLanIp),
+            fromTailscaleIp = sanitizeEndpointToken(req.fromTailscaleIp),
+            fromPubAddr = sanitizeEndpointToken(req.fromPubAddr),
+            fromPort = cleanPort,
+            createdAt = req.createdAt.coerceAtLeast(0L),
+        )
+    }
+
+    private fun sanitizeHexId(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length !in 12..64) return null
+        if (!trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        return trimmed
+    }
+
+    fun sanitizeInboxKeyB64(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length !in 16..128) return null
+        if (!trimmed.all {
+                it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' ||
+                    it == '+' || it == '/' || it == '=' || it == '_' || it == '-'
+            }
+        ) {
+            return null
+        }
+        return trimmed
+    }
+
+    private fun sanitizeCloudOwnerToken(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length !in 32..128) return null
+        if (!trimmed.all {
+                it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-'
+            }
+        ) {
+            return null
+        }
+        return trimmed
+    }
+
+    private fun generateFallbackHexToken48(): String {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        return buildString(48) {
+            for (b in bytes) {
+                val v = b.toInt() and 0xFF
+                append(LOWER_HEX_CHARS[v ushr 4])
+                append(LOWER_HEX_CHARS[v and 0x0F])
+            }
+        }
+    }
+
+    private const val LOWER_HEX_CHARS = "0123456789abcdef"
 
     private fun sanitizeHostToken(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
