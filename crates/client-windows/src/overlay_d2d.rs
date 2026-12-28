@@ -1103,6 +1103,7 @@ mod win_impl {
         OverlayResolutionChoice, OverlayView, CLIPBOARD_LIST_VISIBLE_ROWS, OVERLAY_MARGIN_DIP,
         REMOTE_LIST_VISIBLE_ROWS,
     };
+    use crate::i18n::{pick, tr};
 
     const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
@@ -1545,8 +1546,8 @@ mod win_impl {
                         if let Some(toast) = vm.transfer.active_toast() {
                             let is_ok = (vm.transfer.finished && vm.transfer.success)
                                 || toast.starts_with('✓')
-                                || toast == "Appunto inviato al PC"
-                                || toast == "Link aperto sul PC";
+                                || toast == tr("Appunto inviato al PC")
+                                || toast == tr("Link aperto sul PC");
                             let (bg, border, fg) = if is_ok {
                                 (
                                     if hot { C_TOAST_OK_HOVER } else { C_TOAST_OK_BG },
@@ -1576,7 +1577,7 @@ mod win_impl {
                                 1.2,
                             );
                             self.draw_text(
-                                "⇄ File",
+                                tr("⇄ File"),
                                 &self.formats.pill,
                                 pill,
                                 if hot { C_CYAN } else { C_TEXT_PRIMARY },
@@ -1635,25 +1636,25 @@ mod win_impl {
 
             // Section labels
             self.draw_text(
-                "QUALITÀ",
+                tr("QUALITÀ"),
                 &self.formats.section,
                 DipRect::new(12.0, layout.quality_label_y, 160.0, 14.0),
                 C_TEXT_SECONDARY,
             );
             self.draw_text(
-                "MONITOR",
+                tr("MONITOR"),
                 &self.formats.section,
                 DipRect::new(12.0, layout.monitor_label_y, 160.0, 14.0),
                 C_TEXT_SECONDARY,
             );
             self.draw_text(
-                "RISOLUZIONE HOST",
+                tr("RISOLUZIONE HOST"),
                 &self.formats.section,
                 DipRect::new(12.0, layout.resolution_label_y, 180.0, 14.0),
                 C_TEXT_SECONDARY,
             );
             self.draw_text(
-                "CONTROLLI RAPIDI",
+                tr("CONTROLLI RAPIDI"),
                 &self.formats.section,
                 DipRect::new(12.0, layout.toggles_label_y, 180.0, 14.0),
                 C_TEXT_SECONDARY,
@@ -1713,7 +1714,7 @@ mod win_impl {
                         let active = vm.resolution_choice == choice;
                         let label = match choice {
                             OverlayResolutionChoice::KeepHost => "Host",
-                            OverlayResolutionChoice::MatchClient => "Adatta",
+                            OverlayResolutionChoice::MatchClient => tr("Adatta"),
                             OverlayResolutionChoice::Fixed1080p => "1080p",
                         };
                         self.draw_segmented_pill(
@@ -1754,7 +1755,7 @@ mod win_impl {
                         self.draw_toggle_row(
                             region.rect,
                             "Audio",
-                            if vm.audio_muted { "Muto" } else { "ON" },
+                            if vm.audio_muted { tr("Muto") } else { "ON" },
                             !vm.audio_muted,
                             is_hover || is_press,
                         );
@@ -1762,7 +1763,7 @@ mod win_impl {
                     OverlayAction::ToggleMicrophone => {
                         self.draw_toggle_row(
                             region.rect,
-                            "Microfono",
+                            tr("Microfono"),
                             if vm.mic_enabled { "ON" } else { "OFF" },
                             vm.mic_enabled,
                             is_hover || is_press,
@@ -1772,7 +1773,7 @@ mod win_impl {
                         let is_444 = vm.chroma_mode == super::ChromaMode::Sharp444;
                         self.draw_toggle_row(
                             region.rect,
-                            "Nitidezza 4:4:4",
+                            tr("Nitidezza 4:4:4"),
                             if is_444 { "4:4:4" } else { "4:2:0" },
                             is_444,
                             is_hover || is_press,
@@ -1781,7 +1782,7 @@ mod win_impl {
                     OverlayAction::TogglePrivacyMode => {
                         self.draw_toggle_row(
                             region.rect,
-                            "Schermo Nero PC (Privacy)",
+                            tr("Schermo Nero PC (Privacy)"),
                             if vm.privacy_mode_enabled { "ON" } else { "OFF" },
                             vm.privacy_mode_enabled,
                             is_hover || is_press,
@@ -1790,8 +1791,8 @@ mod win_impl {
                     OverlayAction::ToggleFullscreen => {
                         self.draw_toggle_row(
                             region.rect,
-                            "Finestra / Fullscreen (F11)",
-                            if vm.is_fullscreen { "Full" } else { "Finestra" },
+                            tr("Finestra / Fullscreen (F11)"),
+                            if vm.is_fullscreen { "Full" } else { tr("Finestra") },
                             vm.is_fullscreen,
                             is_hover || is_press,
                         );
@@ -1810,7 +1811,7 @@ mod win_impl {
                             1.1,
                         );
                         self.draw_text(
-                            "File & Progetti (Ag-Sync) →",
+                            tr("File & Progetti (Ag-Sync) →"),
                             &self.formats.row_label,
                             DipRect::new(
                                 region.rect.x + 10.0,
@@ -1850,7 +1851,7 @@ mod win_impl {
                         };
                         self.fill_and_stroke_rounded(region.rect, 7.0, bg, border, 1.0);
                         self.draw_text(
-                            "Cronologia Appunti →",
+                            tr("Cronologia Appunti →"),
                             &self.formats.row_label,
                             DipRect::new(
                                 region.rect.x + 10.0,
@@ -1909,7 +1910,7 @@ mod win_impl {
                             C_ROSE_BORDER,
                             1.0,
                         );
-                        self.draw_text("Disconnetti", &self.formats.pill, region.rect, C_ROSE);
+                        self.draw_text(tr("Disconnetti"), &self.formats.pill, region.rect, C_ROSE);
                     }
                     _ => {}
                 }
@@ -1929,14 +1930,14 @@ mod win_impl {
 
             // Title centered between Back and Close buttons
             self.draw_text(
-                "File & Progetti",
+                tr("File & Progetti"),
                 &self.formats.title_center,
                 DipRect::new(98.0, 10.0, layout.width_dip - 140.0, 24.0),
                 C_TEXT_PRIMARY,
             );
             // Drag & Drop + bidirectional transfer hint
             self.draw_text(
-                "Trascina qui, usa Ctrl+C/V o scegli file/progetto",
+                tr("Trascina qui, usa Ctrl+C/V o scegli file/progetto"),
                 &self.formats.small_left,
                 fl.hint_rect,
                 C_TEXT_MUTED,
@@ -1944,13 +1945,13 @@ mod win_impl {
 
             // Section titles
             self.draw_text(
-                "INVIA → PC CONTROLLATO",
+                tr("INVIA → PC CONTROLLATO"),
                 &self.formats.section,
                 DipRect::new(12.0, fl.send_label_y, 260.0, 14.0),
                 C_TEXT_SECONDARY,
             );
             self.draw_text(
-                "STATO TRASFERIMENTO",
+                tr("STATO TRASFERIMENTO"),
                 &self.formats.section,
                 DipRect::new(12.0, fl.status_label_y, 220.0, 14.0),
                 C_TEXT_SECONDARY,
@@ -1981,7 +1982,7 @@ mod win_impl {
             let (headline, headline_color, pct_label, bar_color, bar_frac, subline) = if t.active {
                 let dir_label = match t.direction {
                     Some(FileTransferDirection::Download) => "↓ Download",
-                    _ => "↑ Invio",
+                    _ => tr("↑ Invio"),
                 };
                 let head = if t.root_name.is_empty() {
                     format!("{dir_label}...")
@@ -1989,13 +1990,12 @@ mod win_impl {
                     format!("{dir_label}: {}", t.root_name)
                 };
                 let mut sub = if t.total_files == 0 {
-                    "Preparazione trasferimento...".to_owned()
+                    tr("Preparazione trasferimento...").to_owned()
                 } else if t.current_file.is_empty() {
-                    format!(
-                        "{}/{} file · {}",
-                        t.files_done,
-                        t.total_files,
-                        format_transfer_speed(t.bytes_per_sec)
+                    let speed = format_transfer_speed(t.bytes_per_sec);
+                    pick(
+                        format!("{}/{} file · {speed}", t.files_done, t.total_files),
+                        format!("{}/{} files · {speed}", t.files_done, t.total_files),
                     )
                 } else {
                     format!(
@@ -2021,35 +2021,42 @@ mod win_impl {
                 let head = if let Some(ref toast) = t.toast_text {
                     toast.clone()
                 } else if t.root_name.is_empty() {
-                    "✓ Salvato (SHA-256 OK)".to_owned()
+                    tr("✓ Salvato (SHA-256 OK)").to_owned()
                 } else {
-                    format!("✓ Salvato (SHA-256 OK): {}", t.root_name)
+                    pick(
+                        format!("✓ Salvato (SHA-256 OK): {}", t.root_name),
+                        format!("✓ Saved (SHA-256 OK): {}", t.root_name),
+                    )
                 };
                 let mut sub = if let Some(ref saved) = t.saved_path {
                     saved.clone()
                 } else {
-                    format!(
-                        "{} file · {}",
-                        t.files_done.max(t.total_files),
-                        format_byte_size(t.total_bytes)
+                    let count = t.files_done.max(t.total_files);
+                    let size = format_byte_size(t.total_bytes);
+                    pick(
+                        format!("{count} file · {size}"),
+                        format!("{count} files · {size}"),
                     )
                 };
                 if t.excluded_dirs > 0 {
-                    sub.push_str(&format!(" · escluse {} dir", t.excluded_dirs));
+                    sub.push_str(&pick(
+                        format!(" · escluse {} dir", t.excluded_dirs),
+                        format!(" · excluded {} dirs", t.excluded_dirs),
+                    ));
                 }
                 (head, C_EMERALD, "100%".to_owned(), C_EMERALD, 1.0, sub)
             } else if t.finished && !t.success {
                 let err_msg = t
                     .error
                     .as_deref()
-                    .unwrap_or("Trasferimento non riuscito");
+                    .unwrap_or(tr("Trasferimento non riuscito"));
                 (
                     format!("✕ {err_msg}"),
                     C_ROSE,
                     "ERR".to_owned(),
                     C_ROSE,
                     1.0,
-                    "Riprova o controlla i permessi della cartella".to_owned(),
+                    tr("Riprova o controlla i permessi della cartella").to_owned(),
                 )
             } else if let Some(ref toast) = t.toast_text {
                 (
@@ -2058,16 +2065,16 @@ mod win_impl {
                     String::new(),
                     C_CYAN,
                     0.0,
-                    "Ag-Sync pronto · SHA-256 + backup automatico".to_owned(),
+                    tr("Ag-Sync pronto · SHA-256 + backup automatico").to_owned(),
                 )
             } else {
                 (
-                    "Pronto per invio o download Ag-Sync".to_owned(),
+                    tr("Pronto per invio o download Ag-Sync").to_owned(),
                     C_TEXT_PRIMARY,
                     String::new(),
                     C_CYAN,
                     0.0,
-                    "SHA-256 · staging atomico · backup automatico".to_owned(),
+                    tr("SHA-256 · staging atomico · backup automatico").to_owned(),
                 )
             };
 
@@ -2095,7 +2102,7 @@ mod win_impl {
 
             // Browse section header + scroll range indicator + 1-click download hint
             self.draw_text(
-                "SCARICA ← PC CONTROLLATO",
+                tr("SCARICA ← PC CONTROLLATO"),
                 &self.formats.section,
                 DipRect::new(12.0, fl.browse_label_y, 210.0, 14.0),
                 C_TEXT_SECONDARY,
@@ -2112,9 +2119,9 @@ mod win_impl {
                 );
             }
             let browse_hint = if vm.remote_dir.current_path.is_empty() {
-                "Clicca una cartella per aprirla · clicca un file o ↓ per scaricare"
+                tr("Clicca una cartella per aprirla · clicca un file o ↓ per scaricare")
             } else {
-                "Clicca un file per scaricarlo (Ctrl+V) · clicca cartella o ↓"
+                tr("Clicca un file per scaricarlo (Ctrl+V) · clicca cartella o ↓")
             };
             self.draw_text(
                 browse_hint,
@@ -2126,7 +2133,7 @@ mod win_impl {
             // Current remote path pill
             self.fill_and_stroke_rounded(fl.path_pill_rect, 5.0, C_INSET_BG, C_INSET_BORDER, 1.0);
             let path_display = if vm.remote_dir.current_path.is_empty() {
-                "Radici Host"
+                tr("Radici Host")
             } else {
                 vm.remote_dir.current_path.as_str()
             };
@@ -2147,7 +2154,7 @@ mod win_impl {
 
             if vm.remote_dir.loading {
                 self.draw_text(
-                    "Caricamento cartella remota...",
+                    tr("Caricamento cartella remota..."),
                     &self.formats.stats,
                     fl.list_box_rect,
                     C_CYAN,
@@ -2166,7 +2173,7 @@ mod win_impl {
                 );
             } else if vm.remote_dir.entries.is_empty() {
                 self.draw_text(
-                    "Premi 'Radici / Aggiorna' per sfogliare il PC controllato",
+                    tr("Premi 'Radici / Aggiorna' per sfogliare il PC controllato"),
                     &self.formats.stats,
                     fl.list_box_rect,
                     C_TEXT_MUTED,
@@ -2331,7 +2338,7 @@ mod win_impl {
                             1.0,
                         );
                         self.draw_text(
-                            "← Indietro",
+                            tr("← Indietro"),
                             &self.formats.pill,
                             region.rect,
                             C_TEXT_PRIMARY,
@@ -2359,7 +2366,7 @@ mod win_impl {
                             C_PILL_ACTIVE_BORDER,
                             1.1,
                         );
-                        self.draw_text("Invia File →", &self.formats.pill, region.rect, C_CYAN);
+                        self.draw_text(tr("Invia File →"), &self.formats.pill, region.rect, C_CYAN);
                     }
                     OverlayAction::SendFolder => {
                         self.fill_and_stroke_rounded(
@@ -2374,7 +2381,7 @@ mod win_impl {
                             1.1,
                         );
                         self.draw_text(
-                            "Invia Progetto →",
+                            tr("Invia Progetto →"),
                             &self.formats.pill,
                             region.rect,
                             C_CYAN,
@@ -2397,7 +2404,7 @@ mod win_impl {
                         let state_txt = if vm.smart_exclude {
                             "ON · no build/deps"
                         } else {
-                            "OFF · tutto"
+                            tr("OFF · tutto")
                         };
                         self.draw_text(
                             state_txt,
@@ -2423,7 +2430,7 @@ mod win_impl {
                             C_ROSE_BORDER,
                             1.0,
                         );
-                        self.draw_text("Annulla", &self.formats.pill, region.rect, C_ROSE);
+                        self.draw_text(tr("Annulla"), &self.formats.pill, region.rect, C_ROSE);
                     }
                     OverlayAction::OpenReceivedFolder => {
                         self.fill_and_stroke_rounded(
@@ -2434,9 +2441,9 @@ mod win_impl {
                             1.0,
                         );
                         let lbl = if vm.transfer.active {
-                            "Apri Ricevuti"
+                            tr("Apri Ricevuti")
                         } else {
-                            "Apri Cartella Ricevuti"
+                            tr("Apri Cartella Ricevuti")
                         };
                         self.draw_text(lbl, &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
@@ -2449,7 +2456,7 @@ mod win_impl {
                             1.0,
                         );
                         self.draw_text(
-                            "Radici / Aggiorna",
+                            tr("Radici / Aggiorna"),
                             &self.formats.pill,
                             region.rect,
                             C_CYAN,
@@ -2470,7 +2477,7 @@ mod win_impl {
                             1.0,
                         );
                         self.draw_text(
-                            "↑ Su",
+                            tr("↑ Su"),
                             &self.formats.pill,
                             region.rect,
                             if enabled {
@@ -2543,7 +2550,7 @@ mod win_impl {
 
             // Title centered between Back and Svuota/Close buttons
             self.draw_text(
-                "Cronologia Appunti",
+                tr("Cronologia Appunti"),
                 &self.formats.title_center,
                 DipRect::new(94.0, 10.0, 168.0, 24.0),
                 C_TEXT_PRIMARY,
@@ -2552,9 +2559,9 @@ mod win_impl {
             // Subtitle row: active toast (when triggered) or `Cronologia Appunti (ultimi 20)` + count/range
             if let Some(toast) = vm.transfer.active_toast() {
                 let is_ok = toast.starts_with('✓')
-                    || toast == "Appunto inviato al PC"
-                    || toast == "Link aperto sul PC"
-                    || toast == "Cronologia appunti svuotata";
+                    || toast == tr("Appunto inviato al PC")
+                    || toast == tr("Link aperto sul PC")
+                    || toast == tr("Cronologia appunti svuotata");
                 let (bg, border, fg) = if is_ok {
                     (C_TOAST_OK_BG, C_TOAST_OK_BORDER, C_EMERALD)
                 } else {
@@ -2582,7 +2589,7 @@ mod win_impl {
                     format!("{total}/20")
                 };
                 self.draw_text(
-                    "Cronologia Appunti (ultimi 20)",
+                    tr("Cronologia Appunti (ultimi 20)"),
                     &self.formats.section,
                     DipRect::new(
                         cl.subtitle_rect.x,
@@ -2608,9 +2615,9 @@ mod win_impl {
             // Hint bar
             let allow_open_url = vm.host_platform != PlatformKind::Android;
             let hint_txt = if allow_open_url {
-                "Clicca per inviare al PC · Apri apre i link sul PC remoto"
+                tr("Clicca per inviare al PC · Apri apre i link sul PC remoto")
             } else {
-                "Clicca un appunto per inviarlo al dispositivo remoto"
+                tr("Clicca un appunto per inviarlo al dispositivo remoto")
             };
             self.draw_text(hint_txt, &self.formats.small_left, cl.hint_rect, C_TEXT_MUTED);
 
@@ -2619,7 +2626,7 @@ mod win_impl {
 
             if vm.clipboard_history.entries.is_empty() {
                 self.draw_text(
-                    "Nessun appunto in cronologia (copia testo su PC o Host)",
+                    tr("Nessun appunto in cronologia (copia testo su PC o Host)"),
                     &self.formats.stats,
                     DipRect::new(
                         cl.list_box_rect.x + 10.0,
@@ -2669,7 +2676,7 @@ mod win_impl {
                     let (origin_txt, origin_color) = if item.from_remote {
                         ("← Host", C_CYAN)
                     } else {
-                        ("→ Tu", C_EMERALD)
+                        (tr("→ Tu"), C_EMERALD)
                     };
                     self.draw_text(
                         origin_txt,
@@ -2708,7 +2715,7 @@ mod win_impl {
                             },
                             1.0,
                         );
-                        self.draw_text("Apri", &self.formats.pill, open_rect, C_CYAN);
+                        self.draw_text(tr("Apri"), &self.formats.pill, open_rect, C_CYAN);
                     }
                 }
             }
@@ -2726,7 +2733,7 @@ mod win_impl {
                             1.0,
                         );
                         self.draw_text(
-                            "← Indietro",
+                            tr("← Indietro"),
                             &self.formats.pill,
                             region.rect,
                             C_TEXT_PRIMARY,
@@ -2750,7 +2757,7 @@ mod win_impl {
                             1.0,
                         );
                         self.draw_text(
-                            "Svuota",
+                            tr("Svuota"),
                             &self.formats.pill,
                             region.rect,
                             if has_items {

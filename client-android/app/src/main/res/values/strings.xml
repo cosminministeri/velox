@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Velox</string>
-    <string name="accessibility_service_label">Velox Remote Input</string>
-    <string name="accessibility_service_description">Allows a paired Velox desktop host to inject touch gestures and system navigation actions while Phone Host mode is active.</string>
+    <string name="accessibility_service_label">Input remoto Velox</string>
+    <string name="accessibility_service_description">Consente a un PC Velox abbinato di inviare gesti touch e azioni di navigazione di sistema mentre la modalità Phone Host è attiva.</string>
     <string name="screen_host_channel_name">Velox Phone Host</string>
-    <string name="screen_host_channel_description">Ongoing notification shown while this phone is sharing its screen in Velox Phone Host mode.</string>
-    <string name="screen_host_notification_title">Velox Phone Host active</string>
-    <string name="screen_host_notification_text">Screen sharing session is running. Tap to open Velox.</string>
-    <string name="screen_host_notification_stop">Stop</string>
+    <string name="screen_host_channel_description">Notifica attiva mentre questo telefono condivide lo schermo in modalità Velox Phone Host.</string>
+    <string name="screen_host_notification_title">Velox Phone Host attivo</string>
+    <string name="screen_host_notification_text">Condivisione schermo in corso. Tocca per aprire Velox.</string>
+    <string name="screen_host_notification_stop">Interrompi</string>
+    <string name="share_to_pc_label">Invia al PC con Velox</string>
+    <string name="clipboard_tile_label">Appunti Velox</string>
 </resources>

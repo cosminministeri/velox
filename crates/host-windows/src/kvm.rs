@@ -1014,9 +1014,15 @@ mod platform {
     ) -> Result<(QuicClientSession, tokio_mpsc::Receiver<ClientEvent>), String> {
         let candidates = ordered_kvm_candidate_addrs(friend);
         if candidates.is_empty() {
-            return Err(format!(
-                "Nessun indirizzo disponibile per {} (apri Velox su entrambi i dispositivi).",
-                friend.name
+            return Err(crate::i18n::pick(
+                format!(
+                    "Nessun indirizzo disponibile per {} (apri Velox su entrambi i dispositivi).",
+                    friend.name
+                ),
+                format!(
+                    "No address available for {} (open Velox on both devices).",
+                    friend.name
+                ),
             ));
         }
 
@@ -1031,7 +1037,7 @@ mod platform {
             pairing_code: Some(friend.friend_secret.clone()),
         };
 
-        let mut last_err = String::from("connessione non riuscita");
+        let mut last_err = crate::i18n::tr("connessione non riuscita").to_owned();
         for (label, raw_addr) in candidates {
             let resolved_addrs: Vec<SocketAddr> = match raw_addr.parse::<SocketAddr>() {
                 Ok(sa) => vec![sa],
@@ -1071,7 +1077,10 @@ mod platform {
             }
         }
 
-        Err(format!("KVM impossibile collegarsi a {}: {last_err}", friend.name))
+        Err(crate::i18n::pick(
+            format!("KVM impossibile collegarsi a {}: {last_err}", friend.name),
+            format!("KVM unable to connect to {}: {last_err}", friend.name),
+        ))
     }
 
     fn post_thread_message_with_retry(tid: u32, msg: u32) -> bool {
@@ -1113,7 +1122,10 @@ mod platform {
             .enable_all()
             .build()
         else {
-            status_cb("KVM: impossibile inizializzare runtime di rete.".to_owned(), true);
+            status_cb(
+                crate::i18n::tr("KVM: impossibile inizializzare runtime di rete.").to_owned(),
+                true,
+            );
             post_force_disengage_to_hook(&hook_tid, &force_disengage_requested);
             return;
         };
@@ -1141,7 +1153,16 @@ mod platform {
                             KvmNetCmd::EngageAndSyncClipboard { initial_move } => {
                                 if session.is_none() {
                                     status_cb(
-                                        format!("KVM: connessione a {}...", config.target_friend.name),
+                                        crate::i18n::pick(
+                                            format!(
+                                                "KVM: connessione a {}...",
+                                                config.target_friend.name
+                                            ),
+                                            format!(
+                                                "KVM: connecting to {}...",
+                                                config.target_friend.name
+                                            ),
+                                        ),
                                         false,
                                     );
                                     let connect_res = tokio::select! {
@@ -1154,7 +1175,16 @@ mod platform {
                                             session = Some(new_sess);
                                             event_rx = Some(new_ev_rx);
                                             status_cb(
-                                                format!("KVM attivo su {} (Esc×3 o Ctrl+Alt+S per uscire)", config.target_friend.name),
+                                                crate::i18n::pick(
+                                                    format!(
+                                                        "KVM attivo su {} (Esc×3 o Ctrl+Alt+S per uscire)",
+                                                        config.target_friend.name
+                                                    ),
+                                                    format!(
+                                                        "KVM active on {} (Esc×3 or Ctrl+Alt+S to exit)",
+                                                        config.target_friend.name
+                                                    ),
+                                                ),
                                                 false,
                                             );
                                         }
@@ -1167,7 +1197,16 @@ mod platform {
                                     }
                                 } else {
                                     status_cb(
-                                        format!("KVM attivo su {} (Esc×3 o Ctrl+Alt+S per uscire)", config.target_friend.name),
+                                        crate::i18n::pick(
+                                            format!(
+                                                "KVM attivo su {} (Esc×3 o Ctrl+Alt+S per uscire)",
+                                                config.target_friend.name
+                                            ),
+                                            format!(
+                                                "KVM active on {} (Esc×3 or Ctrl+Alt+S to exit)",
+                                                config.target_friend.name
+                                            ),
+                                        ),
                                         false,
                                     );
                                 }
@@ -1187,7 +1226,16 @@ mod platform {
                                         }
                                         event_rx = None;
                                         status_cb(
-                                            format!("KVM disconnesso da {}.", config.target_friend.name),
+                                            crate::i18n::pick(
+                                                format!(
+                                                    "KVM disconnesso da {}.",
+                                                    config.target_friend.name
+                                                ),
+                                                format!(
+                                                    "KVM disconnected from {}.",
+                                                    config.target_friend.name
+                                                ),
+                                            ),
                                             true,
                                         );
                                         post_force_disengage_to_hook(&hook_tid, &force_disengage_requested);
@@ -1234,7 +1282,16 @@ mod platform {
                                         }
                                         event_rx = None;
                                         status_cb(
-                                            format!("KVM: connessione persa con {}.", config.target_friend.name),
+                                            crate::i18n::pick(
+                                                format!(
+                                                    "KVM: connessione persa con {}.",
+                                                    config.target_friend.name
+                                                ),
+                                                format!(
+                                                    "KVM: connection lost with {}.",
+                                                    config.target_friend.name
+                                                ),
+                                            ),
                                             true,
                                         );
                                         post_force_disengage_to_hook(&hook_tid, &force_disengage_requested);
@@ -1252,18 +1309,39 @@ mod platform {
                                 }
                                 let msg = match reason {
                                     DisengageReason::ReturnEdge => {
-                                        format!("KVM pronto ({} → {})", config.edge.label_it(), config.target_friend.name)
+                                        let edge_lbl = crate::i18n::tr(config.edge.label_it());
+                                        crate::i18n::pick(
+                                            format!(
+                                                "KVM pronto ({edge_lbl} → {})",
+                                                config.target_friend.name
+                                            ),
+                                            format!(
+                                                "KVM ready ({edge_lbl} → {})",
+                                                config.target_friend.name
+                                            ),
+                                        )
                                     }
-                                    DisengageReason::HotkeyToggle => {
-                                        "KVM disattivato (Ctrl+Alt+S) · cursore locale".to_owned()
+                                    DisengageReason::HotkeyToggle => crate::i18n::tr(
+                                        "KVM disattivato (Ctrl+Alt+S) · cursore locale",
+                                    )
+                                    .to_owned(),
+                                    DisengageReason::EmergencyTripleEsc => crate::i18n::tr(
+                                        "KVM uscita di emergenza (Esc×3) · cursore locale",
+                                    )
+                                    .to_owned(),
+                                    DisengageReason::ConnectionLost => crate::i18n::pick(
+                                        format!(
+                                            "KVM disconnesso da {}.",
+                                            config.target_friend.name
+                                        ),
+                                        format!(
+                                            "KVM disconnected from {}.",
+                                            config.target_friend.name
+                                        ),
+                                    ),
+                                    DisengageReason::Stopped => {
+                                        crate::i18n::tr("KVM arrestato.").to_owned()
                                     }
-                                    DisengageReason::EmergencyTripleEsc => {
-                                        "KVM uscita di emergenza (Esc×3) · cursore locale".to_owned()
-                                    }
-                                    DisengageReason::ConnectionLost => {
-                                        format!("KVM disconnesso da {}.", config.target_friend.name)
-                                    }
-                                    DisengageReason::Stopped => "KVM arrestato.".to_owned(),
                                 };
                                 status_cb(msg, matches!(reason, DisengageReason::ConnectionLost));
                             }
@@ -1287,7 +1365,16 @@ mod platform {
                                     }
                                     event_rx = None;
                                     status_cb(
-                                        format!("KVM: connessione persa con {}.", config.target_friend.name),
+                                        crate::i18n::pick(
+                                            format!(
+                                                "KVM: connessione persa con {}.",
+                                                config.target_friend.name
+                                            ),
+                                            format!(
+                                                "KVM: connection lost with {}.",
+                                                config.target_friend.name
+                                            ),
+                                        ),
                                         true,
                                     );
                                     post_force_disengage_to_hook(&hook_tid, &force_disengage_requested);
@@ -1316,7 +1403,16 @@ mod platform {
                                 }
                                 event_rx = None;
                                 status_cb(
-                                    format!("KVM disconnesso da {}.", config.target_friend.name),
+                                    crate::i18n::pick(
+                                        format!(
+                                            "KVM disconnesso da {}.",
+                                            config.target_friend.name
+                                        ),
+                                        format!(
+                                            "KVM disconnected from {}.",
+                                            config.target_friend.name
+                                        ),
+                                    ),
                                     true,
                                 );
                                 post_force_disengage_to_hook(&hook_tid, &force_disengage_requested);
@@ -1384,12 +1480,14 @@ mod platform {
             F: Fn(String, bool) + Send + Sync + 'static,
         {
             if config.edge == KvmEdge::Off {
-                return Err("Bordo KVM disattivo.".to_owned());
+                return Err(crate::i18n::tr("Bordo KVM disattivo.").to_owned());
             }
-            config
-                .target_friend
-                .validate()
-                .map_err(|e| format!("Dispositivo KVM non valido: {e}"))?;
+            config.target_friend.validate().map_err(|e| {
+                crate::i18n::pick(
+                    format!("Dispositivo KVM non valido: {e}"),
+                    format!("Invalid KVM device: {e}"),
+                )
+            })?;
 
             let engaged = Arc::new(AtomicBool::new(false));
             let hook_tid = Arc::new(AtomicU32::new(0));
@@ -1424,7 +1522,12 @@ mod platform {
                         net_status_cb,
                     );
                 })
-                .map_err(|e| format!("Impossibile avviare thread rete KVM: {e}"))?;
+                .map_err(|e| {
+                    crate::i18n::pick(
+                        format!("Impossibile avviare thread rete KVM: {e}"),
+                        format!("Unable to start KVM network thread: {e}"),
+                    )
+                })?;
 
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<u32, String>>(1);
             let hook_edge = config.edge;
@@ -1549,7 +1652,10 @@ mod platform {
                     shutdown_flag.store(true, Ordering::Release);
                     shutdown_notify.notify_one();
                     let _ = net_thread.join();
-                    return Err(format!("Impossibile avviare thread hook KVM: {e}"));
+                    return Err(crate::i18n::pick(
+                        format!("Impossibile avviare thread hook KVM: {e}"),
+                        format!("Unable to start KVM hook thread: {e}"),
+                    ));
                 }
             };
 
@@ -1557,11 +1663,11 @@ mod platform {
 
             match ready_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(_tid)) => {
+                    let edge_lbl = crate::i18n::tr(config.edge.label_it());
                     status_cb(
-                        format!(
-                            "KVM pronto: {} → {}",
-                            config.edge.label_it(),
-                            config.target_friend.name
+                        crate::i18n::pick(
+                            format!("KVM pronto: {edge_lbl} → {}", config.target_friend.name),
+                            format!("KVM ready: {edge_lbl} → {}", config.target_friend.name),
                         ),
                         false,
                     );
@@ -1592,7 +1698,7 @@ mod platform {
                     shutdown_notify.notify_one();
                     let _ = hook_thread.join();
                     let _ = net_thread.join();
-                    Err("Timeout avvio hook KVM.".to_owned())
+                    Err(crate::i18n::tr("Timeout avvio hook KVM.").to_owned())
                 }
             }
         }

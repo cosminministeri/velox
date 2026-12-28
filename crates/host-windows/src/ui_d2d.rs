@@ -14,6 +14,8 @@ use std::ffi::c_void;
 use velox_core::protocol::ChromaMode;
 use velox_core::qr::QrCode;
 use velox_core::settings::{GraphicsEngine, KvmEdge, ResolutionMode, VeloxSettings};
+
+use crate::i18n::{pick, tr, UiLanguage};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -100,9 +102,9 @@ fn classify_approval_location_tone(location: &str) -> ApprovalLocationTone {
     if lower.contains("tailscale") {
         ApprovalLocationTone::Tailscale
     } else if lower.contains("lan")
-        || lower.contains("locale")
-        || lower.contains("localhost")
+        || lower.contains("local")
         || lower.contains("questo pc")
+        || lower.contains("this pc")
     {
         ApprovalLocationTone::LocalLan
     } else {
@@ -200,10 +202,13 @@ fn compute_pending_friend_card_layout(rc: DipRect) -> PendingFriendCardLayout {
 
 /// Scrollable Settings viewport (`y: 68..544`).
 pub const SETTINGS_VIEWPORT: DipRect = DipRect::new(PAD_X, 68.0, CONTENT_W, 476.0);
-const SETTINGS_GENERAL_CARD_H: f32 = 294.0;
-const SETTINGS_ADV_TOGGLE_Y: f32 = 308.0;
+const SETTINGS_GENERAL_ROW_H: f32 = 50.0;
+const SETTINGS_GENERAL_ROW_COUNT: usize = 6;
+const SETTINGS_GENERAL_CARD_H: f32 =
+    34.0 + (SETTINGS_GENERAL_ROW_COUNT as f32) * SETTINGS_GENERAL_ROW_H + 10.0;
+const SETTINGS_ADV_TOGGLE_Y: f32 = SETTINGS_GENERAL_CARD_H + 14.0;
 const SETTINGS_ADV_TOGGLE_H: f32 = 48.0;
-const SETTINGS_VIDEO_CARD_Y: f32 = 368.0;
+const SETTINGS_VIDEO_CARD_Y: f32 = SETTINGS_ADV_TOGGLE_Y + SETTINGS_ADV_TOGGLE_H + 12.0;
 const SETTINGS_VIDEO_ROW_H: f32 = 46.0;
 const SETTINGS_VIDEO_ROW_COUNT: usize = 17;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
@@ -469,6 +474,7 @@ pub enum DashboardHit {
     InstallOrElevateService,
     ToggleAdvancedSettings,
     // Settings — General
+    SettingLanguage(crate::i18n::UiLanguage),
     SettingAutoStartWindows(bool),
     SettingCloseToTray(bool),
     SettingHostAudio(bool),
@@ -755,30 +761,34 @@ fn advanced_video_rows_spec(
     selected_codec: usize,
 ) -> Vec<SettingRowSpec> {
     let fps_sub = if matches!(settings.host_fps, 30 | 60 | 120) {
-        "Frequenza fotogrammi cattura desktop".to_owned()
+        tr("Frequenza fotogrammi cattura desktop").to_owned()
     } else {
-        format!("Attuale: {} fps", settings.host_fps)
+        pick(
+            format!("Attuale: {} fps", settings.host_fps),
+            format!("Current: {} fps", settings.host_fps),
+        )
     };
     let bitrate_sub = if matches!(
         settings.host_max_bitrate_kbps,
         10_000 | 25_000 | 50_000 | 80_000
     ) {
-        "Limite massimo di banda video".to_owned()
+        tr("Limite massimo di banda video").to_owned()
     } else {
-        format!("Attuale: {} Mbps", settings.host_max_bitrate_kbps / 1000)
+        let mbps = settings.host_max_bitrate_kbps / 1000;
+        pick(format!("Attuale: {mbps} Mbps"), format!("Current: {mbps} Mbps"))
     };
     let fec_on = settings.host_fec_enabled || settings.client_fec_enabled;
     let exclude_sub = match settings.host_audio_exclude_process.as_deref() {
-        None => "Escludi chat vocale dall'audio del PC".to_owned(),
-        Some(p) if p.eq_ignore_ascii_case("discord.exe") => "Esclude discord.exe".to_owned(),
-        Some(p) if p.eq_ignore_ascii_case("ms-teams.exe") => "Esclude ms-teams.exe".to_owned(),
-        Some(other) => format!("Esclusa: {other}"),
+        None => tr("Escludi chat vocale dall'audio del PC").to_owned(),
+        Some(p) if p.eq_ignore_ascii_case("discord.exe") => tr("Esclude discord.exe").to_owned(),
+        Some(p) if p.eq_ignore_ascii_case("ms-teams.exe") => tr("Esclude ms-teams.exe").to_owned(),
+        Some(other) => pick(format!("Esclusa: {other}"), format!("Excluded: {other}")),
     };
 
     vec![
         SettingRowSpec {
-            title: "Qualità",
-            subtitle: "Profilo risoluzione e banda del viewer".to_owned(),
+            title: tr("Qualità"),
+            subtitle: tr("Profilo risoluzione e banda del viewer").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "4G 720p",
@@ -801,8 +811,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Codec Video",
-            subtitle: "Compressione hardware NVENC / MF (AV1 fallback auto)".to_owned(),
+            title: tr("Codec Video"),
+            subtitle: tr("Compressione hardware NVENC / MF (AV1 fallback auto)").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "H.264",
@@ -825,8 +835,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Motore grafico",
-            subtitle: "Renderer video PC Zero-Copy VRAM".to_owned(),
+            title: tr("Motore grafico"),
+            subtitle: tr("Renderer video PC Zero-Copy VRAM").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "DirectX 11",
@@ -843,7 +853,7 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "FPS Host",
+            title: tr("FPS Host"),
             subtitle: fps_sub,
             options: vec![
                 SettingOptionSpec {
@@ -867,8 +877,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "FPS Target",
-            subtitle: "Fluidità richiesta dal viewer (120 FPS = Ultra120)".to_owned(),
+            title: tr("FPS Target"),
+            subtitle: tr("Fluidità richiesta dal viewer (120 FPS = Ultra120)").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "60 FPS",
@@ -885,8 +895,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Nitidezza Testo",
-            subtitle: "Sottocampionamento croma per codice / UI (fallback auto)".to_owned(),
+            title: tr("Nitidezza Testo"),
+            subtitle: tr("Sottocampionamento croma per codice / UI (fallback auto)").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "Standard 4:2:0",
@@ -895,7 +905,7 @@ fn advanced_video_rows_spec(
                     active: settings.client_chroma_mode == ChromaMode::Standard420,
                 },
                 SettingOptionSpec {
-                    label: "4:4:4 Testo",
+                    label: tr("4:4:4 Testo"),
                     weight: 1.0,
                     hit: DashboardHit::SettingClientChromaMode(ChromaMode::Sharp444),
                     active: settings.client_chroma_mode == ChromaMode::Sharp444,
@@ -903,17 +913,17 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Privacy Mode (Schermo Nero PC)",
-            subtitle: "Oscura il monitor locale in sessione (Ctrl+Alt+P per uscire)".to_owned(),
+            title: tr("Privacy Mode (Schermo Nero PC)"),
+            subtitle: tr("Oscura il monitor locale in sessione (Ctrl+Alt+P per uscire)").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "Disattivo",
+                    label: tr("Disattivo"),
                     weight: 1.0,
                     hit: DashboardHit::SettingHostPrivacyModeDefault(false),
                     active: !settings.host_privacy_mode_default,
                 },
                 SettingOptionSpec {
-                    label: "Attivo",
+                    label: tr("Attivo"),
                     weight: 1.0,
                     hit: DashboardHit::SettingHostPrivacyModeDefault(true),
                     active: settings.host_privacy_mode_default,
@@ -921,7 +931,7 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Bitrate max",
+            title: tr("Bitrate max"),
             subtitle: bitrate_sub,
             options: vec![
                 SettingOptionSpec {
@@ -951,17 +961,17 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Risoluzione Host",
-            subtitle: "Adattamento display durante la sessione".to_owned(),
+            title: tr("Risoluzione Host"),
+            subtitle: tr("Adattamento display durante la sessione").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "Originale",
+                    label: tr("Originale"),
                     weight: 1.15,
                     hit: DashboardHit::SettingHostResolution(ResolutionMode::KeepHost),
                     active: settings.host_resolution_mode == ResolutionMode::KeepHost,
                 },
                 SettingOptionSpec {
-                    label: "Adatta",
+                    label: tr("Adatta"),
                     weight: 1.0,
                     hit: DashboardHit::SettingHostResolution(ResolutionMode::MatchClient),
                     active: settings.host_resolution_mode == ResolutionMode::MatchClient,
@@ -982,10 +992,10 @@ fn advanced_video_rows_spec(
         },
         SettingRowSpec {
             title: "V-Sync",
-            subtitle: "Sincronizzazione verticale del viewer".to_owned(),
+            subtitle: tr("Sincronizzazione verticale del viewer").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "OFF (Latenza min)",
+                    label: tr("OFF (Latenza min)"),
                     weight: 1.15,
                     hit: DashboardHit::SettingClientVsync(false),
                     active: !settings.client_vsync,
@@ -1000,7 +1010,7 @@ fn advanced_video_rows_spec(
         },
         SettingRowSpec {
             title: "FEC Anti-Packet-Loss",
-            subtitle: "Correzione pacchetti persi (Wi-Fi / 4G)".to_owned(),
+            subtitle: tr("Correzione pacchetti persi (Wi-Fi / 4G)").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "OFF",
@@ -1017,17 +1027,17 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Avvia viewer in finestra",
-            subtitle: "Modalità apertura alla connessione".to_owned(),
+            title: tr("Avvia viewer in finestra"),
+            subtitle: tr("Modalità apertura alla connessione").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "In finestra",
+                    label: tr("In finestra"),
                     weight: 1.0,
                     hit: DashboardHit::SettingClientWindowed(true),
                     active: settings.client_windowed_default,
                 },
                 SettingOptionSpec {
-                    label: "Schermo intero",
+                    label: tr("Schermo intero"),
                     weight: 1.0,
                     hit: DashboardHit::SettingClientWindowed(false),
                     active: !settings.client_windowed_default,
@@ -1035,17 +1045,17 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Mostra Stats HUD",
-            subtitle: "Telemetria latenza Enc / Dec / Net ms".to_owned(),
+            title: tr("Mostra Stats HUD"),
+            subtitle: tr("Telemetria latenza Enc / Dec / Net ms").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "Nascosto",
+                    label: tr("Nascosto"),
                     weight: 1.0,
                     hit: DashboardHit::SettingClientHud(false),
                     active: !settings.client_show_stats_hud,
                 },
                 SettingOptionSpec {
-                    label: "Visibile",
+                    label: tr("Visibile"),
                     weight: 1.0,
                     hit: DashboardHit::SettingClientHud(true),
                     active: settings.client_show_stats_hud,
@@ -1053,8 +1063,8 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Mouse relativo",
-            subtitle: "Cursore bloccato per giochi FPS / 3D".to_owned(),
+            title: tr("Mouse relativo"),
+            subtitle: tr("Cursore bloccato per giochi FPS / 3D").to_owned(),
             options: vec![
                 SettingOptionSpec {
                     label: "OFF (Desktop)",
@@ -1071,11 +1081,11 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Escludi app audio",
+            title: tr("Escludi app audio"),
             subtitle: exclude_sub,
             options: vec![
                 SettingOptionSpec {
-                    label: "Nessuna",
+                    label: tr("Nessuna"),
                     weight: 1.0,
                     hit: DashboardHit::SettingHostAudioExclude(0),
                     active: settings.host_audio_exclude_process.is_none(),
@@ -1101,11 +1111,11 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Accesso pubblico WAN",
-            subtitle: "Apre porta router via UPnP (OFF = Stealth)".to_owned(),
+            title: tr("Accesso pubblico WAN"),
+            subtitle: tr("Apre porta router via UPnP (OFF = Stealth)").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "OFF (Sicuro)",
+                    label: tr("OFF (Sicuro)"),
                     weight: 1.0,
                     hit: DashboardHit::SettingHostAllowPublicWan(false),
                     active: !settings.host_allow_public_wan,
@@ -1119,17 +1129,17 @@ fn advanced_video_rows_spec(
             ],
         },
         SettingRowSpec {
-            title: "Directory Globale (Ricerca nel mondo)",
-            subtitle: "Trova amici e connettiti ovunque (E2E zero-knowledge)".to_owned(),
+            title: tr("Directory Globale (Ricerca nel mondo)"),
+            subtitle: tr("Trova amici e connettiti ovunque (E2E zero-knowledge)").to_owned(),
             options: vec![
                 SettingOptionSpec {
-                    label: "OFF (Solo LAN)",
+                    label: tr("OFF (Solo LAN)"),
                     weight: 1.0,
                     hit: DashboardHit::SettingCloudSignalingEnabled(false),
                     active: !settings.cloud_signaling_enabled,
                 },
                 SettingOptionSpec {
-                    label: "ON (Globale)",
+                    label: tr("ON (Globale)"),
                     weight: 1.0,
                     hit: DashboardHit::SettingCloudSignalingEnabled(true),
                     active: settings.cloud_signaling_enabled,
@@ -1501,7 +1511,7 @@ impl D2dUiRenderer {
             if set_hov { C_CYAN } else { C_TEXT_SECONDARY },
         );
         self.draw_text(
-            "Impostazioni",
+            tr("Impostazioni"),
             &self.formats.body_center_bold,
             DipRect::new(set_rc.x + 26.0, set_rc.y, set_rc.w - 32.0, set_rc.h),
             C_TEXT_PRIMARY,
@@ -1516,7 +1526,7 @@ impl D2dUiRenderer {
 
         // Left: Device Name + Always-Visible `#XXXXX` User Tag + 1-Click Rinomina & Copia Tag
         self.draw_text(
-            "QUESTO PC",
+            tr("QUESTO PC"),
             &self.formats.section,
             DipRect::new(42.0, 72.0, 120.0, 14.0),
             C_TEXT_MUTED,
@@ -1536,7 +1546,7 @@ impl D2dUiRenderer {
         let ren_rc = RECT_BTN_RENAME;
         let ren_hov = vm.hovered == Some(DashboardHit::RenameThisPc);
         let ren_prs = vm.pressed == Some(DashboardHit::RenameThisPc);
-        self.draw_compact_secondary_button(ren_rc, "Rinomina", ren_hov, ren_prs, false);
+        self.draw_compact_secondary_button(ren_rc, tr("Rinomina"), ren_hov, ren_prs, false);
         hits.push(HitRegion {
             rect: ren_rc,
             hit: DashboardHit::RenameThisPc,
@@ -1544,7 +1554,12 @@ impl D2dUiRenderer {
         let copy_tag_rc = RECT_BTN_COPY_MY_TAG;
         let copy_tag_hov = vm.hovered == Some(DashboardHit::CopyMyTag);
         let copy_tag_prs = vm.pressed == Some(DashboardHit::CopyMyTag);
-        self.draw_accent_outline_button(copy_tag_rc, "Copia Tag", copy_tag_hov, copy_tag_prs);
+        self.draw_accent_outline_button(
+            copy_tag_rc,
+            tr("Copia Tag"),
+            copy_tag_hov,
+            copy_tag_prs,
+        );
         hits.push(HitRegion {
             rect: copy_tag_rc,
             hit: DashboardHit::CopyMyTag,
@@ -1570,16 +1585,16 @@ impl D2dUiRenderer {
 
         // Center-Right: "Pronto per la connessione" + tactile ON / OFF pill
         self.draw_text(
-            "Pronto per la connessione",
+            tr("Pronto per la connessione"),
             &self.formats.setting_label,
             DipRect::new(394.0, 84.0, 192.0, 20.0),
             C_TEXT_PRIMARY,
         );
         self.draw_text(
             if vm.accepting_connections {
-                "Visibile ai tuoi dispositivi"
+                tr("Visibile ai tuoi dispositivi")
             } else {
-                "In pausa"
+                tr("In pausa")
             },
             &self.formats.small,
             DipRect::new(394.0, 106.0, 192.0, 18.0),
@@ -1701,7 +1716,10 @@ impl D2dUiRenderer {
                 1.1,
             );
             self.draw_glow_dot(44.0, ACTIVE_BANNER_RECT.y + 20.0, 4.2, C_EMERALD);
-            let label = format!("Collegato: {client_name}");
+            let label = pick(
+                format!("Collegato: {client_name}"),
+                format!("Connected: {client_name}"),
+            );
             self.draw_text(
                 &label,
                 &self.formats.setting_label,
@@ -1710,7 +1728,7 @@ impl D2dUiRenderer {
             );
             self.draw_danger_button(
                 RECT_BTN_KICK_ACTIVE,
-                "Disconnetti",
+                tr("Disconnetti"),
                 vm.hovered == Some(DashboardHit::KickActiveClient),
                 vm.pressed == Some(DashboardHit::KickActiveClient),
             );
@@ -1734,7 +1752,7 @@ impl D2dUiRenderer {
         );
         if vm.search_query.is_empty() && !vm.search_focused {
             self.draw_text(
-                "Cerca amici (Nome#12345 o nome) ovunque, o incolla link / codice...",
+                tr("Cerca amici (Nome#12345 o nome) ovunque, o incolla link / codice..."),
                 &self.formats.small,
                 DipRect::new(
                     search_rc.x + 40.0,
@@ -1783,7 +1801,7 @@ impl D2dUiRenderer {
         let code_rc = search_code_link_rect(has_active_client);
         let code_hov = vm.hovered == Some(DashboardHit::OpenManualConnectModal);
         let code_prs = vm.pressed == Some(DashboardHit::OpenManualConnectModal);
-        self.draw_accent_outline_button(code_rc, "Codice / Link", code_hov, code_prs);
+        self.draw_accent_outline_button(code_rc, tr("Codice / Link"), code_hov, code_prs);
         hits.push(HitRegion {
             rect: code_rc,
             hit: DashboardHit::OpenManualConnectModal,
@@ -1848,9 +1866,15 @@ impl D2dUiRenderer {
                 let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
                 if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
                     self.draw_glow_dot(hdr_rc.x + 6.0, hdr_rc.y + 10.0, 4.0, C_AMBER);
-                    let hdr_txt = format!(
-                        "RICHIESTE DI AMICIZIA IN ATTESA ({})",
-                        vm.pending_cloud_friends.len()
+                    let hdr_txt = pick(
+                        format!(
+                            "RICHIESTE DI AMICIZIA IN ATTESA ({})",
+                            vm.pending_cloud_friends.len()
+                        ),
+                        format!(
+                            "PENDING FRIEND REQUESTS ({})",
+                            vm.pending_cloud_friends.len()
+                        ),
                     );
                     self.draw_text(
                         &hdr_txt,
@@ -1879,7 +1903,7 @@ impl D2dUiRenderer {
                 let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
                 if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
                     self.draw_text(
-                        "TROVATI NEL MONDO",
+                        tr("TROVATI NEL MONDO"),
                         &self.formats.section,
                         hdr_rc,
                         C_CYAN,
@@ -1902,7 +1926,7 @@ impl D2dUiRenderer {
                 let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
                 if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
                     self.draw_text(
-                        "TROVATI NEL MONDO",
+                        tr("TROVATI NEL MONDO"),
                         &self.formats.section,
                         hdr_rc,
                         C_CYAN,
@@ -1913,7 +1937,7 @@ impl D2dUiRenderer {
                 if load_rc.y + load_rc.h >= vp.y - 2.0 && load_rc.y <= vp.y + vp.h + 2.0 {
                     self.draw_glass_card(load_rc, 12.0, false);
                     self.draw_text(
-                        "Ricerca nella directory globale in corso...",
+                        tr("Ricerca nella directory globale in corso..."),
                         &self.formats.small_center,
                         load_rc,
                         C_TEXT_SECONDARY,
@@ -1937,7 +1961,7 @@ impl D2dUiRenderer {
                     let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
                     if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
                         self.draw_text(
-                            "AMICI & I MIEI DISPOSITIVI",
+                            tr("AMICI & I MIEI DISPOSITIVI"),
                             &self.formats.section,
                             hdr_rc,
                             C_TEXT_SECONDARY,
@@ -1959,7 +1983,7 @@ impl D2dUiRenderer {
             } else if has_tag_cta && !has_universal && !has_pending && !has_cloud_results {
                 let hint_rc = DipRect::new(vp.x + 20.0, cursor_y + 12.0, vp.w - 40.0, 24.0);
                 self.draw_text(
-                    "Premi Invio nella barra di ricerca o clicca sopra per inviare subito una richiesta di amicizia",
+                    tr("Premi Invio nella barra di ricerca o clicca sopra per inviare subito una richiesta di amicizia"),
                     &self.formats.small_center,
                     hint_rc,
                     C_TEXT_MUTED,
@@ -2042,7 +2066,7 @@ impl D2dUiRenderer {
             let status_txt = match card.user_tag.as_deref() {
                 Some(tag) if card.saved && !dual_offline_btns => format!("Online · {tag}"),
                 _ if card.saved => "Online".to_owned(),
-                _ => "Online · In rete".to_owned(),
+                _ => tr("Online · In rete").to_owned(),
             };
             self.draw_text(
                 &status_txt,
@@ -2069,7 +2093,7 @@ impl D2dUiRenderer {
             let status_txt = match card.user_tag.as_deref() {
                 Some(tag) if card.saved && !dual_offline_btns => format!("Offline · {tag}"),
                 _ if card.saved => "Offline".to_owned(),
-                _ => "Offline · In rete".to_owned(),
+                _ => tr("Offline · In rete").to_owned(),
             };
             self.draw_text(
                 &status_txt,
@@ -2111,7 +2135,7 @@ impl D2dUiRenderer {
         if card.online {
             let btn_hov = vm.hovered == Some(DashboardHit::CardConnect(card.index));
             let btn_prs = vm.pressed == Some(DashboardHit::CardConnect(card.index));
-            self.draw_primary_gradient_button(btn_rc, "Connetti", btn_hov, btn_prs, false);
+            self.draw_primary_gradient_button(btn_rc, tr("Connetti"), btn_hov, btn_prs, false);
             if let Some(clipped) = intersect_rects(btn_rc, clip_bounds) {
                 hits.push(HitRegion {
                     rect: clipped,
@@ -2138,7 +2162,7 @@ impl D2dUiRenderer {
                 1.0,
             );
             self.draw_text(
-                "Accendi",
+                tr("Accendi"),
                 &self.formats.body_center_bold,
                 wake_rc,
                 if wake_hov { C_TEXT_PRIMARY } else { C_AMBER },
@@ -2171,7 +2195,7 @@ impl D2dUiRenderer {
                 1.0,
             );
             self.draw_text(
-                "Connetti",
+                tr("Connetti"),
                 &self.formats.body_center_bold,
                 conn_rc,
                 if conn_hov {
@@ -2207,7 +2231,7 @@ impl D2dUiRenderer {
                 1.0,
             );
             self.draw_text(
-                "Connetti",
+                tr("Connetti"),
                 &self.formats.body_center_bold,
                 btn_rc,
                 if btn_hov {
@@ -2240,13 +2264,13 @@ impl D2dUiRenderer {
 
         let (headline, subtitle) = if !vm.search_query.trim().is_empty() {
             (
-                "Nessun dispositivo corrisponde alla ricerca",
-                "Controlla il nome digitato oppure premi Aggiorna per ripetere la scansione",
+                tr("Nessun dispositivo corrisponde alla ricerca"),
+                tr("Controlla il nome digitato oppure premi Aggiorna per ripetere la scansione"),
             )
         } else {
             (
-                "Nessun dispositivo trovato al momento",
-                "Apri Velox sull'altro PC o telefono, oppure premi QR Code in alto per abbinare il telefono",
+                tr("Nessun dispositivo trovato al momento"),
+                tr("Apri Velox sull'altro PC o telefono, oppure premi QR Code in alto per abbinare il telefono"),
             )
         };
         self.draw_text(
@@ -2266,7 +2290,7 @@ impl D2dUiRenderer {
         if !vm.search_query.trim().is_empty() {
             self.draw_secondary_button(
                 cta,
-                "Pulisci ricerca",
+                tr("Pulisci ricerca"),
                 vm.hovered == Some(DashboardHit::ClearSearch),
                 vm.pressed == Some(DashboardHit::ClearSearch),
                 false,
@@ -2278,7 +2302,7 @@ impl D2dUiRenderer {
         } else {
             self.draw_primary_gradient_button(
                 cta,
-                "Cerca dispositivi",
+                tr("Cerca dispositivi"),
                 vm.hovered == Some(DashboardHit::RefreshPeers),
                 vm.pressed == Some(DashboardHit::RefreshPeers),
                 false,
@@ -2318,7 +2342,7 @@ impl D2dUiRenderer {
         });
 
         self.draw_text(
-            "Inquadra o condividi l'accesso",
+            tr("Inquadra o condividi l'accesso"),
             &self.formats.h2_center,
             DipRect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 24.0),
             C_TEXT_PRIMARY,
@@ -2326,7 +2350,7 @@ impl D2dUiRenderer {
         let sub_text = if !vm.qr_feedback.is_empty() {
             vm.qr_feedback.as_str()
         } else {
-            "Inquadra con la fotocamera o con Velox per accedere subito"
+            tr("Inquadra con la fotocamera o con Velox per accedere subito")
         };
         let sub_color = if !vm.qr_feedback.is_empty() {
             if vm.qr_feedback_is_err {
@@ -2405,7 +2429,7 @@ impl D2dUiRenderer {
             let err_msg = vm
                 .qr_error
                 .as_deref()
-                .unwrap_or("Preparazione QR Code in corso...");
+                .unwrap_or_else(|| tr("Preparazione QR Code in corso..."));
             self.draw_text(
                 err_msg,
                 &self.formats.small_center_wrap,
@@ -2425,7 +2449,7 @@ impl D2dUiRenderer {
             C_TEXT_PRIMARY,
         );
         self.draw_text(
-            "CODICE DI ACCESSO (VALE OVUNQUE)",
+            tr("CODICE DI ACCESSO (VALE OVUNQUE)"),
             &self.formats.micro_center,
             DipRect::new(info_rc.x + 12.0, info_rc.y + 30.0, info_rc.w - 24.0, 16.0),
             C_TEXT_MUTED,
@@ -2445,20 +2469,20 @@ impl D2dUiRenderer {
         // 3 clean side-by-side copy actions (`Copia Tag`, `Copia Codice`, `Copia Link`)
         self.draw_accent_outline_button(
             QR_COPY_TAG_BTN_RECT,
-            "Copia Tag",
+            tr("Copia Tag"),
             vm.hovered == Some(DashboardHit::QrCopyTag),
             vm.pressed == Some(DashboardHit::QrCopyTag),
         );
         self.draw_primary_gradient_button(
             QR_COPY_CODE_BTN_RECT,
-            "Copia Codice",
+            tr("Copia Codice"),
             vm.hovered == Some(DashboardHit::QrCopyCode),
             vm.pressed == Some(DashboardHit::QrCopyCode),
             false,
         );
         self.draw_accent_outline_button(
             QR_COPY_LINK_BTN_RECT,
-            "Copia Link",
+            tr("Copia Link"),
             vm.hovered == Some(DashboardHit::QrCopyLink),
             vm.pressed == Some(DashboardHit::QrCopyLink),
         );
@@ -2478,7 +2502,7 @@ impl D2dUiRenderer {
         // Close button
         self.draw_secondary_button(
             QR_CLOSE_BTN_RECT,
-            "Chiudi",
+            tr("Chiudi"),
             vm.hovered == Some(DashboardHit::CloseQrModal),
             vm.pressed == Some(DashboardHit::CloseQrModal),
             false,
@@ -2553,7 +2577,7 @@ impl D2dUiRenderer {
         // Notification badge ("Richiesta di amicizia")
         self.fill_and_stroke_rrect(lay.badge, 9.0, C_AMBER_BG, C_AMBER_BORDER, 1.0);
         self.draw_text(
-            "Richiesta di amicizia",
+            tr("Richiesta di amicizia"),
             &self.formats.micro_center,
             lay.badge,
             C_AMBER,
@@ -2561,7 +2585,10 @@ impl D2dUiRenderer {
 
         // Mutual anti-MITM security code chip (`Codice: XXXX-XXXX`)
         self.fill_and_stroke_rrect(lay.code_pill, 9.0, C_CYAN_BG, C_CYAN_BORDER, 1.0);
-        let code_txt = format!("Codice: {}", req.security_code);
+        let code_txt = pick(
+            format!("Codice: {}", req.security_code),
+            format!("Code: {}", req.security_code),
+        );
         self.draw_text(&code_txt, &self.formats.pill_small, lay.code_pill, C_CYAN_BRIGHT);
 
         self.draw_text(
@@ -2584,21 +2611,21 @@ impl D2dUiRenderer {
 
         self.draw_primary_gradient_button(
             lay.btn_always,
-            "Accetta (Libero)",
+            tr("Accetta (Libero)"),
             vm.hovered == Some(hit_always),
             vm.pressed == Some(hit_always),
             false,
         );
         self.draw_compact_secondary_button(
             lay.btn_ask,
-            "Conferma",
+            tr("Conferma"),
             vm.hovered == Some(hit_ask),
             vm.pressed == Some(hit_ask),
             false,
         );
         self.draw_danger_button(
             lay.btn_deny,
-            "Rifiuta",
+            tr("Rifiuta"),
             vm.hovered == Some(hit_deny),
             vm.pressed == Some(hit_deny),
         );
@@ -2693,7 +2720,7 @@ impl D2dUiRenderer {
         }
 
         let add_btn = DipRect::new(rc.x + rc.w - 158.0, rc.y + 15.0, 144.0, 32.0);
-        self.draw_primary_gradient_button(add_btn, "+ Aggiungi Amico", hovered, pressed, false);
+        self.draw_primary_gradient_button(add_btn, tr("+ Aggiungi Amico"), hovered, pressed, false);
         if let Some(clipped) = intersect_rects(add_btn, clip_bounds) {
             hits.push(HitRegion { rect: clipped, hit });
         }
@@ -2723,7 +2750,10 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
         self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, C_CYAN_BRIGHT);
 
-        let title = format!("Invia richiesta di amicizia a \"{target_tag}\"");
+        let title = pick(
+            format!("Invia richiesta di amicizia a \"{target_tag}\""),
+            format!("Send friend request to \"{target_tag}\""),
+        );
         self.draw_text(
             &title,
             &self.formats.card_title,
@@ -2731,14 +2761,14 @@ impl D2dUiRenderer {
             C_TEXT_PRIMARY,
         );
         self.draw_text(
-            "Consegna E2E globale (Internet) e locale (LAN / Tailscale)",
+            tr("Consegna E2E globale (Internet) e locale (LAN / Tailscale)"),
             &self.formats.small,
             DipRect::new(rc.x + 66.0, rc.y + 34.0, rc.w - 252.0, 18.0),
             C_TEXT_SECONDARY,
         );
 
         let btn_rc = DipRect::new(rc.x + rc.w - 174.0, rc.y + 14.0, 160.0, 36.0);
-        self.draw_primary_gradient_button(btn_rc, "+ Aggiungi Amico", hovered, pressed, false);
+        self.draw_primary_gradient_button(btn_rc, tr("+ Aggiungi Amico"), hovered, pressed, false);
 
         if let Some(clipped) = intersect_rects(rc, clip_bounds) {
             hits.push(HitRegion {
@@ -2790,7 +2820,7 @@ impl D2dUiRenderer {
         });
 
         let loc_label = if ap.location.trim().is_empty() {
-            "Rete esterna (WAN)"
+            tr("Rete esterna (WAN)")
         } else {
             ap.location.trim()
         };
@@ -2801,7 +2831,7 @@ impl D2dUiRenderer {
 
         // Row 1: Header title + countdown pill (strictly disjoint rects)
         self.draw_text(
-            "Richiesta di connessione",
+            tr("Richiesta di connessione"),
             &self.formats.h2_center,
             layout.title,
             C_TEXT_PRIMARY,
@@ -2868,12 +2898,12 @@ impl D2dUiRenderer {
         // Row 4: Concise wrapped action line (never clipped at 100% or 150% DPI)
         let action_line = if ap.is_friend_request {
             if ap.already_known {
-                "Vuole collegarsi · aggiornerà il permesso"
+                tr("Vuole collegarsi · aggiornerà il permesso")
             } else {
-                "Vuole aggiungerti agli amici"
+                tr("Vuole aggiungerti agli amici")
             }
         } else {
-            "Vuole connettersi a questo PC"
+            tr("Vuole connettersi a questo PC")
         };
         self.draw_text(
             action_line,
@@ -2893,7 +2923,7 @@ impl D2dUiRenderer {
                 1.35,
             );
             self.draw_text(
-                "CODICE DI SICUREZZA",
+                tr("CODICE DI SICUREZZA"),
                 &self.formats.micro_center,
                 DipRect::new(center_box.x + 12.0, center_box.y + 14.0, center_box.w - 24.0, 16.0),
                 C_CYAN,
@@ -2905,7 +2935,7 @@ impl D2dUiRenderer {
                 C_CYAN_BRIGHT,
             );
             self.draw_text(
-                "Controlla che questo codice sia uguale sull'altro dispositivo",
+                tr("Controlla che questo codice sia uguale sull'altro dispositivo"),
                 &self.formats.small_center_wrap,
                 DipRect::new(center_box.x + 14.0, center_box.y + 92.0, center_box.w - 28.0, 36.0),
                 C_TEXT_SECONDARY,
@@ -2925,13 +2955,13 @@ impl D2dUiRenderer {
                 C_EMERALD,
             );
             self.draw_text(
-                "Dispositivo già riconosciuto",
+                tr("Dispositivo già riconosciuto"),
                 &self.formats.body_center_bold,
                 DipRect::new(center_box.x + 16.0, center_box.y + 50.0, center_box.w - 32.0, 22.0),
                 C_EMERALD,
             );
             self.draw_text(
-                "Scegli se consentire controllo completo, solo vista o rifiutare.",
+                tr("Scegli se consentire controllo completo, solo vista o rifiutare."),
                 &self.formats.small_center_wrap,
                 DipRect::new(center_box.x + 16.0, center_box.y + 80.0, center_box.w - 32.0, 40.0),
                 C_TEXT_SECONDARY,
@@ -2940,9 +2970,9 @@ impl D2dUiRenderer {
 
         // Row 6: 3 large, non-overlapping action buttons at bottom (`24 + 160 + 10 + 150 + 10 + 102 + 24 = 480`)
         let (lbl_primary, lbl_secondary) = if ap.is_friend_request {
-            ("Consenti sempre", "Chiedi ogni volta")
+            (tr("Consenti sempre"), tr("Chiedi ogni volta"))
         } else {
-            ("Controllo completo", "Solo vista")
+            (tr("Controllo completo"), tr("Solo vista"))
         };
 
         self.draw_primary_gradient_button(
@@ -2961,7 +2991,7 @@ impl D2dUiRenderer {
         );
         self.draw_danger_button(
             layout.btn_deny,
-            "Rifiuta",
+            tr("Rifiuta"),
             vm.hovered == Some(DashboardHit::ApprovalDeny),
             vm.pressed == Some(DashboardHit::ApprovalDeny),
         );
@@ -3011,7 +3041,7 @@ impl D2dUiRenderer {
 
         self.draw_secondary_button(
             RECT_BTN_BACK,
-            "← Indietro",
+            tr("← Indietro"),
             vm.hovered == Some(DashboardHit::NavSelect(NavView::Home)),
             vm.pressed == Some(DashboardHit::NavSelect(NavView::Home)),
             false,
@@ -3022,7 +3052,7 @@ impl D2dUiRenderer {
         });
 
         self.draw_text(
-            "Impostazioni",
+            tr("Impostazioni"),
             &self.formats.h1,
             DipRect::new(148.0, 14.0, 210.0, 30.0),
             C_TEXT_PRIMARY,
@@ -3052,26 +3082,57 @@ impl D2dUiRenderer {
         let gen_card = DipRect::new(vp.x, base_y, vp.w, SETTINGS_GENERAL_CARD_H);
         self.draw_glass_card(gen_card, 14.0, false);
         self.draw_text(
-            "GENERALE",
+            tr("GENERALE"),
             &self.formats.section,
             DipRect::new(vp.x + 18.0, base_y + 12.0, 240.0, 16.0),
             C_CYAN,
         );
 
-        let gen_row_y = |idx: usize| base_y + 34.0 + (idx as f32) * 50.0;
+        let gen_row_y = |idx: usize| base_y + 34.0 + (idx as f32) * SETTINGS_GENERAL_ROW_H;
 
-        // Row 0: Avvio automatico con Windows
+        // Row 0: Lingua (Italiano / English native labels)
         self.draw_settings_row_header(
             vp.x,
             gen_row_y(0),
-            50.0,
+            SETTINGS_GENERAL_ROW_H,
             false,
             &div_brush,
-            "Avvio automatico con Windows",
-            "Avvia Velox automaticamente all'accensione (senza UAC)",
+            tr("Lingua"),
+            tr("Lingua dell'interfaccia"),
         );
         self.draw_segmented_track_clipped(
             DipRect::new(vp.x + vp.w - 196.0, gen_row_y(0) + 9.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "Italiano",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingLanguage(UiLanguage::Italian),
+                    active: vm.settings.ui_language == UiLanguage::Italian,
+                },
+                SettingOptionSpec {
+                    label: "English",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingLanguage(UiLanguage::English),
+                    active: vm.settings.ui_language == UiLanguage::English,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 1: Avvio automatico con Windows
+        self.draw_settings_row_header(
+            vp.x,
+            gen_row_y(1),
+            SETTINGS_GENERAL_ROW_H,
+            true,
+            &div_brush,
+            tr("Avvio automatico con Windows"),
+            tr("Avvia Velox automaticamente all'accensione (senza UAC)"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(1) + 9.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "ON",
@@ -3091,27 +3152,27 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 1: Quando chiudi la finestra (X)
+        // Row 2: Quando chiudi la finestra (X)
         self.draw_settings_row_header(
             vp.x,
-            gen_row_y(1),
-            50.0,
+            gen_row_y(2),
+            SETTINGS_GENERAL_ROW_H,
             true,
             &div_brush,
-            "Quando chiudi la finestra (X)",
-            "Scegli se chiudere del tutto o restare nell'area di notifica",
+            tr("Quando chiudi la finestra (X)"),
+            tr("Scegli se chiudere del tutto o restare nell'area di notifica"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 292.0, gen_row_y(1) + 9.0, 276.0, 32.0),
+            DipRect::new(vp.x + vp.w - 292.0, gen_row_y(2) + 9.0, 276.0, 32.0),
             &[
                 SettingOptionSpec {
-                    label: "Chiudi del tutto",
+                    label: tr("Chiudi del tutto"),
                     weight: 1.0,
                     hit: DashboardHit::SettingCloseToTray(false),
                     active: !vm.settings.close_to_tray,
                 },
                 SettingOptionSpec {
-                    label: "Rimani nel Tray",
+                    label: tr("Rimani nel Tray"),
                     weight: 1.0,
                     hit: DashboardHit::SettingCloseToTray(true),
                     active: vm.settings.close_to_tray,
@@ -3122,18 +3183,18 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 2: Audio del PC
+        // Row 3: Audio del PC
         self.draw_settings_row_header(
             vp.x,
-            gen_row_y(2),
-            50.0,
+            gen_row_y(3),
+            SETTINGS_GENERAL_ROW_H,
             true,
             &div_brush,
-            "Audio del PC",
-            "Trasmetti l'audio di questo PC durante la connessione",
+            tr("Audio del PC"),
+            tr("Trasmetti l'audio di questo PC durante la connessione"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(2) + 9.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(3) + 9.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "ON",
@@ -3153,17 +3214,17 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 3: Aggiornamenti
+        // Row 4: Aggiornamenti
         self.draw_settings_row_header(
             vp.x,
-            gen_row_y(3),
-            50.0,
+            gen_row_y(4),
+            SETTINGS_GENERAL_ROW_H,
             true,
             &div_brush,
-            "Aggiornamenti",
+            tr("Aggiornamenti"),
             &vm.settings_update_subtitle,
         );
-        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(3) + 9.0, 210.0, 32.0);
+        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(4) + 9.0, 210.0, 32.0);
         if vm.settings_update_btn_primary && !vm.settings_update_btn_disabled {
             self.draw_primary_gradient_button(
                 upd_btn_rc,
@@ -3190,28 +3251,28 @@ impl D2dUiRenderer {
             }
         }
 
-        // Row 4: Permessi Amministratore + UAC
+        // Row 5: Permessi Amministratore + UAC
         self.draw_settings_row_header(
             vp.x,
-            gen_row_y(4),
-            50.0,
+            gen_row_y(5),
+            SETTINGS_GENERAL_ROW_H,
             true,
             &div_brush,
-            "Permessi Amministratore + UAC",
-            "Controllo completo su finestre Admin e Ctrl+Alt+Canc",
+            tr("Permessi Amministratore + UAC"),
+            tr("Controllo completo su finestre Admin e Ctrl+Alt+Canc"),
         );
         if vm.admin_uac_active {
-            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(4) + 10.0, 110.0, 30.0);
+            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(5) + 10.0, 110.0, 30.0);
             self.fill_and_stroke_rrect(ok_rc, 15.0, C_EMERALD_BG, C_EMERALD_BORDER, 1.0);
             self.draw_glow_dot(ok_rc.x + 22.0, ok_rc.y + 15.0, 3.8, C_EMERALD);
             self.draw_text(
-                "Attivi",
+                tr("Attivi"),
                 &self.formats.body_center_bold,
                 DipRect::new(ok_rc.x + 24.0, ok_rc.y, ok_rc.w - 30.0, ok_rc.h),
                 C_EMERALD,
             );
         } else {
-            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(4) + 9.0, 210.0, 32.0);
+            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(5) + 9.0, 210.0, 32.0);
             let hov = vm.hovered == Some(DashboardHit::InstallOrElevateService);
             let prs = vm.pressed == Some(DashboardHit::InstallOrElevateService);
             self.fill_and_stroke_rrect(
@@ -3251,9 +3312,9 @@ impl D2dUiRenderer {
         let adv_hov = vm.hovered == Some(DashboardHit::ToggleAdvancedSettings);
         self.draw_glass_card(adv_bar, 13.0, adv_hov);
         let adv_title = if vm.show_advanced_settings {
-            "▾ Avanzate"
+            tr("▾ Avanzate")
         } else {
-            "▸ Avanzate"
+            tr("▸ Avanzate")
         };
         self.draw_text(
             adv_title,
@@ -3266,16 +3327,16 @@ impl D2dUiRenderer {
             },
         );
         self.draw_text(
-            "Video, codec, KVM bordo schermo, connessione manuale, Tag e rete",
+            tr("Video, codec, KVM bordo schermo, connessione manuale, Tag e rete"),
             &self.formats.small,
             DipRect::new(adv_bar.x + 18.0, adv_bar.y + 25.0, 560.0, 16.0),
             C_TEXT_MUTED,
         );
         self.draw_text(
             if vm.show_advanced_settings {
-                "Nascondi"
+                tr("Nascondi")
             } else {
-                "Mostra"
+                tr("Mostra")
             },
             &self.formats.small_right,
             DipRect::new(adv_bar.x + adv_bar.w - 110.0, adv_bar.y, 92.0, adv_bar.h),
@@ -3298,7 +3359,7 @@ impl D2dUiRenderer {
             );
             self.draw_glass_card(video_card, 14.0, false);
             self.draw_text(
-                "VIDEO & PRESTAZIONI",
+                tr("VIDEO & PRESTAZIONI"),
                 &self.formats.section,
                 DipRect::new(video_card.x + 18.0, video_card.y + 12.0, 260.0, 16.0),
                 C_CYAN,
@@ -3341,7 +3402,7 @@ impl D2dUiRenderer {
             let net_card = DipRect::new(vp.x, base_y + SETTINGS_NET_CARD_Y, vp.w, net_card_h);
             self.draw_glass_card(net_card, 14.0, false);
             self.draw_text(
-                "CONNESSIONE MANUALE & RETE",
+                tr("CONNESSIONE MANUALE & RETE"),
                 &self.formats.section,
                 DipRect::new(net_card.x + 18.0, net_card.y + 12.0, 300.0, 16.0),
                 C_CYAN,
@@ -3356,13 +3417,13 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 false,
                 &div_brush,
-                "Connessione manuale (IP / Link / PIN)",
-                "Collega un PC tramite indirizzo IP, link velox:// o PIN",
+                tr("Connessione manuale (IP / Link / PIN)"),
+                tr("Collega un PC tramite indirizzo IP, link velox:// o PIN"),
             );
             let man_btn = DipRect::new(vp.x + vp.w - 156.0, net_row_y(0) + 11.0, 140.0, 32.0);
             self.draw_secondary_button(
                 man_btn,
-                "Apri manuale",
+                tr("Apri manuale"),
                 vm.hovered == Some(DashboardHit::OpenManualConnectModal),
                 vm.pressed == Some(DashboardHit::OpenManualConnectModal),
                 false,
@@ -3375,14 +3436,17 @@ impl D2dUiRenderer {
             }
 
             // Net Row 1: Aggiungi per Tag o Codice
-            let tag_sub = format!("Il tuo Tag: {}", vm.user_tag_display);
+            let tag_sub = pick(
+                format!("Il tuo Tag: {}", vm.user_tag_display),
+                format!("Your Tag: {}", vm.user_tag_display),
+            );
             self.draw_settings_row_header(
                 vp.x,
                 net_row_y(1),
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Aggiungi per Tag o Codice",
+                tr("Aggiungi per Tag o Codice"),
                 &tag_sub,
             );
             let copy_tag_rc = DipRect::new(vp.x + vp.w - 344.0, net_row_y(1) + 11.0, 102.0, 32.0);
@@ -3390,21 +3454,21 @@ impl D2dUiRenderer {
             let add_tag_rc = DipRect::new(vp.x + vp.w - 130.0, net_row_y(1) + 11.0, 114.0, 32.0);
             self.draw_compact_secondary_button(
                 copy_tag_rc,
-                "Copia Tag",
+                tr("Copia Tag"),
                 vm.hovered == Some(DashboardHit::CopyVeloxId),
                 vm.pressed == Some(DashboardHit::CopyVeloxId),
                 false,
             );
             self.draw_compact_secondary_button(
                 edit_tag_rc,
-                "Modifica",
+                tr("Modifica"),
                 vm.hovered == Some(DashboardHit::EditUsername),
                 vm.pressed == Some(DashboardHit::EditUsername),
                 false,
             );
             self.draw_accent_outline_button(
                 add_tag_rc,
-                "+ Aggiungi",
+                tr("+ Aggiungi"),
                 vm.hovered == Some(DashboardHit::AddFriend),
                 vm.pressed == Some(DashboardHit::AddFriend),
             );
@@ -3420,9 +3484,9 @@ impl D2dUiRenderer {
 
             // Net Row 2: Chiave Personale & Ospiti
             let key_sub = if vm.has_personal_key {
-                "Chiave Personale attiva · accesso rapido su LAN/Tailscale"
+                tr("Chiave Personale attiva · accesso rapido su LAN/Tailscale")
             } else {
-                "Chiave Personale non impostata · PIN e inviti ospite"
+                tr("Chiave Personale non impostata · PIN e inviti ospite")
             };
             self.draw_settings_row_header(
                 vp.x,
@@ -3430,21 +3494,21 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Chiave Personale & Ospiti",
+                tr("Chiave Personale & Ospiti"),
                 key_sub,
             );
             let key_btn = DipRect::new(vp.x + vp.w - 284.0, net_row_y(2) + 11.0, 134.0, 32.0);
             let inv_btn = DipRect::new(vp.x + vp.w - 142.0, net_row_y(2) + 11.0, 126.0, 32.0);
             self.draw_compact_secondary_button(
                 key_btn,
-                "Chiave & PIN",
+                tr("Chiave & PIN"),
                 vm.hovered == Some(DashboardHit::OpenPersonalKeyModal),
                 vm.pressed == Some(DashboardHit::OpenPersonalKeyModal),
                 false,
             );
             self.draw_compact_secondary_button(
                 inv_btn,
-                "+ Invita Ospite",
+                tr("+ Invita Ospite"),
                 vm.hovered == Some(DashboardHit::InviteFriend),
                 vm.pressed == Some(DashboardHit::InviteFriend),
                 false,
@@ -3465,13 +3529,13 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Server Signaling P2P",
+                tr("Server Signaling P2P"),
                 &vm.signaling_display,
             );
             let sig_btn = DipRect::new(vp.x + vp.w - 156.0, net_row_y(3) + 11.0, 140.0, 32.0);
             self.draw_secondary_button(
                 sig_btn,
-                "Configura",
+                tr("Configura"),
                 vm.hovered == Some(DashboardHit::OpenSignalingModal),
                 vm.pressed == Some(DashboardHit::OpenSignalingModal),
                 false,
@@ -3491,7 +3555,7 @@ impl D2dUiRenderer {
                 true,
                 &div_brush,
                 "GitHub Token",
-                "Opzionale per ricevere aggiornamenti da repository privati",
+                tr("Opzionale per ricevere aggiornamenti da repository privati"),
             );
             let gh_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(4) + 11.0, 160.0, 32.0);
             self.draw_secondary_button(
@@ -3499,7 +3563,7 @@ impl D2dUiRenderer {
                 if vm.has_github_token {
                     "GitHub Token ✓"
                 } else {
-                    "Imposta da appunti"
+                    tr("Imposta da appunti")
                 },
                 vm.hovered == Some(DashboardHit::ConfigureGitHubToken),
                 vm.pressed == Some(DashboardHit::ConfigureGitHubToken),
@@ -3519,21 +3583,22 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Bordo KVM (Mouse condiviso)",
-                "Passa mouse, tastiera e appunti al bordo schermo (Ctrl+Alt+S / Esc×3)",
+                tr("Bordo KVM (Mouse condiviso)"),
+                tr("Passa mouse, tastiera e appunti al bordo schermo (Ctrl+Alt+S / Esc×3)"),
             );
             let kvm_edge_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(5) + 11.0, 160.0, 32.0);
+            let kvm_edge_label = tr(vm.settings.kvm_edge.label_it());
             if vm.settings.kvm_edge != KvmEdge::Off {
                 self.draw_accent_outline_button(
                     kvm_edge_btn,
-                    vm.settings.kvm_edge.label_it(),
+                    kvm_edge_label,
                     vm.hovered == Some(DashboardHit::CycleKvmEdge),
                     vm.pressed == Some(DashboardHit::CycleKvmEdge),
                 );
             } else {
                 self.draw_secondary_button(
                     kvm_edge_btn,
-                    vm.settings.kvm_edge.label_it(),
+                    kvm_edge_label,
                     vm.hovered == Some(DashboardHit::CycleKvmEdge),
                     vm.pressed == Some(DashboardHit::CycleKvmEdge),
                     false,
@@ -3553,7 +3618,7 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Dispositivo KVM",
+                tr("Dispositivo KVM"),
                 &vm.kvm_status_subtitle,
             );
             let kvm_target_btn =
@@ -3579,13 +3644,16 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Max Client Simultanei",
-                "Multi-client fan-out contemporaneo (clicca per ciclare 1–4)",
+                tr("Max Client Simultanei"),
+                tr("Multi-client fan-out contemporaneo (clicca per ciclare 1–4)"),
             );
             let max_cli_label = if vm.settings.host_max_clients <= 1 {
                 "1 client".to_owned()
             } else {
-                format!("{} client", vm.settings.host_max_clients)
+                pick(
+                    format!("{} client", vm.settings.host_max_clients),
+                    format!("{} clients", vm.settings.host_max_clients),
+                )
             };
             let max_cli_btn =
                 DipRect::new(vp.x + vp.w - 176.0, net_row_y(7) + 11.0, 160.0, 32.0);
@@ -3619,7 +3687,7 @@ impl D2dUiRenderer {
                 SETTINGS_NET_ROW_H,
                 true,
                 &div_brush,
-                "Server Relay UDP",
+                tr("Server Relay UDP"),
                 &vm.relay_display,
             );
             let relay_btn =
@@ -3627,9 +3695,9 @@ impl D2dUiRenderer {
             self.draw_secondary_button(
                 relay_btn,
                 if vm.has_relay_server {
-                    "Relay attivo (rimuovi)"
+                    tr("Relay attivo (rimuovi)")
                 } else {
-                    "Imposta da appunti"
+                    tr("Imposta da appunti")
                 },
                 vm.hovered == Some(DashboardHit::ConfigureRelayServer),
                 vm.pressed == Some(DashboardHit::ConfigureRelayServer),
@@ -3660,7 +3728,7 @@ impl D2dUiRenderer {
                 );
             }
             self.draw_text(
-                "Driver opzionali",
+                tr("Driver opzionali"),
                 &self.formats.setting_label,
                 DipRect::new(vp.x + 18.0, drv_y + 8.0, 220.0, 18.0),
                 C_TEXT_PRIMARY,
@@ -3691,7 +3759,7 @@ impl D2dUiRenderer {
                     );
                 }
                 self.draw_text(
-                    "Chiavi ospite attive (clicca × per revocare):",
+                    tr("Chiavi ospite attive (clicca × per revocare):"),
                     &self.formats.small,
                     DipRect::new(vp.x + 18.0, gy + 2.0, 400.0, 16.0),
                     C_TEXT_MUTED,
@@ -3741,7 +3809,7 @@ impl D2dUiRenderer {
             );
             self.draw_secondary_button(
                 reset_rc,
-                "Ripristina predefiniti",
+                tr("Ripristina predefiniti"),
                 vm.hovered == Some(DashboardHit::SettingsResetDefaults),
                 vm.pressed == Some(DashboardHit::SettingsResetDefaults),
                 false,
@@ -3908,7 +3976,7 @@ impl D2dUiRenderer {
                     );
                 } else {
                     self.draw_text(
-                        "Max 32 caratteri · lascia vuoto per usare il nome di Windows.",
+                        tr("Max 32 caratteri · lascia vuoto per usare il nome di Windows."),
                         &self.formats.small,
                         DipRect::new(24.0, 120.0, w - 48.0, 20.0),
                         C_TEXT_MUTED,
@@ -3917,7 +3985,7 @@ impl D2dUiRenderer {
                 let submit_rc = DipRect::new(24.0, h - 50.0, 240.0, 34.0);
                 self.draw_primary_gradient_button(
                     submit_rc,
-                    "Salva nome",
+                    tr("Salva nome"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -3929,7 +3997,7 @@ impl D2dUiRenderer {
                 let cancel_rc = DipRect::new(274.0, h - 50.0, 122.0, 34.0);
                 self.draw_secondary_button(
                     cancel_rc,
-                    "Annulla",
+                    tr("Annulla"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -3941,7 +4009,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::ManualConnect => {
                 self.draw_text(
-                    "CODICE 8 CARATTERI (XXXX-XXXX), LINK VELOX:// O IP",
+                    tr("CODICE 8 CARATTERI (XXXX-XXXX), LINK VELOX:// O IP"),
                     &self.formats.section,
                     DipRect::new(24.0, 60.0, w - 48.0, 16.0),
                     C_CYAN,
@@ -3957,7 +4025,7 @@ impl D2dUiRenderer {
                     9.0,
                 );
                 self.draw_text(
-                    "PIN O CHIAVE PERSONALE (OPZIONALE CON LINK / CODICE)",
+                    tr("PIN O CHIAVE PERSONALE (OPZIONALE CON LINK / CODICE)"),
                     &self.formats.section,
                     DipRect::new(24.0, 130.0, w - 48.0, 16.0),
                     C_TEXT_SECONDARY,
@@ -3987,7 +4055,7 @@ impl D2dUiRenderer {
                 let submit_rc = DipRect::new(24.0, h - 50.0, 280.0, 34.0);
                 self.draw_primary_gradient_button(
                     submit_rc,
-                    "Connetti",
+                    tr("Connetti"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -3999,7 +4067,7 @@ impl D2dUiRenderer {
                 let cancel_rc = DipRect::new(314.0, h - 50.0, 122.0, 34.0);
                 self.draw_secondary_button(
                     cancel_rc,
-                    "Annulla",
+                    tr("Annulla"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -4011,7 +4079,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::PersonalKey => {
                 self.draw_text(
-                    "CHIAVE PERSONALE FISSA (SOLO LAN / TAILSCALE)",
+                    tr("CHIAVE PERSONALE FISSA (SOLO LAN / TAILSCALE)"),
                     &self.formats.section,
                     DipRect::new(24.0, 60.0, w - 48.0, 16.0),
                     C_CYAN,
@@ -4051,7 +4119,7 @@ impl D2dUiRenderer {
                 let cp_pin_rc = DipRect::new(224.0, 134.0, 96.0, 30.0);
                 self.draw_compact_secondary_button(
                     cp_pin_rc,
-                    "Copia PIN",
+                    tr("Copia PIN"),
                     vm.hovered == Some(ModalHit::CopyPin),
                     vm.pressed == Some(ModalHit::CopyPin),
                     false,
@@ -4063,7 +4131,7 @@ impl D2dUiRenderer {
                 let cp_link_rc = DipRect::new(328.0, 134.0, 102.0, 30.0);
                 self.draw_compact_secondary_button(
                     cp_link_rc,
-                    "Copia Link",
+                    tr("Copia Link"),
                     vm.hovered == Some(ModalHit::CopyPrimaryLink),
                     vm.pressed == Some(ModalHit::CopyPrimaryLink),
                     false,
@@ -4089,7 +4157,7 @@ impl D2dUiRenderer {
                 let submit_rc = DipRect::new(24.0, h - 50.0, 286.0, 34.0);
                 self.draw_primary_gradient_button(
                     submit_rc,
-                    "Salva Chiave Personale",
+                    tr("Salva Chiave Personale"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -4101,7 +4169,7 @@ impl D2dUiRenderer {
                 let cancel_rc = DipRect::new(320.0, h - 50.0, 120.0, 34.0);
                 self.draw_secondary_button(
                     cancel_rc,
-                    "Chiudi",
+                    tr("Chiudi"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -4123,14 +4191,14 @@ impl D2dUiRenderer {
                     9.0,
                 );
                 self.draw_text(
-                    "PERMESSO DI ACCESSO",
+                    tr("PERMESSO DI ACCESSO"),
                     &self.formats.section,
                     DipRect::new(24.0, 112.0, 240.0, 16.0),
                     C_CYAN,
                 );
                 let track = DipRect::new(24.0, 134.0, 382.0, 42.0);
                 self.fill_and_stroke_rrect(track, 11.0, C_TRACK_BG, C_CARD_BORDER, 1.0);
-                let opts = ["Chiedi conferma", "Libero", "Solo vista"];
+                let opts = [tr("Chiedi conferma"), tr("Libero"), tr("Solo vista")];
                 let sw = (track.w - 8.0) / 3.0;
                 for (i, label) in opts.iter().enumerate() {
                     let pill = DipRect::new(
@@ -4151,9 +4219,9 @@ impl D2dUiRenderer {
                     });
                 }
                 let desc = match vm.selected_access {
-                    1 => "Connessione immediata senza popup di conferma su questo PC.",
-                    2 => "Può vedere lo schermo, ma mouse, tastiera e appunti sono bloccati.",
-                    _ => "Mostra un popup di conferma ad ogni tentativo di accesso.",
+                    1 => tr("Connessione immediata senza popup di conferma su questo PC."),
+                    2 => tr("Può vedere lo schermo, ma mouse, tastiera e appunti sono bloccati."),
+                    _ => tr("Mostra un popup di conferma ad ogni tentativo di accesso."),
                 };
                 self.draw_text(
                     desc,
@@ -4164,7 +4232,7 @@ impl D2dUiRenderer {
                 let submit_rc = DipRect::new(24.0, h - 50.0, 260.0, 34.0);
                 self.draw_primary_gradient_button(
                     submit_rc,
-                    "Crea e Copia Codice Invito",
+                    tr("Crea e Copia Codice Invito"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -4176,7 +4244,7 @@ impl D2dUiRenderer {
                 let cancel_rc = DipRect::new(294.0, h - 50.0, 112.0, 34.0);
                 self.draw_secondary_button(
                     cancel_rc,
-                    "Annulla",
+                    tr("Annulla"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -4188,7 +4256,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::AddFriend => {
                 self.draw_text(
-                    "TAG AMICO (ES. NOME#12345) O CODICE INVITO",
+                    tr("TAG AMICO (ES. NOME#12345) O CODICE INVITO"),
                     &self.formats.section,
                     DipRect::new(24.0, 64.0, 432.0, 16.0),
                     C_CYAN,
@@ -4206,7 +4274,7 @@ impl D2dUiRenderer {
                 let add_btn = DipRect::new(24.0, 128.0, 432.0, 36.0);
                 self.draw_primary_gradient_button(
                     add_btn,
-                    "Invia Richiesta",
+                    tr("Invia Richiesta"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -4228,7 +4296,7 @@ impl D2dUiRenderer {
                     );
                 }
                 self.draw_text(
-                    "SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)",
+                    tr("SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)"),
                     &self.formats.section,
                     DipRect::new(24.0, 186.0, 432.0, 16.0),
                     C_TEXT_SECONDARY,
@@ -4246,7 +4314,7 @@ impl D2dUiRenderer {
                 let sig_btn = DipRect::new(342.0, 206.0, 114.0, 34.0);
                 self.draw_secondary_button(
                     sig_btn,
-                    "Salva Server",
+                    tr("Salva Server"),
                     vm.hovered == Some(ModalHit::SaveSignaling),
                     vm.pressed == Some(ModalHit::SaveSignaling),
                     false,
@@ -4270,7 +4338,7 @@ impl D2dUiRenderer {
                 let close_btn = DipRect::new(342.0, h - 46.0, 114.0, 32.0);
                 self.draw_secondary_button(
                     close_btn,
-                    "Chiudi",
+                    tr("Chiudi"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -4282,7 +4350,7 @@ impl D2dUiRenderer {
             }
             ModalVmKind::EditUsername => {
                 self.draw_text(
-                    "NUOVO USERNAME (3–24 CARATTERI: A-Z, 0-9, _, -)",
+                    tr("NUOVO USERNAME (3–24 CARATTERI: A-Z, 0-9, _, -)"),
                     &self.formats.section,
                     DipRect::new(24.0, 64.0, 382.0, 16.0),
                     C_CYAN,
@@ -4310,7 +4378,7 @@ impl D2dUiRenderer {
                     );
                 } else {
                     self.draw_text(
-                        "Il codice a 5 cifre (#XXXXX) resta univoco e i vecchi codici non si ripetono mai.",
+                        tr("Il codice a 5 cifre (#XXXXX) resta univoco e i vecchi codici non si ripetono mai."),
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 126.0, 382.0, 42.0),
                         C_TEXT_MUTED,
@@ -4319,7 +4387,7 @@ impl D2dUiRenderer {
                 let submit_rc = DipRect::new(24.0, h - 50.0, 250.0, 34.0);
                 self.draw_primary_gradient_button(
                     submit_rc,
-                    "Salva Username",
+                    tr("Salva Username"),
                     vm.hovered == Some(ModalHit::Submit),
                     vm.pressed == Some(ModalHit::Submit),
                     false,
@@ -4331,7 +4399,7 @@ impl D2dUiRenderer {
                 let cancel_rc = DipRect::new(284.0, h - 50.0, 122.0, 34.0);
                 self.draw_secondary_button(
                     cancel_rc,
-                    "Annulla",
+                    tr("Annulla"),
                     vm.hovered == Some(ModalHit::Cancel),
                     vm.pressed == Some(ModalHit::Cancel),
                     false,
@@ -5305,7 +5373,18 @@ mod tests {
         // With active client banner, 6 cards need scrolling
         assert!(compute_grid_max_scroll(6, true) > 20.0);
 
-        // Collapsed Settings fits with zero scroll; expanded Settings scrolls smoothly
+        // Collapsed Settings (6 rows in GENERALE including Language + Advanced accordion)
+        // fits with zero scroll; expanded Settings scrolls smoothly.
+        const {
+            assert!(SETTINGS_GENERAL_ROW_COUNT == 6);
+            assert!(
+                34.0 + (SETTINGS_GENERAL_ROW_COUNT as f32) * SETTINGS_GENERAL_ROW_H
+                    < SETTINGS_GENERAL_CARD_H
+            );
+            assert!(SETTINGS_ADV_TOGGLE_Y >= SETTINGS_GENERAL_CARD_H + 10.0);
+            assert!(SETTINGS_VIDEO_CARD_Y >= SETTINGS_ADV_TOGGLE_Y + SETTINGS_ADV_TOGGLE_H + 10.0);
+            assert!(SETTINGS_NET_CARD_Y >= SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 10.0);
+        }
         assert_eq!(compute_settings_max_scroll(false, 0), 0.0);
         assert!(compute_settings_max_scroll(true, 0) > 600.0);
         assert!(
@@ -5594,7 +5673,15 @@ mod tests {
             ApprovalLocationTone::LocalLan
         );
         assert_eq!(
+            classify_approval_location_tone("Local network (LAN)"),
+            ApprovalLocationTone::LocalLan
+        );
+        assert_eq!(
             classify_approval_location_tone("Questo PC (Localhost)"),
+            ApprovalLocationTone::LocalLan
+        );
+        assert_eq!(
+            classify_approval_location_tone("This PC (Localhost)"),
             ApprovalLocationTone::LocalLan
         );
         assert_eq!(
@@ -5602,7 +5689,15 @@ mod tests {
             ApprovalLocationTone::Tailscale
         );
         assert_eq!(
+            classify_approval_location_tone("Private Tailscale network"),
+            ApprovalLocationTone::Tailscale
+        );
+        assert_eq!(
             classify_approval_location_tone("Rete esterna (WAN)"),
+            ApprovalLocationTone::ExternalWan
+        );
+        assert_eq!(
+            classify_approval_location_tone("External network (WAN)"),
             ApprovalLocationTone::ExternalWan
         );
         assert_eq!(

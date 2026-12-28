@@ -210,7 +210,12 @@ mod platform {
             .spawn(move || {
                 run_curtain_thread(active, thread_stop, thread_hwnd, on_local_disable, init_tx);
             })
-            .map_err(|e| format!("impossibile avviare thread Privacy Mode: {e}"))?;
+            .map_err(|e| {
+                crate::i18n::pick(
+                    format!("impossibile avviare thread Privacy Mode: {e}"),
+                    format!("unable to start Privacy Mode thread: {e}"),
+                )
+            })?;
 
         match init_rx.recv() {
             Ok(Ok(())) => Ok(CurtainHandle {
@@ -224,7 +229,10 @@ mod platform {
             }
             Err(_) => {
                 let _ = thread.join();
-                Err("inizializzazione Privacy Mode interrotta inaspettatamente".to_owned())
+                Err(crate::i18n::tr(
+                    "inizializzazione Privacy Mode interrotta inaspettatamente",
+                )
+                .to_owned())
             }
         }
     }
@@ -244,7 +252,9 @@ mod platform {
 
         static CLASS_REG: OnceLock<bool> = OnceLock::new();
         let Ok(hinst) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
-            let _ = init_tx.send(Err("GetModuleHandleW fallito per Privacy Mode".to_owned()));
+            let _ = init_tx.send(Err(
+                crate::i18n::tr("GetModuleHandleW fallito per Privacy Mode").to_owned(),
+            ));
             return;
         };
 
@@ -260,9 +270,10 @@ mod platform {
             unsafe { RegisterClassExW(&wc) != 0 }
         });
         if !registered {
-            let _ = init_tx.send(Err(
-                "RegisterClassExW fallito per VeloxPrivacyCurtainWnd".to_owned(),
-            ));
+            let _ = init_tx.send(Err(crate::i18n::tr(
+                "RegisterClassExW fallito per VeloxPrivacyCurtainWnd",
+            )
+            .to_owned()));
             return;
         }
 
@@ -291,7 +302,10 @@ mod platform {
         } {
             Ok(h) => h,
             Err(err) => {
-                let _ = init_tx.send(Err(format!("CreateWindowExW Privacy Mode fallito: {err}")));
+                let _ = init_tx.send(Err(crate::i18n::pick(
+                    format!("CreateWindowExW Privacy Mode fallito: {err}"),
+                    format!("Privacy Mode CreateWindowExW failed: {err}"),
+                )));
                 return;
             }
         };
@@ -301,8 +315,9 @@ mod platform {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
-            let _ = init_tx.send(Err(format!(
-                "SetLayeredWindowAttributes Privacy Mode fallito: {err}"
+            let _ = init_tx.send(Err(crate::i18n::pick(
+                format!("SetLayeredWindowAttributes Privacy Mode fallito: {err}"),
+                format!("Privacy Mode SetLayeredWindowAttributes failed: {err}"),
             )));
             return;
         }
@@ -320,8 +335,13 @@ mod platform {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
-            let _ = init_tx.send(Err(format!(
-                "Privacy Mode non supportato da questa versione di Windows (SetWindowDisplayAffinity 0x11 fallito: {err})"
+            let _ = init_tx.send(Err(crate::i18n::pick(
+                format!(
+                    "Privacy Mode non supportato da questa versione di Windows (SetWindowDisplayAffinity 0x11 fallito: {err})"
+                ),
+                format!(
+                    "Privacy Mode is not supported on this version of Windows (SetWindowDisplayAffinity 0x11 failed: {err})"
+                ),
             )));
             return;
         }

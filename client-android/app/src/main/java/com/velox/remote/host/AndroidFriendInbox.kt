@@ -13,6 +13,9 @@ import com.velox.remote.ffi.VeloxFriendInboxHandle
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.generateFriendSecretFfi
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import java.io.File
 import java.io.IOException
 import java.net.DatagramPacket
@@ -459,6 +462,7 @@ object AndroidFriendInbox {
         cancelNotification: (() -> Unit)? = null,
     ): FfiFriendRequestDecision {
         val appCtx = context.applicationContext ?: context
+        I18n.init(appCtx)
         fun reject(reason: String) = FfiFriendRequestDecision(
             accepted = false,
             access = "",
@@ -471,11 +475,11 @@ object AndroidFriendInbox {
         )
 
         if (!isStillActive()) {
-            return reject("Velox non pronto sul telefono.")
+            return reject(tr("Velox non pronto sul telefono."))
         }
         val hostCert = hostCertSha256.trim()
         if (hostCert.length != 64) {
-            return reject("Certificato telefono non disponibile.")
+            return reject(tr("Certificato telefono non disponibile."))
         }
 
         val requestId = friendRequestSeq.incrementAndGet()
@@ -497,7 +501,7 @@ object AndroidFriendInbox {
 
         synchronized(friendRequestLock) {
             if (activePendingSlot != null) {
-                return reject("Un'altra richiesta di amicizia è già in attesa.")
+                return reject(tr("Un'altra richiesta di amicizia è già in attesa."))
             }
             activePendingSlot = slot
             _pendingFriendRequest.value = pendingInfo
@@ -514,21 +518,21 @@ object AndroidFriendInbox {
             }
 
             if (!isStillActive()) {
-                return reject("Velox chiuso sul telefono.")
+                return reject(tr("Velox chiuso sul telefono."))
             }
             if (!responded) {
-                return reject("Richiesta scaduta sul telefono.")
+                return reject(tr("Richiesta scaduta sul telefono."))
             }
             if (!slot.accepted) {
-                return reject("Richiesta rifiutata.")
+                return reject(tr("Richiesta rifiutata."))
             }
 
             val hostVeloxId = try {
                 deriveVeloxId(hostCert)
             } catch (_: LinkageError) {
-                return reject("Core nativo non disponibile.")
+                return reject(tr("Core nativo non disponibile."))
             } catch (_: RuntimeException) {
-                return reject("Velox ID telefono non disponibile.")
+                return reject(tr("Velox ID telefono non disponibile."))
             }
             val hostName = VeloxPrefs.getDeviceName(appCtx)
             val hostTag = VeloxPrefs.getOrCreateUserTag(appCtx, hostCert, hostName)
@@ -537,11 +541,11 @@ object AndroidFriendInbox {
             val uniqueSecret = try {
                 generateFriendSecretFfi()
             } catch (_: FfiException) {
-                return reject("Impossibile generare la chiave amico.")
+                return reject(tr("Impossibile generare la chiave amico."))
             } catch (_: LinkageError) {
-                return reject("Core nativo non disponibile.")
+                return reject(tr("Core nativo non disponibile."))
             } catch (_: RuntimeException) {
-                return reject("Impossibile generare la chiave amico.")
+                return reject(tr("Impossibile generare la chiave amico."))
             }
             val chosenAccess = when (slot.access) {
                 "unattended", "view_only", "ask_approval" -> slot.access
@@ -577,7 +581,7 @@ object AndroidFriendInbox {
                 ),
             )
             onFriendSaved?.invoke()
-            _lastAcceptedFriendBanner.value = "✓ $safeName aggiunto ai tuoi dispositivi"
+            _lastAcceptedFriendBanner.value = trf("✓ %s aggiunto ai tuoi dispositivi", safeName)
             _friendsUpdatedVersion.value = _friendsUpdatedVersion.value + 1L
 
             FfiFriendRequestDecision(
@@ -591,9 +595,9 @@ object AndroidFriendInbox {
                 rejectReason = "",
             )
         } catch (_: LinkageError) {
-            reject("Core nativo non disponibile.")
+            reject(tr("Core nativo non disponibile."))
         } catch (_: RuntimeException) {
-            reject("Errore interno durante la richiesta.")
+            reject(tr("Errore interno durante la richiesta."))
         } finally {
             synchronized(friendRequestLock) {
                 if (activePendingSlot === slot) {

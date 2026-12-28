@@ -16,6 +16,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import com.velox.remote.bridge.ActiveClientSession
@@ -23,12 +24,15 @@ import com.velox.remote.bridge.ClipboardHistoryStore
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
 import com.velox.remote.input.GamepadController
 import com.velox.remote.tile.ACTION_SEND_CLIPBOARD_QUICK
 import com.velox.remote.tile.VeloxTileBridge
 import com.velox.remote.ui.ConnectScreen
 import com.velox.remote.ui.IncomingConnectionApprovalDialog
 import com.velox.remote.ui.IncomingFriendRequestDialog
+import com.velox.remote.ui.LanguagePickerScreen
 import com.velox.remote.ui.StreamScreen
 import com.velox.remote.ui.theme.VeloxTheme
 import com.velox.remote.update.AppUpdater
@@ -120,6 +124,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        I18n.init(this)
         ActiveClientSession.configureAppContext(applicationContext)
         if (activeSession == null && retainedSession != null) {
             activeSession = retainedSession
@@ -142,11 +147,19 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             VeloxTheme {
+                var languageChosen by remember { mutableStateOf(I18n.isChosen(this@MainActivity)) }
                 val currentSession = activeSession
                 val pendingFriendReq by AndroidFriendInbox.pendingFriendRequest.collectAsState()
                 val pendingConnApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
 
-                if (currentSession == null) {
+                if (!languageChosen && currentSession == null) {
+                    LanguagePickerScreen(
+                        onLanguageSelected = { selected ->
+                            I18n.setLanguage(this@MainActivity, selected)
+                            languageChosen = true
+                        },
+                    )
+                } else if (currentSession == null) {
                     ConnectScreen(
                         onSessionConnected = { newSession ->
                             newSession.initializeContext(applicationContext)
@@ -331,7 +344,7 @@ class MainActivity : ComponentActivity() {
         if (sameActivitySession != null || crossTaskSession != null) {
             Toast.makeText(
                 applicationContext,
-                "Chiudi prima la sessione attiva per aprire un nuovo QR/link Velox.",
+                tr("Chiudi prima la sessione attiva per aprire un nuovo QR/link Velox."),
                 Toast.LENGTH_LONG,
             ).show()
             if (crossTaskSession != null && !isFinishing && !isDestroyed) {
@@ -357,9 +370,9 @@ class MainActivity : ComponentActivity() {
 
         val sent = targetSession.sendClipboardNow(applicationContext)
         val toastText = when {
-            sent -> "Appunti inviati al PC"
-            !sessionSupportsClipboard(targetSession) -> "Appunti non supportati dall'host"
-            else -> "Appunti vuoti"
+            sent -> tr("Appunti inviati al PC")
+            !sessionSupportsClipboard(targetSession) -> tr("Appunti non supportati dall'host")
+            else -> tr("Appunti vuoti")
         }
         Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
         if (crossTaskSession != null && !isFinishing && !isDestroyed) {
@@ -396,7 +409,7 @@ class MainActivity : ComponentActivity() {
                 if (crossTaskSession != null) {
                     Toast.makeText(
                         applicationContext,
-                        "Invio file alla sessione Velox attiva…",
+                        tr("Invio file alla sessione Velox attiva…"),
                         Toast.LENGTH_SHORT,
                     ).show()
                     targetSession.sendFilesFromUris(
@@ -428,7 +441,7 @@ class MainActivity : ComponentActivity() {
                         if (opened) {
                             Toast.makeText(
                                 applicationContext,
-                                "Link aperto nel browser del PC",
+                                tr("Link aperto nel browser del PC"),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
@@ -441,7 +454,7 @@ class MainActivity : ComponentActivity() {
                     if (crossTaskSession != null) {
                         Toast.makeText(
                             applicationContext,
-                            if (sent) "Testo inviato alla sessione Velox attiva" else "Appunti non supportati dall'host",
+                            if (sent) tr("Testo inviato alla sessione Velox attiva") else tr("Appunti non supportati dall'host"),
                             Toast.LENGTH_SHORT,
                         ).show()
                         if (!isFinishing && !isDestroyed) {
@@ -478,12 +491,12 @@ class MainActivity : ComponentActivity() {
 
     private fun sendSharedTextToSession(session: ActiveClientSession, text: String): Boolean {
         if (!sessionSupportsClipboard(session)) {
-            session.showNotice("Appunti non supportati dall'host")
+            session.showNotice(tr("Appunti non supportati dall'host"))
             return false
         }
         session.sendClipboardSafe(text)
         ClipboardHistoryStore.record(text, fromRemote = false)
-        session.showNotice("Testo condiviso inviato al PC")
+        session.showNotice(tr("Testo condiviso inviato al PC"))
         return true
     }
 

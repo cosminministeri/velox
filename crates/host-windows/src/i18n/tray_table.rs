@@ -1,0 +1,318 @@
+//! English strings for `tray.rs` (owned by the Tray/Controller agent).
+
+pub(super) fn lookup(italian: &str) -> Option<&'static str> {
+    Some(match italian {
+        // Settings & persistence feedback
+        "Impostazioni salvate" => "Settings saved",
+        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host" => {
+            "Protected service: open Velox as Admin to save Host settings"
+        }
+        "Preferenze Client salvate localmente (per impostazioni Host serve Admin)" => {
+            "Client preferences saved locally (Admin required for Host settings)"
+        }
+        "Impostazioni ripristinate ai valori predefiniti" => "Settings restored to defaults",
+        "Avvio automatico con Windows attivato" => "Start automatically with Windows enabled",
+        "Avvio automatico con Windows disattivato" => "Start automatically with Windows disabled",
+        "Chiave Personale aggiornata." => "Personal Key updated.",
+        "GitHub Token salvato! Controllo aggiornamenti..." => {
+            "GitHub Token saved! Checking for updates..."
+        }
+        "GitHub Token rimosso." => "GitHub Token removed.",
+        "Copia prima un PAT GitHub (ghp_/github_pat_) e clicca qui." => {
+            "Copy a GitHub PAT (ghp_/github_pat_) first, then click here."
+        }
+        "Salva prima almeno un dispositivo per selezionarlo nel KVM." => {
+            "Save at least one device first to select it for KVM."
+        }
+        "Server Relay UDP rimosso." => "UDP Relay Server removed.",
+        "Copia prima un indirizzo host:porta (es. relay.esempio.com:47988) negli appunti." => {
+            "Copy a host:port address (e.g. relay.example.com:47988) to the clipboard first."
+        }
+
+        // Guest access levels & status labels
+        "Libero" => "Unattended",
+        "Conferma" => "Ask approval",
+        "Solo vista" => "View only",
+        "Pronto" => "Ready",
+        "In pausa" => "Paused",
+        "Rilevato" => "Detected",
+        "Non installato" => "Not installed",
+        "Attivo" => "Active",
+        "Dispositivo" => "Device",
+        "Rete locale" => "Local network",
+        "Virtual Display: Verifica... · ViGEm Gamepad: Verifica..." => {
+            "Virtual Display: Checking... · ViGEm Gamepad: Checking..."
+        }
+
+        // Universal connect CTA & Home search
+        "Connetti da Link Velox" => "Connect via Velox Link",
+        "Connetti da Link" => "Connect via Link",
+        "Premi Invio o clicca per avviare subito la sessione" => {
+            "Press Enter or click to start the session now"
+        }
+        "Risoluzione E2E globale (LAN, Tailscale o Internet)" => {
+            "Global E2E resolution (LAN, Tailscale, or Internet)"
+        }
+        "Connetti" => "Connect",
+        "Nessun dispositivo trovato per questa ricerca." => "No device found for this search.",
+        "Link o codice di accesso non riconosciuto." => "Unrecognized link or access code.",
+
+        // Add-friend validation & store errors
+        "Non puoi aggiungere te stesso agli amici." => "You cannot add yourself as a friend.",
+        "Non puoi aggiungere il tuo stesso Tag." => "You cannot add your own Tag.",
+        "Link rapido (velox://pair): usa 'Connessione manuale (IP / Link / PIN)' in Avanzate." => {
+            "Quick link (velox://pair): use 'Manual connection (IP / Link / PIN)' in Advanced."
+        }
+        "Inserisci un tag valido (es. Nome#12345) oppure un link velox://friend?..." => {
+            "Enter a valid tag (e.g. Name#12345) or a velox://friend?... link"
+        }
+        "lock friends_store fallito" => "Failed to lock friends store",
+
+        // Launch, QR & invite errors
+        "Nessun indirizzo disponibile per questo dispositivo." => {
+            "No address available for this device."
+        }
+        "Link Velox senza alcun indirizzo raggiungibile." => "Velox link has no reachable address.",
+        "Link QR Velox non valido." => "Invalid Velox QR link.",
+        "Codice di accesso non ancora pronto." => "Access code is not ready yet.",
+        "Indirizzo di rete non ancora pronto." => "Network address is not ready yet.",
+        "Identità di rete non ancora pronta: riprova tra 2 secondi." => {
+            "Network identity not ready yet: try again in 2 seconds."
+        }
+        "Collega questo PC a Wi-Fi, Ethernet o Tailscale per generare il QR Code." => {
+            "Connect this PC to Wi-Fi, Ethernet, or Tailscale to generate the QR Code."
+        }
+        "Identità host non pronta: attendi 2 secondi e riprova." => {
+            "Host identity not ready: wait 2 seconds and try again."
+        }
+        "Inserisci l'indirizzo IP o il link velox://." => {
+            "Enter the IP address or velox:// link."
+        }
+
+        // Viewer failure summaries
+        "Il dispositivo è in pausa (non accetta connessioni)." => {
+            "Device is paused (not accepting connections)."
+        }
+        "Connessione rifiutata o scaduta sul dispositivo remoto." => {
+            "Connection rejected or timed out on the remote device."
+        }
+        "PIN o chiave non validi." => "Invalid PIN or access key.",
+        "Troppi tentativi: attendi 30 secondi e riprova." => {
+            "Too many attempts: wait 30 seconds and try again."
+        }
+        "Dispositivo non raggiungibile: verifica che Velox sia aperto." => {
+            "Device unreachable: check that Velox is open."
+        }
+        "Connessione chiusa." => "Connection closed.",
+        "Connessione fallita: verifica che il dispositivo sia online." => {
+            "Connection failed: check that the device is online."
+        }
+
+        // Updater & peer discovery
+        "Download..." => "Downloading...",
+        "Controllo..." => "Checking...",
+        "Download aggiornamento in corso..." => "Downloading update...",
+        "Controlla aggiornamenti" => "Check for updates",
+        "Ricerca dispositivi in corso..." => "Searching for devices...",
+        "Errore avvio scansione dispositivi." => "Failed to start device scan.",
+        "Controllo aggiornamenti..." => "Checking for updates...",
+        "Impossibile avviare il controllo aggiornamenti." => "Unable to start update check.",
+        "Riavvio per installare aggiornamento..." => "Restarting to install update...",
+        "Impossibile avviare il download aggiornamento." => "Unable to start update download.",
+        "Scansione completata: nessun dispositivo online trovato." => {
+            "Scan complete: no online devices found."
+        }
+        "Scansione completata: 1 dispositivo pronto." => "Scan complete: 1 device ready.",
+
+        // Cloud signaling & access code resolution
+        "Avvia Velox come Amministratore per usare Directory Globale e Amici." => {
+            "Run Velox as Administrator to use Global Directory and Friends."
+        }
+        "Risoluzione codice di accesso già in corso..." => {
+            "Access code resolution already in progress..."
+        }
+        "Attiva 'Directory Globale' in Impostazioni → Avanzate per usare i codici di accesso." => {
+            "Enable 'Global Directory' in Settings → Advanced to use access codes."
+        }
+        "Codice di accesso non valido (attesi 8 caratteri)." => {
+            "Invalid access code (8 characters expected)."
+        }
+        "Verifica crittografica codice fallita (cert mismatch)." => {
+            "Cryptographic code verification failed (cert mismatch)."
+        }
+        "Verifica crittografica codice fallita (velox_id mismatch)." => {
+            "Cryptographic code verification failed (velox_id mismatch)."
+        }
+        "Verifica crittografica codice fallita (pin mismatch)." => {
+            "Cryptographic code verification failed (pin mismatch)."
+        }
+        "Certificato del codice non corrisponde al link Velox." => {
+            "Code certificate does not match the Velox link."
+        }
+        "Impossibile avviare la ricerca del codice." => "Unable to start code lookup.",
+
+        // Modals (headers, subtitles, window titles, validation, clipboard)
+        "Rinomina questo PC" => "Rename this PC",
+        "Scegli un nome leggibile visibile agli altri dispositivi" => {
+            "Choose a readable name visible to other devices"
+        }
+        "Connetti con Codice / Link" => "Connect with Code / Link",
+        "Incolla un codice 8 caratteri (XXXX-XXXX), un link velox:// o un IP" => {
+            "Paste an 8-character code (XXXX-XXXX), a velox:// link, or an IP"
+        }
+        "Chiave Personale & PIN" => "Personal Key & PIN",
+        "Imposta una chiave fissa per collegarti senza PIN (lascia vuoto per rimuovere)" => {
+            "Set a fixed key to connect without a PIN (leave empty to remove)"
+        }
+        "Invita un Ospite" => "Invite a Guest",
+        "Scegli un nome e il livello di accesso su questo PC" => {
+            "Choose a name and access level for this PC"
+        }
+        "Aggiungi per Tag o Codice" => "Add by Tag or Code",
+        "Inserisci un Tag (es. Nome#12345), un link velox://friend o il Signaling P2P" => {
+            "Enter a Tag (e.g. Name#12345), a velox://friend link, or P2P Signaling"
+        }
+        "Scegli il tuo nome visibile agli amici" => "Choose your name visible to friends",
+        "Modifica Username Velox" => "Edit Velox Username",
+        "Direct2D non disponibile" => "Direct2D unavailable",
+        "[ Chiudi ]" => "[ Close ]",
+        "Chiave forte 80-bit salvata e copiata!" => "Strong 80-bit key saved and copied!",
+        "Chiave forte 80-bit salvata!" => "Strong 80-bit key saved!",
+        "Chiave rimossa." => "Key removed.",
+        "Chiave generata (premi Salva)." => "Key generated (press Save).",
+        "Errore copia negli appunti." => "Failed to copy to clipboard.",
+        "Link rapido copiato negli appunti!" => "Quick link copied to clipboard!",
+        "Link di accesso completo copiato negli appunti!" => "Full access link copied to clipboard!",
+        "Link LAN copiato!" => "LAN link copied!",
+        "Inserisci un codice XXXX-XXXX, un link velox:// oppure un IP." => {
+            "Enter an XXXX-XXXX code, a velox:// link, or an IP."
+        }
+        "Minimo 4 caratteri (oppure lascia vuoto per rimuovere)." => {
+            "Minimum 4 characters (or leave empty to remove)."
+        }
+        "Chiave salvata (consigliato usare 'Gen 80-bit')." => {
+            "Key saved (recommended: use 'Gen 80-bit')."
+        }
+        "Chiave Personale salvata!" => "Personal Key saved!",
+        "Chiave Personale rimossa (solo PIN)." => "Personal Key removed (PIN only).",
+        "Username non valido: usa 3–24 caratteri (lettere, numeri, _ o -)." => {
+            "Invalid username: use 3–24 characters (letters, numbers, _ or -)."
+        }
+        "Server Signaling rimosso." => "Signaling server removed.",
+        "Rinomina PC — Velox" => "Rename PC — Velox",
+        "Connessione manuale — Velox" => "Manual connection — Velox",
+        "Chiave Personale — Velox" => "Personal Key — Velox",
+        "Invita Ospite — Velox" => "Invite Guest — Velox",
+        "Aggiungi per Tag — Velox" => "Add by Tag — Velox",
+        "Modifica Username — Velox" => "Edit Username — Velox",
+
+        // KVM & Dashboard ViewModel strings
+        "Seleziona un dispositivo salvato per attivare il KVM." => {
+            "Select a saved device to enable KVM."
+        }
+        "Software KVM disattivato." => "Software KVM disabled.",
+        "Disattivo" => "Off",
+        "Bordo Sinistro" => "Left Edge",
+        "Bordo Destro" => "Right Edge",
+        "Bordo Superiore" => "Top Edge",
+        "Bordo Inferiore" => "Bottom Edge",
+        "Riavvia Servizio" => "Restart Service",
+        "Attiva Servizio UAC" => "Enable UAC Service",
+        "Attiva Admin + UAC" => "Enable Admin + UAC",
+        "Non configurato (opzionale)" => "Not configured (optional)",
+        "Nessun PC salvato" => "No saved PC",
+        "Seleziona PC..." => "Select PC...",
+        "Salva prima un dispositivo per usare il mouse condiviso" => {
+            "Save a device first to use shared mouse"
+        }
+        "Clicca per ciclare tra i dispositivi salvati" => {
+            "Click to cycle through saved devices"
+        }
+        "Non configurato (opzionale · copia host:porta)" => {
+            "Not configured (optional · copy host:port)"
+        }
+        "Velox: Direct2D non disponibile" => "Velox: Direct2D unavailable",
+        "[ Esci ]" => "[ Exit ]",
+
+        // Pair-on-connect, friend requests & host actions
+        "Una richiesta di connessione è già in corso..." => {
+            "A connection request is already in progress..."
+        }
+        "Velox si sta avviando, riprova tra 2 secondi." => {
+            "Velox is starting up, try again in 2 seconds."
+        }
+        "Errore generazione credenziali sicure." => "Error generating secure credentials.",
+        "Impossibile inviare la richiesta." => "Unable to send request.",
+        "Una richiesta è già in corso, attendi qualche secondo." => {
+            "A request is already in progress, wait a few seconds."
+        }
+        "Identità non ancora pronta: riprova tra 2 secondi." => {
+            "Identity not ready yet: try again in 2 seconds."
+        }
+        "Errore generazione credenziali." => "Error generating credentials.",
+        "Elaborazione richiesta già in corso..." => "Request is already being processed...",
+        "Identità host non pronta." => "Host identity not ready.",
+        "Impossibile rispondere alla richiesta." => "Unable to respond to request.",
+        "Questo PC è pronto per ricevere connessioni." => {
+            "This PC is ready to accept connections."
+        }
+        "Connessioni in entrata messe in pausa." => "Incoming connections paused.",
+        "Dispositivo disconnesso." => "Device disconnected.",
+        "Voce già rimossa." => "Entry already removed.",
+        "Attivazione permessi Admin + UAC..." => "Enabling Admin + UAC permissions...",
+
+        // System tray context menu
+        "Apri Velox" => "Open Velox",
+        "Invita Ospite..." => "Invite Guest...",
+        "Copia Link Tailscale" => "Copy Tailscale Link",
+        "Copia Link" => "Copy Link",
+        "Copia Link LAN" => "Copy LAN Link",
+        "Copia PIN" => "Copy PIN",
+        "Chiudi Velox" => "Close Velox",
+        "Esci" => "Exit",
+
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup;
+
+    #[test]
+    fn tray_table_entries_are_non_empty_and_cover_core_ui() {
+        let probes = [
+            "Impostazioni salvate",
+            "Apri Velox",
+            "Esci",
+            "Chiudi Velox",
+            "Invita Ospite...",
+            "Copia Link Tailscale",
+            "Copia Link",
+            "Copia Link LAN",
+            "Copia PIN",
+            "Pronto",
+            "In pausa",
+            "Libero",
+            "Conferma",
+            "Solo vista",
+            "Rinomina questo PC",
+            "Connetti con Codice / Link",
+            "Chiave Personale & PIN",
+            "Invita un Ospite",
+            "Aggiungi per Tag o Codice",
+            "Modifica Username Velox",
+            "Controlla aggiornamenti",
+            "Disattivo",
+            "Bordo Destro",
+            "Bordo Sinistro",
+            "Bordo Superiore",
+            "Bordo Inferiore",
+            "Avvia Velox come Amministratore per usare Directory Globale e Amici.",
+        ];
+        for key in probes {
+            let en = lookup(key).unwrap_or_else(|| panic!("missing tray_table key: {key}"));
+            assert!(!en.trim().is_empty(), "empty translation for {key}");
+        }
+    }
+}

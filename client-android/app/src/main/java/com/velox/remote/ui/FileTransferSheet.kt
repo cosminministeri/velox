@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.sp
 import com.velox.remote.ffi.FfiFileTransferStatus
 import com.velox.remote.ffi.FfiRemoteDirEntry
 import com.velox.remote.ffi.FfiRemoteDirListing
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import com.velox.remote.ui.theme.VeloxColors
 import java.util.Locale
 
@@ -154,6 +156,7 @@ fun FileTransferSheet(
         ) {
             // Header
             item(key = "header") {
+                val closePanelDesc = tr("Chiudi pannello file")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -161,7 +164,7 @@ fun FileTransferSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Ag-Sync · File & Progetti",
+                            text = tr("Ag-Sync · File & Progetti"),
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = VeloxColors.TextPrimary,
                             maxLines = 1,
@@ -169,7 +172,7 @@ fun FileTransferSheet(
                         )
                         if (!isCompactHeight) {
                             Text(
-                                text = "Trasferimento bidirezionale QUIC verificato SHA-256",
+                                text = tr("Trasferimento bidirezionale QUIC verificato SHA-256"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = VeloxColors.TextSecondary,
                                 maxLines = 1,
@@ -181,7 +184,7 @@ fun FileTransferSheet(
                         onClick = onDismiss,
                         modifier = Modifier
                             .size(48.dp)
-                            .semantics { contentDescription = "Chiudi pannello file" },
+                            .semantics { contentDescription = closePanelDesc },
                         shape = CircleShape,
                         color = SheetCardBg,
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -208,14 +211,14 @@ fun FileTransferSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     SheetSegmentTab(
-                        label = "Invia al PC",
+                        label = tr("Invia al PC"),
                         selected = selectedTab == 0,
                         compact = isCompactHeight,
                         onClick = { selectedTab = 0 },
                         modifier = Modifier.weight(1f),
                     )
                     SheetSegmentTab(
-                        label = "Sfoglia PC",
+                        label = tr("Sfoglia PC"),
                         selected = selectedTab == 1,
                         compact = isCompactHeight,
                         onClick = { selectedTab = 1 },
@@ -280,7 +283,7 @@ fun FileTransferSheet(
                                         strokeWidth = 2.5.dp,
                                     )
                                     Text(
-                                        text = "Caricamento file PC…",
+                                        text = tr("Caricamento file PC…"),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = VeloxColors.TextSecondary,
                                     )
@@ -311,7 +314,7 @@ fun FileTransferSheet(
                                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 ) {
                                     Text(
-                                        text = "Riprova",
+                                        text = tr("Riprova"),
                                         color = VeloxColors.Cyan,
                                     )
                                 }
@@ -328,7 +331,7 @@ fun FileTransferSheet(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "Nessun file in questa cartella",
+                                    text = tr("Nessun file in questa cartella"),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = VeloxColors.TextMuted,
                                 )
@@ -398,7 +401,7 @@ private fun TransferProgressCard(
     onDismissFinished: () -> Unit,
     onOpenFolder: () -> Unit,
 ) {
-    val directionLabel = if (status.isUpload) "↑ Invio" else "↓ Download"
+    val directionLabel = if (status.isUpload) tr("↑ Invio") else "↓ Download"
     val accentColor = when {
         status.active -> VeloxColors.Cyan
         status.success -> VeloxColors.Emerald
@@ -421,16 +424,16 @@ private fun TransferProgressCard(
 
     val detailText = when {
         status.finished && status.success ->
-            status.savedPath?.takeIf { it.isNotBlank() }?.let { "Salvato: $it" }
-                ?: "Completato (SHA-256)"
+            status.savedPath?.takeIf { it.isNotBlank() }?.let { trf("Salvato: %s", it) }
+                ?: tr("Completato (SHA-256)")
         status.finished && !status.success ->
-            status.error?.takeIf { it.isNotBlank() } ?: "Trasferimento interrotto"
+            status.error?.takeIf { it.isNotBlank() } ?: tr("Trasferimento interrotto")
         status.currentFile.isNotBlank() -> status.currentFile
-        else -> "Sincronizzazione stream…"
+        else -> tr("Sincronizzazione stream…")
     }
 
     val filesLabel = if (status.totalFiles > 0u) {
-        "file ${status.filesDone}/${status.totalFiles}"
+        trf("file %d/%d", status.filesDone.toLong(), status.totalFiles.toLong())
     } else {
         formatByteSize(status.bytesDone)
     }
@@ -466,7 +469,7 @@ private fun TransferProgressCard(
                     )
                 }
                 Text(
-                    text = status.rootName.ifBlank { "Trasferimento" },
+                    text = status.rootName.ifBlank { tr("Trasferimento") },
                     style = MaterialTheme.typography.titleSmall,
                     color = VeloxColors.TextPrimary,
                     maxLines = 1,
@@ -546,7 +549,7 @@ private fun TransferProgressCard(
                             ),
                         ) {
                             Text(
-                                text = "Annulla",
+                                text = tr("Annulla"),
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -564,7 +567,7 @@ private fun TransferProgressCard(
                                 ),
                             ) {
                                 Text(
-                                    text = "Apri",
+                                    text = tr("Apri"),
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                             }
@@ -616,9 +619,9 @@ private fun TransferProgressCard(
                         border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
                     ) {
                         val skippedLabel = if (status.excludedDirs == 1u) {
-                            "Smart Exclude: 1 cartella saltata"
+                            tr("Smart Exclude: 1 cartella saltata")
                         } else {
-                            "Smart Exclude: ${status.excludedDirs} cartelle saltate"
+                            trf("Smart Exclude: %d cartelle saltate", status.excludedDirs.toLong())
                         }
                         Text(
                             text = skippedLabel,
@@ -647,7 +650,7 @@ private fun TransferProgressCard(
                             ),
                         ) {
                             Text(
-                                text = "Annulla",
+                                text = tr("Annulla"),
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -667,7 +670,7 @@ private fun TransferProgressCard(
                                 ),
                             ) {
                                 Text(
-                                    text = "Apri cartella",
+                                    text = tr("Apri cartella"),
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                             }
@@ -728,7 +731,7 @@ private fun SendToPcContent(
                         color = VeloxColors.TextPrimary,
                     )
                     Text(
-                        text = "Escludi node_modules, target, .gradle, dist, .venv",
+                        text = tr("Escludi node_modules, target, .gradle, dist, .venv"),
                         style = MaterialTheme.typography.bodySmall,
                         color = VeloxColors.TextSecondary,
                         maxLines = if (compact) 1 else 2,
@@ -766,7 +769,7 @@ private fun SendToPcContent(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "Invia File / Foto / Video",
+                text = tr("Invia File / Foto / Video"),
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
@@ -801,7 +804,7 @@ private fun SendToPcContent(
             ),
         ) {
             Text(
-                text = "Invia Intera Cartella Progetto",
+                text = tr("Invia Intera Cartella Progetto"),
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -816,7 +819,7 @@ private fun SendToPcContent(
             border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
         ) {
             Text(
-                text = "Mantiene .git, .agent, .env, .sqlite · Verifica SHA-256 + backup automatico .velox-backups/ sul PC.",
+                text = tr("Mantiene .git, .agent, .env, .sqlite · Verifica SHA-256 + backup automatico .velox-backups/ sul PC."),
                 style = MaterialTheme.typography.bodySmall,
                 color = VeloxColors.TextSecondary,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 10.dp),
@@ -867,7 +870,7 @@ private fun BrowsePcHeader(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "← Su",
+                                text = tr("← Su"),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = VeloxColors.Cyan,
                                 maxLines = 1,
@@ -877,7 +880,7 @@ private fun BrowsePcHeader(
                 }
 
                 Text(
-                    text = currentPath.ifBlank { "Risorse PC" },
+                    text = currentPath.ifBlank { tr("Risorse PC") },
                     style = MaterialTheme.typography.labelMedium,
                     color = VeloxColors.TextPrimary,
                     maxLines = 1,
@@ -887,11 +890,12 @@ private fun BrowsePcHeader(
                         .padding(horizontal = 6.dp),
                 )
 
+                val refreshDirDesc = tr("Aggiorna cartella remota")
                 Surface(
                     onClick = { onNavigate(currentPath) },
                     modifier = Modifier
                         .size(48.dp)
-                        .semantics { contentDescription = "Aggiorna cartella remota" },
+                        .semantics { contentDescription = refreshDirDesc },
                     shape = RoundedCornerShape(10.dp),
                     color = VeloxColors.Obsidian,
                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -916,7 +920,7 @@ private fun BrowsePcHeader(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Smart Exclude (salta build/dipendenze)",
+                text = tr("Smart Exclude (salta build/dipendenze)"),
                 style = MaterialTheme.typography.bodySmall,
                 color = VeloxColors.TextSecondary,
                 maxLines = 1,
@@ -984,7 +988,7 @@ private fun RemoteEntryRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (entry.isDir) "Cartella" else formatByteSize(entry.size),
+                    text = if (entry.isDir) tr("Cartella") else formatByteSize(entry.size),
                     style = MaterialTheme.typography.labelSmall,
                     color = VeloxColors.TextMuted,
                     maxLines = 1,
@@ -992,12 +996,13 @@ private fun RemoteEntryRow(
             }
 
             if (canDownload) {
+                val downloadEntryDesc = trf("Scarica %s", entry.name)
                 Surface(
                     onClick = onDownload,
                     enabled = downloadEnabled,
                     modifier = Modifier
                         .size(48.dp)
-                        .semantics { contentDescription = "Scarica ${entry.name}" },
+                        .semantics { contentDescription = downloadEntryDesc },
                     shape = RoundedCornerShape(10.dp),
                     color = if (downloadEnabled) VeloxColors.CyanContainer else VeloxColors.Obsidian,
                     border = BorderStroke(

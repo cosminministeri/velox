@@ -19,7 +19,9 @@ use velox_core::cloud_signaling::{
     decrypt_with_shared_secret, encrypt_with_shared_secret, validate_punch_target_addr,
     CloudPunchPayload,
 };
-use velox_core::nat::{discover_public_endpoint_on_socket, DEFAULT_STUN_SERVERS};
+use velox_core::nat::{
+    probe_nat_behavior_on_socket, punch_neighbor_targets, NatBehavior, DEFAULT_STUN_SERVERS,
+};
 use velox_signaling::protocol::generate_auth_token;
 
 /// Magic datagram payload matching `crates/core/src/transport.rs::MUX_PUNCH_MAGIC`.
@@ -33,12 +35,12 @@ const PUNCH_ACK_MAX_SKEW_SECS: u64 = 60;
 #[cfg(windows)]
 const HTTP_TIMEOUT_MS: i32 = 5_000;
 const STUN_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(450);
-const POLL_DEADLINE: Duration = Duration::from_millis(5_500);
-const PUNCH_BURST_COUNT: usize = 5;
-const PUNCH_BURST_INTERVAL: Duration = Duration::from_millis(25);
+const POLL_INTERVAL: Duration = Duration::from_millis(350);
+const POLL_DEADLINE: Duration = Duration::from_millis(9_000);
+const PUNCH_BURST_COUNT: usize = 8;
+const PUNCH_BURST_INTERVAL: Duration = Duration::from_millis(30);
 #[cfg(windows)]
-const USER_AGENT: &str = "Velox-Client/0.20.1";
+const USER_AGENT: &str = "Velox-Client/0.21.0";
 
 const PUNCH_ENC_CONTEXT: &str = "velox-punch-v1";
 const PUNCH_ACK_ENC_CONTEXT: &str = "velox-punch-ack-v1";
@@ -426,13 +428,75 @@ fn validate_punch_ack_payload_with_policy(
     Ok(addr)
 }
 
-/// Discovers our real external NAT mapping via STUN on a fresh UDP socket, coordinates an E2E
-/// AES-256-GCM punch handshake through Velox Cloud Signaling, sends a 5-packet `VELOX_PUNCH_V1`
-/// pinhole burst from the same UDP socket, and returns `(prebound_socket, host_pub_addr)` ready
-/// for [`velox_core::transport::QuicClientSession::connect_on_socket`].
-pub fn prepare_cloud_punched_socket(
+/// Output of a completed Cloud STUN hole-punch handshake including NAT behavior diagnostics.
+pub struct CloudPunchPrepared {
+    pub socket: UdpSocket,
+    pub host_pub_addr: SocketAddr,
+    pub nat_behavior: NatBehavior,
+    pub nat_symmetric: bool,
+}
+
+fn send_multi_port_punch_burst(
+    sock: &UdpSocket,
+    target_pub_addr: SocketAddr,
+    burst_count: usize,
+    burst_interval: Duration,
+) -> Result<usize, String> {
+    let mut burst_targets = punch_neighbor_targets(target_pub_addr);
+    if burst_targets.is_empty() {
+        burst_targets.push(target_pub_addr);
+    }
+
+    let mut sent_primary = false;
+    let mut last_primary_err: Option<std::io::Error> = None;
+    for i in 0..burst_count {
+        for &addr in &burst_targets {
+            match sock.send_to(VELOX_PUNCH_MAGIC, addr) {
+                Ok(_) => {
+                    if addr == target_pub_addr {
+                        sent_primary = true;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        target = %addr,
+                        primary = (addr == target_pub_addr),
+                        attempt = i + 1,
+                        error = %err,
+                        "cloud UDP punch burst packet failed"
+                    );
+                    if addr == target_pub_addr {
+                        last_primary_err = Some(err);
+                    }
+                }
+            }
+        }
+        if i + 1 < burst_count {
+            std::thread::sleep(burst_interval);
+        }
+    }
+
+    if !sent_primary {
+        return Err(format!(
+            "failed to send UDP punch burst to {target_pub_addr}: {}",
+            last_primary_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown socket error".to_owned())
+        ));
+    }
+
+    Ok(burst_targets.len())
+}
+
+/// Discovers our real external NAT mapping and NAT behavior (`EndpointIndependent` vs `Symmetric`)
+/// via STUN on a fresh UDP socket, coordinates an E2E AES-256-GCM punch handshake through Velox
+/// Cloud Signaling, sends an 8-wave multi-port `VELOX_PUNCH_V1` pinhole burst across
+/// `punch_neighbor_targets(host_pub_addr)` from the same UDP socket, and returns the pre-bound
+/// socket with NAT diagnostics ready for
+/// [`velox_core::transport::QuicClientSession::connect_on_socket`].
+pub fn prepare_cloud_punched_socket_with_diagnostics(
     cfg: &CloudPunchConfig,
-) -> Result<(UdpSocket, SocketAddr), String> {
+) -> Result<CloudPunchPrepared, String> {
     // Validate config eagerly before binding a socket or querying STUN.
     let parsed_url = parse_cloud_url(&cfg.cloud_url, cfg!(test))?;
     let from_id = normalize_velox_id(&cfg.from_velox_id)?;
@@ -444,11 +508,19 @@ pub fn prepare_cloud_punched_socket(
 
     let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         .map_err(|e| format!("failed to bind UDP socket for cloud STUN punch: {e}"))?;
-    let client_pub_addr =
-        discover_public_endpoint_on_socket(&sock, DEFAULT_STUN_SERVERS, STUN_TIMEOUT)
+    let (client_pub_addr, nat_behavior) =
+        probe_nat_behavior_on_socket(&sock, DEFAULT_STUN_SERVERS, STUN_TIMEOUT)
             .map_err(|e| format!("cloud STUN discovery failed: {e}"))?;
+    let nat_symmetric = nat_behavior == NatBehavior::Symmetric;
+    if nat_symmetric {
+        tracing::warn!(
+            client_pub_addr = %client_pub_addr,
+            nat_behavior = ?nat_behavior,
+            "symmetric NAT detected during STUN probe; attempting multi-port neighbor punch burst"
+        );
+    }
 
-    prepare_cloud_punched_socket_with_endpoint(
+    let (socket, host_pub_addr) = prepare_cloud_punched_socket_with_endpoint(
         &parsed_url,
         &from_id,
         &owner_token,
@@ -456,9 +528,26 @@ pub fn prepare_cloud_punched_socket(
         cfg,
         sock,
         client_pub_addr,
+        nat_behavior,
         POLL_INTERVAL,
         POLL_DEADLINE,
-    )
+    )?;
+
+    Ok(CloudPunchPrepared {
+        socket,
+        host_pub_addr,
+        nat_behavior,
+        nat_symmetric,
+    })
+}
+
+/// Backwards-compatible wrapper around [`prepare_cloud_punched_socket_with_diagnostics`] returning
+/// `(prebound_socket, host_pub_addr)`.
+pub fn prepare_cloud_punched_socket(
+    cfg: &CloudPunchConfig,
+) -> Result<(UdpSocket, SocketAddr), String> {
+    let prepared = prepare_cloud_punched_socket_with_diagnostics(cfg)?;
+    Ok((prepared.socket, prepared.host_pub_addr))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +559,7 @@ fn prepare_cloud_punched_socket_with_endpoint(
     cfg: &CloudPunchConfig,
     sock: UdpSocket,
     client_pub_addr: SocketAddr,
+    nat_behavior: NatBehavior,
     poll_interval: Duration,
     poll_deadline: Duration,
 ) -> Result<(UdpSocket, SocketAddr), String> {
@@ -538,6 +628,7 @@ fn prepare_cloud_punched_socket_with_endpoint(
         target_velox_id = %target_id,
         punch_id = %punch_id,
         client_pub_addr = %client_pub_addr,
+        nat_behavior = ?nat_behavior,
         local_port,
         "sent E2E cloud STUN punch request; polling dedicated /api/v1/punch-ack for host ack"
     );
@@ -680,40 +771,21 @@ fn prepare_cloud_punched_socket_with_endpoint(
         )
     })?;
 
-    let mut sent_any = false;
-    let mut last_send_err: Option<std::io::Error> = None;
-    for i in 0..PUNCH_BURST_COUNT {
-        match sock.send_to(VELOX_PUNCH_MAGIC, target_pub_addr) {
-            Ok(_) => sent_any = true,
-            Err(err) => {
-                tracing::debug!(
-                    target = %target_pub_addr,
-                    attempt = i + 1,
-                    error = %err,
-                    "cloud UDP punch burst packet failed"
-                );
-                last_send_err = Some(err);
-            }
-        }
-        if i + 1 < PUNCH_BURST_COUNT {
-            std::thread::sleep(PUNCH_BURST_INTERVAL);
-        }
-    }
-
-    if !sent_any {
-        return Err(format!(
-            "failed to send UDP punch burst to {target_pub_addr}: {}",
-            last_send_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown socket error".to_owned())
-        ));
-    }
+    let burst_target_count = send_multi_port_punch_burst(
+        &sock,
+        target_pub_addr,
+        PUNCH_BURST_COUNT,
+        PUNCH_BURST_INTERVAL,
+    )?;
 
     tracing::info!(
         target_velox_id = %target_id,
         host_pub_addr = %target_pub_addr,
+        nat_behavior = ?nat_behavior,
+        burst_waves = PUNCH_BURST_COUNT,
+        burst_targets = burst_target_count,
         local_port,
-        "cloud STUN UDP pinhole burst completed; handing pre-bound socket to QUIC"
+        "cloud STUN multi-port UDP pinhole burst completed; handing pre-bound socket to QUIC"
     );
 
     Ok((sock, target_pub_addr))
@@ -1731,6 +1803,7 @@ mod tests {
             &cfg,
             client_sock,
             "198.51.100.7:54321".parse().expect("pub addr"),
+            NatBehavior::EndpointIndependent,
             Duration::from_millis(50),
             Duration::from_secs(2),
         )
@@ -1750,5 +1823,60 @@ mod tests {
         }
 
         server_handle.join().expect("mock server thread clean");
+    }
+
+    #[test]
+    fn v021_timing_constants_and_multi_port_burst_reach_primary_and_neighbor_ports() {
+        assert_eq!(POLL_INTERVAL, Duration::from_millis(350));
+        assert_eq!(POLL_DEADLINE, Duration::from_millis(9_000));
+        assert_eq!(PUNCH_BURST_COUNT, 8);
+        assert_eq!(PUNCH_BURST_INTERVAL, Duration::from_millis(30));
+        #[cfg(windows)]
+        assert_eq!(USER_AGENT, "Velox-Client/0.21.0");
+
+        // Bind a primary socket and an adjacent (+1) neighbor socket to prove the multi-port burst
+        // hits both primary and port-shifted neighbor targets across all 8 waves.
+        let mut pair: Option<(UdpSocket, UdpSocket)> = None;
+        for _ in 0..64 {
+            let primary = UdpSocket::bind("127.0.0.1:0").expect("bind primary");
+            let p = primary.local_addr().expect("primary addr").port();
+            if p < 65_530 {
+                if let Ok(neighbor) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, p + 1)))
+                {
+                    pair = Some((primary, neighbor));
+                    break;
+                }
+            }
+        }
+        let (primary, neighbor) = pair.expect("bind adjacent loopback UDP ports");
+        primary
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("primary timeout");
+        neighbor
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("neighbor timeout");
+        let primary_addr = primary.local_addr().expect("primary addr");
+
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let sender_addr = sender.local_addr().expect("sender addr");
+        let targets_hit = send_multi_port_punch_burst(
+            &sender,
+            primary_addr,
+            PUNCH_BURST_COUNT,
+            Duration::from_millis(1),
+        )
+        .expect("multi-port burst succeeds");
+        assert_eq!(targets_hit, punch_neighbor_targets(primary_addr).len());
+
+        let mut buf = [0u8; 64];
+        for _ in 0..PUNCH_BURST_COUNT {
+            let (len_p, src_p) = primary.recv_from(&mut buf).expect("recv primary");
+            assert_eq!(&buf[..len_p], VELOX_PUNCH_MAGIC);
+            assert_eq!(src_p, sender_addr);
+
+            let (len_n, src_n) = neighbor.recv_from(&mut buf).expect("recv neighbor +1");
+            assert_eq!(&buf[..len_n], VELOX_PUNCH_MAGIC);
+            assert_eq!(src_n, sender_addr);
+        }
     }
 }

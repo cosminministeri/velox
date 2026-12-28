@@ -35,7 +35,8 @@ use velox_core::friends::{
 };
 use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
 use velox_core::nat::{
-    discover_public_endpoint_on_socket, discover_public_endpoint_stun, DEFAULT_STUN_SERVERS,
+    discover_public_endpoint_stun, probe_nat_behavior_on_socket, punch_neighbor_targets,
+    NatBehavior, DEFAULT_STUN_SERVERS,
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
@@ -892,6 +893,7 @@ pub struct VeloxPunchSocketHandle {
     socket: Mutex<Option<std::net::UdpSocket>>,
     public_addr: String,
     local_port: u16,
+    nat_symmetric: bool,
 }
 
 const VELOX_PUNCH_MAGIC: &[u8] = b"VELOX_PUNCH_V1";
@@ -938,7 +940,7 @@ impl VeloxPunchSocketHandle {
             })?;
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
         let clamped_ms = u64::from(timeout_ms.clamp(200, 15_000));
-        let mapped = discover_public_endpoint_on_socket(
+        let (mapped, nat_behavior) = probe_nat_behavior_on_socket(
             &socket,
             DEFAULT_STUN_SERVERS,
             Duration::from_millis(clamped_ms),
@@ -948,6 +950,7 @@ impl VeloxPunchSocketHandle {
             socket: Mutex::new(Some(socket)),
             public_addr: mapped.to_string(),
             local_port,
+            nat_symmetric: nat_behavior == NatBehavior::Symmetric,
         }))
     }
 
@@ -961,9 +964,14 @@ impl VeloxPunchSocketHandle {
         self.local_port
     }
 
-    /// Sends 4 `VELOX_PUNCH_V1` UDP hole-punch datagrams to `target_addr` (`"ip:port"`) from
-    /// this pre-bound socket to open the NAT pinhole before calling
-    /// [`VeloxClientHandle::connect_with_punch_socket`].
+    /// Returns `true` when two STUN servers reported different external ports on this socket
+    /// (Symmetric / Port-Shifting NAT, common on strict 4G/5G CGNAT carriers).
+    pub fn nat_is_symmetric(&self) -> bool {
+        self.nat_symmetric
+    }
+
+    /// Sends simultaneous multi-port `VELOX_PUNCH_V1` bursts (base port + sequential neighbors)
+    /// directly from this pre-bound UDP socket to open NAT pinholes right before QUIC connects.
     pub fn send_punch_burst(&self, target_addr: String) -> Result<(), FfiError> {
         let target = validate_punch_target_addr(&target_addr, false)
             .map_err(|detail| FfiError::InvalidAddress { detail })?;
@@ -978,14 +986,18 @@ impl VeloxPunchSocketHandle {
                 detail: format!("failed to clone punch socket: {e}"),
             })?
         };
-        for idx in 0..4 {
-            sock_clone
-                .send_to(VELOX_PUNCH_MAGIC, target)
-                .map_err(|e| FfiError::ConnectionFailed {
-                    detail: format!("punch send_to failed: {e}"),
-                })?;
-            if idx < 3 {
-                std::thread::sleep(Duration::from_millis(10));
+        let targets = punch_neighbor_targets(target);
+        for wave in 0..6u8 {
+            for &dst in &targets {
+                let res = sock_clone.send_to(VELOX_PUNCH_MAGIC, dst);
+                if dst == target {
+                    res.map_err(|e| FfiError::ConnectionFailed {
+                        detail: format!("punch send_to failed: {e}"),
+                    })?;
+                }
+            }
+            if wave < 5 {
+                std::thread::sleep(Duration::from_millis(35));
             }
         }
         Ok(())
@@ -3046,18 +3058,23 @@ impl VeloxPhoneHostHandle {
             .ok_or_else(|| FfiError::HostError {
                 detail: "phone host is stopped".to_owned(),
             })?;
-        for idx in 0..4 {
+        let targets = punch_neighbor_targets(target);
+        for wave in 0..6u8 {
             if *self.shutdown_tx.borrow() {
                 return Err(FfiError::HostError {
                     detail: "phone host is stopped".to_owned(),
                 });
             }
-            srv.send_raw_udp(target, VELOX_PUNCH_MAGIC)
-                .map_err(|e| FfiError::HostError {
-                    detail: format!("failed to send punch datagram: {e}"),
-                })?;
-            if idx < 3 {
-                std::thread::sleep(Duration::from_millis(10));
+            for &dst in &targets {
+                let res = srv.send_raw_udp(dst, VELOX_PUNCH_MAGIC);
+                if dst == target {
+                    res.map_err(|e| FfiError::HostError {
+                        detail: format!("failed to send punch datagram: {e}"),
+                    })?;
+                }
+            }
+            if wave < 5 {
+                std::thread::sleep(Duration::from_millis(35));
             }
         }
         Ok(())
@@ -5221,6 +5238,7 @@ mod tests {
             socket: Mutex::new(Some(prebound)),
             public_addr: format!("127.0.0.1:{prebound_port}"),
             local_port: prebound_port,
+            nat_symmetric: false,
         });
         assert_eq!(punch_handle.local_port(), prebound_port);
         assert_eq!(punch_handle.public_addr(), format!("127.0.0.1:{prebound_port}"));

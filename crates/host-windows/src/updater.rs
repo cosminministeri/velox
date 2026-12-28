@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.20.1";
+pub const APP_VERSION: &str = "0.21.0";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.20.1` -> `29`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 29;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.21.0` -> `30`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 30;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -36,7 +36,7 @@ const ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX: &str =
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.20.1";
+const USER_AGENT: &str = "Velox-Updater/0.21.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -172,7 +172,12 @@ pub fn save_github_token(config_dir: &Path, raw: Option<&str>) -> Result<bool, S
         match fs::remove_file(&token_path) {
             Ok(()) => return Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(format!("impossibile rimuovere github.token: {err}")),
+            Err(err) => {
+                return Err(crate::i18n::pick(
+                    format!("impossibile rimuovere github.token: {err}"),
+                    format!("unable to remove github.token: {err}"),
+                ))
+            }
         }
     }
     if trimmed.len() > 256
@@ -180,17 +185,30 @@ pub fn save_github_token(config_dir: &Path, raw: Option<&str>) -> Result<bool, S
             .bytes()
             .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ' | b'\t') || b < 0x20 || b == 0x7F)
     {
-        return Err("Token GitHub non valido (spazi o caratteri di controllo).".to_owned());
+        return Err(
+            crate::i18n::tr("Token GitHub non valido (spazi o caratteri di controllo).").to_owned(),
+        );
     }
-    fs::create_dir_all(config_dir)
-        .map_err(|e| format!("impossibile creare directory config: {e}"))?;
+    fs::create_dir_all(config_dir).map_err(|e| {
+        crate::i18n::pick(
+            format!("impossibile creare directory config: {e}"),
+            format!("unable to create config directory: {e}"),
+        )
+    })?;
     let tmp_path = config_dir.join(format!("github.token.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, format!("{trimmed}\n"))
-        .map_err(|e| format!("impossibile scrivere github.token: {e}"))?;
+    fs::write(&tmp_path, format!("{trimmed}\n")).map_err(|e| {
+        crate::i18n::pick(
+            format!("impossibile scrivere github.token: {e}"),
+            format!("unable to write github.token: {e}"),
+        )
+    })?;
     let _ = crate::service::restrict_file_to_system_and_admins(&tmp_path);
     if let Err(err) = fs::rename(&tmp_path, &token_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("impossibile salvare github.token: {err}"));
+        return Err(crate::i18n::pick(
+            format!("impossibile salvare github.token: {err}"),
+            format!("unable to save github.token: {err}"),
+        ));
     }
     let _ = crate::service::restrict_file_to_system_and_admins(&token_path);
     Ok(true)
@@ -216,27 +234,27 @@ pub fn resolve_client_location_local(ip: IpAddr) -> Option<String> {
     match canon {
         IpAddr::V4(v4) => {
             if v4.is_loopback() {
-                return Some("Questo PC (Localhost)".to_owned());
+                return Some(crate::i18n::tr("Questo PC (Localhost)").to_owned());
             }
             let o = v4.octets();
             if o[0] == 100 && (o[1] & 0xC0) == 0x40 {
-                return Some("Rete privata Tailscale".to_owned());
+                return Some(crate::i18n::tr("Rete privata Tailscale").to_owned());
             }
             if v4.is_private() || v4.is_link_local() {
-                return Some("Rete locale (LAN)".to_owned());
+                return Some(crate::i18n::tr("Rete locale (LAN)").to_owned());
             }
             None
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
-                return Some("Questo PC (Localhost)".to_owned());
+                return Some(crate::i18n::tr("Questo PC (Localhost)").to_owned());
             }
             let s = v6.segments();
             if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
-                return Some("Rete privata Tailscale".to_owned());
+                return Some(crate::i18n::tr("Rete privata Tailscale").to_owned());
             }
             if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
-                return Some("Rete locale (LAN)".to_owned());
+                return Some(crate::i18n::tr("Rete locale (LAN)").to_owned());
             }
             None
         }
@@ -301,7 +319,7 @@ pub fn lookup_client_location(ip: IpAddr) -> String {
             }
         }
     }
-    "Rete esterna (WAN)".to_owned()
+    crate::i18n::tr("Rete esterna (WAN)").to_owned()
 }
 
 fn normalize_sha256_hex(raw: &str) -> Option<String> {
@@ -2054,9 +2072,10 @@ fn parse_cloud_latest_release_update(json: &str) -> Result<Option<AvailableUpdat
         return Ok(None);
     };
     if !is_valid_cloud_windows_release_url(&windows_url) {
-        return Err(
-            "URL download cloud rifiutato: prefisso GitHub Releases ufficiale non valido".to_owned(),
-        );
+        return Err(crate::i18n::tr(
+            "URL download cloud rifiutato: prefisso GitHub Releases ufficiale non valido",
+        )
+        .to_owned());
     }
 
     let sha256_raw = json_get_string(json, "windows_sha256")
@@ -2101,7 +2120,13 @@ fn check_cloud_release_for_update() -> Result<Option<AvailableUpdate>, String> {
             Ok(())
         },
     )
-    .map_err(|err| format!("Velox Cloud non raggiungibile: {}", err.into_message()))?;
+    .map_err(|err| {
+        let detail = err.into_message();
+        crate::i18n::pick(
+            format!("Velox Cloud non raggiungibile: {detail}"),
+            format!("Velox Cloud unreachable: {detail}"),
+        )
+    })?;
     let text = String::from_utf8(body)
         .map_err(|_| "risposta Velox Cloud latest-release non UTF-8".to_owned())?;
     parse_cloud_latest_release_update(&text)
@@ -2109,7 +2134,7 @@ fn check_cloud_release_for_update() -> Result<Option<AvailableUpdate>, String> {
 
 #[cfg(not(windows))]
 fn check_cloud_release_for_update() -> Result<Option<AvailableUpdate>, String> {
-    Err("controllo Velox Cloud disponibile solo su Windows".to_owned())
+    Err(crate::i18n::tr("controllo Velox Cloud disponibile solo su Windows").to_owned())
 }
 
 #[cfg(windows)]
@@ -2137,17 +2162,23 @@ fn check_github_for_update(config_dir: &Path) -> Result<Option<AvailableUpdate>,
             parse_github_release_update(&text, token.is_some())
         }
         Err(HttpsError::HttpStatus(404)) => Err(if token.is_some() {
-            "nessuna release su GitHub (404)".to_owned()
+            crate::i18n::tr("nessuna release su GitHub (404)").to_owned()
         } else {
-            "GitHub 404 (repo privato o nessuna release)".to_owned()
+            crate::i18n::tr("GitHub 404 (repo privato o nessuna release)").to_owned()
         }),
-        Err(err) => Err(format!("GitHub non raggiungibile: {}", err.into_message())),
+        Err(err) => {
+            let detail = err.into_message();
+            Err(crate::i18n::pick(
+                format!("GitHub non raggiungibile: {detail}"),
+                format!("GitHub unreachable: {detail}"),
+            ))
+        }
     }
 }
 
 #[cfg(not(windows))]
 fn check_github_for_update(_config_dir: &Path) -> Result<Option<AvailableUpdate>, String> {
-    Err("controllo GitHub disponibile solo su Windows".to_owned())
+    Err(crate::i18n::tr("controllo GitHub disponibile solo su Windows").to_owned())
 }
 
 /// Checks local Tailscale/LAN peers (TCP 47987) and GitHub Releases API for a version strictly
@@ -2261,7 +2292,10 @@ pub fn check_for_update(
             tracing::debug!(error = %err, "GitHub update check unavailable");
             if probed_peers && err.contains("404") {
                 last_err = Some(
-                    "nessun PC host v0.4+ raggiungibile su Tailscale (GitHub privato)".to_owned(),
+                    crate::i18n::tr(
+                        "nessun PC host v0.4+ raggiungibile su Tailscale (GitHub privato)",
+                    )
+                    .to_owned(),
                 );
             } else {
                 last_err = Some(err);
@@ -2272,7 +2306,9 @@ pub fn check_for_update(
     if best.is_some() || any_source_ok {
         Ok(best)
     } else {
-        Err(last_err.unwrap_or_else(|| "nessuna sorgente di aggiornamento raggiungibile".to_owned()))
+        Err(last_err.unwrap_or_else(|| {
+            crate::i18n::tr("nessuna sorgente di aggiornamento raggiungibile").to_owned()
+        }))
     }
 }
 
@@ -2310,14 +2346,17 @@ fn local_appdata_velox_dir() -> Option<PathBuf> {
 }
 
 fn create_local_appdata_staging_file_named(filename: &str) -> Result<(PathBuf, File, bool), String> {
-    let fallback_dir = local_appdata_velox_dir()
-        .ok_or_else(|| "Cartella %LOCALAPPDATA%\\Velox non disponibile.".to_owned())?;
-    fs::create_dir_all(&fallback_dir)
-        .map_err(|_| "Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.".to_owned())?;
+    let fallback_dir = local_appdata_velox_dir().ok_or_else(|| {
+        crate::i18n::tr("Cartella %LOCALAPPDATA%\\Velox non disponibile.").to_owned()
+    })?;
+    fs::create_dir_all(&fallback_dir).map_err(|_| {
+        crate::i18n::tr("Impossibile creare %LOCALAPPDATA%\\Velox per lo staging.").to_owned()
+    })?;
     if !is_safe_non_reparse_dir(&fallback_dir) {
-        return Err(
-            "Cartella %LOCALAPPDATA%\\Velox non sicura (symlink o reparse point).".to_owned(),
-        );
+        return Err(crate::i18n::tr(
+            "Cartella %LOCALAPPDATA%\\Velox non sicura (symlink o reparse point).",
+        )
+        .to_owned());
     }
     let fallback_staged = fallback_dir.join(filename);
     if let Ok(meta) = fs::symlink_metadata(&fallback_staged) {
@@ -2330,11 +2369,15 @@ fn create_local_appdata_staging_file_named(filename: &str) -> Result<(PathBuf, F
         #[cfg(not(windows))]
         let is_reparse = false;
         if meta.file_type().is_symlink() || meta.is_dir() || is_reparse {
-            return Err("File temporaneo di aggiornamento non sicuro (symlink/reparse).".to_owned());
+            return Err(crate::i18n::tr(
+                "File temporaneo di aggiornamento non sicuro (symlink/reparse).",
+            )
+            .to_owned());
         }
     }
-    let file = File::create(&fallback_staged)
-        .map_err(|_| "Impossibile scrivere file temporaneo di aggiornamento.".to_owned())?;
+    let file = File::create(&fallback_staged).map_err(|_| {
+        crate::i18n::tr("Impossibile scrivere file temporaneo di aggiornamento.").to_owned()
+    })?;
     Ok((fallback_staged, file, true))
 }
 
@@ -2349,16 +2392,16 @@ fn create_staging_file(
     if prefer_local_appdata {
         return create_local_appdata_staging_file();
     }
-    let dir = current_exe
-        .parent()
-        .ok_or_else(|| "Cartella di installazione non scrivibile.".to_owned())?;
+    let dir = current_exe.parent().ok_or_else(|| {
+        crate::i18n::tr("Cartella di installazione non scrivibile.").to_owned()
+    })?;
     let staged = dir.join(STAGED_EXE_FILENAME);
     match File::create(&staged) {
         Ok(file) => Ok((staged, file, false)),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
             create_local_appdata_staging_file()
         }
-        Err(_) => Err("Cartella di installazione non scrivibile.".to_owned()),
+        Err(_) => Err(crate::i18n::tr("Cartella di installazione non scrivibile.").to_owned()),
     }
 }
 
@@ -2448,9 +2491,9 @@ fn spawn_staged_updater_elevated(staged_path: &Path, args: &[OsString]) -> Resul
         )
     };
     if (res.0 as isize) <= 32 {
-        return Err(format!(
-            "elevazione UAC rifiutata o fallita (codice {})",
-            res.0 as isize
+        return Err(crate::i18n::pick(
+            format!("elevazione UAC rifiutata o fallita (codice {})", res.0 as isize),
+            format!("UAC elevation declined or failed (code {})", res.0 as isize),
         ));
     }
     Ok(())
@@ -2458,7 +2501,7 @@ fn spawn_staged_updater_elevated(staged_path: &Path, args: &[OsString]) -> Resul
 
 #[cfg(not(windows))]
 fn spawn_staged_updater_elevated(_staged_path: &Path, _args: &[OsString]) -> Result<(), String> {
-    Err("elevazione UAC disponibile solo su Windows".to_owned())
+    Err(crate::i18n::tr("elevazione UAC disponibile solo su Windows").to_owned())
 }
 
 /// Strips `--cleanup-staged <path>` pairs from CLI arguments while preserving all other arguments.
@@ -2483,8 +2526,12 @@ pub fn download_and_launch_updater(
     update: &AvailableUpdate,
     config_dir: &Path,
 ) -> Result<(), String> {
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("impossibile determinare percorso eseguibile: {e}"))?;
+    let current_exe = std::env::current_exe().map_err(|e| {
+        crate::i18n::pick(
+            format!("impossibile determinare percorso eseguibile: {e}"),
+            format!("unable to determine executable path: {e}"),
+        )
+    })?;
     let parsed_url = parse_url(&update.download_url)?;
 
     if update.is_installer {
@@ -2494,32 +2541,39 @@ pub fn download_and_launch_updater(
             .and_then(normalize_sha256_hex)
             .is_none()
         {
-            return Err("SHA-256 obbligatorio per l'installer Velox-Setup.exe".to_owned());
+            return Err(
+                crate::i18n::tr("SHA-256 obbligatorio per l'installer Velox-Setup.exe").to_owned(),
+            );
         }
         if !parsed_url.is_https {
-            let peer_ip: IpAddr = parsed_url
-                .host
-                .parse()
-                .map_err(|_| "download installer consentito solo via HTTPS o peer Tailscale".to_owned())?;
+            let peer_ip: IpAddr = parsed_url.host.parse().map_err(|_| {
+                crate::i18n::tr("download installer consentito solo via HTTPS o peer Tailscale")
+                    .to_owned()
+            })?;
             if !is_tailscale_or_loopback_source(peer_ip) {
-                return Err("download installer HTTP bloccato per IP non Tailscale".to_owned());
+                return Err(
+                    crate::i18n::tr("download installer HTTP bloccato per IP non Tailscale")
+                        .to_owned(),
+                );
             }
             if !is_safe_peer_update_path(&parsed_url.path_and_query) {
-                return Err("percorso installer peer non consentito".to_owned());
+                return Err(crate::i18n::tr("percorso installer peer non consentito").to_owned());
             }
         }
     }
 
     if !parsed_url.is_https {
-        let peer_ip: IpAddr = parsed_url
-            .host
-            .parse()
-            .map_err(|_| "download HTTP consentito solo da IP peer Tailscale/loopback".to_owned())?;
+        let peer_ip: IpAddr = parsed_url.host.parse().map_err(|_| {
+            crate::i18n::tr("download HTTP consentito solo da IP peer Tailscale/loopback")
+                .to_owned()
+        })?;
         if !is_tailscale_or_loopback_source(peer_ip) {
-            return Err("download HTTP bloccato per IP non Tailscale/loopback".to_owned());
+            return Err(
+                crate::i18n::tr("download HTTP bloccato per IP non Tailscale/loopback").to_owned(),
+            );
         }
         if !is_safe_peer_update_path(&parsed_url.path_and_query) {
-            return Err("percorso aggiornamento peer non consentito".to_owned());
+            return Err(crate::i18n::tr("percorso aggiornamento peer non consentito").to_owned());
         }
         if update
             .sha256
@@ -2527,7 +2581,9 @@ pub fn download_and_launch_updater(
             .and_then(normalize_sha256_hex)
             .is_none()
         {
-            return Err("SHA-256 obbligatorio per aggiornamenti peer HTTP".to_owned());
+            return Err(
+                crate::i18n::tr("SHA-256 obbligatorio per aggiornamenti peer HTTP").to_owned(),
+            );
         }
     }
 
@@ -2552,7 +2608,7 @@ pub fn download_and_launch_updater(
         let mut sink = |chunk: &[u8]| -> Result<(), String> {
             let next_total = total_bytes.saturating_add(chunk.len() as u64);
             if next_total > MAX_UPDATE_EXE_BYTES {
-                return Err("file aggiornamento troppo grande".to_owned());
+                return Err(crate::i18n::tr("file aggiornamento troppo grande").to_owned());
             }
             if magic_len < 2 {
                 let take = (2 - magic_len).min(chunk.len());
@@ -2560,8 +2616,12 @@ pub fn download_and_launch_updater(
                 magic_len += take;
             }
             hasher.update(chunk);
-            file.write_all(chunk)
-                .map_err(|e| format!("scrittura file aggiornamento fallita: {e}"))?;
+            file.write_all(chunk).map_err(|e| {
+                crate::i18n::pick(
+                    format!("scrittura file aggiornamento fallita: {e}"),
+                    format!("failed to write update file: {e}"),
+                )
+            })?;
             total_bytes = next_total;
             Ok(())
         };
@@ -2589,10 +2649,10 @@ pub fn download_and_launch_updater(
             )
             .map_err(HttpsError::into_message)
         } else {
-            let peer_ip: IpAddr = parsed_url
-                .host
-                .parse()
-                .map_err(|_| "download HTTP consentito solo da IP peer Tailscale/loopback".to_owned())?;
+            let peer_ip: IpAddr = parsed_url.host.parse().map_err(|_| {
+                crate::i18n::tr("download HTTP consentito solo da IP peer Tailscale/loopback")
+                    .to_owned()
+            })?;
             let addr = SocketAddr::new(peer_ip, parsed_url.port);
             http_peer_get_to_sink(
                 addr,
@@ -2606,20 +2666,34 @@ pub fn download_and_launch_updater(
     };
 
     write_res?;
-    file.flush()
-        .map_err(|e| format!("flush file aggiornamento fallito: {e}"))?;
+    file.flush().map_err(|e| {
+        crate::i18n::pick(
+            format!("flush file aggiornamento fallito: {e}"),
+            format!("failed to flush update file: {e}"),
+        )
+    })?;
     drop(file);
 
     if !(MIN_UPDATE_EXE_BYTES..=MAX_UPDATE_EXE_BYTES).contains(&total_bytes) {
-        return Err(format!("dimensione eseguibile non valida ({total_bytes} byte)"));
+        return Err(crate::i18n::pick(
+            format!("dimensione eseguibile non valida ({total_bytes} byte)"),
+            format!("invalid executable size ({total_bytes} bytes)"),
+        ));
     }
     if magic_len < 2 || &magic != b"MZ" {
-        return Err("file scaricato non è un eseguibile Windows valido".to_owned());
+        return Err(
+            crate::i18n::tr("file scaricato non è un eseguibile Windows valido").to_owned(),
+        );
     }
     if let Some(expected_size) = update.size {
         if total_bytes != expected_size {
-            return Err(format!(
-                "dimensione non corrispondente (attesi {expected_size}, ricevuti {total_bytes})"
+            return Err(crate::i18n::pick(
+                format!(
+                    "dimensione non corrispondente (attesi {expected_size}, ricevuti {total_bytes})"
+                ),
+                format!(
+                    "file size mismatch (expected {expected_size}, received {total_bytes})"
+                ),
             ));
         }
     }
@@ -2629,7 +2703,9 @@ pub fn download_and_launch_updater(
         .as_deref()
         .is_some_and(|exp| !computed_sha256.eq_ignore_ascii_case(exp))
     {
-        return Err("verifica SHA-256 fallita: file corrotto o alterato".to_owned());
+        return Err(
+            crate::i18n::tr("verifica SHA-256 fallita: file corrotto o alterato").to_owned(),
+        );
     }
 
     if update.is_installer {
@@ -2653,8 +2729,12 @@ pub fn download_and_launch_updater(
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            cmd.spawn()
-                .map_err(|e| format!("avvio installer aggiornamento fallito: {e}"))?;
+            cmd.spawn().map_err(|e| {
+                crate::i18n::pick(
+                    format!("avvio installer aggiornamento fallito: {e}"),
+                    format!("failed to launch update installer: {e}"),
+                )
+            })?;
         }
         staged_guard.disarm();
         return Ok(());
@@ -2687,8 +2767,12 @@ pub fn download_and_launch_updater(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.spawn()
-            .map_err(|e| format!("avvio updater staged fallito: {e}"))?;
+        cmd.spawn().map_err(|e| {
+            crate::i18n::pick(
+                format!("avvio updater staged fallito: {e}"),
+                format!("failed to launch staged updater: {e}"),
+            )
+        })?;
     }
 
     staged_guard.disarm();

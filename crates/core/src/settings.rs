@@ -206,6 +206,10 @@ pub struct VeloxSettings {
     pub client_target_fps: u16,
     #[serde(default)]
     pub relay_server: Option<String>,
+
+    // UI language chosen during installation (or in Impostazioni → Lingua).
+    #[serde(default)]
+    pub ui_language: crate::i18n::UiLanguage,
 }
 
 impl Default for VeloxSettings {
@@ -244,6 +248,7 @@ impl Default for VeloxSettings {
             client_chroma_mode: ChromaMode::Standard420,
             client_target_fps: DEFAULT_CLIENT_TARGET_FPS,
             relay_server: None,
+            ui_language: crate::i18n::UiLanguage::Italian,
         }
     }
 }
@@ -867,6 +872,9 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     out.push_str("  \"client_graphics_engine\": ");
     push_json_escaped(&mut out, s.client_graphics_engine.as_str());
     out.push_str(",\n");
+    out.push_str("  \"ui_language\": ");
+    push_json_escaped(&mut out, s.ui_language.as_code());
+    out.push_str(",\n");
     let _ = writeln!(
         &mut out,
         "  \"client_windowed_default\": {},",
@@ -1269,6 +1277,11 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
                     out.client_graphics_engine = engine;
                 }
             }
+            ("ui_language", JsonValue::Str(s)) => {
+                if let Some(lang) = crate::i18n::UiLanguage::parse_str(&s) {
+                    out.ui_language = lang;
+                }
+            }
             ("client_windowed_default", JsonValue::Bool(b)) => out.client_windowed_default = b,
             ("client_vsync", JsonValue::Bool(b)) => out.client_vsync = b,
             ("client_immersive_default", JsonValue::Bool(b)) => out.client_immersive_default = b,
@@ -1431,6 +1444,7 @@ mod tests {
             client_chroma_mode: ChromaMode::Sharp444,
             client_target_fps: 120,
             relay_server: Some("relay.velox.example:47988".to_owned()),
+            ui_language: crate::i18n::UiLanguage::English,
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);

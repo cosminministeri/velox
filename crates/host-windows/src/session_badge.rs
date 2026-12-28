@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use crate::i18n::{pick, tr};
+
 /// Metadata shown in the floating controlled-PC session badge and its expanded details popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSessionBadgeInfo {
@@ -38,13 +40,19 @@ impl RemoteSessionBadgeInfo {
             } else {
                 names.join(", ")
             };
-            return format!("{} connessi ({list})", self.connected_count);
+            return pick(
+                format!("{} connessi ({list})", self.connected_count),
+                format!("{} connected ({list})", self.connected_count),
+            );
         }
         let name = sanitize_badge_label(&self.client_name, 24);
         if self.view_only {
-            format!("Osservato da {name}")
+            pick(format!("Osservato da {name}"), format!("Viewed by {name}"))
         } else {
-            format!("Controllato da {name}")
+            pick(
+                format!("Controllato da {name}"),
+                format!("Controlled by {name}"),
+            )
         }
     }
 
@@ -56,7 +64,10 @@ impl RemoteSessionBadgeInfo {
                 .take(4)
                 .map(|n| sanitize_badge_label(n, 14))
                 .collect();
-            return format!("{} ospiti: {}", self.connected_count, list.join(", "));
+            return pick(
+                format!("{} ospiti: {}", self.connected_count, list.join(", ")),
+                format!("{} guests: {}", self.connected_count, list.join(", ")),
+            );
         }
         let name = sanitize_badge_label(&self.client_name, 30);
         let plat = sanitize_badge_label(&self.client_platform, 14);
@@ -83,7 +94,7 @@ fn sanitize_badge_label(raw: &str, max_chars: usize) -> String {
         count += 1;
     }
     if out.is_empty() {
-        "Dispositivo remoto".to_owned()
+        tr("Dispositivo remoto").to_owned()
     } else {
         out
     }
@@ -213,6 +224,8 @@ mod platform {
         WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_POPUP,
     };
+
+    use crate::i18n::tr;
 
     use super::{
         hit_test_badge, BadgeClickAction, BadgeDisconnectCallback, BadgeRect,
@@ -574,9 +587,9 @@ mod platform {
                     &self.brush,
                 );
                 let header_title = if info.view_only {
-                    "OSSERVAZIONE REMOTA ATTIVA"
+                    tr("OSSERVAZIONE REMOTA ATTIVA")
                 } else {
-                    "CONTROLLO REMOTO ATTIVO"
+                    tr("CONTROLLO REMOTO ATTIVO")
                 };
                 self.draw_text(
                     header_title,
@@ -601,15 +614,15 @@ mod platform {
 
                 // Details rows: Nome PC, IP, Posizione, Modalità
                 let rows = [
-                    ("Nome PC", info.device_display(), false),
-                    ("Indirizzo IP", info.client_ip.clone(), true),
-                    ("Posizione", info.location.clone(), false),
+                    (tr("Nome PC"), info.device_display(), false),
+                    (tr("Indirizzo IP"), info.client_ip.clone(), true),
+                    (tr("Posizione"), info.location.clone(), false),
                     (
-                        "Modalità",
+                        tr("Modalità"),
                         if info.view_only {
-                            "Solo osservazione".to_owned()
+                            tr("Solo osservazione").to_owned()
                         } else {
-                            "Controllo completo".to_owned()
+                            tr("Controllo completo").to_owned()
                         },
                         false,
                     ),
@@ -646,7 +659,7 @@ mod platform {
                 self.rt.FillRoundedRectangle(&kick_rr, &self.brush);
                 self.brush.SetColor(&C_ROSE_BORDER);
                 self.rt.DrawRoundedRectangle(&kick_rr, &self.brush, 1.0, None);
-                self.draw_text("Kick ospite", &self.fmt_btn, RECT_CARD_KICK, C_ROSE);
+                self.draw_text(tr("Kick ospite"), &self.fmt_btn, RECT_CARD_KICK, C_ROSE);
 
                 // Action 2: Kick & Blocca 5m (disconnect + 5-minute IP block)
                 let block_rr = D2D1_ROUNDED_RECT {
@@ -668,7 +681,7 @@ mod platform {
                 self.brush.SetColor(&C_CRIMSON_BORDER);
                 self.rt.DrawRoundedRectangle(&block_rr, &self.brush, 1.1, None);
                 self.draw_text(
-                    "Kick & Blocca (5m)",
+                    tr("Kick & Blocca (5m)"),
                     &self.fmt_btn,
                     RECT_CARD_KICK_BLOCK,
                     C_TEXT_PRIMARY,

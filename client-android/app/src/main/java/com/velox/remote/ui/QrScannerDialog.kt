@@ -109,6 +109,7 @@ import com.google.zxing.ReaderException
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import com.velox.remote.i18n.tr
 import com.velox.remote.ui.theme.VeloxColors
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -342,7 +343,7 @@ fun QrScannerDialog(
                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                 ) {
                     Text(
-                        text = "Scansiona QR",
+                        text = tr("Scansiona QR"),
                         style = MaterialTheme.typography.titleSmall,
                         color = VeloxColors.TextPrimary,
                         maxLines = 1,
@@ -356,18 +357,17 @@ fun QrScannerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (hasCameraPermission && cameraError == null && flashAvailable) {
+                        val torchDesc = if (flashEnabled) {
+                            tr("Disattiva torcia")
+                        } else {
+                            tr("Attiva torcia")
+                        }
                         Surface(
                             onClick = { controller.toggleTorch() },
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .widthIn(min = 48.dp)
-                                .semantics {
-                                    contentDescription = if (flashEnabled) {
-                                        "Disattiva torcia"
-                                    } else {
-                                        "Attiva torcia"
-                                    }
-                                },
+                                .semantics { contentDescription = torchDesc },
                             shape = RoundedCornerShape(24.dp),
                             color = if (flashEnabled) {
                                 VeloxColors.CyanContainer.copy(alpha = 0.94f)
@@ -398,6 +398,7 @@ fun QrScannerDialog(
                         }
                     }
 
+                    val closeScannerDesc = tr("Chiudi scanner QR")
                     Surface(
                         onClick = {
                             controller.stop()
@@ -406,7 +407,7 @@ fun QrScannerDialog(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .widthIn(min = 48.dp)
-                            .semantics { contentDescription = "Chiudi scanner QR" },
+                            .semantics { contentDescription = closeScannerDesc },
                         shape = RoundedCornerShape(24.dp),
                         color = VeloxColors.Obsidian.copy(alpha = 0.86f),
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -416,7 +417,7 @@ fun QrScannerDialog(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "Chiudi",
+                                text = tr("Chiudi"),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = VeloxColors.TextPrimary,
                                 maxLines = 1,
@@ -453,7 +454,7 @@ fun QrScannerDialog(
                             border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                         ) {
                             Text(
-                                text = "Inquadra il QR Code mostrato in Velox sul PC",
+                                text = tr("Inquadra il QR Code mostrato in Velox sul PC"),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = VeloxColors.Amber,
                                 textAlign = TextAlign.Center,
@@ -468,7 +469,7 @@ fun QrScannerDialog(
                         border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                     ) {
                         Text(
-                            text = "Punta la fotocamera sul QR Code di Velox",
+                            text = tr("Punta la fotocamera sul QR Code di Velox"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = VeloxColors.TextPrimary,
                             textAlign = TextAlign.Center,
@@ -481,9 +482,9 @@ fun QrScannerDialog(
             // Permission denied card
             if (!hasCameraPermission) {
                 ScannerFallbackCard(
-                    title = "Fotocamera necessaria",
-                    body = "Consenti la fotocamera per inquadrare il QR Code del PC, oppure cerca il PC per nome dalla Home.",
-                    primaryLabel = if (permanentlyDenied) "Apri impostazioni" else "Riprova",
+                    title = tr("Fotocamera necessaria"),
+                    body = tr("Consenti la fotocamera per inquadrare il QR Code del PC, oppure cerca il PC per nome dalla Home."),
+                    primaryLabel = if (permanentlyDenied) tr("Apri impostazioni") else tr("Riprova"),
                     onPrimaryClick = {
                         if (permanentlyDenied) {
                             val intent = Intent(
@@ -499,7 +500,7 @@ fun QrScannerDialog(
                             permissionLauncher.launch(Manifest.permission.CAMERA)
                         }
                     },
-                    secondaryLabel = "Chiudi",
+                    secondaryLabel = tr("Chiudi"),
                     onSecondaryClick = {
                         controller.stop()
                         latestOnDismiss()
@@ -511,13 +512,13 @@ fun QrScannerDialog(
             } else if (cameraError != null) {
                 // Camera hardware / busy fallback card
                 ScannerFallbackCard(
-                    title = "Fotocamera non disponibile",
+                    title = tr("Fotocamera non disponibile"),
                     body = cameraError.orEmpty(),
-                    primaryLabel = "Riprova",
+                    primaryLabel = tr("Riprova"),
                     onPrimaryClick = {
                         cameraError = null
                     },
-                    secondaryLabel = "Chiudi",
+                    secondaryLabel = tr("Chiudi"),
                     onSecondaryClick = {
                         controller.stop()
                         latestOnDismiss()
@@ -742,7 +743,7 @@ private class Camera2QrController(
         val surfaceTexture = textureView.surfaceTexture ?: return
         val cameraManager = context.getSystemService(CameraManager::class.java)
         if (cameraManager == null) {
-            postError("Servizio fotocamera non disponibile su questo dispositivo.")
+            postError { tr("Servizio fotocamera non disponibile su questo dispositivo.") }
             return
         }
 
@@ -756,14 +757,14 @@ private class Camera2QrController(
         try {
             val selected = selectCamera(cameraManager)
             if (selected == null) {
-                postError("Nessuna fotocamera trovata su questo dispositivo.")
+                postError { tr("Nessuna fotocamera trovata su questo dispositivo.") }
                 return
             }
             cameraId = selected.first
             characteristics = selected.second
             val configMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (configMap == null) {
-                postError("Impossibile configurare il flusso video della fotocamera.")
+                postError { tr("Impossibile configurare il flusso video della fotocamera.") }
                 return
             }
             val previewChoices = configMap.getOutputSizes(SurfaceTexture::class.java)?.filterNotNull().orEmpty()
@@ -775,10 +776,10 @@ private class Camera2QrController(
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             chosenAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true
         } catch (_: CameraAccessException) {
-            postError("Impossibile accedere alla fotocamera. Chiudi altre app che la stanno usando e riprova.")
+            postError { tr("Impossibile accedere alla fotocamera. Chiudi altre app che la stanno usando e riprova.") }
             return
         } catch (_: RuntimeException) {
-            postError("Errore durante la lettura delle caratteristiche della fotocamera.")
+            postError { tr("Errore durante la lettura delle caratteristiche della fotocamera.") }
             return
         }
 
@@ -878,7 +879,7 @@ private class Camera2QrController(
                         if (sessionGeneration.get() == activeGen) {
                             stop()
                             if (!scanned.get()) {
-                                postError("La fotocamera è occupata o non risponde. Riprova tra un istante.")
+                                postError { tr("La fotocamera è occupata o non risponde. Riprova tra un istante.") }
                             }
                         }
                     }
@@ -888,17 +889,17 @@ private class Camera2QrController(
         } catch (_: SecurityException) {
             if (sessionGeneration.get() == activeGen) {
                 stop()
-                postError("Permesso fotocamera non concesso.")
+                postError { tr("Permesso fotocamera non concesso.") }
             }
         } catch (_: CameraAccessException) {
             if (sessionGeneration.get() == activeGen) {
                 stop()
-                postError("Impossibile aprire la fotocamera (occupata da un'altra app).")
+                postError { tr("Impossibile aprire la fotocamera (occupata da un'altra app).") }
             }
         } catch (_: IllegalArgumentException) {
             if (sessionGeneration.get() == activeGen) {
                 stop()
-                postError("Fotocamera selezionata non valida.")
+                postError { tr("Fotocamera selezionata non valida.") }
             }
         }
     }
@@ -946,7 +947,7 @@ private class Camera2QrController(
                         previewRequestBuilder = builder
                         session.setRepeatingRequest(builder.build(), null, handler)
                     } catch (_: CameraAccessException) {
-                        postError("Impossibile avviare l'anteprima della fotocamera.")
+                        postError { tr("Impossibile avviare l'anteprima della fotocamera.") }
                     } catch (_: IllegalStateException) {
                         // Session closed concurrently.
                     }
@@ -957,7 +958,7 @@ private class Camera2QrController(
                 if (sessionGeneration.get() == activeGen) {
                     stop()
                     if (!scanned.get()) {
-                        postError("Configurazione della fotocamera non riuscita.")
+                        postError { tr("Configurazione della fotocamera non riuscita.") }
                     }
                 }
             }
@@ -987,7 +988,7 @@ private class Camera2QrController(
         } catch (_: CameraAccessException) {
             if (sessionGeneration.get() == activeGen) {
                 stop()
-                postError("Errore avvio sessione fotocamera.")
+                postError { tr("Errore avvio sessione fotocamera.") }
             }
         } catch (_: IllegalStateException) {
             if (sessionGeneration.get() == activeGen) {
@@ -1277,8 +1278,8 @@ private class Camera2QrController(
         mainHandler.removeCallbacksAndMessages(null)
     }
 
-    private fun postError(message: String) {
-        mainHandler.post { onCameraError(message) }
+    private fun postError(messageProvider: () -> String) {
+        mainHandler.post { onCameraError(messageProvider()) }
     }
 
     private fun selectCamera(manager: CameraManager): Pair<String, CameraCharacteristics>? {

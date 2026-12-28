@@ -9,6 +9,7 @@ import com.velox.remote.ffi.maxDatagramPayload
 import com.velox.remote.ffi.parsePairingUri
 import com.velox.remote.ffi.protocolVersion
 import com.velox.remote.ffi.runPacketizerSelfTest
+import com.velox.remote.i18n.tr
 import kotlinx.coroutines.CancellationException
 
 sealed interface PairingParseResult {
@@ -55,7 +56,7 @@ object VeloxBridge {
     fun parsePairingUriSafe(uri: String): PairingParseResult {
         val trimmed = uri.trim()
         if (trimmed.isEmpty()) {
-            return PairingParseResult.Error("Pairing URI is empty")
+            return PairingParseResult.Error(tr("URI di abbinamento vuoto"))
         }
         return try {
             PairingParseResult.Success(parsePairingUri(trimmed))
@@ -85,8 +86,8 @@ object VeloxBridge {
                 bytesVerified = 0,
                 requestedBytes = bytes,
                 elapsedMs = 0.0,
-                summary = "Invalid payload size",
-                errorMessage = "Payload size must be greater than 0 bytes",
+                summary = tr("Dimensione payload non valida"),
+                errorMessage = tr("La dimensione del payload deve essere maggiore di 0 byte"),
             )
         }
 
@@ -106,7 +107,7 @@ object VeloxBridge {
                 errorMessage = if (report.ok) {
                     null
                 } else {
-                    report.summary.ifBlank { "Packetizer self-test verification failed" }
+                    report.summary.ifBlank { tr("Verifica self-test packetizer fallita") }
                 },
             )
         } catch (e: CancellationException) {
@@ -130,7 +131,7 @@ object VeloxBridge {
             bytesVerified = 0,
             requestedBytes = bytes,
             elapsedMs = elapsedMs,
-            summary = "Native self-test execution failed",
+            summary = tr("Esecuzione self-test nativo fallita"),
             errorMessage = formatThrowable(error),
         )
     }
@@ -157,7 +158,7 @@ object VeloxBridge {
     private fun diagnosticsErrorResult(error: Throwable): CoreDiagnostics {
         return CoreDiagnostics(
             loaded = false,
-            coreVersion = "unavailable",
+            coreVersion = tr("non disponibile"),
             protocolVersion = 0,
             maxPayload = 0,
             defaultPort = 0,

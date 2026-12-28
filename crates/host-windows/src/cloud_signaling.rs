@@ -40,7 +40,7 @@ const CLOUD_HTTP_TIMEOUT_MS: i32 = 6_000;
 const MAX_JSON_DEPTH: usize = 16;
 
 #[cfg(windows)]
-const CLOUD_USER_AGENT: &str = "Velox-CloudSignaling/0.20.1";
+const CLOUD_USER_AGENT: &str = "Velox-CloudSignaling/0.21.0";
 
 /// Cryptographic HKDF context string for client->host hole-punch envelopes.
 pub const CLOUD_PUNCH_CONTEXT: &str = "velox-punch-v1";
@@ -634,7 +634,7 @@ pub fn cloud_lookup_connect_code(
 ) -> Result<CloudConnectCodeEntry, String> {
     let clean = code_hash.trim().to_ascii_lowercase();
     if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("hash codice di accesso non valido".to_owned());
+        return Err(crate::i18n::tr("hash codice di accesso non valido").to_owned());
     }
     let path = format!("/api/v1/connect-code?hash={clean}");
     let (status, resp_text) = https_json_request(base_url, "GET", &path, &[], None)?;
@@ -655,7 +655,7 @@ struct ParsedHttpsBase {
 
 fn parse_https_base_url(raw: &str) -> Result<ParsedHttpsBase, String> {
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("URL Cloud Signaling contiene caratteri non validi".to_owned());
+        return Err(crate::i18n::tr("URL Cloud Signaling contiene caratteri non validi").to_owned());
     }
     let trimmed = raw.trim().trim_end_matches('/');
     let rest = trimmed
@@ -663,7 +663,7 @@ fn parse_https_base_url(raw: &str) -> Result<ParsedHttpsBase, String> {
         .or_else(|| trimmed.strip_prefix("HTTPS://"))
         .ok_or_else(|| "URL Cloud Signaling deve iniziare con https://".to_owned())?;
     if rest.is_empty() || rest.contains('?') || rest.contains('#') {
-        return Err("URL Cloud Signaling base non valido".to_owned());
+        return Err(crate::i18n::tr("URL Cloud Signaling base non valido").to_owned());
     }
 
     let (authority, path_prefix) = match rest.find('/') {
@@ -854,7 +854,7 @@ fn https_json_request_platform(
         )
     };
     if raw_conn.is_null() {
-        return Err("connessione Cloud Signaling non riuscita".to_owned());
+        return Err(crate::i18n::tr("connessione Cloud Signaling non riuscita").to_owned());
     }
     let conn = WinHttpHandle(raw_conn);
 
@@ -872,7 +872,7 @@ fn https_json_request_platform(
         )
     };
     if raw_req.is_null() {
-        return Err("apertura richiesta HTTPS fallita".to_owned());
+        return Err(crate::i18n::tr("apertura richiesta HTTPS fallita").to_owned());
     }
     let req = WinHttpHandle(raw_req);
 
@@ -972,7 +972,7 @@ fn https_json_request_platform(
             }
             let n = read_now as usize;
             if out.len().saturating_add(n) > MAX_CLOUD_RESPONSE_BYTES {
-                return Err("risposta Cloud Signaling supera il limite di 64 KiB".to_owned());
+                return Err(crate::i18n::tr("risposta Cloud Signaling supera il limite di 64 KiB").to_owned());
             }
             out.extend_from_slice(&chunk[..n]);
             remaining = remaining.saturating_sub(n);
@@ -980,7 +980,7 @@ fn https_json_request_platform(
     }
 
     let text = String::from_utf8(out)
-        .map_err(|_| "risposta Cloud Signaling non UTF-8 valida".to_owned())?;
+        .map_err(|_| crate::i18n::tr("risposta Cloud Signaling non UTF-8 valida").to_owned())?;
     Ok((status_code, text))
 }
 
@@ -1306,7 +1306,7 @@ fn parse_connect_code_response(input: &str) -> Result<CloudConnectCodeEntry, Str
             }
         }
     }
-    Err("codice di accesso non trovato o scaduto".to_owned())
+    Err(crate::i18n::tr("codice di accesso non trovato o scaduto").to_owned())
 }
 
 // ============================================================================

@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.velox.remote.MainActivity
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -161,18 +163,26 @@ object VeloxTileBridge {
  */
 class VeloxClipboardTileService : TileService() {
 
+    override fun onCreate() {
+        super.onCreate()
+        I18n.init(this)
+    }
+
     override fun onTileAdded() {
         super.onTileAdded()
+        I18n.init(this)
         updateTileState()
     }
 
     override fun onStartListening() {
         super.onStartListening()
+        I18n.init(this)
         updateTileState()
     }
 
     override fun onClick() {
         super.onClick()
+        I18n.init(this)
         if (isLocked) {
             unlockAndRun { launchQuickClipboardActivity() }
         } else {
@@ -181,19 +191,18 @@ class VeloxClipboardTileService : TileService() {
     }
 
     private fun updateTileState() {
+        I18n.init(this)
         val tile = qsTile ?: return
         val active = VeloxTileBridge.hasActiveSession()
+        val label = tr(TILE_LABEL)
+        val subtitle = if (active) tr(SUBTITLE_SEND) else tr(SUBTITLE_OPEN)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = TILE_LABEL
+        tile.label = label
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (active) SUBTITLE_SEND else SUBTITLE_OPEN
+            tile.subtitle = subtitle
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tile.contentDescription = if (active) {
-                "$TILE_LABEL, $SUBTITLE_SEND"
-            } else {
-                "$TILE_LABEL, $SUBTITLE_OPEN"
-            }
+            tile.contentDescription = "$label, $subtitle"
         }
         try {
             tile.updateTile()

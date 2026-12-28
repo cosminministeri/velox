@@ -717,7 +717,7 @@ pub fn launch_install_service_elevated(
     #[cfg(not(windows))]
     {
         let _ = (parent_hwnd, extra_service_args);
-        Err("Installazione servizio disponibile solo su Windows.".to_owned())
+        Err(crate::i18n::tr("Installazione servizio disponibile solo su Windows.").to_owned())
     }
 }
 
@@ -778,6 +778,7 @@ struct InstallServiceOptions {
     silent: bool,
     no_desktop_shortcut: bool,
     username: Option<String>,
+    pub language: Option<velox_core::i18n::UiLanguage>,
     has_explicit_service_args: bool,
     service_args: Vec<OsString>,
     port: u16,
@@ -807,6 +808,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
     let mut silent = false;
     let mut no_desktop_shortcut = false;
     let mut username = None;
+    let mut language = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -817,6 +819,16 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
         if let Some(inline_val) = token.strip_prefix("--username=") {
             if let Ok(valid) = velox_core::friends::validate_username(inline_val) {
                 username = Some(valid);
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(inline_lang) = token
+            .strip_prefix("--language=")
+            .or_else(|| token.strip_prefix("--lang="))
+        {
+            if let Some(parsed) = velox_core::i18n::UiLanguage::parse_str(inline_lang) {
+                language = Some(parsed);
             }
             idx += 1;
             continue;
@@ -841,6 +853,20 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
                         username = Some(valid);
                         idx += 2;
                     } else if raw_user.starts_with("--") {
+                        idx += 1;
+                    } else {
+                        idx += 2;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            "--language" | "--lang" => {
+                if let Some(raw_lang) = args.get(idx + 1).and_then(|v| v.to_str()) {
+                    if let Some(parsed) = velox_core::i18n::UiLanguage::parse_str(raw_lang) {
+                        language = Some(parsed);
+                        idx += 2;
+                    } else if raw_lang.starts_with("--") {
                         idx += 1;
                     } else {
                         idx += 2;
@@ -882,6 +908,7 @@ fn parse_install_service_options(args: &[OsString]) -> InstallServiceOptions {
         silent,
         no_desktop_shortcut,
         username,
+        language,
         has_explicit_service_args,
         service_args: safe_args,
         port,
@@ -4093,7 +4120,10 @@ mod win {
             return Ok(());
         }
         if !(is_running_as_admin() || is_running_as_system()) {
-            return Err("Privilegi Amministratore richiesti per configurare l'avvio automatico.".to_owned());
+            return Err(crate::i18n::tr(
+                "Privilegi Amministratore richiesti per configurare l'avvio automatico.",
+            )
+            .to_owned());
         }
         let target_exe = autostart_target_exe()?;
         if !is_running_as_system() {
@@ -5292,6 +5322,7 @@ mod win {
             "Velox Service (UDP 47984)".to_owned(),
             "Velox Service LAN (UDP 47984)".to_owned(),
             "Velox Service Tailscale (UDP 47984)".to_owned(),
+            "Velox Service P2P (UDP 47984)".to_owned(),
             "Velox Service Discovery LAN (UDP 47986)".to_owned(),
             "Velox Service Discovery Tailscale (UDP 47986)".to_owned(),
             "Velox Service mDNS LAN (UDP 5353)".to_owned(),
@@ -5310,6 +5341,7 @@ mod win {
             rule_names.push(format!("Velox Service (UDP {custom_port})"));
             rule_names.push(format!("Velox Service LAN (UDP {custom_port})"));
             rule_names.push(format!("Velox Service Tailscale (UDP {custom_port})"));
+            rule_names.push(format!("Velox Service P2P (UDP {custom_port})"));
             rule_names.push(format!("Velox Host (UDP {custom_port})"));
             rule_names.push(format!("Velox Host LAN (UDP {custom_port})"));
             rule_names.push(format!("Velox Host Tailscale (UDP {custom_port})"));
@@ -5354,13 +5386,15 @@ mod win {
         let exe_str = dest_exe.to_string_lossy().into_owned();
         let lan_rule = format!("Velox Service LAN (UDP {port})");
         let ts_rule = format!("Velox Service Tailscale (UDP {port})");
+        let p2p_rule = format!("Velox Service P2P (UDP {port})");
         remove_velox_firewall_rules_native(Some(dest_exe), Some(port));
 
         let add_rule = |name: &str,
                         proto: &str,
                         local_port: u16,
                         profile: &str,
-                        remote_ip: Option<&str>| {
+                        remote_ip: Option<&str>,
+                        edge_traversal: bool| {
             let mut args = vec![
                 "advfirewall".to_owned(),
                 "firewall".to_owned(),
@@ -5377,6 +5411,9 @@ mod win {
             if let Some(rip) = remote_ip {
                 args.push(format!("remoteip={rip}"));
             }
+            if edge_traversal {
+                args.push("edge=yes".to_owned());
+            }
             if let Some(code) = run_system32_silent("netsh.exe", &args) {
                 if code != 0 {
                     tracing::warn!(rule = name, exit_code = code, "netsh add rule fallito");
@@ -5386,12 +5423,19 @@ mod win {
             }
         };
 
-        // Fortress Firewall Policy: ZERO wide-open WAN/Internet inbound rules.
-        // LAN rules use `profile=any` + `remoteip=LocalSubnet` so home Wi-Fi/Ethernet networks
-        // classified as "Public" by Windows 10/11 still allow local LAN discovery, mDNS and QUIC
-        // without exposing any port to external WAN/Internet traffic; Tailscale stays scoped to CGNAT.
-        add_rule(&lan_rule, "UDP", port, "any", Some("LocalSubnet"));
-        add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"));
+        // Fortress Firewall Policy:
+        // - LAN rules use `profile=any` + `remoteip=LocalSubnet` so home Wi-Fi/Ethernet networks
+        //   classified as "Public" by Windows 10/11 still allow local LAN discovery, mDNS and QUIC.
+        // - Tailscale rules stay strictly scoped to the Tailscale CGNAT prefix (`100.64.0.0/10`).
+        // - Dedicated P2P UDP rule (`edge=yes`, Windows Edge Traversal) allows NAT hole-punched
+        //   QUIC packets across routers/NAT devices strictly for `Velox.exe` on `port`.
+        //   This is 100% secure because `VeloxMuxUdpSocket` enforces the Pre-QUIC Stealth Blackhole
+        //   (`allow_public_wan = false` silently drops 100% of unsolicited WAN datagrams with 0 bytes
+        //   of response before Quinn/TLS ever parses them, admitting ONLY IPs authenticated via E2E
+        //   Cloud Punch or already connected peers).
+        add_rule(&lan_rule, "UDP", port, "any", Some("LocalSubnet"), false);
+        add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"), false);
+        add_rule(&p2p_rule, "UDP", port, "any", None, true);
         if port != DISCOVERY_PORT {
             add_rule(
                 "Velox Service Discovery LAN (UDP 47986)",
@@ -5399,6 +5443,7 @@ mod win {
                 DISCOVERY_PORT,
                 "any",
                 Some("LocalSubnet"),
+                false,
             );
             add_rule(
                 "Velox Service Discovery Tailscale (UDP 47986)",
@@ -5406,6 +5451,7 @@ mod win {
                 DISCOVERY_PORT,
                 "any",
                 Some("100.64.0.0/10"),
+                false,
             );
         }
         // mDNS LAN discovery (`_velox._udp.local.`, UDP 5353) scoped strictly to LocalSubnet.
@@ -5415,6 +5461,7 @@ mod win {
             velox_core::mdns::MDNS_PORT,
             "any",
             Some("LocalSubnet"),
+            false,
         );
         // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on LAN/Public Wi-Fi).
         add_rule(
@@ -5423,6 +5470,7 @@ mod win {
             UPDATES_HTTP_PORT,
             "any",
             Some("100.64.0.0/10"),
+            false,
         );
     }
 
@@ -5538,7 +5586,7 @@ mod win {
                 }
                 .map_err(|e| {
                     if WIN32_ERROR::from_error(&e) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
-                        "VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.".to_owned()
+                        crate::i18n::tr("VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.").to_owned()
                     } else {
                         format!("ChangeServiceConfigW({SERVICE_NAME}) fallito: {e}")
                     }
@@ -5566,7 +5614,7 @@ mod win {
                 }
                 .map_err(|e| {
                     if WIN32_ERROR::from_error(&e) == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
-                        "VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.".to_owned()
+                        crate::i18n::tr("VeloxService è marcato per la rimozione: chiudi services.msc o riavvia il PC e riprova.").to_owned()
                     } else {
                         format!("CreateServiceW({SERVICE_NAME}) fallito: {e}")
                     }
@@ -5718,6 +5766,27 @@ mod win {
                         continue;
                     }
                 }
+                if let Some(val) = tok
+                    .strip_prefix("--language=")
+                    .or_else(|| tok.strip_prefix("--lang="))
+                {
+                    if let Some(parsed) = velox_core::i18n::UiLanguage::parse_str(val) {
+                        params_vec.push(OsString::from("--language"));
+                        params_vec.push(OsString::from(parsed.as_code()));
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if tok == "--language" || tok == "--lang" {
+                    if let Some(val) = extra_service_args.get(idx + 1).and_then(|v| v.to_str()) {
+                        if let Some(parsed) = velox_core::i18n::UiLanguage::parse_str(val) {
+                            params_vec.push(OsString::from("--language"));
+                            params_vec.push(OsString::from(parsed.as_code()));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                }
             }
             idx += 1;
         }
@@ -5756,16 +5825,16 @@ mod win {
             )
         };
         if (res.0 as isize) <= 32 {
-            return Err(format!(
-                "Richiesta UAC annullata o fallita (codice {}).",
-                res.0 as isize
+            return Err(crate::i18n::pick(
+                format!("Richiesta UAC annullata o fallita (codice {}).", res.0 as isize),
+                format!("UAC prompt cancelled or failed (code {}).", res.0 as isize),
             ));
         }
         Ok(())
     }
 
     fn show_install_error_dialog(message: &str) {
-        let title_w = to_wide_null("Velox — Installazione Servizio");
+        let title_w = to_wide_null(crate::i18n::tr("Velox — Installazione Servizio"));
         let body_w = to_wide_null(message);
         // SAFETY: Null-terminated UTF-16 buffers for standard Win32 MessageBoxW.
         unsafe {
@@ -5779,7 +5848,7 @@ mod win {
     }
 
     fn show_uninstall_error_dialog(message: &str) {
-        let title_w = to_wide_null("Velox — Disinstallazione Servizio");
+        let title_w = to_wide_null(crate::i18n::tr("Velox — Disinstallazione Servizio"));
         let body_w = to_wide_null(message);
         // SAFETY: Null-terminated UTF-16 buffers for standard Win32 MessageBoxW.
         unsafe {
@@ -6056,9 +6125,10 @@ mod win {
 
     fn uninstall_velox_service_native(opts: &UninstallServiceOptions) -> Result<(), String> {
         if !(is_running_as_admin() || is_running_as_system()) {
-            return Err(
-                "Privilegi Amministratore richiesti per disinstallare VeloxService.".to_owned(),
-            );
+            return Err(crate::i18n::tr(
+                "Privilegi Amministratore richiesti per disinstallare VeloxService.",
+            )
+            .to_owned());
         }
 
         enable_admin_security_privileges();
@@ -6125,8 +6195,15 @@ mod win {
 
     pub(super) fn run_uninstall_service_cli(rest_args: &[OsString]) -> ExitCode {
         let opts = parse_uninstall_service_options(rest_args);
+        let settings_path = program_data_velox_dir().join(velox_core::settings::SETTINGS_FILENAME);
+        if settings_path.is_file() {
+            let s = velox_core::settings::VeloxSettings::load(&settings_path);
+            crate::i18n::set_ui_language(s.ui_language);
+        }
         if !(is_running_as_admin() || is_running_as_system()) {
-            let msg = "Privilegi di Amministratore richiesti per disinstallare VeloxService.";
+            let msg = crate::i18n::tr(
+                "Privilegi di Amministratore richiesti per disinstallare VeloxService.",
+            );
             tracing::error!("{msg}");
             if !opts.silent {
                 show_uninstall_error_dialog(msg);
@@ -6139,9 +6216,11 @@ mod win {
             Err(err) => {
                 tracing::error!(error = %err, "disinstallazione nativa VeloxService fallita");
                 if !opts.silent {
-                    show_uninstall_error_dialog(&format!(
-                        "Disinstallazione del servizio Velox non riuscita:\n\n{err}"
-                    ));
+                    let msg = crate::i18n::pick(
+                        format!("Disinstallazione del servizio Velox non riuscita:\n\n{err}"),
+                        format!("Velox service uninstallation failed:\n\n{err}"),
+                    );
+                    show_uninstall_error_dialog(&msg);
                 }
                 ExitCode::FAILURE
             }
@@ -6153,7 +6232,8 @@ mod win {
     ) -> Result<(PathBuf, u16), (String, bool, Option<PathBuf>)> {
         if !(is_running_as_admin() || is_running_as_system()) {
             return Err((
-                "Privilegi Amministratore richiesti per installare VeloxService.".to_owned(),
+                crate::i18n::tr("Privilegi Amministratore richiesti per installare VeloxService.")
+                    .to_owned(),
                 false,
                 None,
             ));
@@ -6245,6 +6325,17 @@ mod win {
             .collect();
 
             let mut settings_changed = false;
+            if let Some(requested_lang) = opts.language {
+                settings.ui_language = requested_lang;
+                settings_changed = true;
+                crate::i18n::set_ui_language(requested_lang);
+                tracing::info!(
+                    ui_language = requested_lang.as_code(),
+                    "lingua UI Velox configurata durante installazione"
+                );
+            } else {
+                crate::i18n::set_ui_language(settings.ui_language);
+            }
             if let Some(ref requested_user) = opts.username {
                 match settings.set_username(requested_user, &cert_sha256, &avoid_tags) {
                     Ok(tag) => {
@@ -6308,10 +6399,10 @@ mod win {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if !service_ready {
-                return Err(
-                    "VeloxService è avviato ma non ha inizializzato il canale di presenza UI entro 3s."
-                        .to_owned(),
-                );
+                return Err(crate::i18n::tr(
+                    "VeloxService è avviato ma non ha inizializzato il canale di presenza UI entro 3s.",
+                )
+                .to_owned());
             }
 
             if opts.no_desktop_shortcut {
@@ -6341,6 +6432,16 @@ mod win {
 
     pub(super) fn run_install_service_cli(rest_args: &[OsString]) -> ExitCode {
         let opts = parse_install_service_options(rest_args);
+        if let Some(lang) = opts.language {
+            crate::i18n::set_ui_language(lang);
+        } else {
+            let settings_path =
+                program_data_velox_dir().join(velox_core::settings::SETTINGS_FILENAME);
+            if settings_path.is_file() {
+                let s = velox_core::settings::VeloxSettings::load(&settings_path);
+                crate::i18n::set_ui_language(s.ui_language);
+            }
+        }
         if !(is_running_as_admin() || is_running_as_system()) {
             let mut forward_args: Vec<OsString> = if opts.has_explicit_service_args {
                 opts.service_args.clone()
@@ -6350,6 +6451,10 @@ mod win {
             if let Some(ref u) = opts.username {
                 forward_args.push(OsString::from("--username"));
                 forward_args.push(OsString::from(u));
+            }
+            if let Some(lang) = opts.language {
+                forward_args.push(OsString::from("--language"));
+                forward_args.push(OsString::from(lang.as_code()));
             }
             if !opts.elevated_attempt
                 && launch_install_service_elevated(
@@ -6364,9 +6469,9 @@ mod win {
                 return ExitCode::SUCCESS;
             }
             if !opts.silent {
-                show_install_error_dialog(
+                show_install_error_dialog(crate::i18n::tr(
                     "Impossibile ottenere i privilegi di Amministratore (UAC annullato o negato).",
-                );
+                ));
             }
             return ExitCode::FAILURE;
         }
@@ -6413,9 +6518,11 @@ mod win {
                     }
                 }
                 if !opts.silent {
-                    show_install_error_dialog(&format!(
-                        "Installazione del servizio Velox non riuscita:\n\n{err}"
-                    ));
+                    let msg = crate::i18n::pick(
+                        format!("Installazione del servizio Velox non riuscita:\n\n{err}"),
+                        format!("Velox service installation failed:\n\n{err}"),
+                    );
+                    show_install_error_dialog(&msg);
                 }
                 ExitCode::FAILURE
             }
@@ -7717,6 +7824,7 @@ mod tests {
         let defaults = parse_install_service_options(&[]);
         assert_eq!(defaults.caller_pid, None);
         assert_eq!(defaults.username, None);
+        assert_eq!(defaults.language, None);
         assert_eq!(defaults.port, velox_core::DEFAULT_PORT);
         assert!(!defaults.has_explicit_service_args);
         assert!(!defaults.no_relaunch);
@@ -7726,21 +7834,52 @@ mod tests {
             OsString::from("--silent"),
             OsString::from("--username"),
             OsString::from("Alice_99"),
+            OsString::from("--language"),
+            OsString::from("en"),
         ]);
         assert_eq!(with_user.username.as_deref(), Some("Alice_99"));
+        assert_eq!(
+            with_user.language,
+            Some(velox_core::i18n::UiLanguage::English)
+        );
         assert!(with_user.silent);
 
         let with_inline_user = parse_install_service_options(&[
             OsString::from("--username=Alex-PC"),
+            OsString::from("--lang=it"),
         ]);
         assert_eq!(with_inline_user.username.as_deref(), Some("Alex-PC"));
+        assert_eq!(
+            with_inline_user.language,
+            Some(velox_core::i18n::UiLanguage::Italian)
+        );
+
+        let with_short_lang = parse_install_service_options(&[
+            OsString::from("--lang"),
+            OsString::from("english"),
+        ]);
+        assert_eq!(
+            with_short_lang.language,
+            Some(velox_core::i18n::UiLanguage::English)
+        );
+
+        let with_inline_lang = parse_install_service_options(&[
+            OsString::from("--language=en-US"),
+        ]);
+        assert_eq!(
+            with_inline_lang.language,
+            Some(velox_core::i18n::UiLanguage::English)
+        );
 
         let with_invalid_user = parse_install_service_options(&[
             OsString::from("--username"),
             OsString::from("bad user!"),
+            OsString::from("--language"),
+            OsString::from("fr"),
             OsString::from("--silent"),
         ]);
         assert_eq!(with_invalid_user.username, None);
+        assert_eq!(with_invalid_user.language, None);
         assert!(with_invalid_user.silent);
 
         let split = split_windows_command_line(

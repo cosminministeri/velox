@@ -426,7 +426,8 @@ mod platform {
         VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
@@ -452,6 +453,7 @@ mod platform {
 
     use super::{TailscalePeer, TrayConfig};
     use crate::clipboard::{read_clipboard_text, write_clipboard_text};
+    use crate::i18n::{pick, tr};
     use crate::cloud_signaling::{
         cloud_lookup_connect_code, cloud_presence, cloud_register, cloud_search,
         cloud_send_friend_request, cloud_send_friend_response, decrypt_connect_code_payload,
@@ -489,8 +491,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.20.1";
-    const WINDOW_TITLE: &str = "Velox v0.20.1";
+    const APP_VERSION_TAG: &str = "v0.21.0";
+    const WINDOW_TITLE: &str = "Velox v0.21.0";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1106,9 +1108,9 @@ mod platform {
                 }
                 ComboEntry::LocalInvite { entry } => {
                     let access_label = match entry.access {
-                        FriendAccess::Unattended => "Libero",
-                        FriendAccess::AskApproval => "Conferma",
-                        FriendAccess::ViewOnly => "Solo vista",
+                        FriendAccess::Unattended => tr("Libero"),
+                        FriendAccess::AskApproval => tr("Conferma"),
+                        FriendAccess::ViewOnly => tr("Solo vista"),
                     };
                     guests.push(GuestInviteVm {
                         combo_index: idx,
@@ -1177,24 +1179,42 @@ mod platform {
     fn resolve_universal_connect_cta(search_query: &str) -> Option<UniversalConnectCtaVm> {
         match parse_home_search_connect_input(search_query)? {
             UniversalConnectTarget::PairUri(p) => Some(UniversalConnectCtaVm {
-                title: "Connetti da Link Velox".to_owned(),
-                subtitle: format!("{}:{} · Premi Invio o clicca per connetterti subito", p.host, p.port),
-                button_label: "Connetti da Link".to_owned(),
+                title: tr("Connetti da Link Velox").to_owned(),
+                subtitle: pick(
+                    format!(
+                        "{}:{} · Premi Invio o clicca per connetterti subito",
+                        p.host, p.port
+                    ),
+                    format!(
+                        "{}:{} · Press Enter or click to connect now",
+                        p.host, p.port
+                    ),
+                ),
+                button_label: tr("Connetti da Link").to_owned(),
             }),
             UniversalConnectTarget::QrUri(q) => Some(UniversalConnectCtaVm {
-                title: format!("Connetti a {} da Link QR", q.name),
-                subtitle: "Premi Invio o clicca per avviare subito la sessione".to_owned(),
-                button_label: "Connetti da Link".to_owned(),
+                title: pick(
+                    format!("Connetti a {} da Link QR", q.name),
+                    format!("Connect to {} via QR Link", q.name),
+                ),
+                subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
+                button_label: tr("Connetti da Link").to_owned(),
             }),
             UniversalConnectTarget::FriendCode(f) => Some(UniversalConnectCtaVm {
-                title: format!("Connetti a {} da Codice Amico", f.name),
-                subtitle: "Premi Invio o clicca per avviare subito la sessione".to_owned(),
-                button_label: "Connetti da Link".to_owned(),
+                title: pick(
+                    format!("Connetti a {} da Codice Amico", f.name),
+                    format!("Connect to {} via Friend Code", f.name),
+                ),
+                subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
+                button_label: tr("Connetti da Link").to_owned(),
             }),
             UniversalConnectTarget::AccessCode(code) => Some(UniversalConnectCtaVm {
-                title: format!("Connetti con Codice {code}"),
-                subtitle: "Risoluzione E2E globale (LAN, Tailscale o Internet)".to_owned(),
-                button_label: "Connetti".to_owned(),
+                title: pick(
+                    format!("Connetti con Codice {code}"),
+                    format!("Connect with Code {code}"),
+                ),
+                subtitle: tr("Risoluzione E2E globale (LAN, Tailscale o Internet)").to_owned(),
+                button_label: tr("Connetti").to_owned(),
             }),
         }
     }
@@ -1261,23 +1281,28 @@ mod platform {
         if let Some((u, c)) = parse_user_tag(trimmed) {
             let canonical = format_user_tag(&u, &c);
             if own_tag.is_some_and(|mine| mine.trim().eq_ignore_ascii_case(&canonical)) {
-                return Err("Non puoi aggiungere te stesso agli amici.".to_owned());
+                return Err(tr("Non puoi aggiungere te stesso agli amici.").to_owned());
             }
             return Ok(AddFriendInput::UserTag(canonical));
         }
         if starts_with_ignore_ascii_case(trimmed, "velox://friend?") {
             return decode_friend_code(trimmed)
                 .map(|entry| AddFriendInput::FriendCode(Box::new(entry)))
-                .map_err(|err| format!("Codice non valido: {err}"));
+                .map_err(|err| {
+                    pick(
+                        format!("Codice non valido: {err}"),
+                        format!("Invalid code: {err}"),
+                    )
+                });
         }
         if starts_with_ignore_ascii_case(trimmed, "velox://pair") {
-            return Err(
-                "Link rapido (velox://pair): usa 'Connessione manuale (IP / Link / PIN)' in Avanzate."
-                    .to_owned(),
-            );
+            return Err(tr(
+                "Link rapido (velox://pair): usa 'Connessione manuale (IP / Link / PIN)' in Avanzate.",
+            )
+            .to_owned());
         }
         Err(
-            "Inserisci un tag valido (es. Nome#12345) oppure un link velox://friend?..."
+            tr("Inserisci un tag valido (es. Nome#12345) oppure un link velox://friend?...")
                 .to_owned(),
         )
     }
@@ -1289,7 +1314,7 @@ mod platform {
         crate::service::with_friends_store_lock(|| {
             let mut store = store_lock
                 .write()
-                .map_err(|_| "lock friends_store fallito".to_owned())?;
+                .map_err(|_| tr("lock friends_store fallito").to_owned())?;
             f(&mut store)
         })
     }
@@ -1423,6 +1448,8 @@ mod platform {
                 args.push(relay.trim().to_owned());
             }
         }
+        args.push("--lang".to_owned());
+        args.push(settings.ui_language.as_code().to_owned());
     }
 
     fn user_fallback_settings_path(config_dir: &Path) -> Option<PathBuf> {
@@ -1460,10 +1487,14 @@ mod platform {
     fn parse_quick_command(raw_query: &str) -> QuickCommandAction {
         match raw_query.trim().to_ascii_lowercase().as_str() {
             "/qr" | "qr" => QuickCommandAction::OpenQr,
-            "/pausa" | "pausa" => QuickCommandAction::ToggleAccepting,
-            "/impostazioni" | "impostazioni" => QuickCommandAction::OpenSettings,
-            "/rinomina" | "rinomina" => QuickCommandAction::RenameThisPc,
-            "/aggiorna" | "aggiorna" => QuickCommandAction::CheckOrApplyUpdate,
+            "/pausa" | "pausa" | "/pause" | "pause" => QuickCommandAction::ToggleAccepting,
+            "/impostazioni" | "impostazioni" | "/settings" | "settings" => {
+                QuickCommandAction::OpenSettings
+            }
+            "/rinomina" | "rinomina" | "/rename" | "rename" => QuickCommandAction::RenameThisPc,
+            "/aggiorna" | "aggiorna" | "/update" | "update" => {
+                QuickCommandAction::CheckOrApplyUpdate
+            }
             "/kvm" | "kvm" => QuickCommandAction::ToggleKvm,
             _ => QuickCommandAction::ConnectTopResult,
         }
@@ -1548,6 +1579,7 @@ mod platform {
         overlay_client_settings(dst, src);
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
+        dst.ui_language = src.ui_language;
     }
 
     fn overlay_host_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
@@ -1616,30 +1648,36 @@ mod platform {
                         let _ = std::fs::remove_file(fb_path);
                     }
                 }
-                Ok("Impostazioni salvate".to_owned())
+                Ok(tr("Impostazioni salvate").to_owned())
             }
             Err(err) if is_permission_denied_error_msg(&err) => {
                 if is_host_change {
-                    Err(
-                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host"
-                            .to_owned(),
+                    Err(tr(
+                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host",
                     )
+                    .to_owned())
                 } else if let Some(fb_path) = client_fallback_path {
                     match new_settings.save_atomic(fb_path) {
-                        Ok(()) => Ok(
-                            "Preferenze Client salvate localmente (per impostazioni Host serve Admin)"
-                                .to_owned(),
-                        ),
-                        Err(fb_err) => Err(format!("Errore salvataggio Client: {fb_err}")),
+                        Ok(()) => Ok(tr(
+                            "Preferenze Client salvate localmente (per impostazioni Host serve Admin)",
+                        )
+                        .to_owned()),
+                        Err(fb_err) => Err(pick(
+                            format!("Errore salvataggio Client: {fb_err}"),
+                            format!("Error saving Client settings: {fb_err}"),
+                        )),
                     }
                 } else {
-                    Err(
-                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host"
-                            .to_owned(),
+                    Err(tr(
+                        "Servizio protetto: apri Velox come Admin per salvare impostazioni Host",
                     )
+                    .to_owned())
                 }
             }
-            Err(err) => Err(format!("Errore salvataggio impostazioni: {err}")),
+            Err(err) => Err(pick(
+                format!("Errore salvataggio impostazioni: {err}"),
+                format!("Error saving settings: {err}"),
+            )),
         }
     }
 
@@ -1701,7 +1739,7 @@ mod platform {
             .or_else(|| fallback_signaling.map(str::trim).filter(|s| !s.is_empty()));
 
         if candidates.is_empty() && signaling.is_none() && cloud_ctx.is_none() {
-            return Err("Nessun indirizzo disponibile per questo dispositivo.".to_owned());
+            return Err(tr("Nessun indirizzo disponibile per questo dispositivo.").to_owned());
         }
 
         let mut args = Vec::with_capacity(28);
@@ -1784,7 +1822,7 @@ mod platform {
         }
 
         if endpoints.is_empty() && cloud_ctx.is_none() {
-            return Err("Link Velox senza alcun indirizzo raggiungibile.".to_owned());
+            return Err(tr("Link Velox senza alcun indirizzo raggiungibile.").to_owned());
         }
 
         let mut args = Vec::with_capacity(28);
@@ -1824,7 +1862,7 @@ mod platform {
     ) -> Result<Vec<String>, String> {
         let target = raw_uri.trim();
         if !starts_with_ignore_ascii_case(target, "velox://qr?") {
-            return Err("Link QR Velox non valido.".to_owned());
+            return Err(tr("Link QR Velox non valido.").to_owned());
         }
         let mut args = Vec::with_capacity(24);
         args.push("--pair".to_owned());
@@ -1871,7 +1909,7 @@ mod platform {
         own_tag: Option<&str>,
     ) -> Result<String, String> {
         if !is_valid_live_pairing_code(&live.pairing_code) {
-            return Err("Codice di accesso non ancora pronto.".to_owned());
+            return Err(tr("Codice di accesso non ancora pronto.").to_owned());
         }
         let lan_clean = live.lan_ip.trim();
         let is_loopback_lan = lan_clean.is_empty()
@@ -1901,7 +1939,7 @@ mod platform {
             .clone()
             .or_else(|| lan_opt.clone())
             .or_else(|| pub_host_port.map(|a| a.ip().to_string()))
-            .ok_or_else(|| "Indirizzo di rete non ancora pronto.".to_owned())?;
+            .ok_or_else(|| tr("Indirizzo di rete non ancora pronto.").to_owned())?;
         let primary_port = if ts_opt.is_none() && lan_opt.is_none() {
             pub_host_port.map_or(live.port, |a| a.port())
         } else {
@@ -1914,8 +1952,12 @@ mod platform {
             cert_sha256: live.cert_sha256.clone(),
             pairing_code: live.pairing_code.trim().to_owned(),
         };
-        let mut uri = encode_pairing_uri(&payload)
-            .map_err(|e| format!("Link non disponibile: {e}"))?;
+        let mut uri = encode_pairing_uri(&payload).map_err(|e| {
+            pick(
+                format!("Link non disponibile: {e}"),
+                format!("Link unavailable: {e}"),
+            )
+        })?;
         if let Some(ref lan) = lan_opt {
             uri.push_str("&lan=");
             uri.push_str(&percent_encode_query_component(lan));
@@ -1992,13 +2034,13 @@ mod platform {
         if effective_lan.is_none() && effective_ts.is_none() {
             if has_public_endpoint {
                 return Err(
-                    "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned(),
+                    tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned(),
                 );
             }
-            return Err(
-                "Collega questo PC a Wi-Fi, Ethernet o Tailscale per generare il QR Code."
-                    .to_owned(),
-            );
+            return Err(tr(
+                "Collega questo PC a Wi-Fi, Ethernet o Tailscale per generare il QR Code.",
+            )
+            .to_owned());
         }
 
         let target = QrPairTarget {
@@ -2011,7 +2053,7 @@ mod platform {
             user_tag: resolved_tag.map(str::to_owned),
         };
         build_velox_qr_uri(&target).map_err(|_| {
-            "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned()
+            tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned()
         })
     }
 
@@ -2035,9 +2077,14 @@ mod platform {
         friends_path: &Path,
     ) -> Result<(String, FriendEntry), String> {
         if params.cert_sha256.trim().is_empty() || params.velox_id.trim().is_empty() {
-            return Err("Identità host non pronta: attendi 2 secondi e riprova.".to_owned());
+            return Err(tr("Identità host non pronta: attendi 2 secondi e riprova.").to_owned());
         }
-        let secret = generate_friend_secret().map_err(|e| format!("generazione chiave: {e}"))?;
+        let secret = generate_friend_secret().map_err(|e| {
+            pick(
+                format!("generazione chiave: {e}"),
+                format!("key generation failed: {e}"),
+            )
+        })?;
         let clean_friend_name = {
             let trimmed: String = params
                 .friend_name
@@ -2047,7 +2094,10 @@ mod platform {
                 .take(64)
                 .collect();
             if trimmed.is_empty() {
-                format!("Invito #{}", store.entries.len() + 1)
+                pick(
+                    format!("Invito #{}", store.entries.len() + 1),
+                    format!("Invite #{}", store.entries.len() + 1),
+                )
             } else {
                 trimmed
             }
@@ -2093,7 +2143,12 @@ mod platform {
             mac_address: discover_primary_lan_mac(params.lan_ip),
             inbox_pubkey: None,
         };
-        let uri = encode_friend_code(&share_entry).map_err(|e| format!("codice invito: {e}"))?;
+        let uri = encode_friend_code(&share_entry).map_err(|e| {
+            pick(
+                format!("codice invito: {e}"),
+                format!("invite code error: {e}"),
+            )
+        })?;
 
         let invite_id_suffix: String = secret.chars().take(9).collect();
         let local_guest = FriendEntry {
@@ -2606,6 +2661,7 @@ mod platform {
         last_wol_sent: Option<Instant>,
         last_friends_stamp: Option<(u64, std::time::SystemTime)>,
         last_settings_stamp: Option<(u64, std::time::SystemTime)>,
+        last_fallback_settings_stamp: Option<(u64, std::time::SystemTime)>,
         active_view: NavView,
         settings: VeloxSettings,
         settings_feedback: String,
@@ -2730,6 +2786,35 @@ mod platform {
         }
     }
 
+    fn format_tray_tooltip(accepting: bool) -> String {
+        let status = if accepting {
+            tr("Pronto")
+        } else {
+            tr("In pausa")
+        };
+        format!("{WINDOW_TITLE} — {status}")
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, accepting: bool) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_TIP,
+            ..NOTIFYICONDATAW::default()
+        };
+        let tooltip = encode_wide_null(&format_tray_tooltip(accepting));
+        let copy_len = tooltip.len().min(nid.szTip.len());
+        nid.szTip[..copy_len].copy_from_slice(&tooltip[..copy_len]);
+        if let Some(last) = nid.szTip.last_mut() {
+            *last = 0;
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
     fn read_window_text(hwnd: HWND) -> String {
         if hwnd.0.is_null() {
             return String::new();
@@ -2758,14 +2843,14 @@ mod platform {
 
     fn probe_optional_drivers_status_line() -> String {
         let vdd_label = if crate::display_mgr::has_virtual_display_driver() {
-            "Rilevato"
+            tr("Rilevato")
         } else {
-            "Non installato"
+            tr("Non installato")
         };
         let vigem_label = if crate::input::gamepad::is_vigem_available() {
-            "Attivo"
+            tr("Attivo")
         } else {
-            "Non installato"
+            tr("Non installato")
         };
         format!("Virtual Display: {vdd_label} · ViGEm Gamepad: {vigem_label}")
     }
@@ -2841,16 +2926,31 @@ mod platform {
 
     fn sync_live_status_from_sources(ctx: &DashboardContext) {
         let mut live = ctx.state.borrow().live.clone();
+        let prev_accepting = live.host_accepting_connections;
 
         let main_settings_path = ctx.config.config_dir.join(SETTINGS_FILENAME);
+        let fallback_path = user_fallback_settings_path(&ctx.config.config_dir);
         let new_settings_stamp = file_mtime_stamp(&main_settings_path);
-        let prev_settings_stamp = ctx.state.borrow().last_settings_stamp;
-        if new_settings_stamp != prev_settings_stamp {
-            let fallback = user_fallback_settings_path(&ctx.config.config_dir);
-            let reloaded = load_effective_settings(&ctx.config.config_dir, fallback.as_deref());
+        let new_fallback_stamp = fallback_path.as_deref().and_then(file_mtime_stamp);
+        let (prev_settings_stamp, prev_fallback_stamp) = {
+            let st = ctx.state.borrow();
+            (st.last_settings_stamp, st.last_fallback_settings_stamp)
+        };
+        let mut lang_changed = false;
+        if new_settings_stamp != prev_settings_stamp || new_fallback_stamp != prev_fallback_stamp {
+            let reloaded = load_effective_settings(&ctx.config.config_dir, fallback_path.as_deref());
+            lang_changed = crate::i18n::ui_language() != reloaded.ui_language;
+            if lang_changed {
+                crate::i18n::set_ui_language(reloaded.ui_language);
+            }
+            let refreshed_drivers = lang_changed.then(probe_optional_drivers_status_line);
             let mut st = ctx.state.borrow_mut();
             st.last_settings_stamp = new_settings_stamp;
+            st.last_fallback_settings_stamp = new_fallback_stamp;
             st.settings = reloaded;
+            if let Some(drivers_line) = refreshed_drivers {
+                st.optional_drivers_status = drivers_line;
+            }
         }
 
         if ctx.config.companion_service_mode {
@@ -2967,11 +3067,11 @@ mod platform {
                                     client_ip: ip,
                                     client_platform: status
                                         .active_client_platform
-                                        .unwrap_or_else(|| "Dispositivo".to_owned()),
+                                        .unwrap_or_else(|| tr("Dispositivo").to_owned()),
                                     view_only: status.active_client_view_only,
                                     location: status
                                         .active_client_location
-                                        .unwrap_or_else(|| "Rete locale".to_owned()),
+                                        .unwrap_or_else(|| tr("Rete locale").to_owned()),
                                     connected_count: count,
                                     client_names: names,
                                 })
@@ -3042,6 +3142,19 @@ mod platform {
 
         ctx.state.borrow_mut().live = live.clone();
 
+        if lang_changed || live.host_accepting_connections != prev_accepting {
+            let raw = ctx.hwnd_slot.load(Ordering::SeqCst);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    update_tray_tooltip(hwnd, live.host_accepting_connections);
+                    if lang_changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+        }
+
         let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
         let new_stamp = file_mtime_stamp(&friends_path);
         let prev_stamp = ctx.state.borrow().last_friends_stamp;
@@ -3092,7 +3205,7 @@ mod platform {
     ) -> Result<Vec<String>, String> {
         let target = target_raw.trim();
         if target.is_empty() {
-            return Err("Inserisci l'indirizzo IP o il link velox://.".to_owned());
+            return Err(tr("Inserisci l'indirizzo IP o il link velox://.").to_owned());
         }
 
         let mut args = Vec::new();
@@ -3140,19 +3253,19 @@ mod platform {
     fn summarize_client_failure(raw_output: &str) -> String {
         let lower = raw_output.to_ascii_lowercase();
         if lower.contains("host paused") {
-            "Il dispositivo è in pausa (non accetta connessioni).".to_owned()
+            tr("Il dispositivo è in pausa (non accetta connessioni).").to_owned()
         } else if lower.contains("rejected") || lower.contains("denied") {
-            "Connessione rifiutata o scaduta sul dispositivo remoto.".to_owned()
+            tr("Connessione rifiutata o scaduta sul dispositivo remoto.").to_owned()
         } else if lower.contains("invalid pairing code") {
-            "PIN o chiave non validi.".to_owned()
+            tr("PIN o chiave non validi.").to_owned()
         } else if lower.contains("rate limited") || lower.contains("too many failed") {
-            "Troppi tentativi: attendi 30 secondi e riprova.".to_owned()
+            tr("Troppi tentativi: attendi 30 secondi e riprova.").to_owned()
         } else if lower.contains("timed out") || lower.contains("timeout") {
-            "Dispositivo non raggiungibile: verifica che Velox sia aperto.".to_owned()
+            tr("Dispositivo non raggiungibile: verifica che Velox sia aperto.").to_owned()
         } else if lower.contains("connection lost") {
-            "Connessione chiusa.".to_owned()
+            tr("Connessione chiusa.").to_owned()
         } else {
-            "Connessione fallita: verifica che il dispositivo sia online.".to_owned()
+            tr("Connessione fallita: verifica che il dispositivo sia online.").to_owned()
         }
     }
 
@@ -3190,11 +3303,17 @@ mod platform {
         available_ver: Option<&str>,
     ) -> (Option<String>, bool) {
         match busy {
-            UpdateBusy::Downloading => (Some("Download...".to_owned()), false),
+            UpdateBusy::Downloading => (Some(tr("Download...").to_owned()), false),
             UpdateBusy::Idle => match available_ver {
                 Some(ver) => {
                     let clean = ver.trim_start_matches(['v', 'V']);
-                    (Some(format!("Aggiorna v{clean}")), true)
+                    (
+                        Some(pick(
+                            format!("Aggiorna v{clean}"),
+                            format!("Update v{clean}"),
+                        )),
+                        true,
+                    )
                 }
                 None => (None, false),
             },
@@ -3208,14 +3327,17 @@ mod platform {
     ) -> (String, String, bool, bool) {
         match busy {
             UpdateBusy::Checking => (
-                format!("Velox v{APP_VERSION} · controllo in corso..."),
-                "Controllo...".to_owned(),
+                pick(
+                    format!("Velox v{APP_VERSION} · controllo in corso..."),
+                    format!("Velox v{APP_VERSION} · checking..."),
+                ),
+                tr("Controllo...").to_owned(),
                 false,
                 true,
             ),
             UpdateBusy::Downloading => (
-                "Download aggiornamento in corso...".to_owned(),
-                "Download...".to_owned(),
+                tr("Download aggiornamento in corso...").to_owned(),
+                tr("Download...").to_owned(),
                 false,
                 true,
             ),
@@ -3225,18 +3347,27 @@ mod platform {
                     let is_major = crate::updater::is_major_update(APP_VERSION, &upd.version);
                     (
                         if is_major {
-                            format!("Major Update v{clean} pronta ({})", upd.source_label)
+                            pick(
+                                format!("Major Update v{clean} pronta ({})", upd.source_label),
+                                format!("Major Update v{clean} ready ({})", upd.source_label),
+                            )
                         } else {
-                            format!("Nuova versione v{clean} pronta ({})", upd.source_label)
+                            pick(
+                                format!("Nuova versione v{clean} pronta ({})", upd.source_label),
+                                format!("New version v{clean} ready ({})", upd.source_label),
+                            )
                         },
-                        format!("Installa v{clean}"),
+                        pick(format!("Installa v{clean}"), format!("Install v{clean}")),
                         true,
                         false,
                     )
                 }
                 None => (
-                    format!("Versione installata: Velox v{APP_VERSION}"),
-                    "Controlla aggiornamenti".to_owned(),
+                    pick(
+                        format!("Versione installata: Velox v{APP_VERSION}"),
+                        format!("Installed version: Velox v{APP_VERSION}"),
+                    ),
+                    tr("Controlla aggiornamenti").to_owned(),
                     false,
                     false,
                 ),
@@ -3377,7 +3508,7 @@ mod platform {
             return;
         }
         if manual {
-            set_home_feedback(ctx, "Ricerca dispositivi in corso...".to_owned(), false);
+            set_home_feedback(ctx, tr("Ricerca dispositivi in corso...").to_owned(), false);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3551,7 +3682,7 @@ mod platform {
         if spawn_res.is_err() {
             ctx.peer_refresh_in_flight.store(false, Ordering::SeqCst);
             if manual {
-                set_home_feedback(ctx, "Errore avvio scansione dispositivi.".to_owned(), true);
+                set_home_feedback(ctx, tr("Errore avvio scansione dispositivi.").to_owned(), true);
             }
         }
     }
@@ -3573,7 +3704,7 @@ mod platform {
             guard.show_check_result_feedback = true;
             drop(guard);
 
-            set_active_view_feedback(ctx, "Controllo aggiornamenti...".to_owned(), false);
+            set_active_view_feedback(ctx, tr("Controllo aggiornamenti...").to_owned(), false);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3653,7 +3784,10 @@ mod platform {
                             guard.available_update = Some(upd);
                             if show_feedback {
                                 guard.pending_feedback = Some((
-                                    format!("Disponibile Velox v{clean_ver}"),
+                                    pick(
+                                        format!("Disponibile Velox v{clean_ver}"),
+                                        format!("Velox v{clean_ver} available"),
+                                    ),
                                     false,
                                 ));
                             }
@@ -3661,14 +3795,24 @@ mod platform {
                         Ok(None) => {
                             guard.available_update = None;
                             if show_feedback {
-                                guard.pending_feedback =
-                                    Some((format!("Già aggiornato (v{APP_VERSION})"), false));
+                                guard.pending_feedback = Some((
+                                    pick(
+                                        format!("Già aggiornato (v{APP_VERSION})"),
+                                        format!("Already up to date (v{APP_VERSION})"),
+                                    ),
+                                    false,
+                                ));
                             }
                         }
                         Err(err) => {
                             if show_feedback {
-                                guard.pending_feedback =
-                                    Some((format!("Controllo non riuscito: {err}"), true));
+                                guard.pending_feedback = Some((
+                                    pick(
+                                        format!("Controllo non riuscito: {err}"),
+                                        format!("Update check failed: {err}"),
+                                    ),
+                                    true,
+                                ));
                             }
                         }
                     }
@@ -3681,7 +3825,7 @@ mod platform {
                 guard.busy = UpdateBusy::Idle;
                 guard.show_check_result_feedback = false;
                 guard.pending_feedback = Some((
-                    "Impossibile avviare il controllo aggiornamenti.".to_owned(),
+                    tr("Impossibile avviare il controllo aggiornamenti.").to_owned(),
                     true,
                 ));
             }
@@ -3707,7 +3851,14 @@ mod platform {
         }
 
         let clean_ver = update.version.trim_start_matches(['v', 'V']).to_owned();
-        set_active_view_feedback(ctx, format!("Download Velox v{clean_ver}..."), false);
+        set_active_view_feedback(
+            ctx,
+            pick(
+                format!("Download Velox v{clean_ver}..."),
+                format!("Downloading Velox v{clean_ver}..."),
+            ),
+            false,
+        );
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -3724,8 +3875,10 @@ mod platform {
                 Ok(()) => {
                     if let Ok(mut guard) = update_ui.lock() {
                         guard.pending_shutdown_for_apply = true;
-                        guard.pending_feedback =
-                            Some(("Riavvio per installare aggiornamento...".to_owned(), false));
+                        guard.pending_feedback = Some((
+                            tr("Riavvio per installare aggiornamento...").to_owned(),
+                            false,
+                        ));
                     }
                     if !post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_UPDATE_EVENT) {
                         shutdown.store(true, Ordering::SeqCst);
@@ -3734,8 +3887,13 @@ mod platform {
                 Err(err) => {
                     if let Ok(mut guard) = update_ui.lock() {
                         guard.busy = UpdateBusy::Idle;
-                        guard.pending_feedback =
-                            Some((format!("Aggiornamento fallito: {err}"), true));
+                        guard.pending_feedback = Some((
+                            pick(
+                                format!("Aggiornamento fallito: {err}"),
+                                format!("Update failed: {err}"),
+                            ),
+                            true,
+                        ));
                     }
                     let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_UPDATE_EVENT);
                 }
@@ -3745,7 +3903,7 @@ mod platform {
             if let Ok(mut guard) = ctx.update_ui.lock() {
                 guard.busy = UpdateBusy::Idle;
                 guard.pending_feedback = Some((
-                    "Impossibile avviare il download aggiornamento.".to_owned(),
+                    tr("Impossibile avviare il download aggiornamento.").to_owned(),
                     true,
                 ));
             }
@@ -3761,7 +3919,14 @@ mod platform {
         target_label: &str,
         args: Vec<String>,
     ) {
-        set_home_feedback(ctx, format!("Connessione a {target_label}..."), false);
+        set_home_feedback(
+            ctx,
+            pick(
+                format!("Connessione a {target_label}..."),
+                format!("Connecting to {target_label}..."),
+            ),
+            false,
+        );
         let fb_arc = Arc::clone(&ctx.client_feedback);
         let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
         let hwnd_raw = hwnd.0 as isize;
@@ -3790,7 +3955,14 @@ mod platform {
             });
 
         if let Err(err) = spawn_res {
-            set_home_feedback(ctx, format!("Errore avvio viewer: {err}"), true);
+            set_home_feedback(
+                ctx,
+                pick(
+                    format!("Errore avvio viewer: {err}"),
+                    format!("Failed to start viewer: {err}"),
+                ),
+                true,
+            );
         }
     }
 
@@ -3903,7 +4075,14 @@ mod platform {
             let cloud_from_id = cloud_from_arg.unwrap_or_default();
             let target_label_owned = target_label.to_owned();
 
-            set_home_feedback(ctx, format!("Connessione a {target_label}..."), false);
+            set_home_feedback(
+                ctx,
+                pick(
+                    format!("Connessione a {target_label}..."),
+                    format!("Connecting to {target_label}..."),
+                ),
+                false,
+            );
             let _ = std::thread::Builder::new()
                 .name("velox-client-cloud-launch".to_owned())
                 .spawn(move || {
@@ -3973,8 +4152,12 @@ mod platform {
                         }
                         Err(err) => {
                             if let Ok(mut fb) = fb_arc.lock() {
-                                fb.message =
-                                    format!("Errore avvio viewer per {target_label_owned}: {err}");
+                                fb.message = pick(
+                                    format!("Errore avvio viewer per {target_label_owned}: {err}"),
+                                    format!(
+                                        "Failed to start viewer for {target_label_owned}: {err}"
+                                    ),
+                                );
                                 fb.is_err = true;
                             }
                         }
@@ -4007,7 +4190,14 @@ mod platform {
 
         match spawn_res {
             Ok(child) => {
-                set_home_feedback(ctx, format!("Connessione a {target_label}..."), false);
+                set_home_feedback(
+                    ctx,
+                    pick(
+                        format!("Connessione a {target_label}..."),
+                        format!("Connecting to {target_label}..."),
+                    ),
+                    false,
+                );
                 let fb_arc = Arc::clone(&ctx.client_feedback);
                 let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
                 let hwnd_raw = hwnd.0 as isize;
@@ -4129,7 +4319,7 @@ mod platform {
                 .is_none()
             && requires_admin_for_cloud_actions(ctx)
         {
-            set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            set_home_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
             return;
         }
         let extra_env = if cloud_ctx.is_some() {
@@ -4193,7 +4383,7 @@ mod platform {
         fallback_ext: Option<ExtendedPairingUri>,
     ) {
         if fallback_ext.is_none() && requires_admin_for_cloud_actions(ctx) {
-            set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            set_active_view_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
             return;
         }
@@ -4204,7 +4394,7 @@ mod platform {
         {
             set_active_view_feedback(
                 ctx,
-                "Risoluzione codice di accesso già in corso...".to_owned(),
+                tr("Risoluzione codice di accesso già in corso...").to_owned(),
                 false,
             );
             let _ = InvalidateRect(hwnd, None, false);
@@ -4235,7 +4425,10 @@ mod platform {
                 } else {
                     set_active_view_feedback(
                         ctx,
-                        "Attiva 'Directory Globale' in Impostazioni → Avanzate per usare i codici di accesso.".to_owned(),
+                        tr(
+                            "Attiva 'Directory Globale' in Impostazioni → Avanzate per usare i codici di accesso.",
+                        )
+                        .to_owned(),
                         true,
                     );
                 }
@@ -4253,7 +4446,14 @@ mod platform {
         let profile_owned = profile.to_owned();
         let codec_owned = codec.to_owned();
 
-        set_active_view_feedback(ctx, format!("Ricerca codice {code} nel cloud..."), false);
+        set_active_view_feedback(
+            ctx,
+            pick(
+                format!("Ricerca codice {code} nel cloud..."),
+                format!("Looking up code {code} in cloud..."),
+            ),
+            false,
+        );
         let _ = InvalidateRect(hwnd, None, false);
 
         let config_dir = ctx.config.config_dir.clone();
@@ -4268,37 +4468,59 @@ mod platform {
             .spawn(move || {
                 let _reset = AtomicBoolResetGuard(in_flight);
                 let cloud_outcome: Result<CodeConnectLaunch, String> = (|| {
-                    let norm = normalize_access_code(&code)
-                        .ok_or_else(|| "Codice di accesso non valido (attesi 8 caratteri).".to_owned())?;
+                    let norm = normalize_access_code(&code).ok_or_else(|| {
+                        tr("Codice di accesso non valido (attesi 8 caratteri).").to_owned()
+                    })?;
                     let code_hash = hash_connect_code(&norm);
                     let entry = cloud_lookup_connect_code(&cloud_url, &code_hash).map_err(|e| {
                         if e.contains("404") || e.contains("code_not_found") {
-                            format!("Codice {norm} non trovato o scaduto.")
+                            pick(
+                                format!("Codice {norm} non trovato o scaduto."),
+                                format!("Code {norm} not found or expired."),
+                            )
                         } else {
-                            format!("Errore ricerca codice {norm}: {e}")
+                            pick(
+                                format!("Errore ricerca codice {norm}: {e}"),
+                                format!("Error looking up code {norm}: {e}"),
+                            )
                         }
                     })?;
                     let payload = decrypt_connect_code_payload(&norm, &entry.encrypted_payload)
-                        .map_err(|_| format!("Codice {norm} non valido o corrotto."))?;
+                        .map_err(|_| {
+                            pick(
+                                format!("Codice {norm} non valido o corrotto."),
+                                format!("Code {norm} is invalid or corrupted."),
+                            )
+                        })?;
                     // [L2] Strictly verify cert_sha256, velox_id, and inner PIN against lookup metadata.
                     if !payload
                         .cert_sha256
                         .eq_ignore_ascii_case(&entry.cert_sha256)
                     {
-                        return Err("Verifica crittografica codice fallita (cert mismatch).".to_owned());
+                        return Err(
+                            tr("Verifica crittografica codice fallita (cert mismatch).").to_owned(),
+                        );
                     }
                     if !payload.velox_id.eq_ignore_ascii_case(&entry.velox_id) {
-                        return Err("Verifica crittografica codice fallita (velox_id mismatch).".to_owned());
+                        return Err(
+                            tr("Verifica crittografica codice fallita (velox_id mismatch).")
+                                .to_owned(),
+                        );
                     }
                     if normalize_access_code(&payload.pin).as_deref() != Some(norm.as_str()) {
-                        return Err("Verifica crittografica codice fallita (pin mismatch).".to_owned());
+                        return Err(
+                            tr("Verifica crittografica codice fallita (pin mismatch).").to_owned(),
+                        );
                     }
                     if let Some(ref ext) = fallback_ext {
                         if !payload
                             .cert_sha256
                             .eq_ignore_ascii_case(&ext.base.cert_sha256)
                         {
-                            return Err("Certificato del codice non corrisponde al link Velox.".to_owned());
+                            return Err(
+                                tr("Certificato del codice non corrisponde al link Velox.")
+                                    .to_owned(),
+                            );
                         }
                     }
 
@@ -4444,7 +4666,11 @@ mod platform {
 
         if spawn_res.is_err() {
             ctx.code_connect_in_flight.store(false, Ordering::Release);
-            set_active_view_feedback(ctx, "Impossibile avviare la ricerca del codice.".to_owned(), true);
+            set_active_view_feedback(
+                ctx,
+                tr("Impossibile avviare la ricerca del codice.").to_owned(),
+                true,
+            );
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -4479,7 +4705,14 @@ mod platform {
                     return;
                 }
                 Err(err) => {
-                    set_active_view_feedback(ctx, format!("Codice amico non valido: {err}"), true);
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            format!("Codice amico non valido: {err}"),
+                            format!("Invalid friend code: {err}"),
+                        ),
+                        true,
+                    );
                     return;
                 }
             }
@@ -4492,7 +4725,14 @@ mod platform {
             let ext = match parse_extended_pairing_uri(trimmed_target) {
                 Ok(ext) => ext,
                 Err(err) => {
-                    set_active_view_feedback(ctx, format!("Link Velox non valido: {err}"), true);
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            format!("Link Velox non valido: {err}"),
+                            format!("Invalid Velox link: {err}"),
+                        ),
+                        true,
+                    );
                     return;
                 }
             };
@@ -4577,11 +4817,18 @@ mod platform {
             let qr = match parse_universal_connect_input(trimmed_target) {
                 Ok(UniversalConnectTarget::QrUri(qr)) => qr,
                 Ok(_) => {
-                    set_active_view_feedback(ctx, "Link QR Velox non valido.".to_owned(), true);
+                    set_active_view_feedback(ctx, tr("Link QR Velox non valido.").to_owned(), true);
                     return;
                 }
                 Err(err) => {
-                    set_active_view_feedback(ctx, format!("Link QR non valido: {err}"), true);
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            format!("Link QR non valido: {err}"),
+                            format!("Invalid QR link: {err}"),
+                        ),
+                        true,
+                    );
                     return;
                 }
             };
@@ -4619,7 +4866,7 @@ mod platform {
                 && qr.tailscale_ip.is_none()
                 && requires_admin_for_cloud_actions(ctx)
             {
-                set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+                set_active_view_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
                 return;
             }
             let extra_env = if cloud_ctx.is_some() {
@@ -4898,8 +5145,9 @@ mod platform {
             match mctx.kind {
                 ModalKind::RenameDevice => ModalRenderVm {
                     kind: ModalVmKind::RenameDevice,
-                    title: "Rinomina questo PC".to_owned(),
-                    subtitle: "Scegli un nome leggibile visibile agli altri dispositivi".to_owned(),
+                    title: tr("Rinomina questo PC").to_owned(),
+                    subtitle: tr("Scegli un nome leggibile visibile agli altri dispositivi")
+                        .to_owned(),
                     extra_info: String::new(),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
@@ -4910,9 +5158,11 @@ mod platform {
                 },
                 ModalKind::ManualConnect => ModalRenderVm {
                     kind: ModalVmKind::ManualConnect,
-                    title: "Connetti con Codice / Link".to_owned(),
-                    subtitle: "Incolla un codice 8 caratteri (XXXX-XXXX), un link velox:// o un IP"
-                        .to_owned(),
+                    title: tr("Connetti con Codice / Link").to_owned(),
+                    subtitle: tr(
+                        "Incolla un codice 8 caratteri (XXXX-XXXX), un link velox:// o un IP",
+                    )
+                    .to_owned(),
                     extra_info: String::new(),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
@@ -4923,10 +5173,15 @@ mod platform {
                 },
                 ModalKind::PersonalKey => ModalRenderVm {
                     kind: ModalVmKind::PersonalKey,
-                    title: "Chiave Personale & PIN".to_owned(),
-                    subtitle: "Imposta una chiave fissa per collegarti senza PIN (lascia vuoto per rimuovere)"
-                        .to_owned(),
-                    extra_info: format!("PIN attuale: {}", mctx.pairing_pin),
+                    title: tr("Chiave Personale & PIN").to_owned(),
+                    subtitle: tr(
+                        "Imposta una chiave fissa per collegarti senza PIN (lascia vuoto per rimuovere)",
+                    )
+                    .to_owned(),
+                    extra_info: pick(
+                        format!("PIN attuale: {}", mctx.pairing_pin),
+                        format!("Current PIN: {}", mctx.pairing_pin),
+                    ),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
                     feedback_is_err: st.feedback.1,
@@ -4936,8 +5191,8 @@ mod platform {
                 },
                 ModalKind::InviteFriend => ModalRenderVm {
                     kind: ModalVmKind::InviteFriend,
-                    title: "Invita un Ospite".to_owned(),
-                    subtitle: "Scegli un nome e il livello di accesso su questo PC".to_owned(),
+                    title: tr("Invita un Ospite").to_owned(),
+                    subtitle: tr("Scegli un nome e il livello di accesso su questo PC").to_owned(),
                     extra_info: String::new(),
                     selected_access: st.selected_access,
                     feedback: st.feedback.0.clone(),
@@ -4948,9 +5203,11 @@ mod platform {
                 },
                 ModalKind::AddFriend => ModalRenderVm {
                     kind: ModalVmKind::AddFriend,
-                    title: "Aggiungi per Tag o Codice".to_owned(),
-                    subtitle: "Inserisci un Tag (es. Nome#12345), un link velox://friend o il Signaling P2P"
-                        .to_owned(),
+                    title: tr("Aggiungi per Tag o Codice").to_owned(),
+                    subtitle: tr(
+                        "Inserisci un Tag (es. Nome#12345), un link velox://friend o il Signaling P2P",
+                    )
+                    .to_owned(),
                     extra_info: String::new(),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
@@ -4961,12 +5218,14 @@ mod platform {
                 },
                 ModalKind::EditUsername => {
                     let sub = match mctx.own_tag.as_deref() {
-                        Some(tag) => format!("Tag attuale: {tag}"),
-                        None => "Scegli il tuo nome visibile agli amici".to_owned(),
+                        Some(tag) => {
+                            pick(format!("Tag attuale: {tag}"), format!("Current tag: {tag}"))
+                        }
+                        None => tr("Scegli il tuo nome visibile agli amici").to_owned(),
                     };
                     ModalRenderVm {
                         kind: ModalVmKind::EditUsername,
-                        title: "Modifica Username Velox".to_owned(),
+                        title: tr("Modifica Username Velox").to_owned(),
                         subtitle: sub,
                         extra_info: String::new(),
                         selected_access: 0,
@@ -4989,8 +5248,8 @@ mod platform {
                     hdc,
                     client_rect,
                     mctx.gdi,
-                    "Direct2D non disponibile",
-                    "[ Chiudi ]",
+                    tr("Direct2D non disponibile"),
+                    tr("[ Chiudi ]"),
                     close_rc,
                     mctx.dpi,
                 );
@@ -5028,9 +5287,9 @@ mod platform {
                                     st.outcome = Some(ModalOutcome::PersonalKeySaved(Some(strong_key)));
                                     st.feedback = (
                                         if copied {
-                                            "Chiave forte 80-bit salvata e copiata!".to_owned()
+                                            tr("Chiave forte 80-bit salvata e copiata!").to_owned()
                                         } else {
-                                            "Chiave forte 80-bit salvata!".to_owned()
+                                            tr("Chiave forte 80-bit salvata!").to_owned()
                                         },
                                         false,
                                     );
@@ -5038,7 +5297,7 @@ mod platform {
                                 Ok(false) => {
                                     let mut st = mctx.state.borrow_mut();
                                     st.outcome = Some(ModalOutcome::PersonalKeySaved(None));
-                                    st.feedback = ("Chiave rimossa.".to_owned(), false);
+                                    st.feedback = (tr("Chiave rimossa.").to_owned(), false);
                                 }
                                 Err(err) => {
                                     mctx.state.borrow_mut().feedback = (err, true);
@@ -5046,14 +5305,19 @@ mod platform {
                             }
                         } else {
                             mctx.state.borrow_mut().feedback = (
-                                "Chiave generata (premi Salva).".to_owned(),
+                                tr("Chiave generata (premi Salva).").to_owned(),
                                 false,
                             );
                         }
                     }
                     Err(err) => {
-                        mctx.state.borrow_mut().feedback =
-                            (format!("Errore generazione chiave: {err}"), true);
+                        mctx.state.borrow_mut().feedback = (
+                            pick(
+                                format!("Errore generazione chiave: {err}"),
+                                format!("Key generation error: {err}"),
+                            ),
+                            true,
+                        );
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
@@ -5062,9 +5326,12 @@ mod platform {
                 let ok = write_clipboard_text(&mctx.pairing_pin);
                 mctx.state.borrow_mut().feedback = (
                     if ok {
-                        format!("PIN {} copiato!", mctx.pairing_pin)
+                        pick(
+                            format!("PIN {} copiato!", mctx.pairing_pin),
+                            format!("PIN {} copied!", mctx.pairing_pin),
+                        )
                     } else {
-                        "Errore copia negli appunti.".to_owned()
+                        tr("Errore copia negli appunti.").to_owned()
                     },
                     !ok,
                 );
@@ -5074,9 +5341,9 @@ mod platform {
                 let ok = write_clipboard_text(&mctx.primary_link);
                 mctx.state.borrow_mut().feedback = (
                     if ok {
-                        "Link rapido copiato negli appunti!".to_owned()
+                        tr("Link rapido copiato negli appunti!").to_owned()
                     } else {
-                        "Errore copia negli appunti.".to_owned()
+                        tr("Errore copia negli appunti.").to_owned()
                     },
                     !ok,
                 );
@@ -5098,7 +5365,7 @@ mod platform {
                     let pin = read_window_text(mctx.edit_secondary).trim().to_owned();
                     if target.is_empty() {
                         mctx.state.borrow_mut().feedback = (
-                            "Inserisci un codice XXXX-XXXX, un link velox:// oppure un IP."
+                            tr("Inserisci un codice XXXX-XXXX, un link velox:// oppure un IP.")
                                 .to_owned(),
                             true,
                         );
@@ -5116,7 +5383,8 @@ mod platform {
                     let trimmed = read_window_text(mctx.edit_primary).trim().to_owned();
                     if !trimmed.is_empty() && trimmed.len() < 4 {
                         mctx.state.borrow_mut().feedback = (
-                            "Minimo 4 caratteri (oppure lascia vuoto per rimuovere).".to_owned(),
+                            tr("Minimo 4 caratteri (oppure lascia vuoto per rimuovere).")
+                                .to_owned(),
                             true,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -5135,9 +5403,10 @@ mod platform {
                                 st.outcome = Some(ModalOutcome::PersonalKeySaved(opt));
                                 st.feedback = (
                                     if weak {
-                                        "Chiave salvata (consigliato usare 'Gen 80-bit').".to_owned()
+                                        tr("Chiave salvata (consigliato usare 'Gen 80-bit').")
+                                            .to_owned()
                                     } else {
-                                        "Chiave Personale salvata!".to_owned()
+                                        tr("Chiave Personale salvata!").to_owned()
                                     },
                                     weak,
                                 );
@@ -5145,7 +5414,8 @@ mod platform {
                             Ok(false) => {
                                 let mut st = mctx.state.borrow_mut();
                                 st.outcome = Some(ModalOutcome::PersonalKeySaved(None));
-                                st.feedback = ("Chiave Personale rimossa (solo PIN).".to_owned(), false);
+                                st.feedback =
+                                    (tr("Chiave Personale rimossa (solo PIN).").to_owned(), false);
                             }
                             Err(err) => {
                                 mctx.state.borrow_mut().feedback = (err, true);
@@ -5210,7 +5480,7 @@ mod platform {
                         }
                         Err(_) => {
                             mctx.state.borrow_mut().feedback = (
-                                "Username non valido: usa 3–24 caratteri (lettere, numeri, _ o -)."
+                                tr("Username non valido: usa 3–24 caratteri (lettere, numeri, _ o -).")
                                     .to_owned(),
                                 true,
                             );
@@ -5231,8 +5501,11 @@ mod platform {
                     match cb(opt) {
                         Ok(saved) => {
                             let msg = match saved {
-                                Some(ref s) => format!("Signaling salvato: {s}"),
-                                None => "Server Signaling rimosso.".to_owned(),
+                                Some(ref s) => pick(
+                                    format!("Signaling salvato: {s}"),
+                                    format!("Signaling saved: {s}"),
+                                ),
+                                None => tr("Server Signaling rimosso.").to_owned(),
                             };
                             let mut st = mctx.state.borrow_mut();
                             st.feedback = (msg, false);
@@ -5477,15 +5750,19 @@ mod platform {
         });
 
         let (title, client_w, client_h) = match params.kind {
-            ModalKind::RenameDevice => ("Rinomina PC — Velox", MODAL_RENAME_W, MODAL_RENAME_H),
-            ModalKind::ManualConnect => {
-                ("Connessione manuale — Velox", MODAL_MANUAL_W, MODAL_MANUAL_H)
+            ModalKind::RenameDevice => (tr("Rinomina PC — Velox"), MODAL_RENAME_W, MODAL_RENAME_H),
+            ModalKind::ManualConnect => (
+                tr("Connessione manuale — Velox"),
+                MODAL_MANUAL_W,
+                MODAL_MANUAL_H,
+            ),
+            ModalKind::PersonalKey => (tr("Chiave Personale — Velox"), MODAL_KEY_W, MODAL_KEY_H),
+            ModalKind::InviteFriend => {
+                (tr("Invita Ospite — Velox"), MODAL_INVITE_W, MODAL_INVITE_H)
             }
-            ModalKind::PersonalKey => ("Chiave Personale — Velox", MODAL_KEY_W, MODAL_KEY_H),
-            ModalKind::InviteFriend => ("Invita Ospite — Velox", MODAL_INVITE_W, MODAL_INVITE_H),
-            ModalKind::AddFriend => ("Aggiungi per Tag — Velox", MODAL_ADD_W, MODAL_ADD_H),
+            ModalKind::AddFriend => (tr("Aggiungi per Tag — Velox"), MODAL_ADD_W, MODAL_ADD_H),
             ModalKind::EditUsername => (
-                "Modifica Username — Velox",
+                tr("Modifica Username — Velox"),
                 MODAL_USERNAME_W,
                 MODAL_USERNAME_H,
             ),
@@ -5879,10 +6156,10 @@ mod platform {
             let _ = ShowWindow(edit_search, SW_HIDE);
         }
 
-        let mut initial_settings = load_effective_settings(
-            &config.config_dir,
-            user_fallback_settings_path(&config.config_dir).as_deref(),
-        );
+        let fallback_settings_path = user_fallback_settings_path(&config.config_dir);
+        let mut initial_settings =
+            load_effective_settings(&config.config_dir, fallback_settings_path.as_deref());
+        crate::i18n::set_ui_language(initial_settings.ui_language);
         if !config.config_dir.join(SETTINGS_FILENAME).is_file() && config.fps > 0 {
             initial_settings.host_fps = config.fps;
             initial_settings.sanitize();
@@ -5936,6 +6213,8 @@ mod platform {
         let code_connect_result = Arc::new(Mutex::new(None));
         let initial_friends_stamp = file_mtime_stamp(&config.config_dir.join(FRIENDS_FILENAME));
         let initial_settings_stamp = file_mtime_stamp(&config.config_dir.join(SETTINGS_FILENAME));
+        let initial_fallback_settings_stamp =
+            fallback_settings_path.as_deref().and_then(file_mtime_stamp);
         let initial_pending_fr_stamp =
             file_mtime_stamp(&config.config_dir.join(PENDING_FRIEND_REQUESTS_FILENAME));
         let initial_pending_cloud_requests =
@@ -6015,8 +6294,10 @@ mod platform {
                 last_decided_approval_id: None,
                 selected_quality: 1, // Auto 1080p default
                 selected_codec: 0,   // H.264 default
-                optional_drivers_status:
-                    "Virtual Display: Verifica... · ViGEm Gamepad: Verifica...".to_owned(),
+                optional_drivers_status: tr(
+                    "Virtual Display: Verifica... · ViGEm Gamepad: Verifica...",
+                )
+                .to_owned(),
                 grid_scroll_y: 0.0,
                 settings_scroll_y: 0.0,
                 show_advanced_settings: false,
@@ -6031,6 +6312,7 @@ mod platform {
                 last_wol_sent: None,
                 last_friends_stamp: initial_friends_stamp,
                 last_settings_stamp: initial_settings_stamp,
+                last_fallback_settings_stamp: initial_fallback_settings_stamp,
                 active_view: NavView::Home,
                 settings: initial_settings,
                 settings_feedback: String::new(),
@@ -6070,7 +6352,9 @@ mod platform {
             hIcon: tray_icon,
             ..NOTIFYICONDATAW::default()
         };
-        let tooltip = encode_wide_null(WINDOW_TITLE);
+        let tooltip = encode_wide_null(&format_tray_tooltip(
+            ctx_box.state.borrow().live.host_accepting_connections,
+        ));
         let copy_len = tooltip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tooltip[..copy_len]);
         if let Some(last) = nid.szTip.last_mut() {
@@ -6413,7 +6697,7 @@ mod platform {
             ctx.kvm_controller.borrow_mut().take();
             ctx.kvm_active_key.borrow_mut().take();
             if let Ok(mut slot) = ctx.kvm_status_text.lock() {
-                *slot = "Seleziona un dispositivo salvato per attivare il KVM.".to_owned();
+                *slot = tr("Seleziona un dispositivo salvato per attivare il KVM.").to_owned();
             }
             return;
         };
@@ -6522,14 +6806,19 @@ mod platform {
                 });
                 sync_kvm_controller(hwnd, ctx);
                 let msg = if next_edge == KvmEdge::Off {
-                    "Software KVM disattivato.".to_owned()
+                    tr("Software KVM disattivato.").to_owned()
                 } else {
                     ctx.kvm_status_text
                         .lock()
                         .ok()
                         .filter(|s| !s.is_empty())
                         .map(|s| s.clone())
-                        .unwrap_or_else(|| format!("Software KVM attivo: {}.", next_edge.label_it()))
+                        .unwrap_or_else(|| {
+                            pick(
+                                format!("Software KVM attivo: {}.", next_edge.label_it()),
+                                format!("Software KVM active: {}.", tr(next_edge.label_it())),
+                            )
+                        })
                 };
                 set_home_feedback(ctx, msg, false);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -6578,7 +6867,7 @@ mod platform {
                     } else if is_own_tag {
                         set_home_feedback(
                             ctx,
-                            "Non puoi aggiungere il tuo stesso Tag.".to_owned(),
+                            tr("Non puoi aggiungere il tuo stesso Tag.").to_owned(),
                             true,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -6606,7 +6895,7 @@ mod platform {
                 } else {
                     set_home_feedback(
                         ctx,
-                        "Nessun dispositivo trovato per questa ricerca.".to_owned(),
+                        tr("Nessun dispositivo trovato per questa ricerca.").to_owned(),
                         true,
                     );
                     let _ = InvalidateRect(hwnd, None, false);
@@ -6624,14 +6913,23 @@ mod platform {
 
     unsafe fn set_active_view(hwnd: HWND, ctx: &DashboardContext, view: NavView) {
         if view == NavView::Settings {
-            let fresh_settings = load_effective_settings(
-                &ctx.config.config_dir,
-                user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
-            );
+            let fallback = user_fallback_settings_path(&ctx.config.config_dir);
+            let fresh_settings =
+                load_effective_settings(&ctx.config.config_dir, fallback.as_deref());
+            let lang_changed = crate::i18n::ui_language() != fresh_settings.ui_language;
+            if lang_changed {
+                crate::i18n::set_ui_language(fresh_settings.ui_language);
+            }
             let drivers_line = probe_optional_drivers_status_line();
-            let mut st = ctx.state.borrow_mut();
-            st.settings = fresh_settings;
-            st.optional_drivers_status = drivers_line;
+            let accepting = {
+                let mut st = ctx.state.borrow_mut();
+                st.settings = fresh_settings;
+                st.optional_drivers_status = drivers_line;
+                st.live.host_accepting_connections
+            };
+            if lang_changed {
+                update_tray_tooltip(hwnd, accepting);
+            }
         }
         {
             let mut st = ctx.state.borrow_mut();
@@ -6681,8 +6979,11 @@ mod platform {
                 (
                     None,
                     false,
-                    format!("Versione installata: Velox v{APP_VERSION}"),
-                    "Controlla aggiornamenti".to_owned(),
+                    pick(
+                        format!("Versione installata: Velox v{APP_VERSION}"),
+                        format!("Installed version: Velox v{APP_VERSION}"),
+                    ),
+                    tr("Controlla aggiornamenti").to_owned(),
                     false,
                     false,
                 )
@@ -6701,11 +7002,11 @@ mod platform {
             };
             let admin_uac_action_label = if ctx.config.companion_service_mode && !live.service_online
             {
-                "Riavvia Servizio".to_owned()
+                tr("Riavvia Servizio").to_owned()
             } else if ctx.config.elevated {
-                "Attiva Servizio UAC".to_owned()
+                tr("Attiva Servizio UAC").to_owned()
             } else {
-                "Attiva Admin + UAC".to_owned()
+                tr("Attiva Admin + UAC").to_owned()
             };
 
             let (cards, guest_invites) =
@@ -6719,7 +7020,7 @@ mod platform {
             let signaling_display = live
                 .signaling_server
                 .clone()
-                .unwrap_or_else(|| "Non configurato (opzionale)".to_owned());
+                .unwrap_or_else(|| tr("Non configurato (opzionale)").to_owned());
 
             let saved_remote = ctx
                 .config
@@ -6739,9 +7040,9 @@ mod platform {
                 })
                 .unwrap_or_else(|| {
                     if saved_remote.is_empty() {
-                        "Nessun PC salvato".to_owned()
+                        tr("Nessun PC salvato").to_owned()
                     } else {
-                        "Seleziona PC...".to_owned()
+                        tr("Seleziona PC...").to_owned()
                     }
                 });
             let kvm_live_status = ctx
@@ -6752,9 +7053,9 @@ mod platform {
             let kvm_status_subtitle = if !kvm_live_status.is_empty() {
                 kvm_live_status
             } else if saved_remote.is_empty() {
-                "Salva prima un dispositivo per usare il mouse condiviso".to_owned()
+                tr("Salva prima un dispositivo per usare il mouse condiviso").to_owned()
             } else {
-                "Clicca per ciclare tra i dispositivi salvati".to_owned()
+                tr("Clicca per ciclare tra i dispositivi salvati").to_owned()
             };
 
             let own_tag_opt = live
@@ -6871,7 +7172,7 @@ mod platform {
                     .settings
                     .relay_server
                     .clone()
-                    .unwrap_or_else(|| "Non configurato (opzionale · copia host:porta)".to_owned()),
+                    .unwrap_or_else(|| tr("Non configurato (opzionale · copia host:porta)").to_owned()),
                 has_relay_server: st.settings.relay_server.is_some(),
                 optional_drivers_status: st.optional_drivers_status.clone(),
                 hovered: st.hovered,
@@ -6889,8 +7190,8 @@ mod platform {
                         hdc,
                         client_rect,
                         &gdi,
-                        "Velox: Direct2D non disponibile",
-                        "[ Esci ]",
+                        tr("Velox: Direct2D non disponibile"),
+                        tr("[ Esci ]"),
                         exit_rc,
                         ctx.dpi.get(),
                     );
@@ -6937,6 +7238,8 @@ mod platform {
                 st.settings = candidate;
                 st.last_settings_stamp =
                     file_mtime_stamp(&ctx.config.config_dir.join(SETTINGS_FILENAME));
+                st.last_fallback_settings_stamp =
+                    fallback.as_deref().and_then(file_mtime_stamp);
                 st.settings_feedback = msg;
                 st.settings_feedback_is_err = false;
                 true
@@ -7014,7 +7317,7 @@ mod platform {
         {
             set_home_feedback(
                 ctx,
-                "Una richiesta di connessione è già in corso...".to_owned(),
+                tr("Una richiesta di connessione è già in corso...").to_owned(),
                 false,
             );
             let _ = InvalidateRect(hwnd, None, false);
@@ -7033,7 +7336,7 @@ mod platform {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
             set_home_feedback(
                 ctx,
-                "Velox si sta avviando, riprova tra 2 secondi.".to_owned(),
+                tr("Velox si sta avviando, riprova tra 2 secondi.").to_owned(),
                 true,
             );
             let _ = InvalidateRect(hwnd, None, false);
@@ -7041,7 +7344,11 @@ mod platform {
         }
         let Ok(proposed_secret) = generate_friend_secret() else {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
-            set_home_feedback(ctx, "Errore generazione credenziali sicure.".to_owned(), true);
+            set_home_feedback(
+                ctx,
+                tr("Errore generazione credenziali sicure.").to_owned(),
+                true,
+            );
             let _ = InvalidateRect(hwnd, None, false);
             return;
         };
@@ -7049,8 +7356,13 @@ mod platform {
         let sec_code = derive_security_check_code(&live.cert_sha256);
         set_home_feedback(
             ctx,
-            format!(
-                "Richiesta inviata a {target_name} — premi Consenti su {target_name} verificando il codice {sec_code}"
+            pick(
+                format!(
+                    "Richiesta inviata a {target_name} — premi Consenti su {target_name} verificando il codice {sec_code}"
+                ),
+                format!(
+                    "Request sent to {target_name} — press Allow on {target_name} verifying code {sec_code}"
+                ),
             ),
             false,
         );
@@ -7087,7 +7399,10 @@ mod platform {
                     Err(err) => {
                         if let Ok(mut slot) = result_slot.lock() {
                             *slot = Some(FriendRequestUiResult {
-                                message: format!("Errore rete: {err}"),
+                                message: pick(
+                                    format!("Errore rete: {err}"),
+                                    format!("Network error: {err}"),
+                                ),
                                 is_err: true,
                                 added_velox_id: None,
                                 auto_connect: false,
@@ -7227,13 +7542,19 @@ mod platform {
                             });
                             match save_res {
                                 Ok(()) => FriendRequestUiResult {
-                                    message: format!("Connessione a {display_name}..."),
+                                    message: pick(
+                                        format!("Connessione a {display_name}..."),
+                                        format!("Connecting to {display_name}..."),
+                                    ),
                                     is_err: false,
                                     added_velox_id: Some(reply.host_velox_id),
                                     auto_connect: true,
                                 },
                                 Err(err) => FriendRequestUiResult {
-                                    message: format!("Accettato ma errore salvataggio: {err}"),
+                                    message: pick(
+                                        format!("Accettato ma errore salvataggio: {err}"),
+                                        format!("Accepted but failed to save: {err}"),
+                                    ),
                                     is_err: true,
                                     added_velox_id: None,
                                     auto_connect: false,
@@ -7241,7 +7562,10 @@ mod platform {
                             }
                         } else {
                             FriendRequestUiResult {
-                                message: format!("Risposta incompleta da {target_name}."),
+                                message: pick(
+                                    format!("Risposta incompleta da {target_name}."),
+                                    format!("Incomplete response from {target_name}."),
+                                ),
                                 is_err: true,
                                 added_velox_id: None,
                                 auto_connect: false,
@@ -7251,13 +7575,21 @@ mod platform {
                     Some(reply) => {
                         let reason = reply.reason.as_deref().unwrap_or("").trim();
                         let message = if reason.eq_ignore_ascii_case("Host paused") {
-                            format!("{target_name} è in pausa (non accetta connessioni).")
+                            pick(
+                                format!("{target_name} è in pausa (non accetta connessioni)."),
+                                format!("{target_name} is paused (not accepting connections)."),
+                            )
                         } else if reason.contains("Troppe richieste")
                             || reason.contains("Altra richiesta")
+                            || reason.contains("Too many requests")
+                            || reason.contains("Another request")
                         {
                             reason.to_owned()
                         } else {
-                            format!("Richiesta rifiutata da {target_name}.")
+                            pick(
+                                format!("Richiesta rifiutata da {target_name}."),
+                                format!("Request declined by {target_name}."),
+                            )
                         };
                         FriendRequestUiResult {
                             message,
@@ -7267,8 +7599,13 @@ mod platform {
                         }
                     }
                     None => FriendRequestUiResult {
-                        message: format!(
-                            "Impossibile collegarsi a {target_name}: verifica che Velox sia aperto."
+                        message: pick(
+                            format!(
+                                "Impossibile collegarsi a {target_name}: verifica che Velox sia aperto."
+                            ),
+                            format!(
+                                "Unable to connect to {target_name}: check that Velox is open."
+                            ),
                         ),
                         is_err: true,
                         added_velox_id: None,
@@ -7284,7 +7621,7 @@ mod platform {
 
         if spawn_res.is_err() {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
-            set_home_feedback(ctx, "Impossibile inviare la richiesta.".to_owned(), true);
+            set_home_feedback(ctx, tr("Impossibile inviare la richiesta.").to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -7295,7 +7632,7 @@ mod platform {
         target_tag: String,
     ) {
         if requires_admin_for_cloud_actions(ctx) {
-            set_active_view_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            set_active_view_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
             return;
         }
@@ -7306,7 +7643,7 @@ mod platform {
         {
             set_active_view_feedback(
                 ctx,
-                "Una richiesta è già in corso, attendi qualche secondo.".to_owned(),
+                tr("Una richiesta è già in corso, attendi qualche secondo.").to_owned(),
                 true,
             );
             let _ = InvalidateRect(hwnd, None, false);
@@ -7330,7 +7667,7 @@ mod platform {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
             set_active_view_feedback(
                 ctx,
-                "Identità non ancora pronta: riprova tra 2 secondi.".to_owned(),
+                tr("Identità non ancora pronta: riprova tra 2 secondi.").to_owned(),
                 true,
             );
             let _ = InvalidateRect(hwnd, None, false);
@@ -7338,7 +7675,7 @@ mod platform {
         }
         let Ok(proposed_secret) = generate_friend_secret() else {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
-            set_active_view_feedback(ctx, "Errore generazione credenziali.".to_owned(), true);
+            set_active_view_feedback(ctx, tr("Errore generazione credenziali.").to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
             return;
         };
@@ -7347,7 +7684,14 @@ mod platform {
         if let Ok(mut slot) = ctx.friend_req_progress.lock() {
             *slot = None;
         }
-        set_active_view_feedback(ctx, format!("Ricerca di {target_tag} in corso..."), false);
+        set_active_view_feedback(
+            ctx,
+            pick(
+                format!("Ricerca di {target_tag} in corso..."),
+                format!("Searching for {target_tag}..."),
+            ),
+            false,
+        );
         let _ = InvalidateRect(hwnd, None, false);
 
         let config_dir = ctx.config.config_dir.clone();
@@ -7511,9 +7855,15 @@ mod platform {
 
                                                 if let Ok(mut slot) = result_slot.lock() {
                                                     *slot = Some(FriendRequestUiResult {
-                                                        message: format!(
-                                                            "Richiesta di amicizia inviata a {} · Codice {} — apparirà nella sua Home Velox",
-                                                            confirmed.user_tag, sec_code
+                                                        message: pick(
+                                                            format!(
+                                                                "Richiesta di amicizia inviata a {} · Codice {} — apparirà nella sua Home Velox",
+                                                                confirmed.user_tag, sec_code
+                                                            ),
+                                                            format!(
+                                                                "Friend request sent to {} · Code {} — it will appear on their Velox Home",
+                                                                confirmed.user_tag, sec_code
+                                                            ),
                                                         ),
                                                         is_err: false,
                                                         added_velox_id: None,
@@ -7562,7 +7912,10 @@ mod platform {
                     Err(err) => {
                         if let Ok(mut slot) = result_slot.lock() {
                             *slot = Some(FriendRequestUiResult {
-                                message: format!("Errore runtime rete: {err}"),
+                                message: pick(
+                                    format!("Errore runtime rete: {err}"),
+                                    format!("Network runtime error: {err}"),
+                                ),
                                 is_err: true,
                                 added_velox_id: None,
                                 auto_connect: false,
@@ -7581,8 +7934,13 @@ mod platform {
                 let mut final_reply = None;
                 let notify_sending = |peer_label: &str| {
                     if let Ok(mut slot) = progress_slot.lock() {
-                        *slot = Some(format!(
-                            "Richiesta inviata a {peer_label} — premi Consenti verificando il codice {my_sec_code}"
+                        *slot = Some(pick(
+                            format!(
+                                "Richiesta inviata a {peer_label} — premi Consenti verificando il codice {my_sec_code}"
+                            ),
+                            format!(
+                                "Request sent to {peer_label} — press Allow verifying code {my_sec_code}"
+                            ),
                         ));
                     }
                     let _ = post_message_if_alive(
@@ -7830,13 +8188,19 @@ mod platform {
                             });
                             match save_res {
                                 Ok(()) => FriendRequestUiResult {
-                                    message: format!("✓ {} aggiunto ai tuoi dispositivi!", reply.host_name),
+                                    message: pick(
+                                        format!("✓ {} aggiunto ai tuoi dispositivi!", reply.host_name),
+                                        format!("✓ {} added to your devices!", reply.host_name),
+                                    ),
                                     is_err: false,
                                     added_velox_id: Some(reply.host_velox_id),
                                     auto_connect: false,
                                 },
                                 Err(err) => FriendRequestUiResult {
-                                    message: format!("Accettato ma errore salvataggio: {err}"),
+                                    message: pick(
+                                        format!("Accettato ma errore salvataggio: {err}"),
+                                        format!("Accepted but failed to save: {err}"),
+                                    ),
                                     is_err: true,
                                     added_velox_id: None,
                                     auto_connect: false,
@@ -7844,7 +8208,10 @@ mod platform {
                             }
                         } else {
                             FriendRequestUiResult {
-                                message: format!("Risposta incompleta da {target_tag}."),
+                                message: pick(
+                                    format!("Risposta incompleta da {target_tag}."),
+                                    format!("Incomplete response from {target_tag}."),
+                                ),
                                 is_err: true,
                                 added_velox_id: None,
                                 auto_connect: false,
@@ -7854,13 +8221,21 @@ mod platform {
                     Some(reply) => {
                         let reason = reply.reason.as_deref().unwrap_or("").trim();
                         let message = if reason.eq_ignore_ascii_case("Host paused") {
-                            format!("{target_tag} è in pausa (non accetta connessioni).")
+                            pick(
+                                format!("{target_tag} è in pausa (non accetta connessioni)."),
+                                format!("{target_tag} is paused (not accepting connections)."),
+                            )
                         } else if reason.contains("Troppe richieste")
                             || reason.contains("Altra richiesta")
+                            || reason.contains("Too many requests")
+                            || reason.contains("Another request")
                         {
                             reason.to_owned()
                         } else {
-                            format!("Richiesta rifiutata da {target_tag}.")
+                            pick(
+                                format!("Richiesta rifiutata da {target_tag}."),
+                                format!("Request declined by {target_tag}."),
+                            )
                         };
                         FriendRequestUiResult {
                             message,
@@ -7870,8 +8245,13 @@ mod platform {
                         }
                     }
                     None if found_anywhere => FriendRequestUiResult {
-                        message: format!(
-                            "Impossibile raggiungere {target_tag} (controlla che Velox sia pronto)."
+                        message: pick(
+                            format!(
+                                "Impossibile raggiungere {target_tag} (controlla che Velox sia pronto)."
+                            ),
+                            format!(
+                                "Unable to reach {target_tag} (check that Velox is ready)."
+                            ),
                         ),
                         is_err: true,
                         added_velox_id: None,
@@ -7879,16 +8259,31 @@ mod platform {
                     },
                     None => {
                         let msg = if cloud_url_opt.is_some() {
-                            format!(
-                                "{target_tag} non trovato nella Directory Globale né in rete locale (verifica il Tag #XXXXX e che Velox sia stato aperto sull'altro dispositivo)."
+                            pick(
+                                format!(
+                                    "{target_tag} non trovato nella Directory Globale né in rete locale (verifica il Tag #XXXXX e che Velox sia stato aperto sull'altro dispositivo)."
+                                ),
+                                format!(
+                                    "{target_tag} not found in Global Directory or local network (verify Tag #XXXXX and ensure Velox has been opened on the other device)."
+                                ),
                             )
                         } else if live.signaling_server.is_none() {
-                            format!(
-                                "{target_tag} non trovato su questa rete Wi-Fi/LAN. Attiva 'Directory Globale' in Impostazioni → Avanzate oppure usa Tailscale."
+                            pick(
+                                format!(
+                                    "{target_tag} non trovato su questa rete Wi-Fi/LAN. Attiva 'Directory Globale' in Impostazioni → Avanzate oppure usa Tailscale."
+                                ),
+                                format!(
+                                    "{target_tag} not found on this Wi-Fi/LAN network. Enable 'Global Directory' in Settings → Advanced or use Tailscale."
+                                ),
                             )
                         } else {
-                            format!(
-                                "{target_tag} non trovato su rete locale, Tailscale o server Signaling (verifica che Velox sia aperto)."
+                            pick(
+                                format!(
+                                    "{target_tag} non trovato su rete locale, Tailscale o server Signaling (verifica che Velox sia aperto)."
+                                ),
+                                format!(
+                                    "{target_tag} not found on local network, Tailscale, or Signaling server (check that Velox is open)."
+                                ),
                             )
                         };
                         FriendRequestUiResult {
@@ -7908,7 +8303,7 @@ mod platform {
 
         if spawn_res.is_err() {
             ctx.friend_req_in_flight.store(false, Ordering::Release);
-            set_active_view_feedback(ctx, "Impossibile inviare la richiesta.".to_owned(), true);
+            set_active_view_feedback(ctx, tr("Impossibile inviare la richiesta.").to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -7929,7 +8324,7 @@ mod platform {
                 st.cloud_search_results.clear();
                 st.cloud_search_loading = false;
                 drop(st);
-                set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+                set_home_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
                 let _ = InvalidateRect(hwnd, None, false);
                 return;
             }
@@ -7982,7 +8377,7 @@ mod platform {
         access: FriendAccess,
     ) {
         if requires_admin_for_cloud_actions(ctx) {
-            set_home_feedback(ctx, CLOUD_ADMIN_REQUIRED_MSG.to_owned(), true);
+            set_home_feedback(ctx, tr(CLOUD_ADMIN_REQUIRED_MSG).to_owned(), true);
             let _ = InvalidateRect(hwnd, None, false);
             return;
         }
@@ -7991,7 +8386,11 @@ mod platform {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            set_home_feedback(ctx, "Elaborazione richiesta già in corso...".to_owned(), false);
+            set_home_feedback(
+                ctx,
+                tr("Elaborazione richiesta già in corso...").to_owned(),
+                false,
+            );
             let _ = InvalidateRect(hwnd, None, false);
             return;
         }
@@ -8012,9 +8411,15 @@ mod platform {
         set_home_feedback(
             ctx,
             if accepted {
-                format!("Accettazione richiesta di {}...", req.from_name)
+                pick(
+                    format!("Accettazione richiesta di {}...", req.from_name),
+                    format!("Accepting request from {}...", req.from_name),
+                )
             } else {
-                format!("Rifiuto richiesta di {}...", req.from_name)
+                pick(
+                    format!("Rifiuto richiesta di {}...", req.from_name),
+                    format!("Declining request from {}...", req.from_name),
+                )
             },
             false,
         );
@@ -8036,12 +8441,16 @@ mod platform {
                     let inbox_kp = load_or_create_inbox_keypair(&config_dir)?;
                     let own_vid = live.velox_id.trim().to_ascii_uppercase();
                     if own_vid.is_empty() {
-                        return Err("Identità host non pronta.".to_owned());
+                        return Err(tr("Identità host non pronta.").to_owned());
                     }
 
                     let granted_secret_opt = if accepted {
-                        let granted = generate_friend_secret()
-                            .map_err(|e| format!("generazione segreto: {e}"))?;
+                        let granted = generate_friend_secret().map_err(|e| {
+                            pick(
+                                format!("generazione segreto: {e}"),
+                                format!("secret generation error: {e}"),
+                            )
+                        })?;
                         let lan_opt = (!live.lan_ip.trim().is_empty()
                             && live.lan_ip.trim() != "127.0.0.1")
                             .then(|| live.lan_ip.trim().to_owned());
@@ -8100,7 +8509,12 @@ mod platform {
                                 );
                             }
                         }
-                        send_res.map_err(|e| format!("Invio risposta cloud fallito: {e}"))?;
+                        send_res.map_err(|e| {
+                            pick(
+                                format!("Invio risposta cloud fallito: {e}"),
+                                format!("Failed to send cloud response: {e}"),
+                            )
+                        })?;
                         Some(granted)
                     } else {
                         // [A4] Handle Deny errors cleanly (retry `peer_not_registered`/`404` after
@@ -8144,8 +8558,13 @@ mod platform {
                         }
                         if let Err(err) = send_res {
                             if !err.contains("request_not_found") {
-                                return Err(format!(
-                                    "Impossibile rifiutare la richiesta (verifica la connessione): {err}"
+                                return Err(pick(
+                                    format!(
+                                        "Impossibile rifiutare la richiesta (verifica la connessione): {err}"
+                                    ),
+                                    format!(
+                                        "Unable to decline request (check your connection): {err}"
+                                    ),
                                 ));
                             }
                         }
@@ -8227,9 +8646,15 @@ mod platform {
                     });
 
                     if accepted {
-                        Ok(format!("{} aggiunto alla Lista Amici!", req.from_name))
+                        Ok(pick(
+                            format!("{} aggiunto alla Lista Amici!", req.from_name),
+                            format!("{} added to Friends List!", req.from_name),
+                        ))
                     } else {
-                        Ok(format!("Richiesta di {} rifiutata.", req.from_name))
+                        Ok(pick(
+                            format!("Richiesta di {} rifiutata.", req.from_name),
+                            format!("Request from {} declined.", req.from_name),
+                        ))
                     }
                 })()
                 .map_or_else(|e| (e, true), |msg| (msg, !accepted));
@@ -8242,7 +8667,11 @@ mod platform {
 
         if spawn_res.is_err() {
             ctx.cloud_fresp_in_flight.store(false, Ordering::Release);
-            set_home_feedback(ctx, "Impossibile rispondere alla richiesta.".to_owned(), true);
+            set_home_feedback(
+                ctx,
+                tr("Impossibile rispondere alla richiesta.").to_owned(),
+                true,
+            );
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -8491,27 +8920,53 @@ mod platform {
             };
             if let Err(err) = crate::service::write_pending_decision(&ctx.config.config_dir, &dec) {
                 tracing::warn!(error = %err, "failed to write pending_decision.json");
-                set_home_feedback(ctx, format!("Errore invio decisione: {err}"), true);
+                set_home_feedback(
+                    ctx,
+                    pick(
+                        format!("Errore invio decisione: {err}"),
+                        format!("Error sending decision: {err}"),
+                    ),
+                    true,
+                );
             } else {
                 let _ = crate::service::signal_admin_event(crate::service::EVENT_APPROVAL_DECISION);
                 let msg = match choice {
                     ApprovalDecisionKind::Yes => {
                         if req.is_friend_request {
-                            format!("Connessione consentita per {} (sempre).", req.from_name)
+                            pick(
+                                format!("Connessione consentita per {} (sempre).", req.from_name),
+                                format!("Connection allowed for {} (always).", req.from_name),
+                            )
                         } else {
-                            format!("Accesso completo consentito a {}.", req.from_name)
+                            pick(
+                                format!("Accesso completo consentito a {}.", req.from_name),
+                                format!("Full access granted to {}.", req.from_name),
+                            )
                         }
                     }
                     ApprovalDecisionKind::No => {
                         if req.is_friend_request {
-                            format!("Connessione consentita per {} (con conferma).", req.from_name)
+                            pick(
+                                format!(
+                                    "Connessione consentita per {} (con conferma).",
+                                    req.from_name
+                                ),
+                                format!(
+                                    "Connection allowed for {} (with confirmation).",
+                                    req.from_name
+                                ),
+                            )
                         } else {
-                            format!("Accesso solo vista consentito a {}.", req.from_name)
+                            pick(
+                                format!("Accesso solo vista consentito a {}.", req.from_name),
+                                format!("View-only access granted to {}.", req.from_name),
+                            )
                         }
                     }
-                    ApprovalDecisionKind::Cancel => {
-                        format!("Richiesta di {} rifiutata.", req.from_name)
-                    }
+                    ApprovalDecisionKind::Cancel => pick(
+                        format!("Richiesta di {} rifiutata.", req.from_name),
+                        format!("Request from {} declined.", req.from_name),
+                    ),
                 };
                 set_home_feedback(ctx, msg, choice == ApprovalDecisionKind::Cancel);
             }
@@ -8552,7 +9007,7 @@ mod platform {
                     if is_own {
                         set_home_feedback(
                             ctx,
-                            "Non puoi aggiungere il tuo stesso Tag.".to_owned(),
+                            tr("Non puoi aggiungere il tuo stesso Tag.").to_owned(),
                             true,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -8575,9 +9030,12 @@ mod platform {
                 set_home_feedback(
                     ctx,
                     if ok {
-                        format!("Tag {tag} copiato negli appunti!")
+                        pick(
+                            format!("Tag {tag} copiato negli appunti!"),
+                            format!("Tag {tag} copied to clipboard!"),
+                        )
                     } else {
-                        "Errore copia negli appunti.".to_owned()
+                        tr("Errore copia negli appunti.").to_owned()
                     },
                     !ok,
                 );
@@ -8596,9 +9054,9 @@ mod platform {
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.qr_feedback = if ok {
-                        format!("Tag {tag} copiato!")
+                        pick(format!("Tag {tag} copiato!"), format!("Tag {tag} copied!"))
                     } else {
-                        "Errore copia negli appunti.".to_owned()
+                        tr("Errore copia negli appunti.").to_owned()
                     };
                     st.qr_feedback_is_err = !ok;
                 }
@@ -8615,9 +9073,12 @@ mod platform {
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.qr_feedback = if ok {
-                        format!("Codice di accesso {code} copiato!")
+                        pick(
+                            format!("Codice di accesso {code} copiato!"),
+                            format!("Access code {code} copied!"),
+                        )
                     } else {
-                        "Codice di accesso non ancora pronto.".to_owned()
+                        tr("Codice di accesso non ancora pronto.").to_owned()
                     };
                     st.qr_feedback_is_err = !ok;
                 }
@@ -8639,9 +9100,9 @@ mod platform {
                         let ok = write_clipboard_text(&uri);
                         let mut st = ctx.state.borrow_mut();
                         st.qr_feedback = if ok {
-                            "Link di accesso completo copiato negli appunti!".to_owned()
+                            tr("Link di accesso completo copiato negli appunti!").to_owned()
                         } else {
-                            "Errore copia negli appunti.".to_owned()
+                            tr("Errore copia negli appunti.").to_owned()
                         };
                         st.qr_feedback_is_err = !ok;
                     }
@@ -8660,7 +9121,7 @@ mod platform {
                 } else {
                     set_home_feedback(
                         ctx,
-                        "Link o codice di accesso non riconosciuto.".to_owned(),
+                        tr("Link o codice di accesso non riconosciuto.").to_owned(),
                         true,
                     );
                     let _ = InvalidateRect(hwnd, None, false);
@@ -8773,7 +9234,14 @@ mod platform {
                             st.edited_name_guard =
                                 Some((effective.clone(), Instant::now() + Duration::from_secs(3)));
                         }
-                        set_home_feedback(ctx, format!("PC rinominato in \"{effective}\"."), false);
+                        set_home_feedback(
+                            ctx,
+                            pick(
+                                format!("PC rinominato in \"{effective}\"."),
+                                format!("PC renamed to \"{effective}\"."),
+                            ),
+                            false,
+                        );
                     } else {
                         let err_msg = ctx.state.borrow().settings_feedback.clone();
                         set_home_feedback(ctx, err_msg, true);
@@ -8796,12 +9264,13 @@ mod platform {
                         st.edited_accepting_guard =
                             Some((next_val, Instant::now() + Duration::from_secs(3)));
                     }
+                    update_tray_tooltip(hwnd, next_val);
                     set_home_feedback(
                         ctx,
                         if next_val {
-                            "Questo PC è pronto per ricevere connessioni.".to_owned()
+                            tr("Questo PC è pronto per ricevere connessioni.").to_owned()
                         } else {
-                            "Connessioni in entrata messe in pausa.".to_owned()
+                            tr("Connessioni in entrata messe in pausa.").to_owned()
                         },
                         false,
                     );
@@ -8822,7 +9291,8 @@ mod platform {
                         .or_else(|| st.settings.current_user_tag());
                     build_qr_connect_uri(live, own_tag.as_deref()).and_then(|uri| {
                         QrCode::encode(uri.as_bytes()).map_err(|_| {
-                            "Identità di rete non ancora pronta: riprova tra 2 secondi.".to_owned()
+                            tr("Identità di rete non ancora pronta: riprova tra 2 secondi.")
+                                .to_owned()
                         })
                     })
                 };
@@ -8861,7 +9331,7 @@ mod platform {
                 if let Some(ref cb) = ctx.config.on_disconnect_client {
                     cb(crate::session_badge::BadgeKickMode::KickNow);
                 }
-                set_home_feedback(ctx, "Dispositivo disconnesso.".to_owned(), false);
+                set_home_feedback(ctx, tr("Dispositivo disconnesso.").to_owned(), false);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::RefreshPeers => {
@@ -8927,7 +9397,10 @@ mod platform {
                 if let Some((name, mac, lan_ip)) = target {
                     set_home_feedback(
                         ctx,
-                        format!("Segnale di accensione inviato a {name}..."),
+                        pick(
+                            format!("Segnale di accensione inviato a {name}..."),
+                            format!("Wake signal sent to {name}..."),
+                        ),
                         false,
                     );
                     let _ = InvalidateRect(hwnd, None, false);
@@ -8956,8 +9429,13 @@ mod platform {
                                 }
                                 Err(err) => {
                                     if let Ok(mut fb) = fb_arc.lock() {
-                                        fb.message = format!(
-                                            "Impossibile inviare Wake-on-LAN a {name}: {err}"
+                                        fb.message = pick(
+                                            format!(
+                                                "Impossibile inviare Wake-on-LAN a {name}: {err}"
+                                            ),
+                                            format!(
+                                                "Unable to send Wake-on-LAN to {name}: {err}"
+                                            ),
                                         );
                                         fb.is_err = true;
                                     }
@@ -8991,14 +9469,24 @@ mod platform {
                             rebuild_combo_from_store(ctx);
                             sync_kvm_controller(hwnd, ctx);
                             let msg = if is_guest {
-                                format!("Invito '{}' revocato.", entry.name)
+                                pick(
+                                    format!("Invito '{}' revocato.", entry.name),
+                                    format!("Invite '{}' revoked.", entry.name),
+                                )
                             } else {
-                                format!("'{}' rimosso dai tuoi dispositivi.", entry.name)
+                                pick(
+                                    format!("'{}' rimosso dai tuoi dispositivi.", entry.name),
+                                    format!("'{}' removed from your devices.", entry.name),
+                                )
                             };
                             set_active_view_feedback(ctx, msg, false);
                         }
                         Ok(false) => {
-                            set_active_view_feedback(ctx, "Voce già rimossa.".to_owned(), false);
+                            set_active_view_feedback(
+                                ctx,
+                                tr("Voce già rimossa.").to_owned(),
+                                false,
+                            );
                         }
                         Err(err) => {
                             set_active_view_feedback(ctx, err, true);
@@ -9041,7 +9529,7 @@ mod platform {
                     UpdateClickAction::AttachToRunningCheck => {
                         set_active_view_feedback(
                             ctx,
-                            "Controllo aggiornamenti...".to_owned(),
+                            tr("Controllo aggiornamenti...").to_owned(),
                             false,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -9075,7 +9563,7 @@ mod platform {
                     Ok(()) => {
                         set_active_view_feedback(
                             ctx,
-                            "Attivazione permessi Admin + UAC...".to_owned(),
+                            tr("Attivazione permessi Admin + UAC...").to_owned(),
                             false,
                         );
                         let _ = InvalidateRect(hwnd, None, false);
@@ -9106,6 +9594,28 @@ mod platform {
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            DashboardHit::SettingLanguage(lang) => {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.ui_language = lang;
+                });
+                if saved {
+                    crate::i18n::set_ui_language(lang);
+                    let drivers_line = probe_optional_drivers_status_line();
+                    let accepting = {
+                        let mut st = ctx.state.borrow_mut();
+                        st.optional_drivers_status = drivers_line;
+                        st.settings_feedback = pick(
+                            "Lingua impostata: Italiano".to_owned(),
+                            "Language set: English".to_owned(),
+                        );
+                        st.settings_feedback_is_err = false;
+                        st.live.host_accepting_connections
+                    };
+                    update_tray_tooltip(hwnd, accepting);
+                    sync_kvm_controller(hwnd, ctx);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::SettingAutoStartWindows(enabled) => {
                 match crate::service::configure_windows_autostart(enabled) {
                     Ok(()) => {
@@ -9115,16 +9625,19 @@ mod platform {
                         if saved {
                             let mut st = ctx.state.borrow_mut();
                             st.settings_feedback = if enabled {
-                                "Avvio automatico con Windows attivato".to_owned()
+                                tr("Avvio automatico con Windows attivato").to_owned()
                             } else {
-                                "Avvio automatico con Windows disattivato".to_owned()
+                                tr("Avvio automatico con Windows disattivato").to_owned()
                             };
                             st.settings_feedback_is_err = false;
                         }
                     }
                     Err(err) => {
                         let mut st = ctx.state.borrow_mut();
-                        st.settings_feedback = format!("Errore avvio automatico: {err}");
+                        st.settings_feedback = pick(
+                            format!("Errore avvio automatico: {err}"),
+                            format!("Autostart error: {err}"),
+                        );
                         st.settings_feedback_is_err = true;
                     }
                 }
@@ -9296,7 +9809,11 @@ mod platform {
                 drop(gdi_ref);
                 if let Some(ModalOutcome::PersonalKeySaved(new_key)) = key_outcome {
                     ctx.state.borrow_mut().saved_access_key = new_key;
-                    set_active_view_feedback(ctx, "Chiave Personale aggiornata.".to_owned(), false);
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Chiave Personale aggiornata.").to_owned(),
+                        false,
+                    );
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -9313,8 +9830,17 @@ mod platform {
                     )
                 };
                 let (to_copy, msg) = match tag_opt {
-                    Some(tag) => (tag.clone(), format!("Tag {tag} copiato!")),
-                    None => (fallback_id.clone(), format!("ID {fallback_id} copiato!")),
+                    Some(tag) => (
+                        tag.clone(),
+                        pick(format!("Tag {tag} copiato!"), format!("Tag {tag} copied!")),
+                    ),
+                    None => (
+                        fallback_id.clone(),
+                        pick(
+                            format!("ID {fallback_id} copiato!"),
+                            format!("ID {fallback_id} copied!"),
+                        ),
+                    ),
                 };
                 let ok = write_clipboard_text(&to_copy);
                 set_active_view_feedback(
@@ -9322,7 +9848,7 @@ mod platform {
                     if ok {
                         msg
                     } else {
-                        "Errore copia negli appunti.".to_owned()
+                        tr("Errore copia negli appunti.").to_owned()
                     },
                     !ok,
                 );
@@ -9400,6 +9926,8 @@ mod platform {
                                         st.last_settings_stamp = file_mtime_stamp(
                                             &ctx.config.config_dir.join(SETTINGS_FILENAME),
                                         );
+                                        st.last_fallback_settings_stamp =
+                                            fallback.as_deref().and_then(file_mtime_stamp);
                                         st.live.user_tag = Some(new_tag.clone());
                                         st.edited_tag_guard = Some((
                                             new_tag.clone(),
@@ -9408,7 +9936,10 @@ mod platform {
                                     }
                                     set_active_view_feedback(
                                         ctx,
-                                        format!("Tag aggiornato: {new_tag}"),
+                                        pick(
+                                            format!("Tag aggiornato: {new_tag}"),
+                                            format!("Tag updated: {new_tag}"),
+                                        ),
                                         false,
                                     );
                                 }
@@ -9416,7 +9947,14 @@ mod platform {
                             }
                         }
                         Err(err) => {
-                            set_active_view_feedback(ctx, format!("Username non valido: {err}"), true);
+                            set_active_view_feedback(
+                                ctx,
+                                pick(
+                                    format!("Username non valido: {err}"),
+                                    format!("Invalid username: {err}"),
+                                ),
+                                true,
+                            );
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -9490,7 +10028,10 @@ mod platform {
                                 rebuild_combo_from_store(ctx);
                                 set_active_view_feedback(
                                     ctx,
-                                    format!("'{}' aggiunto ai tuoi dispositivi!", entry.name),
+                                    pick(
+                                        format!("'{}' aggiunto ai tuoi dispositivi!", entry.name),
+                                        format!("'{}' added to your devices!", entry.name),
+                                    ),
                                     false,
                                 );
                                 spawn_background_peer_refresh(hwnd, ctx, false);
@@ -9502,8 +10043,11 @@ mod platform {
                     Some(ModalOutcome::SignalingUpdated(saved)) => {
                         sync_live_status_from_sources(ctx);
                         let msg = match saved {
-                            Some(s) => format!("Server Signaling attivo: {s}"),
-                            None => "Server Signaling rimosso.".to_owned(),
+                            Some(s) => pick(
+                                format!("Server Signaling attivo: {s}"),
+                                format!("Signaling server active: {s}"),
+                            ),
+                            None => tr("Server Signaling rimosso.").to_owned(),
                         };
                         set_active_view_feedback(ctx, msg, false);
                         spawn_background_peer_refresh(hwnd, ctx, false);
@@ -9522,7 +10066,10 @@ mod platform {
                         .read()
                         .map(|s| s.entries.len() + 1)
                         .unwrap_or(1);
-                    (st.live.clone(), format!("Ospite #{next_idx}"))
+                    (
+                        st.live.clone(),
+                        pick(format!("Ospite #{next_idx}"), format!("Guest #{next_idx}")),
+                    )
                 };
                 let gdi_ref = ctx.gdi.borrow();
                 let invite_outcome = run_child_modal(
@@ -9573,9 +10120,21 @@ mod platform {
                             set_active_view_feedback(
                                 ctx,
                                 if copied {
-                                    format!("Codice invito per '{}' copiato negli appunti!", guest.name)
+                                    pick(
+                                        format!(
+                                            "Codice invito per '{}' copiato negli appunti!",
+                                            guest.name
+                                        ),
+                                        format!(
+                                            "Invite code for '{}' copied to clipboard!",
+                                            guest.name
+                                        ),
+                                    )
                                 } else {
-                                    format!("Invito per '{}' salvato.", guest.name)
+                                    pick(
+                                        format!("Invito per '{}' salvato.", guest.name),
+                                        format!("Invite for '{}' saved.", guest.name),
+                                    )
                                 },
                                 !copied,
                             );
@@ -9600,29 +10159,38 @@ mod platform {
                         Ok(true) => {
                             set_active_view_feedback(
                                 ctx,
-                                "GitHub Token salvato! Controllo aggiornamenti...".to_owned(),
+                                tr("GitHub Token salvato! Controllo aggiornamenti...").to_owned(),
                                 false,
                             );
                             spawn_background_update_check(hwnd, ctx, true, Duration::ZERO);
                         }
                         Ok(false) => {}
-                        Err(err) => set_active_view_feedback(ctx, format!("Errore token: {err}"), true),
+                        Err(err) => set_active_view_feedback(
+                            ctx,
+                            pick(format!("Errore token: {err}"), format!("Token error: {err}")),
+                            true,
+                        ),
                     }
                 } else if crate::updater::has_github_token(&ctx.config.config_dir) {
                     match crate::updater::save_github_token(&ctx.config.config_dir, None) {
                         Ok(_) => set_active_view_feedback(
                             ctx,
-                            "GitHub Token rimosso.".to_owned(),
+                            tr("GitHub Token rimosso.").to_owned(),
                             false,
                         ),
-                        Err(err) => {
-                            set_active_view_feedback(ctx, format!("Errore rimozione: {err}"), true)
-                        }
+                        Err(err) => set_active_view_feedback(
+                            ctx,
+                            pick(
+                                format!("Errore rimozione: {err}"),
+                                format!("Removal error: {err}"),
+                            ),
+                            true,
+                        ),
                     }
                 } else {
                     set_active_view_feedback(
                         ctx,
-                        "Copia prima un PAT GitHub (ghp_/github_pat_) e clicca qui.".to_owned(),
+                        tr("Copia prima un PAT GitHub (ghp_/github_pat_) e clicca qui.").to_owned(),
                         true,
                     );
                 }
@@ -9668,7 +10236,7 @@ mod platform {
                 if next_id.is_none() {
                     set_active_view_feedback(
                         ctx,
-                        "Salva prima almeno un dispositivo per selezionarlo nel KVM.".to_owned(),
+                        tr("Salva prima almeno un dispositivo per selezionarlo nel KVM.").to_owned(),
                         true,
                     );
                 } else {
@@ -9698,7 +10266,10 @@ mod platform {
                     if saved {
                         set_active_view_feedback(
                             ctx,
-                            format!("Server Relay UDP impostato: {valid_relay}"),
+                            pick(
+                                format!("Server Relay UDP impostato: {valid_relay}"),
+                                format!("UDP Relay Server set: {valid_relay}"),
+                            ),
                             false,
                         );
                     }
@@ -9709,15 +10280,17 @@ mod platform {
                     if saved {
                         set_active_view_feedback(
                             ctx,
-                            "Server Relay UDP rimosso.".to_owned(),
+                            tr("Server Relay UDP rimosso.").to_owned(),
                             false,
                         );
                     }
                 } else {
                     set_active_view_feedback(
                         ctx,
-                        "Copia prima un indirizzo host:porta (es. relay.esempio.com:47988) negli appunti."
-                            .to_owned(),
+                        tr(
+                            "Copia prima un indirizzo host:porta (es. relay.esempio.com:47988) negli appunti.",
+                        )
+                        .to_owned(),
                         true,
                     );
                 }
@@ -9737,7 +10310,7 @@ mod platform {
                     st.selected_codec = 0;
                     if saved {
                         st.settings_feedback =
-                            "Impostazioni ripristinate ai valori predefiniti".to_owned();
+                            tr("Impostazioni ripristinate ai valori predefiniti").to_owned();
                         st.settings_feedback_is_err = false;
                     }
                 }
@@ -9771,19 +10344,19 @@ mod platform {
         };
 
         let has_tailscale = ctx.state.borrow().live.tailscale_uri.is_some();
-        let label_open = encode_wide_null("Apri Velox");
-        let label_invite = encode_wide_null("Invita Ospite...");
+        let label_open = encode_wide_null(tr("Apri Velox"));
+        let label_invite = encode_wide_null(tr("Invita Ospite..."));
         let label_primary = encode_wide_null(if has_tailscale {
-            "Copia Link Tailscale"
+            tr("Copia Link Tailscale")
         } else {
-            "Copia Link"
+            tr("Copia Link")
         });
-        let label_lan = encode_wide_null("Copia Link LAN");
-        let label_pin = encode_wide_null("Copia PIN");
+        let label_lan = encode_wide_null(tr("Copia Link LAN"));
+        let label_pin = encode_wide_null(tr("Copia PIN"));
         let label_exit = encode_wide_null(if ctx.config.companion_service_mode {
-            "Chiudi Velox"
+            tr("Chiudi Velox")
         } else {
-            "Esci"
+            tr("Esci")
         });
 
         let _ = AppendMenuW(
@@ -10151,11 +10724,15 @@ mod platform {
                             cards.iter().filter(|c| c.online).count()
                         };
                         let msg = if visible_online == 0 {
-                            "Scansione completata: nessun dispositivo online trovato.".to_owned()
+                            tr("Scansione completata: nessun dispositivo online trovato.")
+                                .to_owned()
                         } else if visible_online == 1 {
-                            "Scansione completata: 1 dispositivo pronto.".to_owned()
+                            tr("Scansione completata: 1 dispositivo pronto.").to_owned()
                         } else {
-                            format!("Scansione completata: {visible_online} dispositivi pronti.")
+                            pick(
+                                format!("Scansione completata: {visible_online} dispositivi pronti."),
+                                format!("Scan complete: {visible_online} devices ready."),
+                            )
                         };
                         set_home_feedback(ctx, msg, false);
                     }
@@ -10501,9 +11078,9 @@ mod platform {
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
-                                    "Link rapido copiato negli appunti!".to_owned()
+                                    tr("Link rapido copiato negli appunti!").to_owned()
                                 } else {
-                                    "Errore copia negli appunti.".to_owned()
+                                    tr("Errore copia negli appunti.").to_owned()
                                 },
                                 !ok,
                             );
@@ -10516,9 +11093,9 @@ mod platform {
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
-                                    "Link LAN copiato!".to_owned()
+                                    tr("Link LAN copiato!").to_owned()
                                 } else {
-                                    "Errore copia negli appunti.".to_owned()
+                                    tr("Errore copia negli appunti.").to_owned()
                                 },
                                 !ok,
                             );
@@ -10531,9 +11108,12 @@ mod platform {
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
-                                    format!("PIN {pin} copiato negli appunti!")
+                                    pick(
+                                        format!("PIN {pin} copiato negli appunti!"),
+                                        format!("PIN {pin} copied to clipboard!"),
+                                    )
                                 } else {
-                                    "Errore copia negli appunti.".to_owned()
+                                    tr("Errore copia negli appunti.").to_owned()
                                 },
                                 !ok,
                             );
@@ -10628,6 +11208,8 @@ mod platform {
                     "--profile",
                     "cellular",
                     "--no-hud",
+                    "--lang",
+                    "it",
                 ]
             );
             assert!(!uri_args.contains(&"--fullscreen".to_owned()));
@@ -10652,6 +11234,8 @@ mod platform {
                     "--profile",
                     "auto",
                     "--no-hud",
+                    "--lang",
+                    "it",
                 ]
             );
             assert_eq!(codec_arg_from_combo_index(0), "h264");
@@ -10703,6 +11287,8 @@ mod platform {
                     "--profile",
                     "ultra",
                     "--no-hud",
+                    "--lang",
+                    "it",
                 ]
             );
 
@@ -10779,6 +11365,7 @@ mod platform {
                 client_chroma_mode: velox_core::protocol::ChromaMode::Sharp444,
                 client_target_fps: 120,
                 relay_server: Some("relay.velox.test:47988".to_owned()),
+                ui_language: velox_core::i18n::UiLanguage::English,
                 ..VeloxSettings::default()
             };
             let custom_args = build_client_launch_args(
@@ -10807,6 +11394,8 @@ mod platform {
                 "444",
                 "--relay",
                 "relay.velox.test:47988",
+                "--lang",
+                "en",
             ] {
                 assert!(
                     custom_args.contains(&required.to_owned()),
@@ -10957,6 +11546,7 @@ mod platform {
                 velox_core::settings::GraphicsEngine::DirectX12;
             client_changed.client_windowed_default = false;
             client_changed.client_vsync = true;
+            client_changed.ui_language = velox_core::i18n::UiLanguage::English;
             finalize_settings_save(
                 &main_dir.join(SETTINGS_FILENAME),
                 Some(&fallback_path),
@@ -10974,6 +11564,7 @@ mod platform {
             );
             assert!(!merged.client_windowed_default);
             assert!(merged.client_vsync);
+            assert_eq!(merged.ui_language, velox_core::i18n::UiLanguage::English);
 
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
@@ -11128,10 +11719,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 20, 1));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 21, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.19.1")
+                    > parse_velox_window_version("Velox v0.20.1")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
@@ -11813,6 +12404,22 @@ mod platform {
             );
             assert_eq!(
                 super::parse_quick_command("/aggiorna"),
+                super::QuickCommandAction::CheckOrApplyUpdate
+            );
+            assert_eq!(
+                super::parse_quick_command("/pause"),
+                super::QuickCommandAction::ToggleAccepting
+            );
+            assert_eq!(
+                super::parse_quick_command("/settings"),
+                super::QuickCommandAction::OpenSettings
+            );
+            assert_eq!(
+                super::parse_quick_command("/rename"),
+                super::QuickCommandAction::RenameThisPc
+            );
+            assert_eq!(
+                super::parse_quick_command("/update"),
                 super::QuickCommandAction::CheckOrApplyUpdate
             );
             assert_eq!(super::parse_quick_command("/kvm"), super::QuickCommandAction::ToggleKvm);

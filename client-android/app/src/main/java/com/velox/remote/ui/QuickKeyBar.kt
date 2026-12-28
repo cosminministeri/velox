@@ -84,6 +84,8 @@ import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteMediaAction
 import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.VeloxClientHandleInterface
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.PcKey
@@ -213,17 +215,19 @@ fun QuickControlsPanel(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val modeDesc = if (touchState.inputMode == InputMode.TRACKPAD) {
-                        "Trackpad attivo"
+                        tr("Trackpad attivo")
                     } else {
-                        "Touch diretto attivo"
+                        tr("Touch diretto attivo")
                     }
+                    val mutedLabel = tr("Muto")
+                    val blackScreenLabel = tr("Schermo nero")
                     val statusSuffix = buildString {
                         if (ctrlSticky) append(" · Ctrl")
                         if (altSticky) append(" · Alt")
-                        if (audioMuted) append(" · Muto")
+                        if (audioMuted) append(" · $mutedLabel")
                         if (micEnabled) append(" · Mic")
                         if (privacyModeEnabled && hostPlatform != FfiPlatform.ANDROID) {
-                            append(" · Schermo nero")
+                            append(" · $blackScreenLabel")
                         }
                     }
                     Text(
@@ -243,11 +247,12 @@ fun QuickControlsPanel(
                     )
                 }
 
+                val closeQuickControlsDesc = tr("Chiudi controlli rapidi")
                 Surface(
                     onClick = onDismiss,
                     modifier = Modifier
                         .size(48.dp)
-                        .semantics { contentDescription = "Chiudi controlli rapidi" },
+                        .semantics { contentDescription = closeQuickControlsDesc },
                     shape = CircleShape,
                     color = VeloxColors.SlateContainer,
                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -262,14 +267,14 @@ fun QuickControlsPanel(
                 }
             }
 
-            // Primary actions grid (2-column, >= 48dp touch targets, clear Italian labels)
+            // Primary actions grid (2-column, >= 48dp touch targets)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 QuickActionTile(
-                    title = "Tastiera",
-                    subtitle = if (showImeBar) "Aperta" else "Scrivi testo",
+                    title = tr("Tastiera"),
+                    subtitle = if (showImeBar) tr("Aperta") else tr("Scrivi testo"),
                     active = showImeBar,
                     onClick = {
                         val next = !showImeBar
@@ -281,8 +286,8 @@ fun QuickControlsPanel(
 
                 val isTrackpad = touchState.inputMode == InputMode.TRACKPAD
                 QuickActionTile(
-                    title = if (isTrackpad) "Trackpad" else "Touch diretto",
-                    subtitle = if (isTrackpad) "Passa a Touch" else "Passa a Trackpad",
+                    title = if (isTrackpad) "Trackpad" else tr("Touch diretto"),
+                    subtitle = if (isTrackpad) tr("Passa a Touch") else tr("Passa a Trackpad"),
                     active = true,
                     onClick = {
                         touchState.inputMode = if (isTrackpad) {
@@ -300,8 +305,8 @@ fun QuickControlsPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 QuickActionTile(
-                    title = "File",
-                    subtitle = if (fileTransferActive) "Trasferimento attivo" else "Invia o scarica",
+                    title = tr("File"),
+                    subtitle = if (fileTransferActive) tr("Trasferimento attivo") else tr("Invia o scarica"),
                     active = fileTransferActive,
                     showIndicatorDot = fileTransferActive,
                     onClick = {
@@ -312,8 +317,8 @@ fun QuickControlsPanel(
                 )
 
                 QuickActionTile(
-                    title = "Appunti",
-                    subtitle = "Invia subito",
+                    title = tr("Appunti"),
+                    subtitle = tr("Invia subito"),
                     active = false,
                     onClick = {
                         onSendClipboardNow()
@@ -328,8 +333,8 @@ fun QuickControlsPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 QuickActionTile(
-                    title = if (audioMuted) "Muto" else "Audio",
-                    subtitle = if (audioMuted) "Tocca per riattivare" else "Audio attivo",
+                    title = if (audioMuted) tr("Muto") else "Audio",
+                    subtitle = if (audioMuted) tr("Tocca per riattivare") else tr("Audio attivo"),
                     active = !audioMuted,
                     isWarning = audioMuted,
                     onClick = onToggleAudioMute,
@@ -337,8 +342,8 @@ fun QuickControlsPanel(
                 )
 
                 QuickActionTile(
-                    title = "Microfono",
-                    subtitle = if (micEnabled) "In trasmissione" else "Spento",
+                    title = tr("Microfono"),
+                    subtitle = if (micEnabled) tr("In trasmissione") else tr("Spento"),
                     active = micEnabled,
                     isLiveDanger = micEnabled,
                     showIndicatorDot = micEnabled,
@@ -355,8 +360,8 @@ fun QuickControlsPanel(
             ) {
                 if (hostPlatform != FfiPlatform.ANDROID) {
                     QuickActionTile(
-                        title = "Schermo Nero PC",
-                        subtitle = if (privacyModeEnabled) "Privacy attiva" else "Monitor visibile",
+                        title = tr("Schermo Nero PC"),
+                        subtitle = if (privacyModeEnabled) tr("Privacy attiva") else tr("Monitor visibile"),
                         active = privacyModeEnabled,
                         showIndicatorDot = privacyModeEnabled,
                         onClick = { onTogglePrivacyMode(!privacyModeEnabled) },
@@ -364,9 +369,10 @@ fun QuickControlsPanel(
                     )
                 }
 
+                val sharp444Label = tr("4:4:4 Testo")
                 QuickActionTile(
-                    title = "4:4:4 Testo",
-                    subtitle = if (isSharp444) "4:4:4 Testo" else "Standard 4:2:0",
+                    title = sharp444Label,
+                    subtitle = if (isSharp444) sharp444Label else "Standard 4:2:0",
                     active = isSharp444,
                     onClick = {
                         onToggleChromaMode(
@@ -389,8 +395,8 @@ fun QuickControlsPanel(
                         displays.first()
                     }
                     QuickActionTile(
-                        title = "Monitor $displayNumber/${displays.size}",
-                        subtitle = "Cambia schermo",
+                        title = trf("Monitor %d/%d", displayNumber, displays.size),
+                        subtitle = tr("Cambia schermo"),
                         active = true,
                         onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
                         modifier = Modifier.weight(1f),
@@ -411,8 +417,8 @@ fun QuickControlsPanel(
                     displays.first()
                 }
                 QuickActionTile(
-                    title = "Monitor $displayNumber/${displays.size}",
-                    subtitle = "Cambia schermo attivo",
+                    title = trf("Monitor %d/%d", displayNumber, displays.size),
+                    subtitle = tr("Cambia schermo attivo"),
                     active = true,
                     onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
                     modifier = Modifier.fillMaxWidth(),
@@ -421,9 +427,9 @@ fun QuickControlsPanel(
 
             // Collapsible PC / Android quick keys section
             val keysSectionTitle = if (hostPlatform == FfiPlatform.ANDROID) {
-                "Tasti Android"
+                tr("Tasti Android")
             } else {
-                "Tasti PC"
+                tr("Tasti PC")
             }
             val keysSummary = buildString {
                 if (ctrlSticky) append("Ctrl")
@@ -453,7 +459,7 @@ fun QuickControlsPanel(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         QuickKeyChip(
-                            label = "Indietro",
+                            label = tr("Indietro"),
                             onClick = { sendAndroidActionSafe(FfiAndroidAction.BACK) },
                         )
                         QuickKeyChip(
@@ -461,15 +467,15 @@ fun QuickControlsPanel(
                             onClick = { sendAndroidActionSafe(FfiAndroidAction.HOME) },
                         )
                         QuickKeyChip(
-                            label = "Recenti",
+                            label = tr("Recenti"),
                             onClick = { sendAndroidActionSafe(FfiAndroidAction.RECENTS) },
                         )
                         QuickKeyChip(
-                            label = "Notifiche",
+                            label = tr("Notifiche"),
                             onClick = { sendAndroidActionSafe(FfiAndroidAction.NOTIFICATIONS) },
                         )
                         QuickKeyChip(
-                            label = "Blocca",
+                            label = tr("Blocca"),
                             onClick = { sendAndroidActionSafe(FfiAndroidAction.LOCK_SCREEN) },
                         )
                     }
@@ -545,11 +551,11 @@ fun QuickControlsPanel(
                             },
                         )
                         QuickKeyChip(
-                            label = "Invio",
+                            label = tr("Invio"),
                             onClick = { KeyMapper.sendTap(session, KeyMapper.ENTER) },
                         )
                         QuickKeyChip(
-                            label = "Canc",
+                            label = tr("Canc"),
                             onClick = { KeyMapper.sendTap(session, KeyMapper.DELETE) },
                         )
                         QuickKeyChip(
@@ -564,12 +570,12 @@ fun QuickControlsPanel(
             // Collapsible PC Actions section (Volume PC + Lock / Sleep with inline confirmation)
             if (hostPlatform != FfiPlatform.ANDROID) {
                 val pcActionsSummary = if (hostVolumeMuted) {
-                    "Muto"
+                    tr("Muto")
                 } else {
                     "Vol ${sliderVolume.roundToInt()}%"
                 }
                 PanelSectionToggleRow(
-                    title = "Azioni PC",
+                    title = tr("Azioni PC"),
                     summary = pcActionsSummary,
                     expanded = pcActionsExpanded,
                     onClick = {
@@ -599,6 +605,9 @@ fun QuickControlsPanel(
                             color = VeloxColors.TextSecondary,
                         )
 
+                        val prevTrackDesc = tr("Traccia precedente")
+                        val playPauseDesc = tr("Riproduci o metti in pausa")
+                        val nextTrackDesc = tr("Traccia successiva")
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -609,7 +618,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = "Traccia precedente" },
+                                    .semantics { contentDescription = prevTrackDesc },
                                 shape = RoundedCornerShape(10.dp),
                                 color = VeloxColors.SlateContainer,
                                 border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -632,7 +641,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .weight(2.2f)
                                     .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = "Riproduci o metti in pausa" },
+                                    .semantics { contentDescription = playPauseDesc },
                                 shape = RoundedCornerShape(10.dp),
                                 color = VeloxColors.CyanContainer,
                                 border = BorderStroke(1.dp, VeloxColors.CyanBorder),
@@ -642,7 +651,7 @@ fun QuickControlsPanel(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "⏯ Play/Pausa",
+                                        text = tr("⏯ Play/Pausa"),
                                         style = MaterialTheme.typography.labelLarge.copy(
                                             fontWeight = FontWeight.SemiBold,
                                         ),
@@ -658,7 +667,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = "Traccia successiva" },
+                                    .semantics { contentDescription = nextTrackDesc },
                                 shape = RoundedCornerShape(10.dp),
                                 color = VeloxColors.SlateContainer,
                                 border = BorderStroke(1.dp, VeloxColors.SlateBorder),
@@ -679,6 +688,11 @@ fun QuickControlsPanel(
 
                         HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
+                        val toggleHostMuteDesc = if (hostVolumeMuted) {
+                            tr("Riattiva audio PC")
+                        } else {
+                            tr("Silenzia audio PC")
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -689,12 +703,12 @@ fun QuickControlsPanel(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = "Volume PC",
+                                    text = tr("Volume PC"),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = VeloxColors.TextSecondary,
                                 )
                                 Text(
-                                    text = if (hostVolumeMuted) "Muto" else "${sliderVolume.roundToInt()}%",
+                                    text = if (hostVolumeMuted) tr("Muto") else "${sliderVolume.roundToInt()}%",
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
                                 )
@@ -709,13 +723,7 @@ fun QuickControlsPanel(
                                 },
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
-                                    .semantics {
-                                        contentDescription = if (hostVolumeMuted) {
-                                            "Riattiva audio PC"
-                                        } else {
-                                            "Silenzia audio PC"
-                                        }
-                                    },
+                                    .semantics { contentDescription = toggleHostMuteDesc },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (hostVolumeMuted) {
                                     VeloxColors.AmberContainer
@@ -732,7 +740,7 @@ fun QuickControlsPanel(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Muto",
+                                        text = if (hostVolumeMuted) tr("Muto") else tr("Silenzia"),
                                         style = MaterialTheme.typography.labelMedium.copy(
                                             fontWeight = FontWeight.SemiBold,
                                         ),
@@ -781,7 +789,7 @@ fun QuickControlsPanel(
                         HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
                         Text(
-                            text = "Potenza PC",
+                            text = tr("Potenza PC"),
                             style = MaterialTheme.typography.labelLarge,
                             color = VeloxColors.TextSecondary,
                         )
@@ -814,7 +822,7 @@ fun QuickControlsPanel(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Blocca PC",
+                                        text = tr("Blocca PC"),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = if (lockSelected) VeloxColors.Amber else VeloxColors.TextPrimary,
                                         maxLines = 1,
@@ -847,7 +855,7 @@ fun QuickControlsPanel(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Sospendi PC",
+                                        text = tr("Sospendi PC"),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = if (sleepSelected) VeloxColors.RoseOnContainer else VeloxColors.TextPrimary,
                                         maxLines = 1,
@@ -866,9 +874,9 @@ fun QuickControlsPanel(
                             if (action != null) {
                                 val isSleep = action == FfiRemotePowerAction.SLEEP
                                 val promptText = if (isSleep) {
-                                    "Confermi Sospendi?"
+                                    tr("Confermi Sospendi?")
                                 } else {
-                                    "Confermi Blocca?"
+                                    tr("Confermi Blocca?")
                                 }
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
@@ -917,7 +925,7 @@ fun QuickControlsPanel(
                                                     contentAlignment = Alignment.Center,
                                                 ) {
                                                     Text(
-                                                        text = "Annulla",
+                                                        text = tr("Annulla"),
                                                         style = MaterialTheme.typography.labelMedium,
                                                         color = VeloxColors.TextPrimary,
                                                         maxLines = 1,
@@ -942,7 +950,7 @@ fun QuickControlsPanel(
                                                     contentAlignment = Alignment.Center,
                                                 ) {
                                                     Text(
-                                                        text = "Sì",
+                                                        text = tr("Sì"),
                                                         style = MaterialTheme.typography.labelMedium.copy(
                                                             fontWeight = FontWeight.Bold,
                                                         ),
@@ -971,7 +979,7 @@ fun QuickControlsPanel(
                 "${visibleClipboardHistory.size}"
             }
             PanelSectionToggleRow(
-                title = "Cronologia Appunti",
+                title = tr("Cronologia Appunti"),
                 summary = historySummary,
                 expanded = clipboardHistoryExpanded,
                 onClick = { clipboardHistoryExpanded = !clipboardHistoryExpanded },
@@ -991,12 +999,14 @@ fun QuickControlsPanel(
                 ) {
                     if (visibleClipboardHistory.isEmpty()) {
                         Text(
-                            text = "Nessun appunto recente",
+                            text = tr("Nessun appunto recente"),
                             style = MaterialTheme.typography.bodySmall,
                             color = VeloxColors.TextMuted,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
                         )
                     } else {
+                        val openLinkOnPcDesc = tr("Apri link sul PC")
+                        val clearHistoryDesc = tr("Svuota cronologia appunti")
                         visibleClipboardHistory.forEach { item ->
                             key(item.id) {
                                 val validUrl = remember(item.id, item.text, hostPlatform) {
@@ -1047,7 +1057,7 @@ fun QuickControlsPanel(
                                                 ),
                                             ) {
                                                 Text(
-                                                    text = if (item.fromRemote) "PC" else "Tu",
+                                                    text = if (item.fromRemote) "PC" else tr("Tu"),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = if (item.fromRemote) {
                                                         VeloxColors.Indigo
@@ -1080,7 +1090,7 @@ fun QuickControlsPanel(
                                             modifier = Modifier
                                                 .heightIn(min = 48.dp)
                                                 .widthIn(min = 48.dp)
-                                                .semantics { contentDescription = "Apri link sul PC" },
+                                                .semantics { contentDescription = openLinkOnPcDesc },
                                             shape = RoundedCornerShape(10.dp),
                                             color = VeloxColors.CyanContainer,
                                             border = BorderStroke(1.dp, VeloxColors.Cyan),
@@ -1093,7 +1103,7 @@ fun QuickControlsPanel(
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 Text(
-                                                    text = "Apri",
+                                                    text = tr("Apri"),
                                                     style = MaterialTheme.typography.labelMedium.copy(
                                                         fontWeight = FontWeight.SemiBold,
                                                     ),
@@ -1116,7 +1126,7 @@ fun QuickControlsPanel(
                                 onClick = { ClipboardHistoryStore.clear() },
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = "Svuota cronologia appunti" },
+                                    .semantics { contentDescription = clearHistoryDesc },
                                 shape = RoundedCornerShape(10.dp),
                                 color = Color.Transparent,
                             ) {
@@ -1125,7 +1135,7 @@ fun QuickControlsPanel(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Svuota",
+                                        text = tr("Svuota"),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = VeloxColors.TextMuted,
                                         maxLines = 1,
@@ -1143,7 +1153,7 @@ fun QuickControlsPanel(
                 if (showStatsHud) append(" · Stats")
             }
             PanelSectionToggleRow(
-                title = "Avanzate",
+                title = tr("Avanzate"),
                 summary = advSummary,
                 expanded = advancedExpanded,
                 onClick = { advancedExpanded = !advancedExpanded },
@@ -1162,7 +1172,7 @@ fun QuickControlsPanel(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Qualità video",
+                        text = tr("Qualità video"),
                         style = MaterialTheme.typography.labelLarge,
                         color = VeloxColors.TextSecondary,
                     )
@@ -1209,12 +1219,12 @@ fun QuickControlsPanel(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Mostra statistiche",
+                                    text = tr("Mostra statistiche"),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = VeloxColors.TextPrimary,
                                 )
                                 Text(
-                                    text = "Latenza, FPS e bitrate in sovraimpressione",
+                                    text = tr("Latenza, FPS e bitrate in sovraimpressione"),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = VeloxColors.TextMuted,
                                     maxLines = 1,
@@ -1258,7 +1268,7 @@ fun QuickControlsPanel(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "Disconnetti",
+                        text = tr("Disconnetti"),
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         color = VeloxColors.RoseOnContainer,
                         maxLines = 1,
@@ -1331,6 +1341,11 @@ fun CompactImeInputBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val targetHint = if (effectiveModifierHeld) {
+                tr("Tasto modificatore attivo…")
+            } else {
+                tr("Scrivi sul PC…")
+            }
             AndroidView(
                 factory = { ctx ->
                     RemoteImeEditText(
@@ -1348,11 +1363,6 @@ fun CompactImeInputBar(
                     view.modifierHeldProvider = { latestModifierHeld }
                     view.ctrlStickyProvider = { latestCtrlSticky }
                     view.altStickyProvider = { latestAltSticky }
-                    val targetHint = if (effectiveModifierHeld) {
-                        "Tasto modificatore attivo…"
-                    } else {
-                        "Scrivi sul PC…"
-                    }
                     if (view.hint?.toString() != targetHint) {
                         view.hint = targetHint
                     }

@@ -4,6 +4,8 @@ use velox_core::protocol::{
 };
 use velox_core::stats::SessionStats;
 
+use crate::i18n::{pick, tr};
+
 pub const VK_TAB_CODE: u16 = 0x09;
 pub const VK_SHIFT_CODE: u16 = 0x10;
 pub const VK_CONTROL_CODE: u16 = 0x11;
@@ -616,7 +618,7 @@ pub fn format_overlay_stats_line(stats: Option<SessionStats>, telemetry: HudTele
         parts.push(format!("{fps:.0}fps"));
         parts.push(format!("{mbps:.1} Mb/s"));
     } else if parts.is_empty() {
-        parts.push("In attesa stream...".to_owned());
+        parts.push(tr("In attesa stream...").to_owned());
     }
     if telemetry.target_120hz {
         parts.push("120Hz".to_owned());
@@ -723,10 +725,10 @@ pub fn format_hud_title_with_grab(
             parts.push(format!("{fps:.0} fps"));
             parts.push(format!("{mbps:.1} Mb/s"));
             if loss >= 0.1 {
-                parts.push(format!("{loss:.1}% loss"));
+                parts.push(pick(format!("{loss:.1}% persi"), format!("{loss:.1}% loss")));
             }
         }
-        None => parts.push("Waiting for stream...".to_owned()),
+        None => parts.push(tr("In attesa stream...").to_owned()),
     }
 
     if telemetry.chroma_444 {
@@ -747,12 +749,12 @@ pub fn format_hud_title_with_grab(
 
     match platform {
         PlatformKind::Windows if system_key_grab => {
-            parts.push("[Keys: Remote]".to_owned());
+            parts.push(tr("[Tasti: Remoto]").to_owned());
             parts.push("Ctrl+Shift+M=Menu".to_owned());
         }
         PlatformKind::Windows => {
-            parts.push("[Keys: Local]".to_owned());
-            parts.push("Ctrl+Shift+I=Immersive".to_owned());
+            parts.push(tr("[Tasti: Locale]").to_owned());
+            parts.push(tr("Ctrl+Shift+I=Immersivo").to_owned());
         }
         PlatformKind::Android => {}
     }
@@ -1048,6 +1050,9 @@ mod tests {
 
     #[test]
     fn initial_window_size_and_hud_title_adapt_to_platform() {
+        use crate::i18n::TestLanguageGuard;
+        use velox_core::i18n::UiLanguage;
+
         let (pw, ph) = compute_initial_window_size(2560, 1440, 1080, 2400);
         assert!(ph > pw, "Android portrait stream should produce portrait window ({pw}x{ph})");
         assert!(ph <= 1440 && pw >= 320);
@@ -1055,137 +1060,181 @@ mod tests {
         let (lw, lh) = compute_initial_window_size(2560, 1440, 2560, 1440);
         assert!(lw > lh, "PC landscape stream should produce landscape window ({lw}x{lh})");
 
-        let windows_live = format_hud_title_with_grab(
-            PlatformKind::Windows,
-            (2560, 1440),
-            codec_hud_label(CodecId::Hevc),
-            QualityProfile::LanUltra,
-            Some(SessionStats {
-                rtt_ms: 7.0,
-                fps: 60.0,
-                bitrate_kbps: 24_500,
-                packet_loss_pct: 0.0,
-            }),
-            true,
-            HudTelemetry {
-                encode_us: 3_800,
-                decode_us: 900,
-                zero_copy: true,
-                dx12_active: false,
-                fec_active: true,
-                chroma_444: false,
-                target_120hz: false,
-                relative_mouse: true,
-                show_stats_hud: true,
-            },
-        );
-        assert_eq!(
-            windows_live,
-            "Velox · 2560x1440 · HEVC · Ultra · Enc 3.8ms · Dec 0.9ms · Net 7ms · 60 fps · 24.5 Mb/s · ZC · FEC · RelMouse · [Keys: Remote] · Ctrl+Shift+M=Menu"
-        );
+        {
+            let _en = TestLanguageGuard::set(UiLanguage::English);
+            let windows_live = format_hud_title_with_grab(
+                PlatformKind::Windows,
+                (2560, 1440),
+                codec_hud_label(CodecId::Hevc),
+                QualityProfile::LanUltra,
+                Some(SessionStats {
+                    rtt_ms: 7.0,
+                    fps: 60.0,
+                    bitrate_kbps: 24_500,
+                    packet_loss_pct: 0.0,
+                }),
+                true,
+                HudTelemetry {
+                    encode_us: 3_800,
+                    decode_us: 900,
+                    zero_copy: true,
+                    dx12_active: false,
+                    fec_active: true,
+                    chroma_444: false,
+                    target_120hz: false,
+                    relative_mouse: true,
+                    show_stats_hud: true,
+                },
+            );
+            assert_eq!(
+                windows_live,
+                "Velox · 2560x1440 · HEVC · Ultra · Enc 3.8ms · Dec 0.9ms · Net 7ms · 60 fps · 24.5 Mb/s · ZC · FEC · RelMouse · [Keys: Remote] · Ctrl+Shift+M=Menu"
+            );
 
-        let hidden_hud = format_hud_title_with_grab(
-            PlatformKind::Windows,
-            (2560, 1440),
-            codec_hud_label(CodecId::Hevc),
-            QualityProfile::LanUltra,
-            Some(SessionStats {
-                rtt_ms: 4.0,
-                fps: 60.0,
-                bitrate_kbps: 24_500,
-                packet_loss_pct: 0.0,
-            }),
-            true,
-            HudTelemetry {
-                show_stats_hud: false,
-                ..HudTelemetry::default()
-            },
-        );
-        assert_eq!(hidden_hud, "Velox");
+            let hidden_hud = format_hud_title_with_grab(
+                PlatformKind::Windows,
+                (2560, 1440),
+                codec_hud_label(CodecId::Hevc),
+                QualityProfile::LanUltra,
+                Some(SessionStats {
+                    rtt_ms: 4.0,
+                    fps: 60.0,
+                    bitrate_kbps: 24_500,
+                    packet_loss_pct: 0.0,
+                }),
+                true,
+                HudTelemetry {
+                    show_stats_hud: false,
+                    ..HudTelemetry::default()
+                },
+            );
+            assert_eq!(hidden_hud, "Velox");
 
-        let overlay_stats = format_overlay_stats_line(
-            Some(SessionStats {
-                rtt_ms: 5.0,
-                fps: 60.0,
-                bitrate_kbps: 25_000,
-                packet_loss_pct: 0.0,
-            }),
-            HudTelemetry {
-                encode_us: 3_600,
-                decode_us: 800,
-                zero_copy: true,
-                dx12_active: false,
-                fec_active: true,
-                chroma_444: false,
-                target_120hz: false,
-                relative_mouse: false,
-                show_stats_hud: true,
-            },
-        );
-        assert_eq!(
-            overlay_stats,
-            "Enc 3.6ms · Dec 0.8ms · Net 5ms · 60fps · 25.0 Mb/s · ZC · FEC"
-        );
+            let overlay_stats = format_overlay_stats_line(
+                Some(SessionStats {
+                    rtt_ms: 5.0,
+                    fps: 60.0,
+                    bitrate_kbps: 25_000,
+                    packet_loss_pct: 0.0,
+                }),
+                HudTelemetry {
+                    encode_us: 3_600,
+                    decode_us: 800,
+                    zero_copy: true,
+                    dx12_active: false,
+                    fec_active: true,
+                    chroma_444: false,
+                    target_120hz: false,
+                    relative_mouse: false,
+                    show_stats_hud: true,
+                },
+            );
+            assert_eq!(
+                overlay_stats,
+                "Enc 3.6ms · Dec 0.8ms · Net 5ms · 60fps · 25.0 Mb/s · ZC · FEC"
+            );
+            assert_eq!(
+                format_overlay_stats_line(None, HudTelemetry::default()),
+                "Waiting for stream..."
+            );
 
-        let android_title = format_hud_title(
-            PlatformKind::Android,
-            (1080, 2400),
-            codec_hud_label(CodecId::H264),
-            QualityProfile::Auto,
-            Some(SessionStats {
-                rtt_ms: 9.0,
-                fps: 59.8,
-                bitrate_kbps: 12_500,
-                packet_loss_pct: 0.2,
-            }),
-        );
-        assert_eq!(
-            android_title,
-            "Velox [Android] · 1080x2400 · H.264 · Auto · Net 9ms · 60 fps · 12.5 Mb/s · 0.2% loss"
-        );
+            let android_title = format_hud_title(
+                PlatformKind::Android,
+                (1080, 2400),
+                codec_hud_label(CodecId::H264),
+                QualityProfile::Auto,
+                Some(SessionStats {
+                    rtt_ms: 9.0,
+                    fps: 59.8,
+                    bitrate_kbps: 12_500,
+                    packet_loss_pct: 0.2,
+                }),
+            );
+            assert_eq!(
+                android_title,
+                "Velox [Android] · 1080x2400 · H.264 · Auto · Net 9ms · 60 fps · 12.5 Mb/s · 0.2% loss"
+            );
 
-        let initial_title = format_hud_title(
-            PlatformKind::Windows,
-            (2560, 1440),
-            codec_hud_label(CodecId::Hevc),
-            QualityProfile::CellularLow,
-            None,
-        );
-        assert_eq!(
-            initial_title,
-            "Velox · 2560x1440 · HEVC · 4G · Waiting for stream... · [Keys: Remote] · Ctrl+Shift+M=Menu"
-        );
+            let initial_title = format_hud_title(
+                PlatformKind::Windows,
+                (2560, 1440),
+                codec_hud_label(CodecId::Hevc),
+                QualityProfile::CellularLow,
+                None,
+            );
+            assert_eq!(
+                initial_title,
+                "Velox · 2560x1440 · HEVC · 4G · Waiting for stream... · [Keys: Remote] · Ctrl+Shift+M=Menu"
+            );
 
-        let local_title = format_hud_title_with_grab(
-            PlatformKind::Windows,
-            (1920, 1080),
-            codec_hud_label(CodecId::H264),
-            QualityProfile::Balanced,
-            None,
-            false,
-            HudTelemetry::default(),
-        );
-        assert_eq!(
-            local_title,
-            "Velox · 1920x1080 · H.264 · Balanced · Waiting for stream... · [Keys: Local] · Ctrl+Shift+I=Immersive"
-        );
+            let local_title = format_hud_title_with_grab(
+                PlatformKind::Windows,
+                (1920, 1080),
+                codec_hud_label(CodecId::H264),
+                QualityProfile::Balanced,
+                None,
+                false,
+                HudTelemetry::default(),
+            );
+            assert_eq!(
+                local_title,
+                "Velox · 1920x1080 · H.264 · Balanced · Waiting for stream... · [Keys: Local] · Ctrl+Shift+I=Immersive"
+            );
 
-        // Edge cases: non-finite / negative stats and missing dims/codec do not emit NaN or empty separators.
-        let sanitized = format_hud_title_with_grab(
-            PlatformKind::Android,
-            (0, 0),
-            "   ",
-            QualityProfile::Auto,
-            Some(SessionStats {
-                rtt_ms: -5.0,
-                fps: f32::NAN,
-                bitrate_kbps: 0,
-                packet_loss_pct: f32::INFINITY,
-            }),
-            false,
-            HudTelemetry::default(),
-        );
-        assert_eq!(sanitized, "Velox [Android] · Auto · Net 0ms · 0 fps · 0.0 Mb/s");
+            // Edge cases: non-finite / negative stats and missing dims/codec do not emit NaN or empty separators.
+            let sanitized = format_hud_title_with_grab(
+                PlatformKind::Android,
+                (0, 0),
+                "   ",
+                QualityProfile::Auto,
+                Some(SessionStats {
+                    rtt_ms: -5.0,
+                    fps: f32::NAN,
+                    bitrate_kbps: 0,
+                    packet_loss_pct: f32::INFINITY,
+                }),
+                false,
+                HudTelemetry::default(),
+            );
+            assert_eq!(sanitized, "Velox [Android] · Auto · Net 0ms · 0 fps · 0.0 Mb/s");
+        }
+
+        {
+            let _it = TestLanguageGuard::set(UiLanguage::Italian);
+            assert_eq!(
+                format_overlay_stats_line(None, HudTelemetry::default()),
+                "In attesa stream..."
+            );
+            let it_remote = format_hud_title(
+                PlatformKind::Windows,
+                (2560, 1440),
+                codec_hud_label(CodecId::Hevc),
+                QualityProfile::CellularLow,
+                None,
+            );
+            assert_eq!(
+                it_remote,
+                "Velox · 2560x1440 · HEVC · 4G · In attesa stream... · [Tasti: Remoto] · Ctrl+Shift+M=Menu"
+            );
+            let it_local = format_hud_title_with_grab(
+                PlatformKind::Windows,
+                (1920, 1080),
+                codec_hud_label(CodecId::H264),
+                QualityProfile::Balanced,
+                Some(SessionStats {
+                    rtt_ms: 9.0,
+                    fps: 59.8,
+                    bitrate_kbps: 12_500,
+                    packet_loss_pct: 0.2,
+                }),
+                false,
+                HudTelemetry::default(),
+            );
+            assert_eq!(
+                it_local,
+                "Velox · 1920x1080 · H.264 · Balanced · Net 9ms · 60 fps · 12.5 Mb/s · 0.2% persi · [Tasti: Locale] · Ctrl+Shift+I=Immersivo"
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-; Velox 0.20.1 — Single-File Windows Wizard Installer (Inno Setup 6)
+; Velox 0.21.0 — Single-File Windows Wizard Installer (Inno Setup 6)
 ; Installa e configura tutto in un unico wizard pulito (zero .zip, zero .bat, zero .ps1):
 ;   1. Arresta in modo pulito VeloxService (senza ritardi su PC nuovi e senza innescare SC_ACTION_RESTART)
 ;   2. Installa Velox.exe in C:\Program Files\Velox\Velox.exe
@@ -8,7 +8,7 @@
 ;   5. Avvia Velox automaticamente al termine (sia in modalità wizard sia in aggiornamento silenzioso)
 
 #ifndef VeloxVersion
-  #define VeloxVersion "0.20.1"
+  #define VeloxVersion "0.21.0"
 #endif
 
 [Setup]
@@ -35,7 +35,8 @@ UninstallDisplayName=Velox - Remote Desktop Nativo
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ShowLanguageDialog=no
+ShowLanguageDialog=yes
+LanguageDetectionMethod=uilanguage
 DisableWelcomePage=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -57,21 +58,49 @@ italian.WelcomeLabel1=Benvenuto in Velox {#VeloxVersion}
 italian.WelcomeLabel2=Questo wizard installa Velox e configura automaticamente tutto ciò che serve:%n%n• App Desktop nativa GPU Direct2D (apertura in finestra)%n• Servizio Windows Admin + UAC + Schermata di blocco + Ctrl+Alt+Del%n• Regole Windows Firewall automatiche (LAN / Tailscale / P2P)%n• Trasferimento bidirezionale file/progetti (PC <-> PC / Android) e Appunti istantanei%n%nPremi Avanti per installare o aggiornare automaticamente.
 italian.FinishedHeadingLabel=Velox {#VeloxVersion} è pronto!
 italian.FinishedLabel=Installazione completata con successo. Il servizio Windows Velox è già attivo in background con supporto Admin e UAC.%n%nPremi Fine per aprire subito Velox.
+english.WelcomeLabel1=Welcome to Velox {#VeloxVersion}
+english.WelcomeLabel2=This wizard installs Velox and automatically configures everything you need:%n%n• Native GPU Direct2D Desktop App (windowed launch)%n• Windows Service with Admin + UAC + Lock Screen + Ctrl+Alt+Del support%n• Automatic Windows Firewall rules (LAN / Tailscale / P2P)%n• Bidirectional file/project transfer (PC <-> PC / Android) and instant Clipboard%n%nClick Next to install or update automatically.
+english.FinishedHeadingLabel=Velox {#VeloxVersion} is ready!
+english.FinishedLabel=Installation completed successfully. The Velox Windows Service is already running in the background with Admin and UAC support.%n%nClick Finish to launch Velox now.
+
+[CustomMessages]
+italian.CreateDesktopIcon=Crea collegamento sul Desktop
+english.CreateDesktopIcon=Create a Desktop shortcut
+italian.ShortcutsGroup=Collegamenti:
+english.ShortcutsGroup=Shortcuts:
+italian.AppComment=Velox - Remote Desktop Nativo Ultra-Low Latency
+english.AppComment=Velox - Native Ultra-Low-Latency Remote Desktop
+italian.UninstallVelox=Disinstalla Velox
+english.UninstallVelox=Uninstall Velox
+italian.ConfigureServiceStatus=Configurazione servizio Velox (Admin, UAC, Firewall)...
+english.ConfigureServiceStatus=Configuring Velox service (Admin, UAC, Firewall)...
+italian.LaunchVeloxNow=Avvia Velox adesso
+english.LaunchVeloxNow=Launch Velox now
+italian.UsernamePageTitle=Scegli il tuo Username Velox
+english.UsernamePageTitle=Choose your Velox Username
+italian.UsernamePageDesc=I tuoi amici ti aggiungeranno semplicemente con Username#12345 (come su Parsec).
+english.UsernamePageDesc=Your friends will add you simply with Username#12345 (just like Parsec).
+italian.UsernamePageSubCaption=Scegli il nome visibile ai tuoi amici (3–24 caratteri: lettere, numeri, _ o -). Il codice univoco a 5 cifre (#XXXXX) verrà generato automaticamente e non si ripeterà mai.
+english.UsernamePageSubCaption=Choose the name visible to your friends (3–24 characters: letters, numbers, _ or -). Your unique 5-digit code (#XXXXX) will be generated automatically and will never repeat.
+italian.UsernameFieldLabel=Il tuo Username:
+english.UsernameFieldLabel=Your Username:
+italian.InvalidUsernameMsg=Username non valido.%n%nInserisci da 3 a 24 caratteri: deve iniziare con una lettera o un numero e può contenere solo lettere (A-Z, a-z), numeri (0-9), _ o -.
+english.InvalidUsernameMsg=Invalid username.%n%nEnter 3 to 24 characters: it must start with a letter or number and can only contain letters (A-Z, a-z), numbers (0-9), _ or -.
 
 [Tasks]
-Name: "desktopicon"; Description: "Crea collegamento sul Desktop"; GroupDescription: "Collegamenti:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:ShortcutsGroup}"
 
 [Files]
 Source: "..\target\release\Velox.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Velox"; Filename: "{app}\Velox.exe"; WorkingDir: "{app}"; Comment: "Velox - Remote Desktop Nativo Ultra-Low Latency"
-Name: "{group}\Disinstalla Velox"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Velox"; Filename: "{app}\Velox.exe"; WorkingDir: "{app}"; Comment: "Velox - Remote Desktop Nativo Ultra-Low Latency"; Tasks: desktopicon
+Name: "{group}\Velox"; Filename: "{app}\Velox.exe"; WorkingDir: "{app}"; Comment: "{cm:AppComment}"
+Name: "{group}\{cm:UninstallVelox}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Velox"; Filename: "{app}\Velox.exe"; WorkingDir: "{app}"; Comment: "{cm:AppComment}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Velox.exe"; Parameters: "--install-service --silent --no-relaunch --no-desktop-shortcut {code:GetVeloxUsernameArg}"; StatusMsg: "Configurazione servizio Velox (Admin, UAC, Firewall)..."; Flags: runhidden waituntilterminated
-Filename: "{app}\Velox.exe"; Description: "Avvia Velox adesso"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\Velox.exe"; Parameters: "--install-service --silent --no-relaunch --no-desktop-shortcut {code:GetVeloxUsernameArg} {code:GetVeloxLanguageArg}"; StatusMsg: "{cm:ConfigureServiceStatus}"; Flags: runhidden waituntilterminated
+Filename: "{app}\Velox.exe"; Description: "{cm:LaunchVeloxNow}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\Velox.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
@@ -189,11 +218,11 @@ var
 begin
   UsernamePage := CreateInputQueryPage(
     wpWelcome,
-    'Scegli il tuo Username Velox',
-    'I tuoi amici ti aggiungeranno semplicemente con Username#12345 (come su Parsec).',
-    'Scegli il nome visibile ai tuoi amici (3–24 caratteri: lettere, numeri, _ o -). Il codice univoco a 5 cifre (#XXXXX) verrà generato automaticamente e non si ripeterà mai.'
+    CustomMessage('UsernamePageTitle'),
+    CustomMessage('UsernamePageDesc'),
+    CustomMessage('UsernamePageSubCaption')
   );
-  UsernamePage.Add('Il tuo Username:', False);
+  UsernamePage.Add(CustomMessage('UsernameFieldLabel'), False);
   DefaultUser := ReadExistingVeloxUsername();
   if DefaultUser = '' then
     DefaultUser := SanitizeVeloxUsername(GetUserNameString());
@@ -208,8 +237,7 @@ begin
     if not ValidateVeloxUsername(UsernamePage.Values[0]) then
     begin
       MsgBox(
-        'Username non valido.' + #13#10 + #13#10 +
-        'Inserisci da 3 a 24 caratteri: deve iniziare con una lettera o un numero e può contenere solo lettere (A-Z, a-z), numeri (0-9), _ o -.',
+        CustomMessage('InvalidUsernameMsg'),
         mbError,
         MB_OK
       );
@@ -233,6 +261,20 @@ begin
     Result := '--username "' + CleanName + '"'
   else
     Result := '';
+end;
+
+function GetVeloxLanguageArg(Param: String): String;
+begin
+  // Su aggiornamenti silenziosi (/VERYSILENT o /SILENT) preserviamo la lingua gia' scelta in settings.json.
+  if WizardSilent() then
+  begin
+    Result := '';
+    Exit;
+  end;
+  if ActiveLanguage() = 'english' then
+    Result := '--language en'
+  else
+    Result := '--language it';
 end;
 
 procedure StopRunningVeloxBeforeInstall();

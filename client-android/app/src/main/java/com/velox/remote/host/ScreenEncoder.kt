@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.velox.remote.i18n.tr
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -108,7 +109,7 @@ class ScreenEncoder(
                 surface,
                 null,
                 null,
-            ) ?: throw IllegalStateException("MediaProjection.createVirtualDisplay returned null")
+            ) ?: throw IllegalStateException(tr("Impossibile creare il display virtuale MediaProjection"))
             createdDisplay = display
 
             val started = synchronized(codecLock) {
@@ -158,7 +159,7 @@ class ScreenEncoder(
                 releaseUnattachedLocals(createdDisplay, createdEncoder, createdSurface)
             }
             stop()
-            throw IllegalStateException("Hardware H.264 encoder rejected configuration", e)
+            throw IllegalStateException(tr("Il codificatore hardware H.264 ha rifiutato la configurazione"), e)
         }
     }
 
@@ -306,7 +307,7 @@ class ScreenEncoder(
             val configured = tryConfigureEncoder(tuning)
             if (configured != null) return configured
         }
-        throw IllegalStateException("Unable to configure hardware video/avc encoder")
+        throw IllegalStateException(tr("Impossibile configurare il codificatore hardware video/avc"))
     }
 
     private fun tryConfigureEncoder(tuning: EncoderTuning): MediaCodec? {

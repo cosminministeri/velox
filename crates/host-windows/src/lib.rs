@@ -6,6 +6,8 @@ mod discovery;
 pub mod display_mgr;
 mod encode;
 pub mod file_sync_host;
+#[allow(dead_code)]
+mod i18n;
 pub mod input;
 pub mod kvm;
 pub mod privacy;
@@ -21,7 +23,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -245,11 +247,222 @@ enum HostError {
     Runtime(String),
 }
 
+const DIAGNOSTIC_LOG_FILENAME: &str = "velox.log";
+const DIAGNOSTIC_LOG_BACKUP: &str = "velox.log.1";
+const DIAGNOSTIC_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+struct DiagnosticLogSink {
+    dir: PathBuf,
+    log_path: PathBuf,
+    backup_path: PathBuf,
+    is_program_data: bool,
+}
+
+impl DiagnosticLogSink {
+    fn open_file_no_reparse(path: &Path, create: bool, append: bool, truncate: bool) -> Option<std::fs::File> {
+        if is_symlink_or_reparse_point(path) {
+            return None;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(create);
+        if append {
+            opts.append(true);
+        }
+        if truncate {
+            opts.truncate(true);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_OPEN_REPARSE_POINT: never follow a reparse point / symlink on open.
+            opts.custom_flags(0x0020_0000);
+        }
+        let file = opts.open(path).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if let Ok(meta) = file.metadata() {
+                if (meta.file_attributes() & 0x0400) != 0 {
+                    return None;
+                }
+            }
+        }
+        Some(file)
+    }
+
+    fn open_in_dir(dir: PathBuf, create_dir: bool, is_program_data: bool) -> Option<Self> {
+        if is_symlink_or_reparse_point(&dir) {
+            return None;
+        }
+        if create_dir {
+            std::fs::create_dir_all(&dir).ok()?;
+            if is_symlink_or_reparse_point(&dir) {
+                return None;
+            }
+        } else if !dir.is_dir() {
+            return None;
+        }
+
+        let log_path = dir.join(DIAGNOSTIC_LOG_FILENAME);
+        let backup_path = dir.join(DIAGNOSTIC_LOG_BACKUP);
+        if is_symlink_or_reparse_point(&log_path) || is_symlink_or_reparse_point(&backup_path) {
+            return None;
+        }
+
+        let sink = Self {
+            dir,
+            log_path,
+            backup_path,
+            is_program_data,
+        };
+
+        let mut created_fresh = false;
+        match std::fs::symlink_metadata(&sink.log_path) {
+            Ok(meta) => {
+                if meta.len() >= DIAGNOSTIC_LOG_MAX_BYTES {
+                    sink.rotate_locked();
+                    created_fresh = true;
+                }
+            }
+            Err(_) => {
+                created_fresh = true;
+            }
+        }
+
+        // Probe writability before selecting this log destination (anti-reparse).
+        Self::open_file_no_reparse(&sink.log_path, true, true, false)?;
+        if created_fresh && sink.is_program_data {
+            // Keep ProgramData diagnostic logs strictly SYSTEM + Administrators only (like security_audit.log).
+            let _ = service::restrict_file_to_system_and_admins(&sink.log_path);
+        }
+        Some(sink)
+    }
+
+    fn open_default() -> Option<Self> {
+        // 1. Prefer existing hardened C:\ProgramData\Velox\velox.log (never create ProgramData\Velox
+        //    with weak inherited ACLs here; service::ensure_safe_dir_with_dacl creates it with SDDL).
+        let program_data_dir = std::env::var_os("PROGRAMDATA")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("Velox"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Velox"));
+        if let Some(sink) = Self::open_in_dir(program_data_dir, false, true) {
+            return Some(sink);
+        }
+
+        // 2. Fallback to %APPDATA%\Velox\velox.log, then %LOCALAPPDATA%\Velox\velox.log.
+        for env_key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let dir = PathBuf::from(base).join("Velox");
+                if let Some(sink) = Self::open_in_dir(dir, true, false) {
+                    return Some(sink);
+                }
+            }
+        }
+        None
+    }
+
+    fn rotate_locked(&self) {
+        if is_symlink_or_reparse_point(&self.log_path)
+            || is_symlink_or_reparse_point(&self.backup_path)
+        {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.backup_path);
+        if std::fs::rename(&self.log_path, &self.backup_path).is_err() {
+            // If another Velox process briefly holds the file, truncate so it never grows past cap.
+            let _ = Self::open_file_no_reparse(&self.log_path, false, false, true);
+        } else if self.is_program_data {
+            let _ = service::restrict_file_to_system_and_admins(&self.backup_path);
+        }
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty()
+            || is_symlink_or_reparse_point(&self.dir)
+            || is_symlink_or_reparse_point(&self.log_path)
+            || is_symlink_or_reparse_point(&self.backup_path)
+        {
+            return;
+        }
+        let mut created_fresh = false;
+        match std::fs::symlink_metadata(&self.log_path) {
+            Ok(meta) => {
+                if meta.len().saturating_add(bytes.len() as u64) > DIAGNOSTIC_LOG_MAX_BYTES {
+                    self.rotate_locked();
+                    created_fresh = true;
+                }
+            }
+            Err(_) => {
+                created_fresh = true;
+            }
+        }
+        if let Some(mut file) = Self::open_file_no_reparse(&self.log_path, true, true, false) {
+            let _ = std::io::Write::write_all(&mut file, bytes);
+            if created_fresh && self.is_program_data {
+                let _ = service::restrict_file_to_system_and_admins(&self.log_path);
+            }
+        }
+    }
+}
+
+struct DiagnosticTeeMakeWriter {
+    log_file: Option<Arc<Mutex<DiagnosticLogSink>>>,
+}
+
+struct DiagnosticTeeWriter {
+    log_file: Option<Arc<Mutex<DiagnosticLogSink>>>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for DiagnosticTeeWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for DiagnosticTeeWriter {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &self.buf);
+        if let Some(ref sink) = self.log_file {
+            if let Ok(mut guard) = sink.lock() {
+                guard.append_bytes(&self.buf);
+            }
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagnosticTeeMakeWriter {
+    type Writer = DiagnosticTeeWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DiagnosticTeeWriter {
+            log_file: self.log_file.clone(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
 fn init_tracing() {
+    static TRACING_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if TRACING_INITIALIZED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log_file = DiagnosticLogSink::open_default().map(|s| Arc::new(Mutex::new(s)));
+    let writer = DiagnosticTeeMakeWriter { log_file };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
+        .with_ansi(false)
+        .with_writer(writer)
         .try_init();
 }
 
@@ -1241,7 +1454,11 @@ fn classify_peer_origin(remote_addr: SocketAddr, is_relayed: bool) -> (String, S
     let ip = remote_addr.ip();
     match updater::resolve_client_location_local(ip) {
         Some(local_loc) => (ip.to_string(), local_loc, true),
-        None => (ip.to_string(), "Rete esterna (WAN)".to_owned(), false),
+        None => (
+            ip.to_string(),
+            crate::i18n::tr("Rete esterna (WAN)").to_owned(),
+            false,
+        ),
     }
 }
 
@@ -1459,7 +1676,8 @@ pub(crate) fn apply_shared_secret_acl_if_needed(path: &Path) {
 
 pub(crate) fn format_config_write_error(err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
-        "Servizio protetto: riapri Velox come Amministratore per salvare.".to_owned()
+        crate::i18n::tr("Servizio protetto: riapri Velox come Amministratore per salvare.")
+            .to_owned()
     } else {
         err.to_string()
     }
@@ -1565,7 +1783,7 @@ pub(crate) fn save_signaling_server(
     let normalized = normalize_signaling_server(Some(trimmed)).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "indirizzo signaling non valido (es. mia-vps.example:47985)",
+            crate::i18n::tr("indirizzo signaling non valido (es. mia-vps.example:47985)"),
         )
     })?;
     std::fs::create_dir_all(identity_dir)?;
@@ -1616,13 +1834,22 @@ fn sanitize_prompt_label(raw: &str, fallback: &str, max_chars: usize) -> String 
 
 #[cfg(any(windows, test))]
 fn build_approval_prompt_body(friend_name: &str, client_name: &str) -> String {
-    let clean_friend = sanitize_prompt_label(friend_name, "Amico", 64);
-    let clean_client = sanitize_prompt_label(client_name, "dispositivo remoto", 64);
-    format!(
-        "{clean_friend} ({clean_client}) vuole collegarsi a questo PC.\n\n\
-         Sì = Accetta (Controllo completo)\n\
-         No = Accetta (Solo vista)\n\
-         Annulla = Rifiuta"
+    let clean_friend = sanitize_prompt_label(friend_name, crate::i18n::tr("Amico"), 64);
+    let clean_client =
+        sanitize_prompt_label(client_name, crate::i18n::tr("dispositivo remoto"), 64);
+    crate::i18n::pick(
+        format!(
+            "{clean_friend} ({clean_client}) vuole collegarsi a questo PC.\n\n\
+             Sì = Accetta (Controllo completo)\n\
+             No = Accetta (Solo vista)\n\
+             Annulla = Rifiuta"
+        ),
+        format!(
+            "{clean_friend} ({clean_client}) wants to connect to this PC.\n\n\
+             Yes = Accept (Full control)\n\
+             No = Accept (View only)\n\
+             Cancel = Decline"
+        ),
     )
 }
 
@@ -1633,22 +1860,31 @@ fn build_friend_request_prompt_body(
 ) -> String {
     let raw_name = sanitize_prompt_label(&req.from_name, "", 40);
     let clean_name = if raw_name.is_empty() {
-        sanitize_prompt_label(&req.from_tag, "Un dispositivo", 40)
+        sanitize_prompt_label(&req.from_tag, crate::i18n::tr("Un dispositivo"), 40)
     } else {
         raw_name
     };
     let clean_code = sanitize_prompt_label(&req.security_code, "----", 16);
     let known_note = if already_known {
-        "\n(Dispositivo già salvato — aggiornerà il permesso)"
+        crate::i18n::tr("\n(Dispositivo già salvato — aggiornerà il permesso)")
     } else {
         ""
     };
-    format!(
-        "\"{clean_name}\" vuole collegarsi a questo PC.\n\
-         Codice di sicurezza: {clean_code}{known_note}\n\n\
-         Sì = Consenti sempre e salva tra \"I miei dispositivi\"\n\
-         No = Chiedi conferma ogni volta\n\
-         Annulla = Rifiuta"
+    crate::i18n::pick(
+        format!(
+            "\"{clean_name}\" vuole collegarsi a questo PC.\n\
+             Codice di sicurezza: {clean_code}{known_note}\n\n\
+             Sì = Consenti sempre e salva tra \"I miei dispositivi\"\n\
+             No = Chiedi conferma ogni volta\n\
+             Annulla = Rifiuta"
+        ),
+        format!(
+            "\"{clean_name}\" wants to connect to this PC.\n\
+             Security code: {clean_code}{known_note}\n\n\
+             Yes = Always allow and save in \"My devices\"\n\
+             No = Ask confirmation every time\n\
+             Cancel = Decline"
+        ),
     )
 }
 
@@ -1977,13 +2213,15 @@ fn prompt_friend_approval(
     use_wts: bool,
     notify_ui: &(dyn Fn() + Send + Sync),
 ) -> HostAuthDecision {
-    let title = "Richiesta di connessione Velox";
-    let clean_location = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
+    let title = crate::i18n::tr("Richiesta di connessione Velox");
+    let clean_location =
+        sanitize_prompt_label(location, crate::i18n::tr("Rete esterna (WAN)"), 64);
     let body = format!(
-        "{}\n\nProvenienza: {clean_location}",
-        build_approval_prompt_body(friend_name, client_name)
+        "{}\n\n{}: {clean_location}",
+        build_approval_prompt_body(friend_name, client_name),
+        crate::i18n::tr("Provenienza")
     );
-    let clean_friend = sanitize_prompt_label(friend_name, "Amico", 48);
+    let clean_friend = sanitize_prompt_label(friend_name, crate::i18n::tr("Amico"), 48);
     let clean_client = sanitize_prompt_label(client_name, "", 32);
     let display_from = if clean_client.is_empty() || clean_client.eq_ignore_ascii_case(&clean_friend)
     {
@@ -2048,15 +2286,17 @@ fn prompt_incoming_friend_request(
     use_wts: bool,
     notify_ui: &(dyn Fn() + Send + Sync),
 ) -> Result<FriendAccess, String> {
-    let title = "Velox — Richiesta di connessione";
-    let clean_location = sanitize_prompt_label(location, "Rete esterna (WAN)", 64);
+    let title = crate::i18n::tr("Velox — Richiesta di connessione");
+    let clean_location =
+        sanitize_prompt_label(location, crate::i18n::tr("Rete esterna (WAN)"), 64);
     let body = format!(
-        "{}\n\nProvenienza: {clean_location}",
-        build_friend_request_prompt_body(req, already_known)
+        "{}\n\n{}: {clean_location}",
+        build_friend_request_prompt_body(req, already_known),
+        crate::i18n::tr("Provenienza")
     );
     let raw_name = sanitize_prompt_label(&req.from_name, "", 48);
     let from_name = if raw_name.is_empty() {
-        sanitize_prompt_label(&req.from_tag, "Un dispositivo", 48)
+        sanitize_prompt_label(&req.from_tag, crate::i18n::tr("Un dispositivo"), 48)
     } else {
         raw_name
     };
@@ -2081,9 +2321,15 @@ fn prompt_incoming_friend_request(
     ) {
         YesNoCancelChoice::Yes => Ok(FriendAccess::Unattended),
         YesNoCancelChoice::No => Ok(FriendAccess::AskApproval),
-        YesNoCancelChoice::Busy => Err("Altra richiesta già attiva sull'host".to_owned()),
-        YesNoCancelChoice::NoSession => Err("Nessuna sessione utente attiva sull'host".to_owned()),
-        YesNoCancelChoice::Cancel => Err("Richiesta rifiutata dall'utente".to_owned()),
+        YesNoCancelChoice::Busy => {
+            Err(crate::i18n::tr("Altra richiesta già attiva sull'host").to_owned())
+        }
+        YesNoCancelChoice::NoSession => {
+            Err(crate::i18n::tr("Nessuna sessione utente attiva sull'host").to_owned())
+        }
+        YesNoCancelChoice::Cancel => {
+            Err(crate::i18n::tr("Richiesta rifiutata dall'utente").to_owned())
+        }
     }
 }
 
@@ -2096,7 +2342,7 @@ fn prompt_incoming_friend_request(
     _use_wts: bool,
     _notify_ui: &(dyn Fn() + Send + Sync),
 ) -> Result<FriendAccess, String> {
-    Err("Richiesta rifiutata dall'utente".to_owned())
+    Err(crate::i18n::tr("Richiesta rifiutata dall'utente").to_owned())
 }
 
 struct NatUpnpTaskConfig {
@@ -3604,10 +3850,14 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
 
 const CLOUD_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
 const CLOUD_STUN_INTERVAL: Duration = Duration::from_secs(45);
-const CLOUD_INBOX_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const CLOUD_INBOX_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
 const CLOUD_CONNECT_CODE_PUBLISH_INTERVAL: Duration = Duration::from_secs(180);
 const CLOUD_PUNCH_MAX_CLOCK_SKEW_SECS: u64 = 60;
 const CLOUD_RECENT_PUNCH_CAP: usize = 64;
+const CLOUD_PUNCH_FRESH_STUN_MAX_AGE: Duration = Duration::from_secs(20);
+const CLOUD_PUNCH_BG_WAVES: usize = 25;
+const CLOUD_PUNCH_BG_INTERVAL: Duration = Duration::from_millis(120);
+const MAX_CONCURRENT_BG_PUNCHES: usize = 8;
 
 struct CloudSignalingTaskConfig {
     server: Arc<QuicHostServer>,
@@ -3691,6 +3941,7 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
             .map(|r| r.request_id)
             .collect();
         let mut recent_punch_ids: VecDeque<String> = VecDeque::with_capacity(CLOUD_RECENT_PUNCH_CAP);
+        let active_bg_punches = Arc::new(AtomicUsize::new(0));
 
         let mut registered_url: Option<String> = None;
         let mut last_reg_at: Option<Instant> = None;
@@ -3924,7 +4175,7 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                 break;
             }
 
-            // 4. Poll authenticated Cloud Inbox every 3s (friend_requests, friend_responses, punches).
+            // 4. Poll authenticated Cloud Inbox every 1.5s (friend_requests, friend_responses, punches).
             if registered_url.is_some()
                 && last_poll_at.is_none_or(|t| t.elapsed() >= CLOUD_INBOX_POLL_INTERVAL)
             {
@@ -4164,8 +4415,11 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 let fpath = friends_path.clone();
                                 let fstore = Arc::clone(&friends_store);
                                 let dir_toast = id_dir.clone();
-                                let toast_msg = format!(
-                                    "{host_label} ha accettato la tua richiesta di amicizia!"
+                                let toast_msg = crate::i18n::pick(
+                                    format!(
+                                        "{host_label} ha accettato la tua richiesta di amicizia!"
+                                    ),
+                                    format!("{host_label} accepted your friend request!"),
                                 );
                                 let save_res = tokio::task::spawn_blocking(move || {
                                     service::with_friends_store_lock(|| {
@@ -4214,8 +4468,11 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 let fpath = friends_path.clone();
                                 let fstore = Arc::clone(&friends_store);
                                 let host_vid = resp.host_velox_id.trim().to_ascii_uppercase();
-                                let toast_msg = format!(
-                                    "{host_label} ha rifiutato la tua richiesta di amicizia."
+                                let toast_msg = crate::i18n::pick(
+                                    format!(
+                                        "{host_label} ha rifiutato la tua richiesta di amicizia."
+                                    ),
+                                    format!("{host_label} declined your friend request."),
                                 );
                                 let _ = tokio::task::spawn_blocking(move || {
                                     let _ = service::with_friends_store_lock(|| {
@@ -4268,9 +4525,10 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
 
                     // 4c. Incoming E2E-encrypted UDP Hole-Punch requests:
                     //     decrypt with matching inbound INV-* secret OR active pairing PIN, verify ±60s
-                    //     anti-replay timestamp, validate target IP & lockout, fire 4 punch bursts on
-                    //     real QUIC socket (auto allowlisting ONLY client_pub.ip() on Stealth Blackhole),
-                    //     and reply PunchAck! Ignored completely while `!accepting`.
+                    //     anti-replay timestamp, validate target IP & lockout, refresh live STUN if stale,
+                    //     fire immediate multi-port burst on real QUIC socket (auto allowlisting ONLY
+                    //     client_pub.ip() on Stealth Blackhole), reply PunchAck, and spawn 3s simultaneous
+                    //     multi-port background punch! Ignored completely while `!accepting`.
                     if accepting && !poll.punches.is_empty() {
                         let now_unix = current_unix_secs_host();
                         let active_pin_norm = normalize_access_code(server.pairing_code());
@@ -4407,35 +4665,16 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 continue;
                             }
 
-                            tracing::info!(
-                                from = %from_vid_upper,
-                                client_pub = %client_pub,
-                                "received authenticated Global Cloud punch; firing 4 UDP bursts on active QUIC socket"
-                            );
-                            for idx in 0..4u8 {
-                                if !server.is_accepting_connections()
-                                    || shutdown.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                let _ = server.send_raw_udp(client_pub, PUNCH_DATAGRAM_MAGIC);
-                                if idx < 3 {
-                                    tokio::time::sleep(Duration::from_millis(35)).await;
-                                }
-                            }
-                            if !server.is_accepting_connections()
-                                || shutdown.load(Ordering::Relaxed)
-                            {
-                                continue;
-                            }
-
+                            // 1) Mandatory fresh STUN BEFORE sending punch_ack so the client always
+                            //    receives a live, un-expired NAT port mapping.
                             let mut snap = network_snapshot
                                 .lock()
                                 .map(|g| g.clone())
                                 .unwrap_or_default();
-                            // If startup STUN had failed transiently, perform a fast on-demand
-                            // live STUN probe right now so punch_ack carries a fresh public endpoint.
-                            if snap.public_endpoint.is_none() {
+                            let stun_stale = snap.public_endpoint.is_none()
+                                || last_stun_at
+                                    .is_none_or(|t| t.elapsed() >= CLOUD_PUNCH_FRESH_STUN_MAX_AGE);
+                            if stun_stale {
                                 if let Some(ref mut rx) = stun_rx {
                                     if let Ok(mapped) = server
                                         .discover_live_stun_endpoint_with_rx(
@@ -4450,17 +4689,57 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                             && mapped.port() != 0
                                         {
                                             let pub_str = mapped.to_string();
+                                            let changed = snap.public_endpoint.as_deref()
+                                                != Some(pub_str.as_str());
                                             snap.public_endpoint = Some(pub_str.clone());
                                             if let Ok(mut guard) = network_snapshot.lock() {
                                                 guard.public_endpoint = Some(pub_str);
                                             }
                                             last_stun_at = Some(Instant::now());
-                                            live_status_dirty.store(true, Ordering::Release);
-                                            notify_ui();
+                                            if changed {
+                                                live_status_dirty.store(true, Ordering::Release);
+                                                notify_ui();
+                                            }
                                         }
                                     }
                                 }
                             }
+                            if !server.is_accepting_connections()
+                                || shutdown.load(Ordering::Relaxed)
+                            {
+                                continue;
+                            }
+
+                            // 2) Immediate 2-wave multi-port burst across sequential neighbor ports
+                            //    (+1..+4 / -1..-2) to open our local NAT pinhole before punch_ack.
+                            let punch_targets = velox_core::nat::punch_neighbor_targets(client_pub);
+                            let initial_client_count = server.connected_client_count().await;
+                            tracing::info!(
+                                from = %from_vid_upper,
+                                client_pub = %client_pub,
+                                target_ports = punch_targets.len(),
+                                "received authenticated Global Cloud punch; firing multi-port burst + 3s simultaneous punch"
+                            );
+                            for wave in 0..2u8 {
+                                if !server.is_accepting_connections()
+                                    || shutdown.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                for &target in &punch_targets {
+                                    let _ = server.send_raw_udp(target, PUNCH_DATAGRAM_MAGIC);
+                                }
+                                if wave == 0 {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
+                            }
+                            if !server.is_accepting_connections()
+                                || shutdown.load(Ordering::Relaxed)
+                            {
+                                continue;
+                            }
+
+                            // 3) Post punch_ack immediately with fresh public endpoint.
                             if snap.public_endpoint.is_some() {
                                 let ack_payload = CloudPunchPayload {
                                     pub_addr: snap.public_endpoint.clone(),
@@ -4491,6 +4770,46 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                     })
                                     .await;
                                 }
+                            }
+
+                            // 4) Simultaneous background punch: continue firing waves every 120ms
+                            //    for 3.0s (25 waves) so packets overlap with the client's QUIC
+                            //    handshake after it receives punch_ack 300-700ms later.
+                            if active_bg_punches.fetch_add(1, Ordering::AcqRel)
+                                < MAX_CONCURRENT_BG_PUNCHES
+                            {
+                                let bg_server = Arc::clone(&server);
+                                let bg_shutdown = Arc::clone(&shutdown);
+                                let bg_active = Arc::clone(&active_bg_punches);
+                                let client_ip = client_pub.ip();
+                                tokio::spawn(async move {
+                                    struct BgPunchGuard(Arc<AtomicUsize>);
+                                    impl Drop for BgPunchGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _guard = BgPunchGuard(bg_active);
+                                    for wave in 0..CLOUD_PUNCH_BG_WAVES {
+                                        if !bg_server.is_accepting_connections()
+                                            || bg_shutdown.load(Ordering::Relaxed)
+                                            || bg_server.is_ip_locked_out(client_ip)
+                                            || bg_server.connected_client_count().await
+                                                > initial_client_count
+                                        {
+                                            break;
+                                        }
+                                        for &target in &punch_targets {
+                                            let _ = bg_server
+                                                .send_raw_udp(target, PUNCH_DATAGRAM_MAGIC);
+                                        }
+                                        if wave + 1 < CLOUD_PUNCH_BG_WAVES {
+                                            tokio::time::sleep(CLOUD_PUNCH_BG_INTERVAL).await;
+                                        }
+                                    }
+                                });
+                            } else {
+                                active_bg_punches.fetch_sub(1, Ordering::AcqRel);
                             }
                         }
                     }
@@ -5366,6 +5685,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let settings_path = id_dir.join(SETTINGS_FILENAME);
         let settings_present_at_start = settings_path.exists();
         let mut current_settings = VeloxSettings::load(&settings_path);
+        crate::i18n::set_ui_language(current_settings.ui_language);
         let mut last_settings_stamp = file_stamp(&settings_path);
 
         let mut host_max_fps = if opts.fps_explicit {
@@ -5588,8 +5908,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             tailscale_ip = %tailscale_ip.as_deref().unwrap_or("none"),
             signaling_server = %initial_signaling_server.as_deref().unwrap_or("none"),
             cert_sha256 = %server.cert_sha256(),
-            pairing_code = %server.pairing_code(),
-            pairing_uri = %pairing_uri,
+            has_pairing_code = !server.pairing_code().is_empty(),
             codec = ?opts.codec,
             resolution = %format!("{width}x{height}"),
             fps = host_max_fps,
@@ -6355,6 +6674,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         if settings_stamp != last_settings_stamp {
                             last_settings_stamp = settings_stamp;
                             let new_settings = VeloxSettings::load(&settings_path);
+                            crate::i18n::set_ui_language(new_settings.ui_language);
                             server.set_fec_enabled(new_settings.host_fec_enabled);
                             server.set_allow_public_wan(new_settings.host_allow_public_wan);
                             server.set_accepting_connections(
@@ -7357,11 +7677,24 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 .as_ref()
                                 .map(|(addr, name, relayed)| (Some(*addr), name.clone(), *relayed))
                                 .unwrap_or_else(|| (None, "unknown".to_owned(), false));
+                            let safe_url_origin = clean_url
+                                .split(['?', '#'])
+                                .next()
+                                .map(|base| {
+                                    if let Some(scheme_end) = base.find("://") {
+                                        let rest = &base[scheme_end + 3..];
+                                        let host_end = rest.find('/').unwrap_or(rest.len());
+                                        &base[..scheme_end + 3 + host_end]
+                                    } else {
+                                        base
+                                    }
+                                })
+                                .unwrap_or("http://redacted");
                             tracing::info!(
                                 remote = %format_audit_remote(remote_addr, is_relayed),
                                 is_relayed,
                                 client = %client_name,
-                                url = %clean_url,
+                                url_origin = %safe_url_origin,
                                 "received authorized remote OpenUrl"
                             );
                             let audit_dir = id_dir.clone();
@@ -7620,6 +7953,8 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
             }
         },
     };
+    let effective_settings = crate::tray::load_effective_settings_for_startup(&config_dir);
+    crate::i18n::set_ui_language(effective_settings.ui_language);
     let live_status_dir = config_dir.clone();
     let live = service::read_live_status(&live_status_dir);
 
@@ -7737,7 +8072,6 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         "VeloxService active; launching Dashboard in Companion Mode (zero port bindings)"
     );
 
-    let effective_settings = crate::tray::load_effective_settings_for_startup(&config_dir);
     let show_on_start = !starts_minimized && (explicit_gui || !effective_settings.start_minimized);
     let initial_user_tag = live
         .as_ref()
@@ -7972,6 +8306,14 @@ pub fn run_gui_app() -> ExitCode {
         || (service::shared_service_config_dir().is_some()
             && service::is_velox_service_installed());
 
+    if let Some(early_dir) = service::shared_service_config_dir()
+        .filter(|_| in_service_mode)
+        .or_else(|| host_identity_dir().ok())
+    {
+        let early_settings = crate::tray::load_effective_settings_for_startup(&early_dir);
+        crate::i18n::set_ui_language(early_settings.ui_language);
+    }
+
     // Windows logon autostart (`VeloxAutostart` task and/or visible `HKCU\...\Run\Velox` entry).
     if autostart_launch && !service::is_running_as_system() {
         if let Some(code) = handle_logon_autostart(in_service_mode) {
@@ -8038,6 +8380,7 @@ pub fn run_gui_app() -> ExitCode {
         .ok()
         .map(|d| crate::tray::load_effective_settings_for_startup(&d))
         .unwrap_or_default();
+    crate::i18n::set_ui_language(startup_settings.ui_language);
     opts.enable_tray = true;
     opts.show_dashboard_on_start =
         !starts_minimized && (explicit_gui || !startup_settings.start_minimized);
@@ -8657,5 +9000,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn diagnostic_log_sink_appends_and_rotates_at_256kib() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-diag-log-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut sink =
+            DiagnosticLogSink::open_in_dir(tmp_dir.clone(), true, false).expect("open diag log");
+
+        let chunk = vec![b'A'; 100 * 1024];
+        sink.append_bytes(&chunk);
+        sink.append_bytes(&chunk);
+        assert!(tmp_dir.join(DIAGNOSTIC_LOG_FILENAME).is_file());
+        assert!(!tmp_dir.join(DIAGNOSTIC_LOG_BACKUP).exists());
+
+        // Third 100 KiB write crosses 256 KiB cap -> rotates existing 200 KiB to velox.log.1
+        // and starts a fresh velox.log containing the new entry.
+        sink.append_bytes(b"ROTATED_LINE\n");
+        let filler = vec![b'B'; 70 * 1024];
+        sink.append_bytes(&filler);
+
+        let cur_meta =
+            std::fs::metadata(tmp_dir.join(DIAGNOSTIC_LOG_FILENAME)).expect("cur velox.log");
+        let bak_meta =
+            std::fs::metadata(tmp_dir.join(DIAGNOSTIC_LOG_BACKUP)).expect("backup velox.log.1");
+        assert!(cur_meta.len() < DIAGNOSTIC_LOG_MAX_BYTES);
+        assert!(bak_meta.len() >= 200 * 1024);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

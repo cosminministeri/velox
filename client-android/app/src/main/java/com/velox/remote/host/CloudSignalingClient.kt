@@ -24,6 +24,9 @@ import com.velox.remote.ffi.encryptToInboxPubkeyFfi
 import com.velox.remote.ffi.encryptWithSharedSecretFfi
 import com.velox.remote.ffi.hashConnectCodeFfi
 import com.velox.remote.ffi.normalizeAccessCodeFfi
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -150,7 +153,7 @@ object CloudSignalingClient {
     private const val READ_TIMEOUT_MS = 6_000
     private const val MAX_RESPONSE_BYTES = 64 * 1024
     private const val DEFAULT_PORT = 47_984
-    private const val PUNCH_WAIT_TIMEOUT_MS = 5_500L
+    private const val PUNCH_WAIT_TIMEOUT_MS = 9_000L
     private const val PUNCH_POLL_INTERVAL_MS = 350L
     private const val PUNCH_FRESHNESS_WINDOW_SEC = 60L
     private const val CTX_CONNECT_CODE = "velox-connect-code-v1"
@@ -319,28 +322,28 @@ object CloudSignalingClient {
         port: Int = DEFAULT_PORT,
     ): CloudSendFriendRequestResult = withContext(Dispatchers.IO) {
         val cleanBase = VeloxPrefs.normalizeCloudSignalingUrl(baseUrl)
-            ?: return@withContext CloudSendFriendRequestResult.Error("invalid_url", "URL Cloud Signaling non valido.")
+            ?: return@withContext CloudSendFriendRequestResult.Error("invalid_url", tr("URL Cloud Signaling non valido."))
         val cleanFromId = fromVeloxId.trim().uppercase(Locale.US)
         val cleanFromCert = fromCertSha256.trim().lowercase(Locale.US)
         val cleanTargetTag = VeloxPrefs.sanitizeUserTag(targetTag)
-            ?: return@withContext CloudSendFriendRequestResult.Error("invalid_tag", "Formato Tag non valido (usa Nome#12345).")
+            ?: return@withContext CloudSendFriendRequestResult.Error("invalid_tag", tr("Formato Tag non valido (usa Nome#12345)."))
 
         val resolvedTarget = targetPeer ?: run {
             val matches = search(cleanBase, cleanTargetTag)
             matches.firstOrNull { it.userTag.equals(cleanTargetTag, ignoreCase = true) }
         } ?: return@withContext CloudSendFriendRequestResult.Error(
             "target_not_found",
-            "$cleanTargetTag non trovato nella directory globale.",
+            trf("%s non trovato nella directory globale.", cleanTargetTag),
         )
 
         val cleanTargetId = resolvedTarget.veloxId.trim().uppercase(Locale.US)
         if (cleanTargetId == cleanFromId) {
-            return@withContext CloudSendFriendRequestResult.Error("cannot_add_self", "Non puoi aggiungere te stesso.")
+            return@withContext CloudSendFriendRequestResult.Error("cannot_add_self", tr("Non puoi aggiungere te stesso."))
         }
         val cleanTargetPubkey = VeloxPrefs.sanitizeInboxKeyB64(resolvedTarget.inboxPubkey)
             ?: return@withContext CloudSendFriendRequestResult.Error(
                 "invalid_target_pubkey",
-                "Chiave pubblica destinatario non valida.",
+                tr("Chiave pubblica destinatario non valida."),
             )
 
         val requestId = generateRandomHexId(16)
@@ -359,12 +362,12 @@ object CloudSignalingClient {
         } catch (e: FfiException) {
             return@withContext CloudSendFriendRequestResult.Error(
                 "crypto_error",
-                "Errore cifratura richiesta: ${e.message ?: "FFI"}",
+                trf("Errore cifratura richiesta: %s", e.message ?: "FFI"),
             )
         } catch (_: LinkageError) {
-            return@withContext CloudSendFriendRequestResult.Error("native_unavailable", "Core nativo non pronto.")
+            return@withContext CloudSendFriendRequestResult.Error("native_unavailable", tr("Core nativo non pronto."))
         } catch (_: RuntimeException) {
-            return@withContext CloudSendFriendRequestResult.Error("crypto_error", "Errore cifratura richiesta.")
+            return@withContext CloudSendFriendRequestResult.Error("crypto_error", tr("Errore cifratura richiesta."))
         }
 
         val body = JSONObject()
@@ -377,17 +380,17 @@ object CloudSignalingClient {
         val res = postJson("$cleanBase/api/v1/friend-request", body)
             ?: return@withContext CloudSendFriendRequestResult.Error(
                 "network_error",
-                "Impossibile contattare il server Cloud Velox.",
+                tr("Impossibile contattare il server Cloud Velox."),
             )
         val obj = parseJsonObjectSafe(res.body)
         if (res.statusCode !in 200..299 || obj?.optBoolean("ok", false) != true) {
             val errCode = obj?.optNonNullString("error") ?: "http_${res.statusCode}"
             val friendly = when (errCode) {
-                "target_not_found" -> "$cleanTargetTag non trovato nella directory globale."
-                "cannot_add_self" -> "Non puoi aggiungere te stesso."
-                "rate_limited" -> "Troppi tentativi: attendi un minuto."
-                "peer_not_registered", "unauthorized" -> "Registrazione cloud in aggiornamento: riprova tra un istante."
-                else -> "Invio richiesta non riuscito ($errCode)."
+                "target_not_found" -> trf("%s non trovato nella directory globale.", cleanTargetTag)
+                "cannot_add_self" -> tr("Non puoi aggiungere te stesso.")
+                "rate_limited" -> tr("Troppi tentativi: attendi un minuto.")
+                "peer_not_registered", "unauthorized" -> tr("Registrazione cloud in aggiornamento: riprova tra un istante.")
+                else -> trf("Invio richiesta non riuscito (%s).", errCode)
             }
             return@withContext CloudSendFriendRequestResult.Error(errCode, friendly)
         }
@@ -841,7 +844,7 @@ object CloudSignalingClient {
      * 1. Encrypts our STUN public address (`punchSocket.publicAddr()`) with `"velox-punch-v1"` and
      *    exact AAD `"$fromId:$targetId:$punchId"`.
      * 2. Sends `POST /api/v1/punch`.
-     * 3. Polls dedicated `GET /api/v1/punch-ack?punch_id={punchId}` for matching ack up to 5.5s.
+     * 3. Polls dedicated `GET /api/v1/punch-ack?punch_id={punchId}` for matching ack up to 9s.
      * 4. Verifies `ack.punchId == punchId && ack.fromVeloxId.equals(targetId, ignoreCase = true)`,
      *    decrypts host's `"velox-punch-ack-v1"` with AAD `"$targetId:$fromId:$punchId"`, validates
      *    strict ±60s freshness and literal IP safety, fires `punchSocket.sendPunchBurst(hostPubAddr)`,
@@ -1096,6 +1099,7 @@ object CloudSignalingClient {
         securityCode: String,
     ) {
         val appCtx = context.applicationContext ?: context
+        I18n.init(appCtx)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -1105,10 +1109,10 @@ object CloudSignalingClient {
         val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             FRIEND_REQUEST_CHANNEL_ID,
-            "Richieste di amicizia Velox",
+            tr("Richieste di amicizia Velox"),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Notifiche per richieste di amicizia Velox in arrivo."
+            description = tr("Notifiche per richieste di amicizia Velox in arrivo.")
         }
         try {
             manager.createNotificationChannel(channel)
@@ -1131,14 +1135,14 @@ object CloudSignalingClient {
         )
 
         val contentText = if (safeCode.isNotEmpty()) {
-            "$safeName · Codice $safeCode — Apri Velox per rispondere"
+            trf("%s · Codice %s — Apri Velox per rispondere", safeName, safeCode)
         } else {
-            "$safeName — Apri Velox per accettare o rifiutare"
+            trf("%s — Apri Velox per accettare o rifiutare", safeName)
         }
 
         val notification = NotificationCompat.Builder(appCtx, FRIEND_REQUEST_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_velox)
-            .setContentTitle("Richiesta di amicizia: $safeTag")
+            .setContentTitle(trf("Richiesta di amicizia: %s", safeTag))
             .setContentText(contentText)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SOCIAL)
@@ -1479,7 +1483,7 @@ object CloudSignalingClient {
         https.instanceFollowRedirects = false
         https.useCaches = false
         https.setRequestProperty("Accept", "application/json")
-        https.setRequestProperty("User-Agent", "Velox-Android/0.20.0")
+        https.setRequestProperty("User-Agent", "Velox-Android/0.21.0")
         for ((k, v) in headers) {
             https.setRequestProperty(k, v)
         }

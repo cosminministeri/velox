@@ -120,6 +120,8 @@ import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.GamepadRumbleCallback
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import com.velox.remote.input.GamepadController
 import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
@@ -219,7 +221,7 @@ fun StreamScreen(
         if (granted) {
             session.startMicCapture(context)
         } else {
-            session.showNotice("Permesso microfono negato")
+            session.showNotice(tr("Permesso microfono negato"))
         }
     }
 
@@ -873,14 +875,14 @@ fun StreamScreen(
                     try {
                         pickFilesLauncher.launch(arrayOf("*/*"))
                     } catch (_: ActivityNotFoundException) {
-                        session.showNotice("Selettore file di sistema non disponibile")
+                        session.showNotice(tr("Selettore file di sistema non disponibile"))
                     }
                 },
                 onPickProjectFolder = {
                     try {
                         pickProjectFolderLauncher.launch(null)
                     } catch (_: ActivityNotFoundException) {
-                        session.showNotice("Selettore cartelle di sistema non disponibile")
+                        session.showNotice(tr("Selettore cartelle di sistema non disponibile"))
                     }
                 },
                 onNavigateRemoteDir = { path -> session.listRemoteDir(path) },
@@ -890,8 +892,8 @@ fun StreamScreen(
                 onOpenReceivedFolder = { savedPath ->
                     if (!FileSyncStorage.openReceivedLocation(context, savedPath)) {
                         session.showNotice(
-                            savedPath?.takeIf { it.isNotBlank() }?.let { "Salvato in: $it" }
-                                ?: "Cartella Download/Velox",
+                            savedPath?.takeIf { it.isNotBlank() }?.let { trf("Salvato in: %s", it) }
+                                ?: tr("Cartella Download/Velox"),
                         )
                     }
                 },
@@ -902,15 +904,15 @@ fun StreamScreen(
         // Confirm disconnect modal overlay
         if (showDisconnectConfirm && disconnectReason == null) {
             StreamModalOverlay(
-                title = "Disconnettere la sessione?",
-                body = "Terminare lo streaming attivo con ${session.hostLabel}?",
-                primaryLabel = "Disconnetti",
+                title = tr("Disconnettere la sessione?"),
+                body = trf("Terminare lo streaming attivo con %s?", session.hostLabel),
+                primaryLabel = tr("Disconnetti"),
                 primaryDanger = true,
                 onPrimaryClick = {
                     showDisconnectConfirm = false
                     exitStreamSafely()
                 },
-                secondaryLabel = "Rimani connesso",
+                secondaryLabel = tr("Rimani connesso"),
                 onSecondaryClick = { showDisconnectConfirm = false },
             )
         }
@@ -918,9 +920,9 @@ fun StreamScreen(
         // Remote disconnection overlay
         if (disconnectReason != null) {
             StreamModalOverlay(
-                title = "Sessione terminata",
-                body = disconnectReason ?: "Disconnesso dall'host.",
-                primaryLabel = "Torna alla Home",
+                title = tr("Sessione terminata"),
+                body = disconnectReason ?: tr("Disconnesso dall'host."),
+                primaryLabel = tr("Torna alla Home"),
                 primaryDanger = false,
                 onPrimaryClick = exitStreamSafely,
             )
@@ -995,16 +997,13 @@ private fun FloatingVeloxHandleLayer(
                     start = if (!dockedRight) handleSizeDp + 8.dp else 0.dp,
                 ),
         ) {
+            val resetZoomDesc = trf("Reimposta zoom da %.1f per", zoomScale)
             Surface(
                 onClick = onResetZoom,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .semantics {
-                        contentDescription = String.format(
-                            Locale.US,
-                            "Reimposta zoom da %.1f per",
-                            zoomScale,
-                        )
+                        contentDescription = resetZoomDesc
                     },
                 shape = RoundedCornerShape(24.dp),
                 color = VeloxColors.Obsidian.copy(alpha = 0.84f),
@@ -1032,6 +1031,11 @@ private fun FloatingVeloxHandleLayer(
         }
         val bgAlpha = if (panelOpen || isDragging) 0.92f else 0.72f
 
+        val toggleControlsDesc = if (panelOpen) {
+            tr("Chiudi controlli Velox")
+        } else {
+            tr("Apri controlli Velox")
+        }
         Surface(
             modifier = Modifier
                 .offset {
@@ -1043,11 +1047,7 @@ private fun FloatingVeloxHandleLayer(
                 }
                 .size(handleSizeDp)
                 .semantics {
-                    contentDescription = if (panelOpen) {
-                        "Chiudi controlli Velox"
-                    } else {
-                        "Apri controlli Velox"
-                    }
+                    contentDescription = toggleControlsDesc
                     role = Role.Button
                     onClick {
                         latestOnTogglePanel()

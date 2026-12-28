@@ -50,6 +50,9 @@ import com.velox.remote.ffi.VeloxPhoneHostHandle
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.normalizeAccessCodeFfi
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -141,9 +144,15 @@ class VeloxScreenHostService : Service() {
     private var discoveryResponder: VeloxUdpDiscoveryResponder? = null
     private var cloudSignalingJob: Job? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        I18n.init(this)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        I18n.init(this)
         if (intent?.action == ACTION_STOP) {
             stopHostSession(errorMessage = null)
             return START_NOT_STICKY
@@ -212,7 +221,7 @@ class VeloxScreenHostService : Service() {
 
         ensureNotificationChannel()
         val initialNotification = buildOngoingNotification(
-            contentText = getString(R.string.screen_host_notification_text),
+            contentText = tr("Condivisione schermo in corso. Tocca per aprire Velox."),
         )
         val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -239,7 +248,7 @@ class VeloxScreenHostService : Service() {
                 _isRunning.value = false
                 _uiState.value = PhoneHostUiState(
                     isRunning = false,
-                    errorMessage = "Foreground mediaProjection service could not be started.",
+                    errorMessage = tr("Impossibile avviare il servizio in primo piano di condivisione schermo."),
                 )
                 stopSelf(startId)
             }
@@ -256,7 +265,7 @@ class VeloxScreenHostService : Service() {
         }
 
         if (projection == null) {
-            stopHostSession(errorMessage = "MediaProjection token was rejected by Android.")
+            stopHostSession(errorMessage = tr("Autorizzazione di cattura schermo rifiutata da Android."))
             return START_NOT_STICKY
         }
 
@@ -389,8 +398,8 @@ class VeloxScreenHostService : Service() {
             override fun onFileReceived(rootName: String, savedPath: String, filesCount: UInt) {
                 if (sessionGeneration.get() != generation) return
                 val count = filesCount.toInt().coerceAtLeast(1)
-                val label = rootName.ifBlank { "file" }
-                val countLabel = if (count == 1) "1 file" else "$count file"
+                val label = rootName.ifBlank { tr("file") }
+                val countLabel = if (count == 1) tr("1 file") else trf("%d file", count)
                 if (savedPath.isNotBlank()) {
                     serviceScope.launch {
                         FileSyncStorage.publishReceivedOutput(
@@ -404,7 +413,7 @@ class VeloxScreenHostService : Service() {
                     if (sessionGeneration.get() == generation) {
                         val state = _uiState.value
                         val portPrefix = if (state.localPort > 0) "UDP ${state.localPort} · " else ""
-                        updateNotificationText("${portPrefix}Ricevuto $label ($countLabel)")
+                        updateNotificationText("${portPrefix}${trf("Ricevuto %s (%s)", label, countLabel)}")
                     }
                 }
             }
@@ -432,10 +441,10 @@ class VeloxScreenHostService : Service() {
             stopHostSession(errorMessage = formatFfiError(e))
             return
         } catch (e: LinkageError) {
-            stopHostSession(errorMessage = "Native core unavailable: ${e.message ?: "LinkageError"}")
+            stopHostSession(errorMessage = trf("Core nativo non disponibile: %s", e.message ?: "LinkageError"))
             return
         } catch (e: RuntimeException) {
-            stopHostSession(errorMessage = e.message ?: "Failed to start QUIC Phone Host")
+            stopHostSession(errorMessage = e.message ?: tr("Impossibile avviare il Phone Host QUIC."))
             return
         }
 
@@ -563,15 +572,17 @@ class VeloxScreenHostService : Service() {
             true
         } catch (e: IOException) {
             closeHandleSafely(handle)
-            stopHostSession(errorMessage = "Screen encoder error: ${e.message ?: "IOException"}")
+            stopHostSession(errorMessage = trf("Errore codificatore schermo: %s", e.message ?: "IOException"))
             false
         } catch (e: IllegalStateException) {
             closeHandleSafely(handle)
-            stopHostSession(errorMessage = "Screen encoder unavailable: ${e.message ?: "IllegalStateException"}")
+            stopHostSession(
+                errorMessage = trf("Codificatore schermo non disponibile: %s", e.message ?: "IllegalStateException"),
+            )
             false
         } catch (e: SecurityException) {
             closeHandleSafely(handle)
-            stopHostSession(errorMessage = "Screen capture permission revoked.")
+            stopHostSession(errorMessage = tr("Permesso di cattura schermo revocato."))
             false
         }
         if (!startedEncoder) return
@@ -822,7 +833,7 @@ class VeloxScreenHostService : Service() {
         val slot = PendingApprovalSlot(approvalId = approvalId)
         val pendingInfo = PendingConnectionApproval(
             approvalId = approvalId,
-            clientName = VeloxPrefs.sanitizeDisplayText(clientName, 64) ?: "Dispositivo",
+            clientName = VeloxPrefs.sanitizeDisplayText(clientName, 64) ?: tr("Dispositivo"),
             remoteAddr = VeloxPrefs.sanitizeDisplayText(remoteAddr, 64) ?: "",
             securityHint = VeloxPrefs.sanitizeDisplayText(securityHint, 128) ?: "",
         )
@@ -902,6 +913,7 @@ class VeloxScreenHostService : Service() {
     }
 
     private fun showConnectionApprovalNotification(req: PendingConnectionApproval) {
+        I18n.init(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -911,10 +923,10 @@ class VeloxScreenHostService : Service() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             FRIEND_REQUEST_CHANNEL_ID,
-            "Richieste Velox",
+            tr("Richieste Velox"),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Notifiche per richieste di amicizia e approvazione connessioni in arrivo."
+            description = tr("Notifiche per richieste di amicizia e approvazione connessioni in arrivo.")
         }
         manager.createNotificationChannel(channel)
 
@@ -962,7 +974,7 @@ class VeloxScreenHostService : Service() {
         )
 
         val bodyText = buildString {
-            append(req.remoteAddr.ifBlank { "Connessione in arrivo" })
+            append(req.remoteAddr.ifBlank { tr("Connessione in arrivo") })
             if (req.securityHint.isNotBlank()) {
                 append(" · ")
                 append(req.securityHint)
@@ -971,15 +983,15 @@ class VeloxScreenHostService : Service() {
 
         val notification = NotificationCompat.Builder(this, FRIEND_REQUEST_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_velox)
-            .setContentTitle("Connessione da ${req.clientName}")
+            .setContentTitle(trf("Connessione da %s", req.clientName))
             .setContentText(bodyText)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SOCIAL)
             .setAutoCancel(true)
             .setContentIntent(openPending)
-            .addAction(0, "Accetta", allowPending)
-            .addAction(0, "Solo vista", viewOnlyPending)
-            .addAction(0, "Rifiuta", denyPending)
+            .addAction(0, tr("Accetta"), allowPending)
+            .addAction(0, tr("Solo vista"), viewOnlyPending)
+            .addAction(0, tr("Rifiuta"), denyPending)
             .build()
 
         try {
@@ -999,6 +1011,7 @@ class VeloxScreenHostService : Service() {
     }
 
     private fun showFriendRequestNotification(req: PendingIncomingFriendRequest) {
+        I18n.init(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -1008,10 +1021,10 @@ class VeloxScreenHostService : Service() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             FRIEND_REQUEST_CHANNEL_ID,
-            "Richieste di amicizia Velox",
+            tr("Richieste di amicizia Velox"),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Notifiche per richieste di amicizia in arrivo in modalità Condividi Telefono."
+            description = tr("Notifiche per richieste di amicizia in arrivo in modalità Condividi Telefono.")
         }
         manager.createNotificationChannel(channel)
 
@@ -1049,14 +1062,14 @@ class VeloxScreenHostService : Service() {
 
         val notification = NotificationCompat.Builder(this, FRIEND_REQUEST_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_velox)
-            .setContentTitle("Richiesta di amicizia: ${req.fromTag}")
-            .setContentText("${req.fromName} · Codice verifica ${req.securityCode}")
+            .setContentTitle(trf("Richiesta di amicizia: %s", req.fromTag))
+            .setContentText(trf("%s · Codice verifica %s", req.fromName, req.securityCode))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SOCIAL)
             .setAutoCancel(true)
             .setContentIntent(openPending)
-            .addAction(0, "Accetta", acceptPending)
-            .addAction(0, "Rifiuta", rejectPending)
+            .addAction(0, tr("Accetta"), acceptPending)
+            .addAction(0, tr("Rifiuta"), rejectPending)
             .build()
 
         try {
@@ -1127,19 +1140,21 @@ class VeloxScreenHostService : Service() {
     }
 
     private fun ensureNotificationChannel() {
+        I18n.init(this)
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
-            getString(R.string.screen_host_channel_name),
+            tr("Velox Phone Host"),
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = getString(R.string.screen_host_channel_description)
+            description = tr("Notifica attiva mentre questo telefono condivide lo schermo in modalità Velox Phone Host.")
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
     }
 
     private fun buildOngoingNotification(contentText: String): Notification {
+        I18n.init(this)
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -1159,7 +1174,7 @@ class VeloxScreenHostService : Service() {
 
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_velox)
-            .setContentTitle(getString(R.string.screen_host_notification_title))
+            .setContentTitle(tr("Velox Phone Host attivo"))
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -1168,7 +1183,7 @@ class VeloxScreenHostService : Service() {
             .setContentIntent(openAppPendingIntent)
             .addAction(
                 0,
-                getString(R.string.screen_host_notification_stop),
+                tr("Interrompi"),
                 stopPendingIntent,
             )
             .build()
@@ -1342,7 +1357,7 @@ class VeloxScreenHostService : Service() {
 
     private fun formatFfiError(e: FfiException): String {
         val raw = (e as Throwable).message?.trim().orEmpty()
-        return raw.removePrefix("detail=").removePrefix("message=").ifBlank { "Phone Host FFI error" }
+        return raw.removePrefix("detail=").removePrefix("message=").ifBlank { tr("Errore FFI del Phone Host") }
     }
 
     /**

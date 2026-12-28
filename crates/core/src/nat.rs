@@ -238,11 +238,46 @@ fn parse_stun_binding_response(packet: &[u8], expected_txid: &[u8; 12]) -> Resul
 
 /// Discovers the public NAT-mapped `SocketAddr` using RFC 5389 STUN Binding Requests on an
 /// existing UDP socket (preserving the exact NAT port mapping for hole-punching / QUIC reuse).
-pub fn discover_public_endpoint_on_socket(
+/// Observed NAT mapping behavior across two distinct STUN servers on the same local UDP socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatBehavior {
+    /// Same external `ip:port` returned by two distinct STUN servers (Cone / Endpoint-Independent NAT).
+    EndpointIndependent,
+    /// Different external `ip:port` returned across STUN servers (Symmetric / Port-Shifting NAT).
+    Symmetric,
+    /// Only one STUN server replied within the probe window.
+    Unknown,
+}
+
+/// Returns a bounded list of UDP punch targets around `base`: `base` first, followed by
+/// sequential neighbor ports `+1..=+4` and `-1..=-2` (strictly non-zero, clamped to `1..=65535`,
+/// deduplicated). Helps penetrate sequential port-shifting NATs without amplification.
+pub fn punch_neighbor_targets(base: SocketAddr) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(7);
+    let base_port = base.port();
+    if base_port == 0 {
+        return out;
+    }
+    out.push(base);
+    for delta in [1i32, 2, 3, 4, -1, -2] {
+        let candidate = i32::from(base_port) + delta;
+        if (1..=65_535).contains(&candidate) {
+            let addr = SocketAddr::new(base.ip(), candidate as u16);
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// Probes the public NAT-mapped `SocketAddr` AND NAT mapping behavior (`EndpointIndependent` vs
+/// `Symmetric`) on an existing bound UDP socket by querying up to two distinct STUN servers.
+pub fn probe_nat_behavior_on_socket(
     socket: &UdpSocket,
     stun_servers: &[&str],
     timeout: Duration,
-) -> Result<SocketAddr, String> {
+) -> Result<(SocketAddr, NatBehavior), String> {
     if timeout.is_zero() {
         return Err("STUN timeout must be greater than zero".to_owned());
     }
@@ -313,13 +348,22 @@ pub fn discover_public_endpoint_on_socket(
     let retry_at = start + (timeout / 2);
     let mut retried = timeout < Duration::from_millis(200);
     let mut buf = [0u8; STUN_MAX_RESPONSE_BYTES];
+    let mut first_reply: Option<(SocketAddr, SocketAddr)> = None;
+    let mut second_deadline: Option<Instant> = None;
 
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        let active_deadline = match second_deadline {
+            Some(sd) => sd.min(deadline),
+            None => deadline,
+        };
+        if now >= active_deadline {
+            if let Some((_, mapped)) = first_reply {
+                return Ok((mapped, NatBehavior::Unknown));
+            }
             return Err(format!("STUN discovery timed out after {timeout:?}"));
         }
-        if !retried && now >= retry_at {
+        if first_reply.is_none() && !retried && now >= retry_at {
             for (target, txid) in &targets {
                 let req = build_stun_binding_request(txid);
                 let _ = socket.send_to(&req, *target);
@@ -327,8 +371,8 @@ pub fn discover_public_endpoint_on_socket(
             retried = true;
         }
 
-        let remaining = deadline.saturating_duration_since(now);
-        let slice = remaining.min(Duration::from_millis(200));
+        let remaining = active_deadline.saturating_duration_since(now);
+        let slice = remaining.min(Duration::from_millis(120));
         let _ = socket.set_read_timeout(Some(slice));
 
         match socket.recv_from(&mut buf) {
@@ -338,7 +382,26 @@ pub fn discover_public_endpoint_on_socket(
                         continue;
                     }
                     if let Ok(mapped) = parse_stun_binding_response(&buf[..len], txid) {
-                        return Ok(mapped);
+                        match first_reply {
+                            None => {
+                                let has_other_server = targets.iter().any(|(t, _)| t.ip() != src.ip() || t.port() != src.port());
+                                if !has_other_server {
+                                    return Ok((mapped, NatBehavior::Unknown));
+                                }
+                                first_reply = Some((src, mapped));
+                                second_deadline = Some(Instant::now() + Duration::from_millis(250));
+                            }
+                            Some((first_src, first_mapped)) => {
+                                if src != first_src {
+                                    let behavior = if mapped == first_mapped {
+                                        NatBehavior::EndpointIndependent
+                                    } else {
+                                        NatBehavior::Symmetric
+                                    };
+                                    return Ok((first_mapped, behavior));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -348,10 +411,21 @@ pub fn discover_public_endpoint_on_socket(
                 }
             }
             Err(err) => {
+                if let Some((_, mapped)) = first_reply {
+                    return Ok((mapped, NatBehavior::Unknown));
+                }
                 return Err(format!("STUN UDP receive failed: {err}"));
             }
         }
     }
+}
+
+pub fn discover_public_endpoint_on_socket(
+    socket: &UdpSocket,
+    stun_servers: &[&str],
+    timeout: Duration,
+) -> Result<SocketAddr, String> {
+    probe_nat_behavior_on_socket(socket, stun_servers, timeout).map(|(addr, _)| addr)
 }
 
 /// Discovers the public NAT-mapped `SocketAddr` by binding an IPv4 UDP socket on
@@ -1346,5 +1420,87 @@ mod tests {
         let mut bad_cookie = resp;
         bad_cookie[4] ^= 0x01;
         assert!(!is_stun_binding_success(&bad_cookie));
+    }
+
+    #[test]
+    fn punch_neighbor_targets_clamps_ports_and_dedups() {
+        let base = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 47984);
+        let list = punch_neighbor_targets(base);
+        let ports: Vec<u16> = list.iter().map(SocketAddr::port).collect();
+        assert_eq!(ports, vec![47984, 47985, 47986, 47987, 47988, 47983, 47982]);
+
+        let edge_low = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 1);
+        let low_ports: Vec<u16> = punch_neighbor_targets(edge_low)
+            .iter()
+            .map(SocketAddr::port)
+            .collect();
+        assert_eq!(low_ports, vec![1, 2, 3, 4, 5]);
+
+        let edge_high = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 65534);
+        let high_ports: Vec<u16> = punch_neighbor_targets(edge_high)
+            .iter()
+            .map(SocketAddr::port)
+            .collect();
+        assert_eq!(high_ports, vec![65534, 65535, 65533, 65532]);
+
+        let zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 0);
+        assert!(punch_neighbor_targets(zero).is_empty());
+    }
+
+    #[test]
+    fn probe_nat_behavior_distinguishes_cone_and_symmetric_on_loopback() {
+        let spawn_mock_stun = |reported_port: u16| -> (String, std::thread::JoinHandle<()>) {
+            let srv = UdpSocket::bind("127.0.0.1:0").expect("bind mock stun");
+            srv.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let addr = srv.local_addr().expect("addr").to_string();
+            let handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 128];
+                if let Ok((n, src)) = srv.recv_from(&mut buf) {
+                    if n >= STUN_HEADER_LEN && is_stun_binding_request(&buf[..n]) {
+                        let mut txid = [0u8; 12];
+                        txid.copy_from_slice(&buf[8..20]);
+                        let resp = build_stun_response_with_attrs(
+                            &txid,
+                            &[(
+                                STUN_ATTR_XOR_MAPPED_ADDRESS,
+                                encode_xor_mapped_v4(Ipv4Addr::new(198, 51, 100, 7), reported_port),
+                            )],
+                        );
+                        let _ = srv.send_to(&resp, src);
+                    }
+                }
+            });
+            (addr, handle)
+        };
+
+        // 1. Cone (same external port from both STUN servers)
+        let (s1, h1) = spawn_mock_stun(41000);
+        let (s2, h2) = spawn_mock_stun(41000);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("client sock");
+        let (mapped, behavior) = probe_nat_behavior_on_socket(
+            &sock,
+            &[s1.as_str(), s2.as_str()],
+            Duration::from_secs(2),
+        )
+        .expect("cone probe");
+        assert_eq!(mapped.port(), 41000);
+        assert_eq!(behavior, NatBehavior::EndpointIndependent);
+        let _ = h1.join();
+        let _ = h2.join();
+
+        // 2. Symmetric (different external ports from the two STUN servers)
+        let (s3, h3) = spawn_mock_stun(42000);
+        let (s4, h4) = spawn_mock_stun(42005);
+        let sock2 = UdpSocket::bind("127.0.0.1:0").expect("client sock2");
+        let (_, behavior2) = probe_nat_behavior_on_socket(
+            &sock2,
+            &[s3.as_str(), s4.as_str()],
+            Duration::from_secs(2),
+        )
+        .expect("symmetric probe");
+        assert_eq!(behavior2, NatBehavior::Symmetric);
+        let _ = h3.join();
+        let _ = h4.join();
     }
 }

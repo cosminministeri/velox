@@ -4,6 +4,7 @@ pub mod cloud_punch;
 mod decode;
 mod file_dialog;
 mod gamepad;
+mod i18n;
 mod input_map;
 mod overlay_d2d;
 mod probe;
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use velox_core::abr::QualityProfile;
 use velox_core::cloud_signaling::{
     parse_universal_connect_input, UniversalConnectTarget, DEFAULT_CLOUD_SIGNALING_URL,
 };
+use velox_core::i18n::{set_ui_language, UiLanguage};
 use velox_core::file_sync::{
     generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir, request_pull_stream,
     request_pull_stream_legacy, scan_paths_for_transfer, send_push_stream, send_push_stream_legacy,
@@ -65,6 +67,7 @@ use crate::clipboard::{
 use crate::decode::mf_hw::MfVideoDecoder;
 use crate::file_dialog::default_client_receive_dir;
 use crate::gamepad::GamepadManager;
+use crate::i18n::{pick, tr};
 use crate::overlay_d2d::OverlayResolutionChoice;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::target::{parse_target, TargetEndpoint, TargetParseError};
@@ -82,6 +85,7 @@ const MAX_CANDIDATE_ENDPOINTS: usize = 8;
 const LAN_FAST_TIMEOUT: Duration = Duration::from_millis(2_500);
 const TAILSCALE_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
 const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
+const VIEWER_LOG_MAX_BYTES: u64 = 128 * 1024;
 
 const USAGE: &str = "\
 velox-client - Velox native Windows remote viewer client (PC->PC & PC->Android)
@@ -121,6 +125,7 @@ OPTIONS:
     --no-fec                      Disable Reed-Solomon FEC video packet protection (default)
     --resolution-mode <keep|match|1080p|1440p>
                                   Optional host display resolution mode requested upon connect (default: keep)
+    --lang <it|en>                UI language: Italian (it) or English (en) (alias: --language)
     --no-audio                    Disable WASAPI remote audio playback
     --dry-run                     Validate target/options and probe locally without connecting
     -h, --help                    Print this help message and exit";
@@ -198,6 +203,7 @@ struct ConnectOptions {
     relative_mouse: bool,
     fec_enabled: bool,
     resolution_mode: ResolutionCliMode,
+    language: Option<UiLanguage>,
     dry_run: bool,
 }
 
@@ -230,6 +236,7 @@ impl ConnectOptions {
             relative_mouse: false,
             fec_enabled: false,
             resolution_mode: ResolutionCliMode::Keep,
+            language: None,
             dry_run: false,
         }
     }
@@ -293,6 +300,13 @@ enum ClientError {
     InvalidCloudOption(String),
     #[error("cloud STUN hole-punching error: {0}")]
     CloudPunch(String),
+    #[error(
+        "{}",
+        tr(
+            "NAT simmetrico rilevato (4G/CGNAT o router restrittivo): la connessione diretta è bloccata dalla rete. Usa Tailscale oppure configura un Server Relay UDP nelle Impostazioni."
+        )
+    )]
+    SymmetricNatBlocked,
     #[error("invalid pairing URI or fingerprint: {0}")]
     Security(#[from] SecurityError),
     #[error("invalid --pin value (must be non-empty without control characters)")]
@@ -307,6 +321,8 @@ enum ClientError {
     InvalidRelayOption(String),
     #[error("invalid --resolution-mode value '{0}' (expected: keep, match, 1080p, or 1440p)")]
     InvalidResolutionMode(String),
+    #[error("invalid --lang/--language value '{0}' (expected: it or en)")]
+    InvalidLanguage(String),
     #[error("packetizer self-test failed: {0}")]
     Packetizer(#[from] PacketizerError),
     #[error("protocol self-test failed: {0}")]
@@ -323,12 +339,258 @@ enum ClientError {
     Window(#[from] WindowError),
 }
 
+fn viewer_log_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|p| p.join("AppData").join("Local"))
+        });
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+
+    base.map(|dir| dir.join("Velox").join("velox-viewer.log"))
+}
+
+fn rotated_log_backup_path(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    PathBuf::from(backup)
+}
+
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_log_file_no_reparse(
+    path: &Path,
+    create: bool,
+    append: bool,
+    truncate: bool,
+) -> Option<std::fs::File> {
+    if is_symlink_or_reparse_point(path) {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(create);
+    if append {
+        opts.append(true);
+    }
+    if truncate {
+        opts.truncate(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: never follow a symlink/junction when running elevated.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if let Ok(meta) = file.metadata() {
+            if (meta.file_attributes() & 0x0400) != 0 {
+                return None;
+            }
+        }
+    }
+    Some(file)
+}
+
+struct RotatingLogFile {
+    path: PathBuf,
+    max_bytes: u64,
+    written_bytes: u64,
+    file: Option<std::fs::File>,
+}
+
+impl RotatingLogFile {
+    fn open(path: PathBuf, max_bytes: u64) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            if is_symlink_or_reparse_point(parent) {
+                return None;
+            }
+            if std::fs::create_dir_all(parent).is_err() {
+                return None;
+            }
+            if is_symlink_or_reparse_point(parent) {
+                return None;
+            }
+        }
+        let backup = rotated_log_backup_path(&path);
+        if is_symlink_or_reparse_point(&path) || is_symlink_or_reparse_point(&backup) {
+            return None;
+        }
+        if max_bytes > 0 {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.len() >= max_bytes {
+                    let _ = std::fs::remove_file(&backup);
+                    if std::fs::rename(&path, &backup).is_err() {
+                        let _ = open_log_file_no_reparse(&path, false, false, true);
+                    }
+                }
+            }
+        }
+        let file = open_log_file_no_reparse(&path, true, true, false)?;
+        let written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Some(Self {
+            path,
+            max_bytes,
+            written_bytes,
+            file: Some(file),
+        })
+    }
+
+    fn rotate_in_place(&mut self) -> bool {
+        self.file = None;
+        let backup = rotated_log_backup_path(&self.path);
+        if self
+            .path
+            .parent()
+            .is_some_and(is_symlink_or_reparse_point)
+            || is_symlink_or_reparse_point(&self.path)
+            || is_symlink_or_reparse_point(&backup)
+        {
+            return false;
+        }
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(&self.path, &backup).is_err() {
+            // If a second viewer window holds velox-viewer.log, truncate in place and keep logging.
+            if let Some(file) = open_log_file_no_reparse(&self.path, true, false, true) {
+                self.written_bytes = 0;
+                self.file = Some(file);
+                return true;
+            }
+            return false;
+        }
+        match open_log_file_no_reparse(&self.path, true, true, false) {
+            Some(file) => {
+                self.written_bytes = 0;
+                self.file = Some(file);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write_chunk(&mut self, buf: &[u8]) {
+        use std::io::Write as _;
+        if buf.is_empty() || self.max_bytes == 0 {
+            return;
+        }
+        let chunk_len = buf.len() as u64;
+        if self.written_bytes.saturating_add(chunk_len) > self.max_bytes && !self.rotate_in_place()
+        {
+            return;
+        }
+        if chunk_len > self.max_bytes {
+            return;
+        }
+        if let Some(ref mut f) = self.file {
+            if f.write_all(buf).is_ok() {
+                self.written_bytes = self.written_bytes.saturating_add(chunk_len);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::io::Write as _;
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ViewerLogMakeWriter {
+    log_file: Option<Arc<Mutex<RotatingLogFile>>>,
+}
+
+struct ViewerTeeWriter {
+    log_file: Option<Arc<Mutex<RotatingLogFile>>>,
+}
+
+impl std::io::Write for ViewerTeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(ref log) = self.log_file {
+            if let Ok(mut guard) = log.lock() {
+                guard.write_chunk(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(ref log) = self.log_file {
+            if let Ok(mut guard) = log.lock() {
+                guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ViewerLogMakeWriter {
+    type Writer = ViewerTeeWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ViewerTeeWriter {
+            log_file: self.log_file.clone(),
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let persist = matches!(
+            *meta.level(),
+            tracing::Level::ERROR | tracing::Level::WARN | tracing::Level::INFO
+        );
+        ViewerTeeWriter {
+            log_file: if persist { self.log_file.clone() } else { None },
+        }
+    }
+}
+
 fn init_tracing() {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .try_init();
+    static TRACING_INIT: Once = Once::new();
+    TRACING_INIT.call_once(|| {
+        let env_filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let log_file = if cfg!(test) {
+            None
+        } else {
+            viewer_log_path()
+                .and_then(|path| RotatingLogFile::open(path, VIEWER_LOG_MAX_BYTES))
+                .map(|rot| Arc::new(Mutex::new(rot)))
+        };
+        let make_writer = ViewerLogMakeWriter { log_file };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .try_init();
+    });
 }
 
 fn print_usage() {
@@ -381,6 +643,35 @@ fn parse_resolution_mode_arg(raw: &str) -> Result<ResolutionCliMode, ClientError
         "1440p" | "2560x1440" => Ok(ResolutionCliMode::P1440),
         _ => Err(ClientError::InvalidResolutionMode(raw.to_owned())),
     }
+}
+
+fn parse_language_arg(raw: &str) -> Result<UiLanguage, ClientError> {
+    UiLanguage::parse_str(raw).ok_or_else(|| ClientError::InvalidLanguage(raw.to_owned()))
+}
+
+fn extract_language_hint(args: &[OsString]) -> Option<UiLanguage> {
+    let mut iter = args.iter().skip(1);
+    let mut found = None;
+    while let Some(arg_os) = iter.next() {
+        let Some(arg) = arg_os.to_str() else {
+            continue;
+        };
+        if arg == "--lang" || arg == "--language" {
+            if let Some(raw) = iter.next().and_then(|v| v.to_str()) {
+                if let Some(lang) = UiLanguage::parse_str(raw) {
+                    found = Some(lang);
+                }
+            }
+        } else if let Some(raw) = arg
+            .strip_prefix("--lang=")
+            .or_else(|| arg.strip_prefix("--language="))
+        {
+            if let Some(lang) = UiLanguage::parse_str(raw) {
+                found = Some(lang);
+            }
+        }
+    }
+    found
 }
 
 fn validate_pin(raw: &str) -> Result<String, ClientError> {
@@ -604,26 +895,6 @@ where
         ));
     };
 
-    match first_str {
-        "--check" => match iter.next() {
-            None => return Ok(RunMode::Check),
-            Some(extra) => {
-                return Err(ClientError::UnknownArgument(
-                    extra.to_string_lossy().into_owned(),
-                ))
-            }
-        },
-        "-h" | "--help" => match iter.next() {
-            None => return Ok(RunMode::Help),
-            Some(extra) => {
-                return Err(ClientError::UnknownArgument(
-                    extra.to_string_lossy().into_owned(),
-                ))
-            }
-        },
-        _ => {}
-    }
-
     let mut endpoint: Option<TargetEndpoint> = None;
     let mut endpoints: Vec<TargetEndpoint> = Vec::new();
     let mut raw_endpoints_count: usize = 0;
@@ -650,8 +921,13 @@ where
     let mut relative_mouse = false;
     let mut fec_enabled = false;
     let mut resolution_mode = ResolutionCliMode::Keep;
+    let mut language: Option<UiLanguage> = None;
     let mut dry_run = false;
+    let mut check_requested = false;
+    let mut help_requested = false;
+    let mut has_non_mode_connect_flag = false;
 
+    let _ = first_str;
     let mut current = Some(first);
     while let Some(arg_os) = current.take().or_else(|| iter.next()) {
         let Some(arg) = arg_os.to_str() else {
@@ -659,6 +935,39 @@ where
                 arg_os.to_string_lossy().into_owned(),
             ));
         };
+
+        if arg == "--check" {
+            if help_requested || has_non_mode_connect_flag || check_requested {
+                return Err(ClientError::UnknownArgument(arg.to_owned()));
+            }
+            check_requested = true;
+            continue;
+        } else if arg == "-h" || arg == "--help" {
+            if check_requested || has_non_mode_connect_flag || help_requested {
+                return Err(ClientError::UnknownArgument(arg.to_owned()));
+            }
+            help_requested = true;
+            continue;
+        } else if arg == "--lang" {
+            let raw = take_opt_str(&mut iter, "--lang", false)?;
+            language = Some(parse_language_arg(&raw)?);
+            continue;
+        } else if let Some(raw) = arg.strip_prefix("--lang=") {
+            language = Some(parse_language_arg(raw)?);
+            continue;
+        } else if arg == "--language" {
+            let raw = take_opt_str(&mut iter, "--language", false)?;
+            language = Some(parse_language_arg(&raw)?);
+            continue;
+        } else if let Some(raw) = arg.strip_prefix("--language=") {
+            language = Some(parse_language_arg(raw)?);
+            continue;
+        }
+
+        if check_requested || help_requested {
+            return Err(ClientError::UnknownArgument(arg.to_owned()));
+        }
+        has_non_mode_connect_flag = true;
 
         if arg == "--connect" {
             if endpoint.is_some() {
@@ -838,6 +1147,13 @@ where
         }
     }
 
+    if help_requested {
+        return Ok(RunMode::Help);
+    }
+    if check_requested {
+        return Ok(RunMode::Check);
+    }
+
     if relay_token.is_some() && relay.is_none() {
         return Err(ClientError::InvalidRelayOption(
             "--relay-token requires --relay <host:port>".to_owned(),
@@ -878,6 +1194,7 @@ where
         relative_mouse,
         fec_enabled,
         resolution_mode,
+        language,
         dry_run,
     })))
 }
@@ -1072,7 +1389,12 @@ async fn send_push_with_v017_fallback(
     let (send, recv) = sess
         .open_file_transfer_stream()
         .await
-        .map_err(|err| FileSyncError::Protocol(format!("Connessione stream: {err}")))?;
+        .map_err(|err| {
+            FileSyncError::Protocol(pick(
+                format!("Connessione stream: {err}"),
+                format!("Stream connection: {err}"),
+            ))
+        })?;
 
     match send_push_stream(
         send,
@@ -1096,7 +1418,10 @@ async fn send_push_with_v017_fallback(
             );
             let (legacy_send, legacy_recv) =
                 sess.open_file_transfer_stream().await.map_err(|err| {
-                    FileSyncError::Protocol(format!("Connessione stream fallback: {err}"))
+                    FileSyncError::Protocol(pick(
+                        format!("Connessione stream fallback: {err}"),
+                        format!("Fallback stream connection: {err}"),
+                    ))
                 })?;
             send_push_stream_legacy(
                 legacy_send,
@@ -1130,7 +1455,12 @@ async fn request_pull_with_v017_fallback(
     let (send, recv) = sess
         .open_file_transfer_stream()
         .await
-        .map_err(|err| FileSyncError::Protocol(format!("Connessione stream: {err}")))?;
+        .map_err(|err| {
+            FileSyncError::Protocol(pick(
+                format!("Connessione stream: {err}"),
+                format!("Stream connection: {err}"),
+            ))
+        })?;
 
     match request_pull_stream(
         send,
@@ -1154,7 +1484,10 @@ async fn request_pull_with_v017_fallback(
             );
             let (legacy_send, legacy_recv) =
                 sess.open_file_transfer_stream().await.map_err(|err| {
-                    FileSyncError::Protocol(format!("Connessione stream fallback: {err}"))
+                    FileSyncError::Protocol(pick(
+                        format!("Connessione stream fallback: {err}"),
+                        format!("Fallback stream connection: {err}"),
+                    ))
                 })?;
             request_pull_stream_legacy(
                 legacy_send,
@@ -1217,9 +1550,9 @@ fn spawn_video_decoder_thread(
                         "failed to initialize Media Foundation video decoder"
                     );
                     if initial_codec == CodecId::Av1 {
-                        window_handle.set_file_transfer_toast(
+                        window_handle.set_file_transfer_toast(tr(
                             "Decoder AV1 HW non disponibile su questa GPU",
-                        );
+                        ));
                     }
                     failed_codec = Some(initial_codec);
                     None
@@ -1236,9 +1569,9 @@ fn spawn_video_decoder_thread(
                         "failed to initialize Media Foundation video decoder"
                     );
                     if initial_codec == CodecId::Av1 {
-                        window_handle.set_file_transfer_toast(
+                        window_handle.set_file_transfer_toast(tr(
                             "Decoder AV1 HW non disponibile su questa GPU",
-                        );
+                        ));
                     }
                     failed_codec = Some(initial_codec);
                     None
@@ -1310,9 +1643,9 @@ fn spawn_video_decoder_thread(
                                 "failed to reinitialize Media Foundation video decoder"
                             );
                             if pkt.codec == CodecId::Av1 {
-                                window_handle.set_file_transfer_toast(
+                                window_handle.set_file_transfer_toast(tr(
                                     "Decoder AV1 HW non disponibile su questa GPU",
-                                );
+                                ));
                             }
                             failed_codec = Some(pkt.codec);
                             continue;
@@ -1680,6 +2013,27 @@ fn resolve_cloud_punch_setup(opts: &ConnectOptions) -> CloudPunchSetup {
     )
 }
 
+fn classify_cloud_punch_quic_error(err: TransportError, nat_symmetric: bool) -> ClientError {
+    if is_non_retryable_auth_error(&err) {
+        ClientError::Transport(err)
+    } else if nat_symmetric {
+        ClientError::SymmetricNatBlocked
+    } else {
+        ClientError::Transport(err)
+    }
+}
+
+fn finalize_fallback_error(
+    last_err: Option<ClientError>,
+    symmetric_nat_detected: bool,
+    relay_configured: bool,
+) -> ClientError {
+    if symmetric_nat_detected && !relay_configured {
+        return ClientError::SymmetricNatBlocked;
+    }
+    last_err.unwrap_or(ClientError::MissingConnectTarget)
+}
+
 async fn connect_via_cloud_stun_punch(
     cfg: cloud_punch::CloudPunchConfig,
     cert_sha256: Option<&str>,
@@ -1689,19 +2043,27 @@ async fn connect_via_cloud_stun_punch(
     tried_direct_addrs: &mut HashSet<SocketAddr>,
 ) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), ClientError> {
     let target_id = cfg.target_velox_id.clone();
-    let punch_result =
-        tokio::task::spawn_blocking(move || cloud_punch::prepare_cloud_punched_socket(&cfg))
-            .await
-            .map_err(|err| {
-                ClientError::CloudPunch(format!("cloud STUN punch worker aborted: {err}"))
-            })?;
+    let punch_result = tokio::task::spawn_blocking(move || {
+        cloud_punch::prepare_cloud_punched_socket_with_diagnostics(&cfg)
+    })
+    .await
+    .map_err(|err| {
+        ClientError::CloudPunch(format!("cloud STUN punch worker aborted: {err}"))
+    })?;
 
-    let (prebound_sock, host_pub_addr) = punch_result.map_err(ClientError::CloudPunch)?;
+    let cloud_punch::CloudPunchPrepared {
+        socket: prebound_sock,
+        host_pub_addr,
+        nat_behavior,
+        nat_symmetric,
+    } = punch_result.map_err(ClientError::CloudPunch)?;
     tried_direct_addrs.insert(host_pub_addr);
 
     tracing::info!(
         target_velox_id = %target_id,
         host_pub_addr = %host_pub_addr,
+        nat_behavior = ?nat_behavior,
+        nat_symmetric,
         pinned_tls = cert_sha256.is_some(),
         "connecting QUIC over pre-bound cloud STUN hole-punched socket"
     );
@@ -1730,7 +2092,18 @@ async fn connect_via_cloud_stun_punch(
         .await
     };
 
-    attempt.map_err(ClientError::Transport)
+    attempt.map_err(|err| {
+        let classified = classify_cloud_punch_quic_error(err, nat_symmetric);
+        if matches!(classified, ClientError::SymmetricNatBlocked) {
+            tracing::warn!(
+                target_velox_id = %target_id,
+                host_pub_addr = %host_pub_addr,
+                nat_behavior = ?nat_behavior,
+                "QUIC P2P connect failed after cloud punch under symmetric NAT"
+            );
+        }
+        classified
+    })
 }
 
 async fn connect_via_p2p_signaling(
@@ -1856,6 +2229,7 @@ async fn connect_with_fallbacks(
     let plan = build_connection_plan(opts);
     let mut tried_direct_addrs: HashSet<SocketAddr> = HashSet::new();
     let mut last_err: Option<ClientError> = None;
+    let mut symmetric_nat_detected = false;
 
     // 1. First LAN (RFC1918/local) candidate: fast 2.5s probe when fallbacks exist, normal otherwise.
     if let Some(ref lan_ep) = plan.lan_fast_candidate {
@@ -2012,6 +2386,13 @@ async fn connect_with_fallbacks(
             Err(ClientError::Transport(err)) if is_non_retryable_auth_error(&err) => {
                 return Err(ClientError::Transport(err));
             }
+            Err(ClientError::SymmetricNatBlocked) => {
+                symmetric_nat_detected = true;
+                tracing::warn!(
+                    "cloud STUN hole-punching blocked by symmetric NAT; trying remaining fallback endpoints"
+                );
+                last_err = Some(ClientError::SymmetricNatBlocked);
+            }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -2131,10 +2512,17 @@ async fn connect_with_fallbacks(
         }
     }
 
-    Err(last_err.unwrap_or(ClientError::MissingConnectTarget))
+    Err(finalize_fallback_error(
+        last_err,
+        symmetric_nat_detected,
+        plan.relay.is_some(),
+    ))
 }
 
 fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
+    if let Some(lang) = opts.language {
+        set_ui_language(lang);
+    }
     init_dpi_awareness();
     let caps = probe_capabilities();
     let resolution = format!("{}x{}", caps.primary_width, caps.primary_height);
@@ -2419,7 +2807,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 res.files_count,
                                 res.total_bytes,
                                 res.excluded_dirs_count,
-                                Some("✓ File copiati da Host: premi Ctrl+V sul PC".to_owned()),
+                                Some(tr("✓ File copiati da Host: premi Ctrl+V sul PC").to_owned()),
                             );
                         } else {
                             wh_done.set_file_transfer_success(
@@ -2438,11 +2826,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                 if let Err(err) = handle_incoming_file_sync_stream(send, recv, cfg).await {
                     match err {
                         FileSyncError::Cancelled => {
-                            wh.set_file_transfer_error("Trasferimento annullato");
+                            wh.set_file_transfer_error(tr("Trasferimento annullato"));
                         }
                         other => {
                             tracing::warn!(error = %other, "incoming Host -> Client Ag-Sync stream failed");
-                            wh.set_file_transfer_error(format!("Ricezione fallita: {other}"));
+                            wh.set_file_transfer_error(pick(
+                                format!("Ricezione fallita: {other}"),
+                                format!("Receive failed: {other}"),
+                            ));
                         }
                     }
                 }
@@ -2527,8 +2918,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                             error = %err,
                                             "failed to send SetPrivacyMode to host"
                                         );
-                                        wh.set_file_transfer_toast(format!(
-                                            "Privacy Mode fallita: {err}"
+                                        wh.set_file_transfer_toast(pick(
+                                            format!("Privacy Mode fallita: {err}"),
+                                            format!("Privacy Mode failed: {err}"),
                                         ));
                                     }
                                 });
@@ -2543,8 +2935,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                             error = %err,
                                             "failed to send SetChromaMode to host"
                                         );
-                                        wh.set_file_transfer_toast(format!(
-                                            "Cambio nitidezza fallito: {err}"
+                                        wh.set_file_transfer_toast(pick(
+                                            format!("Cambio nitidezza fallito: {err}"),
+                                            format!("Sharpness switch failed: {err}"),
                                         ));
                                     }
                                 });
@@ -2596,13 +2989,15 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         Ok((send, recv)) => {
                                             match request_list_dir(send, recv, &path).await {
                                                 Ok(resp) => wh.update_remote_dir(resp),
-                                                Err(err) => wh.set_remote_dir_error(format!(
-                                                    "Errore browse: {err}"
+                                                Err(err) => wh.set_remote_dir_error(pick(
+                                                    format!("Errore browse: {err}"),
+                                                    format!("Browse error: {err}"),
                                                 )),
                                             }
                                         }
-                                        Err(err) => wh.set_remote_dir_error(format!(
-                                            "Stream non disponibile: {err}"
+                                        Err(err) => wh.set_remote_dir_error(pick(
+                                            format!("Stream non disponibile: {err}"),
+                                            format!("Stream unavailable: {err}"),
                                         )),
                                     }
                                 });
@@ -2622,9 +3017,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     )
                                     .is_err()
                                 {
-                                    fs_window.set_file_transfer_toast(
+                                    fs_window.set_file_transfer_toast(tr(
                                         "Trasferimento già in corso: attendi o annulla",
-                                    );
+                                    ));
                                     continue;
                                 }
                                 let sess = Arc::clone(&fs_session);
@@ -2651,12 +3046,16 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     let bundle = match scan_res {
                                         Ok(Ok(b)) => b,
                                         Ok(Err(err)) => {
-                                            wh.set_file_transfer_error(format!("Scansione: {err}"));
+                                            wh.set_file_transfer_error(pick(
+                                                format!("Scansione: {err}"),
+                                                format!("Scan: {err}"),
+                                            ));
                                             return;
                                         }
                                         Err(err) => {
-                                            wh.set_file_transfer_error(format!(
-                                                "Scansione interrotta: {err}"
+                                            wh.set_file_transfer_error(pick(
+                                                format!("Scansione interrotta: {err}"),
+                                                format!("Scan interrupted: {err}"),
                                             ));
                                             return;
                                         }
@@ -2666,9 +3065,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         && (bundle.total_bytes > MAX_CLIPBOARD_AUTO_PUSH_BYTES
                                             || bundle.files.len() > MAX_CLIPBOARD_AUTO_PUSH_FILES)
                                     {
-                                        wh.set_file_transfer_toast(
+                                        wh.set_file_transfer_toast(tr(
                                             "File appunti > 256 MiB: trascina sulla finestra",
-                                        );
+                                        ));
                                         return;
                                     }
 
@@ -2711,7 +3110,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         Ok(ack) if ack.ok => {
                                             let toast = if place_in_clipboard {
                                                 Some(
-                                                    "✓ File pronti per Ctrl+V su Host".to_owned(),
+                                                    tr("✓ File pronti per Ctrl+V su Host")
+                                                        .to_owned(),
                                                 )
                                             } else {
                                                 None
@@ -2728,15 +3128,21 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                         Ok(ack) => {
                                             wh.set_file_transfer_error(
                                                 ack.error.unwrap_or_else(|| {
-                                                    "Host ha rifiutato il trasferimento".to_owned()
+                                                    tr("Host ha rifiutato il trasferimento")
+                                                        .to_owned()
                                                 }),
                                             );
                                         }
                                         Err(FileSyncError::Cancelled) => {
-                                            wh.set_file_transfer_error("Trasferimento annullato");
+                                            wh.set_file_transfer_error(tr(
+                                                "Trasferimento annullato",
+                                            ));
                                         }
                                         Err(err) => {
-                                            wh.set_file_transfer_error(format!("Invio fallito: {err}"));
+                                            wh.set_file_transfer_error(pick(
+                                                format!("Invio fallito: {err}"),
+                                                format!("Upload failed: {err}"),
+                                            ));
                                         }
                                     }
                                 });
@@ -2754,9 +3160,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     )
                                     .is_err()
                                 {
-                                    fs_window.set_file_transfer_toast(
+                                    fs_window.set_file_transfer_toast(tr(
                                         "Trasferimento già in corso: attendi o annulla",
-                                    );
+                                    ));
                                     continue;
                                 }
                                 let sess = Arc::clone(&fs_session);
@@ -2778,8 +3184,9 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
 
                                     let dest_dir = default_client_receive_dir();
                                     if let Err(err) = std::fs::create_dir_all(&dest_dir) {
-                                        wh.set_file_transfer_error(format!(
-                                            "Cartella Ricevuti: {err}"
+                                        wh.set_file_transfer_error(pick(
+                                            format!("Cartella Ricevuti: {err}"),
+                                            format!("Received folder: {err}"),
                                         ));
                                         return;
                                     }
@@ -2832,8 +3239,10 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                                     .collect();
                                                 wh.apply_remote_clipboard_files(paths);
                                                 Some(
-                                                    "✓ Scaricato dal PC remoto — pronto per Ctrl+V!"
-                                                        .to_owned(),
+                                                    tr(
+                                                        "✓ Scaricato dal PC remoto — pronto per Ctrl+V!",
+                                                    )
+                                                    .to_owned(),
                                                 )
                                             } else {
                                                 None
@@ -2848,11 +3257,12 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                             );
                                         }
                                         Err(FileSyncError::Cancelled) => {
-                                            wh.set_file_transfer_error("Download annullato");
+                                            wh.set_file_transfer_error(tr("Download annullato"));
                                         }
                                         Err(err) => {
-                                            wh.set_file_transfer_error(format!(
-                                                "Download fallito: {err}"
+                                            wh.set_file_transfer_error(pick(
+                                                format!("Download fallito: {err}"),
+                                                format!("Download failed: {err}"),
                                             ));
                                         }
                                     }
@@ -3056,7 +3466,11 @@ where
     T: Into<OsString>,
 {
     init_tracing();
-    let mode = parse_args(args).map_err(|err| err.to_string())?;
+    let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(lang) = extract_language_hint(&args_vec) {
+        set_ui_language(lang);
+    }
+    let mode = parse_args(args_vec).map_err(|err| err.to_string())?;
     match mode {
         RunMode::Connect(opts) => run_connect_session(*opts).map_err(|err| err.to_string()),
         RunMode::Help => {
@@ -3075,8 +3489,12 @@ where
     T: Into<OsString>,
 {
     init_tracing();
+    let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(lang) = extract_language_hint(&args_vec) {
+        set_ui_language(lang);
+    }
 
-    let mode = match parse_args(args) {
+    let mode = match parse_args(args_vec) {
         Ok(mode) => mode,
         Err(err) => {
             tracing::error!(error = %err, "invalid command-line arguments");
@@ -3312,6 +3730,7 @@ mod tests {
                 relative_mouse: false,
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
+                language: None,
                 dry_run: true,
             }))
         );
@@ -3357,6 +3776,7 @@ mod tests {
                 relative_mouse: false,
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
+                language: None,
                 dry_run: false,
             }))
         );
@@ -3520,6 +3940,7 @@ mod tests {
                 relative_mouse: false,
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
+                language: None,
                 dry_run: false,
             }))
         );
@@ -3562,6 +3983,7 @@ mod tests {
                 relative_mouse: false,
                 fec_enabled: false,
                 resolution_mode: ResolutionCliMode::Keep,
+                language: None,
                 dry_run: false,
             }))
         );
@@ -4612,5 +5034,207 @@ mod tests {
             server.shutdown().await;
             let _ = std::fs::remove_dir_all(&base_dir);
         });
+    }
+
+    #[test]
+    fn parse_args_handles_lang_and_language_flags_and_preserves_default_when_omitted() {
+        use crate::i18n::TestLanguageGuard;
+
+        // Omitted -> language is None (does not overwrite caller's active language).
+        let RunMode::Connect(default_opts) =
+            parse_args(["velox-client", "--connect", "192.168.1.50"]).expect("default connect")
+        else {
+            panic!("expected Connect");
+        };
+        assert_eq!(default_opts.language, None);
+
+        // `--lang en` and `--lang=it`
+        let RunMode::Connect(en_opts) = parse_args([
+            "velox-client",
+            "--connect",
+            "192.168.1.50",
+            "--lang",
+            "en",
+        ])
+        .expect("parse --lang en") else {
+            panic!("expected Connect");
+        };
+        assert_eq!(en_opts.language, Some(UiLanguage::English));
+
+        let RunMode::Connect(it_eq_opts) = parse_args([
+            "velox-client",
+            "--lang=it",
+            "--connect=192.168.1.50",
+        ])
+        .expect("parse --lang=it before --connect") else {
+            panic!("expected Connect");
+        };
+        assert_eq!(it_eq_opts.language, Some(UiLanguage::Italian));
+
+        // Alias `--language en` and `--language=en-US`
+        let RunMode::Connect(alias_opts) = parse_args([
+            "velox-client",
+            "--language",
+            "english",
+            "--connect",
+            "192.168.1.50",
+        ])
+        .expect("parse --language english") else {
+            panic!("expected Connect");
+        };
+        assert_eq!(alias_opts.language, Some(UiLanguage::English));
+
+        let RunMode::Connect(alias_eq_opts) = parse_args([
+            "velox-client",
+            "--connect",
+            "192.168.1.50",
+            "--language=en-US",
+        ])
+        .expect("parse --language=en-US") else {
+            panic!("expected Connect");
+        };
+        assert_eq!(alias_eq_opts.language, Some(UiLanguage::English));
+
+        // Works with --check and --help too.
+        assert_eq!(
+            parse_args(["velox-client", "--lang", "en", "--check"]).expect("--lang en --check"),
+            RunMode::Check
+        );
+        assert_eq!(
+            parse_args(["velox-client", "--check", "--language=it"]).expect("--check --language=it"),
+            RunMode::Check
+        );
+        assert_eq!(
+            parse_args(["velox-client", "--lang=en", "--help"]).expect("--lang=en --help"),
+            RunMode::Help
+        );
+
+        // Rejects unknown languages, missing values, or --lang alone without a connect target.
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "192.168.1.50", "--lang", "fr"]),
+            Err(ClientError::InvalidLanguage(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "192.168.1.50", "--language=de"]),
+            Err(ClientError::InvalidLanguage(_))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "192.168.1.50", "--lang"]),
+            Err(ClientError::MissingOptionValue("--lang"))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--connect", "192.168.1.50", "--language"]),
+            Err(ClientError::MissingOptionValue("--language"))
+        ));
+        assert!(matches!(
+            parse_args(["velox-client", "--lang", "en"]),
+            Err(ClientError::MissingConnectTarget)
+        ));
+
+        // Embedded `run_viewer_in_process`: explicit `--lang` switches UI language; omitted preserves it.
+        {
+            let _guard = TestLanguageGuard::set(UiLanguage::English);
+            assert!(run_viewer_in_process(["velox-viewer", "--check"]).is_ok());
+            assert_eq!(velox_core::i18n::ui_language(), UiLanguage::English);
+
+            assert!(run_viewer_in_process(["velox-viewer", "--lang", "it", "--check"]).is_ok());
+            assert_eq!(velox_core::i18n::ui_language(), UiLanguage::Italian);
+
+            assert!(run_viewer_in_process(["velox-viewer", "--language=en", "--check"]).is_ok());
+            assert_eq!(velox_core::i18n::ui_language(), UiLanguage::English);
+        }
+    }
+
+    #[test]
+    fn symmetric_nat_error_classification_and_bilingual_messages() {
+        use crate::i18n::TestLanguageGuard;
+
+        // Network/timeout error + nat_symmetric=true -> SymmetricNatBlocked.
+        let sym_err = classify_cloud_punch_quic_error(
+            TransportError::Handshake("QUIC client handshake timed out".to_owned()),
+            true,
+        );
+        assert!(matches!(sym_err, ClientError::SymmetricNatBlocked));
+
+        // Auth rejection MUST NOT be masked as SymmetricNatBlocked even under symmetric NAT.
+        let auth_err = classify_cloud_punch_quic_error(TransportError::PairingRejected, true);
+        assert!(matches!(
+            auth_err,
+            ClientError::Transport(TransportError::PairingRejected)
+        ));
+
+        // Non-symmetric NAT keeps original TransportError.
+        let normal_err = classify_cloud_punch_quic_error(
+            TransportError::Connection("timed out".to_owned()),
+            false,
+        );
+        assert!(matches!(normal_err, ClientError::Transport(_)));
+
+        // Without relay, symmetric NAT diagnostic is preserved even if a later direct candidate timed out.
+        let preserved = finalize_fallback_error(
+            Some(ClientError::Transport(TransportError::Connection(
+                "timed out".to_owned(),
+            ))),
+            true,
+            false,
+        );
+        assert!(matches!(preserved, ClientError::SymmetricNatBlocked));
+
+        // Exact IT & EN messages.
+        {
+            let _it = TestLanguageGuard::set(UiLanguage::Italian);
+            assert_eq!(
+                ClientError::SymmetricNatBlocked.to_string(),
+                "NAT simmetrico rilevato (4G/CGNAT o router restrittivo): la connessione diretta è bloccata dalla rete. Usa Tailscale oppure configura un Server Relay UDP nelle Impostazioni."
+            );
+        }
+        {
+            let _en = TestLanguageGuard::set(UiLanguage::English);
+            assert_eq!(
+                ClientError::SymmetricNatBlocked.to_string(),
+                "Symmetric NAT detected (4G/CGNAT or strict router): direct P2P is blocked by your network. Use Tailscale or configure a UDP Relay Server in Settings."
+            );
+        }
+    }
+
+    #[test]
+    fn rotating_viewer_log_rotates_on_startup_and_enforces_size_cap() {
+        let unique = generate_transfer_id();
+        let dir = std::env::temp_dir().join(format!("velox-viewer-log-test-{unique}"));
+        let log_path = dir.join("velox-viewer.log");
+        let backup_path = rotated_log_backup_path(&log_path);
+        assert_eq!(
+            backup_path.file_name().and_then(|n| n.to_str()),
+            Some("velox-viewer.log.1")
+        );
+
+        std::fs::create_dir_all(&dir).expect("create temp log dir");
+        // Seed an oversized pre-existing log (> 128 byte test cap) to verify startup rotation.
+        std::fs::write(&log_path, vec![b'A'; 200]).expect("seed oversized log");
+
+        let mut rot = RotatingLogFile::open(log_path.clone(), 128).expect("open rotating log");
+        assert!(backup_path.is_file(), "oversized log must rotate to .1 at startup");
+        assert_eq!(
+            std::fs::metadata(&backup_path).expect("backup meta").len(),
+            200
+        );
+        assert_eq!(
+            std::fs::metadata(&log_path).expect("fresh log meta").len(),
+            0
+        );
+
+        // Write two 80-byte entries -> second entry triggers runtime rotation to `.1` so live file stays <= 128 bytes.
+        rot.write_chunk(&[b'B'; 80]);
+        rot.flush();
+        assert_eq!(std::fs::metadata(&log_path).expect("meta1").len(), 80);
+
+        rot.write_chunk(&[b'C'; 80]);
+        rot.flush();
+        drop(rot);
+
+        assert_eq!(std::fs::read(&backup_path).expect("read .1"), vec![b'B'; 80]);
+        assert_eq!(std::fs::read(&log_path).expect("read active"), vec![b'C'; 80]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

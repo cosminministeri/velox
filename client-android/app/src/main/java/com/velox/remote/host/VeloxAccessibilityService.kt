@@ -15,6 +15,7 @@ import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.velox.remote.i18n.I18n
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,7 @@ class VeloxAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        I18n.init(this)
         synchronized(instanceLock) {
             activeInstanceRef = WeakReference(this)
             _isConnected.value = true

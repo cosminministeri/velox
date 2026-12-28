@@ -1099,7 +1099,7 @@ mod win_impl {
                             );
                             enabled.store(false, Ordering::Release);
                             if let Some(ref cb) = on_unavailable {
-                                cb("Microfono scollegato");
+                                cb(crate::i18n::tr("Microfono scollegato"));
                             }
                             break;
                         }
@@ -1118,7 +1118,7 @@ mod win_impl {
                         tracing::warn!(error = %err, "WASAPI microphone unavailable; resetting toggle OFF");
                         enabled.store(false, Ordering::Release);
                         if let Some(ref cb) = on_unavailable {
-                            cb("Microfono non disponibile");
+                            cb(crate::i18n::tr("Microfono non disponibile"));
                         }
                         break;
                     }

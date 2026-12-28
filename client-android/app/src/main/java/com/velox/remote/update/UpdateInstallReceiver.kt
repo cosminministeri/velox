@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import androidx.core.content.IntentCompat
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +46,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent == null || !intent.hasExtra(PackageInstaller.EXTRA_STATUS)) return
+        I18n.init(context)
 
         val status = intent.getIntExtra(
             PackageInstaller.EXTRA_STATUS,
@@ -62,7 +66,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                 if (confirmIntent == null) {
                     UpdateInstallBus.publish(
                         UpdateInstallEvent.Failed(
-                            "Impossibile aprire la finestra di conferma installazione Android.",
+                            tr("Impossibile aprire la finestra di conferma installazione Android."),
                         ),
                     )
                     return
@@ -74,19 +78,19 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                 } catch (_: ActivityNotFoundException) {
                     UpdateInstallBus.publish(
                         UpdateInstallEvent.Failed(
-                            "Installer di sistema Android non disponibile.",
+                            tr("Installer di sistema Android non disponibile."),
                         ),
                     )
                 } catch (_: SecurityException) {
                     UpdateInstallBus.publish(
                         UpdateInstallEvent.Failed(
-                            "Conferma installazione bloccata dal sistema.",
+                            tr("Conferma installazione bloccata dal sistema."),
                         ),
                     )
                 } catch (_: RuntimeException) {
                     UpdateInstallBus.publish(
                         UpdateInstallEvent.Failed(
-                            "Impossibile avviare la conferma installazione Android.",
+                            tr("Impossibile avviare la conferma installazione Android."),
                         ),
                     )
                 }
@@ -100,14 +104,14 @@ class UpdateInstallReceiver : BroadcastReceiver() {
 
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 UpdateInstallBus.publish(
-                    UpdateInstallEvent.Failed("Installazione annullata."),
+                    UpdateInstallEvent.Failed(tr("Installazione annullata.")),
                 )
             }
 
             PackageInstaller.STATUS_FAILURE_CONFLICT -> {
                 UpdateInstallBus.publish(
                     UpdateInstallEvent.Failed(
-                        "Conflitto firma/pacchetto: disinstalla la vecchia versione di Velox e installa l'APK aggiornato.",
+                        tr("Conflitto firma/pacchetto: disinstalla la vecchia versione di Velox e installa l'APK aggiornato."),
                     ),
                 )
             }
@@ -115,7 +119,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_FAILURE_STORAGE -> {
                 UpdateInstallBus.publish(
                     UpdateInstallEvent.Failed(
-                        "Spazio di archiviazione insufficiente per installare l'aggiornamento.",
+                        tr("Spazio di archiviazione insufficiente per installare l'aggiornamento."),
                     ),
                 )
             }
@@ -123,27 +127,27 @@ class UpdateInstallReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_FAILURE_BLOCKED -> {
                 UpdateInstallBus.publish(
                     UpdateInstallEvent.Failed(
-                        "Installazione bloccata da Android / Play Protect. Tocca 'Ulteriori dettagli -> Installa comunque'.",
+                        tr("Installazione bloccata da Android / Play Protect. Tocca 'Ulteriori dettagli -> Installa comunque'."),
                     ),
                 )
             }
 
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> {
                 UpdateInstallBus.publish(
-                    UpdateInstallEvent.Failed("APK incompatibile con questo dispositivo."),
+                    UpdateInstallEvent.Failed(tr("APK incompatibile con questo dispositivo.")),
                 )
             }
 
             PackageInstaller.STATUS_FAILURE_INVALID -> {
                 UpdateInstallBus.publish(
-                    UpdateInstallEvent.Failed("File APK corrotto o non valido."),
+                    UpdateInstallEvent.Failed(tr("File APK corrotto o non valido.")),
                 )
             }
 
             else -> {
-                val detail = statusMsg ?: "codice $status"
+                val detail = statusMsg ?: trf("codice %d", status)
                 UpdateInstallBus.publish(
-                    UpdateInstallEvent.Failed("Installazione fallita: $detail"),
+                    UpdateInstallEvent.Failed(trf("Installazione fallita: %s", detail)),
                 )
             }
         }

@@ -18,6 +18,9 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.i18n.I18n
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +164,7 @@ object AppUpdater {
     fun resumePendingInstallIfPermitted(context: Context): InstallResult? {
         if (installCommitInProgress.get()) return null
         val appContext = context.applicationContext ?: context
+        I18n.init(appContext)
         val pending = synchronized(pendingInstallLock) {
             val path = pendingInstallApkPath ?: return null
             val file = File(path)
@@ -341,20 +345,20 @@ object AppUpdater {
 
         val ghCode = (githubResult as? SourceProbeResult.Failed)?.httpCode
         val errorMessage = when {
-            ghCode == 401 -> "Token GitHub non valido o scaduto."
+            ghCode == 401 -> tr("Token GitHub non valido o scaduto.")
             ghCode == 403 -> if (normalizedToken != null) {
-                "Accesso GitHub negato (HTTP 403): verifica permessi del token."
+                tr("Accesso GitHub negato (HTTP 403): verifica permessi del token.")
             } else {
-                "Accesso GitHub negato (HTTP 403): riprova più tardi o imposta un token."
+                tr("Accesso GitHub negato (HTTP 403): riprova più tardi o imposta un token.")
             }
-            ghCode == 429 -> "Limite richieste GitHub raggiunto (HTTP 429): riprova più tardi."
+            ghCode == 429 -> tr("Limite richieste GitHub raggiunto (HTTP 429): riprova più tardi.")
             ghCode == 404 -> if (normalizedToken == null) {
-                "Nessun PC Velox raggiungibile su LAN/Tailscale (apri Velox sul PC o imposta un GitHub Token)."
+                tr("Nessun PC Velox raggiungibile su LAN/Tailscale (apri Velox sul PC o imposta un GitHub Token).")
             } else {
-                "Nessun PC Velox raggiungibile e nessuna release trovata su GitHub."
+                tr("Nessun PC Velox raggiungibile e nessuna release trovata su GitHub.")
             }
-            ghCode != null -> "Controllo fallito: nessun PC raggiungibile (GitHub HTTP $ghCode)."
-            else -> "Controllo fallito: rete non raggiungibile."
+            ghCode != null -> trf("Controllo fallito: nessun PC raggiungibile (GitHub HTTP %d).", ghCode)
+            else -> tr("Controllo fallito: rete non raggiungibile.")
         }
         UpdateCheckResult.Error(errorMessage)
     }
@@ -368,7 +372,7 @@ object AppUpdater {
         val normalizedToken = VeloxPrefs.normalizeGitHubToken(githubToken)
         val expectedSha256 = update.sha256?.let(::normalizeSha256Hex)
         if (update.sha256 != null && expectedSha256 == null) {
-            throw IOException("Checksum SHA-256 non valido nel manifest.")
+            throw IOException(tr("Checksum SHA-256 non valido nel manifest."))
         }
 
         val initialUrl = validateDownloadUrl(
@@ -376,12 +380,12 @@ object AppUpdater {
             allowPrivateHttp = !update.useGitHubAuth,
         )
         if (initialUrl.protocol.equals("http", ignoreCase = true) && expectedSha256 == null) {
-            throw IOException("Checksum SHA-256 obbligatorio per aggiornamenti HTTP locali.")
+            throw IOException(tr("Checksum SHA-256 obbligatorio per aggiornamenti HTTP locali."))
         }
         if (update.sourceLabel == SOURCE_VELOX_CLOUD &&
             (!update.downloadUrl.startsWith(ALLOWED_CLOUD_APK_URL_PREFIX) || expectedSha256 == null)
         ) {
-            throw IOException("Manifest Cloud non valido: URL o SHA-256 mancanti.")
+            throw IOException(tr("Manifest Cloud non valido: URL o SHA-256 mancanti."))
         }
         val allowRedirects = initialUrl.protocol.equals("https", ignoreCase = true)
 
@@ -400,7 +404,7 @@ object AppUpdater {
 
             try {
                 val http = (currentUrl.openConnection() as? HttpURLConnection)
-                    ?: throw IOException("Impossibile aprire la connessione di download.")
+                    ?: throw IOException(tr("Impossibile aprire la connessione di download."))
                 conn = http
                 cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
                     if (cause != null) {
@@ -426,16 +430,16 @@ object AppUpdater {
                 val status = http.responseCode
                 if (status in REDIRECT_STATUS_CODES) {
                     if (!allowRedirects) {
-                        throw IOException("Redirect non consentito dal server locale.")
+                        throw IOException(tr("Redirect non consentito dal server locale."))
                     }
                     if (redirects >= MAX_REDIRECTS) {
-                        throw IOException("Troppi redirect durante il download.")
+                        throw IOException(tr("Troppi redirect durante il download."))
                     }
                     val location = http.getHeaderField("Location")?.trim().orEmpty()
                     if (!location.startsWith("https://", ignoreCase = true) ||
                         location.any { it.isISOControl() || it.isWhitespace() }
                     ) {
-                        throw IOException("Redirect non HTTPS rifiutato.")
+                        throw IOException(tr("Redirect non HTTPS rifiutato."))
                     }
                     redirectLocation = location
                 } else if (status !in 200..299) {
@@ -443,7 +447,7 @@ object AppUpdater {
                 } else {
                     val contentLength = http.contentLengthLong
                     if (contentLength > MAX_APK_BYTES) {
-                        throw IOException("Pacchetto APK troppo grande (limite 80 MB).")
+                        throw IOException(tr("Pacchetto APK troppo grande (limite 80 MB)."))
                     }
                     val declaredTotal = contentLength.takeIf { it > 0L }
                         ?: update.sizeBytes?.takeIf { it in 1L..MAX_APK_BYTES }
@@ -451,7 +455,7 @@ object AppUpdater {
                     val appContext = context.applicationContext ?: context
                     val updatesDir = File(appContext.cacheDir, UPDATES_SUBDIR)
                     if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-                        throw IOException("Impossibile preparare la cartella aggiornamenti.")
+                        throw IOException(tr("Impossibile preparare la cartella aggiornamenti."))
                     }
                     val partFile = File(updatesDir, APK_PART_NAME)
                     val finalFile = File(updatesDir, APK_FINAL_NAME)
@@ -478,7 +482,7 @@ object AppUpdater {
 
                                     totalRead += read.toLong()
                                     if (totalRead > MAX_APK_BYTES) {
-                                        throw IOException("Pacchetto APK oltre il limite di 80 MB.")
+                                        throw IOException(tr("Pacchetto APK oltre il limite di 80 MB."))
                                     }
 
                                     if (magicFilled < 4) {
@@ -486,7 +490,7 @@ object AppUpdater {
                                         System.arraycopy(buffer, 0, magic, magicFilled, needed)
                                         magicFilled += needed
                                         if (magicFilled == 4 && !isZipMagic(magic)) {
-                                            throw IOException("File scaricato non valido (non è un APK).")
+                                            throw IOException(tr("File scaricato non valido (non è un APK)."))
                                         }
                                     }
 
@@ -514,13 +518,13 @@ object AppUpdater {
                         currentCoroutineContext().ensureActive()
 
                         if (magicFilled < 4 || !isZipMagic(magic)) {
-                            throw IOException("File scaricato incompleto o non è un APK valido.")
+                            throw IOException(tr("File scaricato incompleto o non è un APK valido."))
                         }
                         if (contentLength > 0L && totalRead != contentLength) {
-                            throw IOException("Download incompleto.")
+                            throw IOException(tr("Download incompleto."))
                         }
                         if (update.sizeBytes != null && update.sizeBytes > 0L && totalRead != update.sizeBytes) {
-                            throw IOException("Dimensione APK diversa da quella attesa.")
+                            throw IOException(tr("Dimensione APK diversa da quella attesa."))
                         }
 
                         if (expectedSha256 != null) {
@@ -530,7 +534,7 @@ object AppUpdater {
                                 expectedSha256.toByteArray(Charsets.US_ASCII),
                             )
                             if (!match) {
-                                throw IOException("Verifica integrità SHA-256 fallita.")
+                                throw IOException(tr("Verifica integrità SHA-256 fallita."))
                             }
                         }
 
@@ -539,7 +543,7 @@ object AppUpdater {
                                 finalFile.delete()
                             }
                             if (!partFile.renameTo(finalFile)) {
-                                throw IOException("Impossibile finalizzare il file APK.")
+                                throw IOException(tr("Impossibile finalizzare il file APK."))
                             }
                         }
                     } catch (e: CancellationException) {
@@ -548,7 +552,7 @@ object AppUpdater {
                     } catch (e: Throwable) {
                         partFile.delete()
                         if (!currentCoroutineContext().isActive) {
-                            throw CancellationException("Download annullato")
+                            throw CancellationException(tr("Download annullato"))
                         }
                         throw e
                     }
@@ -560,7 +564,7 @@ object AppUpdater {
                 throw e
             } catch (e: IOException) {
                 if (!currentCoroutineContext().isActive) {
-                    throw CancellationException("Download annullato")
+                    throw CancellationException(tr("Download annullato"))
                 }
                 throw e
             } finally {
@@ -576,7 +580,7 @@ object AppUpdater {
             )
             redirects += 1
         }
-        throw IOException("Troppi redirect durante il download.")
+        throw IOException(tr("Troppi redirect durante il download."))
     }
 
     fun launchApkInstall(
@@ -587,12 +591,12 @@ object AppUpdater {
     ): InstallResult {
         if (!apkFile.isFile || apkFile.length() < 4L) {
             clearPendingInstall()
-            return InstallResult.Error("Pacchetto APK non trovato.")
+            return InstallResult.Error(tr("Pacchetto APK non trovato."))
         }
         val cleanExpectedSha = if (expectedSha256 != null) {
             normalizeSha256Hex(expectedSha256) ?: run {
                 clearPendingInstall()
-                return InstallResult.Error("Checksum SHA-256 atteso non valido.")
+                return InstallResult.Error(tr("Checksum SHA-256 atteso non valido."))
             }
         } else {
             null
@@ -603,11 +607,11 @@ object AppUpdater {
         val archiveInfo = getArchivePackageInfoWithSigners(pm, apkFile.absolutePath)
         if (archiveInfo == null || archiveInfo.packageName != appContext.packageName) {
             clearPendingInstall()
-            return InstallResult.Error("Pacchetto APK non valido per Velox.")
+            return InstallResult.Error(tr("Pacchetto APK non valido per Velox."))
         }
 
         val installedInfo = getInstalledPackageInfoWithSigners(pm, appContext.packageName)
-            ?: return InstallResult.Error("Impossibile verificare i dati dell'app installata.")
+            ?: return InstallResult.Error(tr("Impossibile verificare i dati dell'app installata."))
         val currentVerName = installedInfo.versionName?.trim().takeUnless { it.isNullOrEmpty() } ?: "0.0.0"
         val currentVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo)
         val archiveVerName = archiveInfo.versionName?.trim().takeUnless { it.isNullOrEmpty() } ?: "0.0.0"
@@ -620,8 +624,12 @@ object AppUpdater {
             val cleanArchiveVer = archiveVerName.removePrefix("v").removePrefix("V")
             val cleanCurrentVer = currentVerName.removePrefix("v").removePrefix("V")
             return InstallResult.Error(
-                "Il file scaricato contiene la v$cleanArchiveVer (versione $archiveVersionCode), " +
-                    "non più recente della v$cleanCurrentVer installata. Riprova tra poco o aggiorna da GitHub.",
+                trf(
+                    "Il file scaricato contiene la v%s (versione %d), non più recente della v%s installata. Riprova tra poco o aggiorna da GitHub.",
+                    cleanArchiveVer,
+                    archiveVersionCode,
+                    cleanCurrentVer,
+                ),
             )
         }
 
@@ -634,8 +642,11 @@ object AppUpdater {
                 val cleanArchiveVer = archiveVerName.removePrefix("v").removePrefix("V")
                 val cleanLabel = expectedClean.removePrefix("v").removePrefix("V")
                 return InstallResult.Error(
-                    "Il file scaricato contiene la v$cleanArchiveVer invece della v$cleanLabel attesa. " +
-                        "Riprova tra poco o aggiorna da GitHub.",
+                    trf(
+                        "Il file scaricato contiene la v%s invece della v%s attesa. Riprova tra poco o aggiorna da GitHub.",
+                        cleanArchiveVer,
+                        cleanLabel,
+                    ),
                 )
             }
         }
@@ -645,7 +656,7 @@ object AppUpdater {
         if (installedSigners.isEmpty() || archiveSigners.isEmpty() || installedSigners != archiveSigners) {
             clearPendingInstall()
             return InstallResult.Error(
-                "Firma APK diversa da quella installata: disinstalla Velox e installa manualmente l'APK da GitHub.",
+                tr("Firma APK diversa da quella installata: disinstalla Velox e installa manualmente l'APK da GitHub."),
             )
         }
 
@@ -668,10 +679,10 @@ object AppUpdater {
                 InstallResult.NeedsInstallPermission
             } catch (_: ActivityNotFoundException) {
                 clearPendingInstall()
-                InstallResult.Error("Impossibile aprire le impostazioni origini sconosciute.")
+                InstallResult.Error(tr("Impossibile aprire le impostazioni origini sconosciute."))
             } catch (_: SecurityException) {
                 clearPendingInstall()
-                InstallResult.Error("Permesso di installazione bloccato dal sistema.")
+                InstallResult.Error(tr("Permesso di installazione bloccato dal sistema."))
             }
         }
 
@@ -747,11 +758,11 @@ object AppUpdater {
         val installer = appContext.packageManager.packageInstaller
         val apkSize = apkFile.length()
         if (!apkFile.isFile || apkSize < 4L) {
-            return InstallResult.Error("Pacchetto APK non trovato.")
+            return InstallResult.Error(tr("Pacchetto APK non trovato."))
         }
         if (expectedSha256 != null && !verifyFileSha256(apkFile, expectedSha256)) {
             cleanupUpdateCache(appContext)
-            return InstallResult.Error("Verifica integrità SHA-256 dell'APK fallita prima dell'installazione.")
+            return InstallResult.Error(tr("Verifica integrità SHA-256 dell'APK fallita prima dell'installazione."))
         }
 
         val params = PackageInstaller.SessionParams(
@@ -865,7 +876,7 @@ object AppUpdater {
                 apkFile,
             )
         } catch (_: IllegalArgumentException) {
-            return InstallResult.Error("Percorso APK non condivisibile con FileProvider.")
+            return InstallResult.Error(tr("Percorso APK non condivisibile con FileProvider."))
         }
 
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -893,7 +904,7 @@ object AppUpdater {
         }
         return try {
             if (latch.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                outcome[0] ?: InstallResult.Error("Installazione interrotta.")
+                outcome[0] ?: InstallResult.Error(tr("Installazione interrotta."))
             } else if (started.compareAndSet(false, true)) {
                 startFallbackInstallActivity(appContext, installIntent)
             } else {
@@ -901,7 +912,7 @@ object AppUpdater {
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            InstallResult.Error("Installazione interrotta.")
+            InstallResult.Error(tr("Installazione interrotta."))
         }
     }
 
@@ -912,9 +923,9 @@ object AppUpdater {
         appContext.startActivity(installIntent)
         InstallResult.Launched
     } catch (_: ActivityNotFoundException) {
-        InstallResult.Error("Installer di sistema non disponibile.")
+        InstallResult.Error(tr("Installer di sistema non disponibile."))
     } catch (_: SecurityException) {
-        InstallResult.Error("Installazione bloccata dal sistema.")
+        InstallResult.Error(tr("Installazione bloccata dal sistema."))
     }
 
     private fun getInstalledPackageInfoWithSigners(
@@ -1357,26 +1368,26 @@ object AppUpdater {
         val url = try {
             URL(rawUrl.trim())
         } catch (_: IOException) {
-            throw IOException("URL aggiornamento non valido.")
+            throw IOException(tr("URL aggiornamento non valido."))
         } catch (_: IllegalArgumentException) {
-            throw IOException("URL aggiornamento non valido.")
+            throw IOException(tr("URL aggiornamento non valido."))
         }
         val scheme = url.protocol.lowercase(Locale.US)
         if (scheme == "https") {
             if (url.host.isNullOrBlank()) {
-                throw IOException("Host HTTPS non valido.")
+                throw IOException(tr("Host HTTPS non valido."))
             }
             return url
         }
         if (scheme == "http" && allowPrivateHttp) {
             val host = normalizeAllowedPrivateIpv4(url.host)
-                ?: throw IOException("Download HTTP consentito solo su IP LAN o Tailscale.")
+                ?: throw IOException(tr("Download HTTP consentito solo su IP LAN o Tailscale."))
             if (url.port != PC_UPDATE_PORT || !isSafePcUpdatePath(url.path)) {
-                throw IOException("Percorso aggiornamento locale non valido.")
+                throw IOException(tr("Percorso aggiornamento locale non valido."))
             }
             return URL("http", host, PC_UPDATE_PORT, url.path)
         }
-        throw IOException("Protocollo download non consentito.")
+        throw IOException(tr("Protocollo download non consentito."))
     }
 
     private fun isSafePcUpdatePath(path: String): Boolean {
@@ -1485,10 +1496,10 @@ object AppUpdater {
     }
 
     private fun friendlyDownloadHttpError(status: Int): String = when (status) {
-        401, 403 -> "Accesso negato (HTTP $status): verifica il GitHub Token."
-        404 -> "Pacchetto APK non trovato (HTTP 404)."
-        429 -> "Limite richieste GitHub raggiunto (HTTP 429)."
-        else -> "Errore download aggiornamento (HTTP $status)."
+        401, 403 -> trf("Accesso negato (HTTP %d): verifica il GitHub Token.", status)
+        404 -> tr("Pacchetto APK non trovato (HTTP 404).")
+        429 -> tr("Limite richieste GitHub raggiunto (HTTP 429).")
+        else -> trf("Errore download aggiornamento (HTTP %d).", status)
     }
 
     private fun JSONObject.optNonNullString(key: String): String? {

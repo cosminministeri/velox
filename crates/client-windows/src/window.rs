@@ -2008,8 +2008,10 @@ mod win_impl {
                         slot.status.finished = false;
                         slot.status.success = false;
                         slot.status.error = None;
-                        slot.status.toast_text =
-                            Some(format!("Invio {} file appunti verso Host...", paths.len()));
+                        slot.status.toast_text = Some(crate::i18n::pick(
+                            format!("Invio {} file appunti verso Host...", paths.len()),
+                            format!("Sending {} clipboard file(s) to Host...", paths.len()),
+                        ));
                         slot.sync_toast_deadline(std::time::Instant::now());
                     }
                 }
@@ -2422,7 +2424,9 @@ mod win_impl {
     fn toggle_microphone(hwnd: HWND) {
         let toggled = with_state_mut(hwnd, |state| {
             let Some(ref flag) = state.mic_enabled_flag else {
-                state.shared.set_toast("Microfono non disponibile");
+                state
+                    .shared
+                    .set_toast(crate::i18n::tr("Microfono non disponibile"));
                 return None;
             };
             let next = !flag.load(Ordering::Acquire);
@@ -2682,7 +2686,9 @@ mod win_impl {
                 let cleared = with_state(hwnd, |state| {
                     let had = state.shared.clear_clipboard_history();
                     if had {
-                        state.shared.set_toast("Cronologia appunti svuotata");
+                        state
+                            .shared
+                            .set_toast(crate::i18n::tr("Cronologia appunti svuotata"));
                     }
                     had
                 })
@@ -2770,7 +2776,7 @@ mod win_impl {
                                 }
                             });
                         }
-                        shared.set_toast("Appunti remoti non supportati");
+                        shared.set_toast(crate::i18n::tr("Appunti remoti non supportati"));
                         sync_overlay(hwnd);
                     } else {
                         let hash = velox_core::audio::clipboard_hash(&text);
@@ -2803,14 +2809,14 @@ mod win_impl {
                         match send_res {
                             Ok(()) => {
                                 let _ = shared.record_clipboard_history(&text, false);
-                                shared.set_toast("Appunto inviato al PC");
+                                shared.set_toast(crate::i18n::tr("Appunto inviato al PC"));
                             }
                             Err(err) => {
                                 tracing::warn!(
                                     error = %err,
                                     "failed to send clipboard history entry to remote PC"
                                 );
-                                shared.set_toast("Errore invio appunto");
+                                shared.set_toast(crate::i18n::tr("Errore invio appunto"));
                             }
                         }
                         sync_overlay(hwnd);
@@ -2836,14 +2842,14 @@ mod win_impl {
                     match velox_core::protocol::validate_safe_http_url(&text) {
                         Ok(clean_url) => match session.send_open_url(clean_url) {
                             Ok(()) => {
-                                shared.set_toast("Link aperto sul PC");
+                                shared.set_toast(crate::i18n::tr("Link aperto sul PC"));
                             }
                             Err(err) => {
                                 tracing::warn!(
                                     error = %err,
                                     "failed to send OpenUrl command to remote PC"
                                 );
-                                shared.set_toast("Impossibile aprire link sul PC");
+                                shared.set_toast(crate::i18n::tr("Impossibile aprire link sul PC"));
                             }
                         },
                         Err(err) => {
@@ -2851,7 +2857,7 @@ mod win_impl {
                                 error = %err,
                                 "blocked unsafe URL from clipboard history"
                             );
-                            shared.set_toast("URL non sicuro bloccato");
+                            shared.set_toast(crate::i18n::tr("URL non sicuro bloccato"));
                         }
                     }
                     sync_overlay(hwnd);

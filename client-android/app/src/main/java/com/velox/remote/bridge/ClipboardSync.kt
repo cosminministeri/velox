@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.FileProvider
 import androidx.core.graphics.scale
+import com.velox.remote.i18n.tr
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -184,7 +185,7 @@ class ClipboardSync(
             val written = try {
                 val manager = clipboardManager
                 if (manager != null) {
-                    manager.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
+                    manager.setPrimaryClip(ClipData.newPlainText(tr(CLIP_LABEL), text))
                     true
                 } else {
                     false
@@ -269,7 +270,7 @@ class ClipboardSync(
                     if (manager != null) {
                         val clip = ClipData.newUri(
                             appContext.contentResolver,
-                            CLIP_IMAGE_LABEL,
+                            tr(CLIP_IMAGE_LABEL),
                             contentUri,
                         )
                         manager.setPrimaryClip(clip)
@@ -585,8 +586,8 @@ class ClipboardSync(
     }
 
     private companion object {
-        private const val CLIP_LABEL = "Velox Clipboard"
-        private const val CLIP_IMAGE_LABEL = "Velox Image"
+        private const val CLIP_LABEL = "Appunti Velox"
+        private const val CLIP_IMAGE_LABEL = "Immagine Velox"
         private const val CLIPBOARD_CACHE_SUBDIR = "clipboard"
         private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private const val MAX_CLIPBOARD_CHARS = 2_097_152

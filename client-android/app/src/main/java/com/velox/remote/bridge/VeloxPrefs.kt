@@ -15,6 +15,8 @@ import com.velox.remote.ffi.parseUserTagFfi
 import com.velox.remote.ffi.sanitizeDeviceNameFfi
 import com.velox.remote.ffi.sanitizeUsernameFfi
 import com.velox.remote.ffi.validateUsernameFfi
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -978,9 +980,9 @@ object VeloxPrefs {
         val validation = try {
             validateUsernameFfi(newUsername)
         } catch (e: LinkageError) {
-            return Result.failure(IllegalStateException("Core nativo non pronto: ${e.message ?: "LinkageError"}"))
+            return Result.failure(IllegalStateException(trf("Core nativo non pronto: %s", e.message ?: "LinkageError")))
         } catch (e: RuntimeException) {
-            return Result.failure(IllegalStateException(e.message ?: "Errore validazione username"))
+            return Result.failure(IllegalStateException(e.message ?: tr("Errore validazione username")))
         }
 
         if (!validation.ok) {
@@ -1032,11 +1034,11 @@ object VeloxPrefs {
                     generateUniqueUserTagFfi(validName, effectiveCert, avoidTags, avoidCodes)
                 } catch (e: LinkageError) {
                     return@synchronized Result.failure(
-                        IllegalStateException("Core nativo non pronto: ${e.message ?: "LinkageError"}"),
+                        IllegalStateException(trf("Core nativo non pronto: %s", e.message ?: "LinkageError")),
                     )
                 } catch (e: RuntimeException) {
                     return@synchronized Result.failure(
-                        IllegalStateException(e.message ?: "Impossibile generare un nuovo tag"),
+                        IllegalStateException(e.message ?: tr("Impossibile generare un nuovo tag")),
                     )
                 }
                 val parsedCode = try {
@@ -1045,7 +1047,7 @@ object VeloxPrefs {
                     null
                 } ?: extractCode5(generated)
                 sanitizeCode5(parsedCode) ?: return@synchronized Result.failure(
-                    IllegalStateException("Formato tag generato non valido."),
+                    IllegalStateException(tr("Formato tag generato non valido.")),
                 )
             }
 
@@ -1645,13 +1647,13 @@ object VeloxPrefs {
         val lower = raw?.lowercase(Locale.US).orEmpty()
         return when {
             "3..=24" in lower || "2..=24" in lower || "characters" in lower || "empty" in lower ->
-                "Lo username deve avere tra 3 e 24 caratteri."
+                tr("Lo username deve avere tra 3 e 24 caratteri.")
             "start with" in lower ->
-                "Lo username deve iniziare con una lettera o un numero."
+                tr("Lo username deve iniziare con una lettera o un numero.")
             "control" in lower ->
-                "Lo username contiene caratteri non consentiti."
+                tr("Lo username contiene caratteri non consentiti.")
             else ->
-                "Usa solo lettere, numeri, '_' o '-' (3–24 caratteri)."
+                tr("Usa solo lettere, numeri, '_' o '-' (3–24 caratteri).")
         }
     }
 

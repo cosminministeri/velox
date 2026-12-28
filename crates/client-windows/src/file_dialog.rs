@@ -207,9 +207,10 @@ mod win_impl {
 
     /// Opens the native Win32 multi-file picker on a dedicated STA thread and returns selected paths.
     pub fn pick_files_to_send(_owner: HWND) -> Vec<PathBuf> {
+        let title = crate::i18n::tr("Velox Ag-Sync — Seleziona file da inviare");
         thread::Builder::new()
             .name("velox-file-picker".to_owned())
-            .spawn(|| pick_files_on_current_sta_thread("Velox Ag-Sync — Seleziona file da inviare"))
+            .spawn(move || pick_files_on_current_sta_thread(title))
             .ok()
             .and_then(|jh| jh.join().ok())
             .unwrap_or_default()
@@ -217,13 +218,10 @@ mod win_impl {
 
     /// Opens the native Win32 folder picker on a dedicated STA thread and returns the chosen directory.
     pub fn pick_folder_to_send(_owner: HWND) -> Option<PathBuf> {
+        let title = crate::i18n::tr("Velox Ag-Sync — Seleziona cartella progetto da inviare");
         thread::Builder::new()
             .name("velox-folder-picker".to_owned())
-            .spawn(|| {
-                pick_folder_on_current_sta_thread(
-                    "Velox Ag-Sync — Seleziona cartella progetto da inviare",
-                )
-            })
+            .spawn(move || pick_folder_on_current_sta_thread(title))
             .ok()
             .and_then(|jh| jh.join().ok())
             .flatten()

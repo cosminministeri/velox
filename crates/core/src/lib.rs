@@ -5,6 +5,7 @@ pub mod cloud_signaling;
 pub mod fec;
 pub mod file_sync;
 pub mod friends;
+pub mod i18n;
 pub mod mdns;
 pub mod nat;
 pub mod packetizer;

@@ -44,6 +44,8 @@ import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
 import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.ffi.validateHttpUrlFfi
+import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import com.velox.remote.tile.VeloxTileBridge
 import com.velox.remote.video.HardwareDecoder
 import java.io.File
@@ -598,15 +600,15 @@ class ActiveClientSession private constructor(
                 height = height.toInt(),
                 pngBytes = pngBytes,
             )
-            postTransferNotice("Immagine copiata negli appunti")
+            postTransferNotice(tr("Immagine copiata negli appunti"))
         }
 
         override fun onFileReceived(rootName: String, savedPath: String, filesCount: UInt) {
             if (closed.get()) return
             val count = filesCount.toInt().coerceAtLeast(1)
-            val label = rootName.ifBlank { "file" }
-            val countLabel = if (count == 1) "1 file" else "$count file"
-            postTransferNotice("Ricevuto $label ($countLabel)")
+            val label = rootName.ifBlank { tr("file") }
+            val countLabel = if (count == 1) tr("1 file") else trf("%d file", count)
+            postTransferNotice(trf("Ricevuto %s (%s)", label, countLabel))
             refreshTransferStatusSnapshot()
             val ctx = appContext
             if (ctx != null && savedPath.isNotBlank()) {
@@ -622,7 +624,7 @@ class ActiveClientSession private constructor(
         }
 
         override fun onDisconnected(reason: String) {
-            val cleaned = reason.trim().ifEmpty { "Connection closed by host" }
+            val cleaned = reason.trim().ifEmpty { tr("Connessione chiusa dall'host") }
             _disconnectReason.value = cleaned
             stopMicCapture()
             silenceAndDetachRumbleCallback()
@@ -797,10 +799,10 @@ class ActiveClientSession private constructor(
      */
     fun sendClipboardTextWithNotice(
         text: String,
-        notice: String = "Appunto inviato al PC",
+        notice: String = tr("Appunto inviato al PC"),
     ): Boolean {
         if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
-            postTransferNotice("Appunti non supportati dall'host")
+            postTransferNotice(tr("Appunti non supportati dall'host"))
             return false
         }
         if (text.isEmpty() || text.indexOf('\u0000') >= 0) return false
@@ -845,7 +847,7 @@ class ActiveClientSession private constructor(
      */
     fun sendClipboardNow(context: Context? = null): Boolean {
         if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
-            postTransferNotice("Appunti non supportati dall'host")
+            postTransferNotice(tr("Appunti non supportati dall'host"))
             return false
         }
         val activeSync = synchronized(sinkLock) { clipboardSync }
@@ -854,7 +856,7 @@ class ActiveClientSession private constructor(
         } else {
             sendClipboardDirectlyFromManager(context ?: appContext)
         }
-        postTransferNotice(if (sent) "Appunti inviati al PC" else "Appunti vuoti")
+        postTransferNotice(if (sent) tr("Appunti inviati al PC") else tr("Appunti vuoti"))
         return sent
     }
 
@@ -942,7 +944,7 @@ class ActiveClientSession private constructor(
             return
         }
         if (!transferOpActive.compareAndSet(false, true)) {
-            postTransferNotice("Trasferimento già in corso")
+            postTransferNotice(tr("Trasferimento già in corso"))
             onStagingFinished?.invoke()
             return
         }
@@ -960,10 +962,10 @@ class ActiveClientSession private constructor(
             try {
                 stageDir = FileSyncStorage.createUploadStageDir(ctx.cacheDir)
                 setActiveStageDir(stageDir)
-                val initialLabel = if (uris.size == 1) "Invio file…" else "Invio ${uris.size} file…"
+                val initialLabel = if (uris.size == 1) tr("Invio file…") else trf("Invio %d file…", uris.size)
                 _fileTransferStatus.value = stagingStatus(
                     rootName = initialLabel,
-                    currentFile = "Preparazione file…",
+                    currentFile = tr("Preparazione file…"),
                     totalFiles = uris.size,
                     excludedDirs = 0,
                 )
@@ -996,7 +998,7 @@ class ActiveClientSession private constructor(
                     }
                     totalBytes += copied
                     if (totalBytes > MAX_STAGED_TOTAL_BYTES) {
-                        emitErrorStatus(initialLabel, "Dimensione massima superata (16 GiB)", isUpload = true)
+                        emitErrorStatus(initialLabel, tr("Dimensione massima superata (16 GiB)"), isUpload = true)
                         return@launch
                     }
                     entries.add(
@@ -1022,7 +1024,7 @@ class ActiveClientSession private constructor(
                 }
 
                 if (entries.isEmpty()) {
-                    emitErrorStatus(initialLabel, "Impossibile leggere i file selezionati", isUpload = true)
+                    emitErrorStatus(initialLabel, tr("Impossibile leggere i file selezionati"), isUpload = true)
                     return@launch
                 }
 
@@ -1046,9 +1048,9 @@ class ActiveClientSession private constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FfiException) {
-                emitErrorStatus("Invio file", formatFfiError(e), isUpload = true)
+                emitErrorStatus(tr("Invio file"), formatFfiError(e), isUpload = true)
             } catch (e: RuntimeException) {
-                emitErrorStatus("Invio file", e.message ?: "Errore durante l'invio", isUpload = true)
+                emitErrorStatus(tr("Invio file"), e.message ?: tr("Errore durante l'invio"), isUpload = true)
             } finally {
                 notifyStagingFinishedOnce()
                 clearAndDeleteStageDir(stageDir)
@@ -1066,14 +1068,14 @@ class ActiveClientSession private constructor(
         if (closed.get() || !::handle.isInitialized) return
         val ctx = appContext ?: return
         if (!transferOpActive.compareAndSet(false, true)) {
-            postTransferNotice("Trasferimento già in corso")
+            postTransferNotice(tr("Trasferimento già in corso"))
             return
         }
         stagingCancelled.set(false)
 
         sessionScope.launch {
             var stageDir: File? = null
-            var rootName = "Progetto"
+            var rootName = tr("Progetto")
             try {
                 stageDir = FileSyncStorage.createUploadStageDir(ctx.cacheDir)
                 setActiveStageDir(stageDir)
@@ -1082,11 +1084,11 @@ class ActiveClientSession private constructor(
                 val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
                 val rawRootName = queryDocumentDisplayName(ctx, rootDocUri)
                     ?: rootDocId.substringAfterLast('/').substringAfterLast(':')
-                rootName = FileSyncStorage.sanitizeSegmentName(rawRootName, "Progetto")
+                rootName = FileSyncStorage.sanitizeSegmentName(rawRootName, tr("Progetto"))
 
                 _fileTransferStatus.value = stagingStatus(
                     rootName = rootName,
-                    currentFile = "Scansione cartella…",
+                    currentFile = tr("Scansione cartella…"),
                     totalFiles = 0,
                     excludedDirs = 0,
                 )
@@ -1161,7 +1163,7 @@ class ActiveClientSession private constructor(
                         val dirLabel = relPrefix.ifEmpty { rootName }
                         emitErrorStatus(
                             rootName,
-                            "Impossibile leggere la cartella '$dirLabel'",
+                            trf("Impossibile leggere la cartella '%s'", dirLabel),
                             isUpload = true,
                         )
                         return@launch
@@ -1179,7 +1181,7 @@ class ActiveClientSession private constructor(
                         if (entries.size >= MAX_STAGED_FILES) {
                             emitErrorStatus(
                                 rootName,
-                                "Limite massimo di $MAX_STAGED_FILES file superato",
+                                trf("Limite massimo di %d file superato", MAX_STAGED_FILES),
                                 isUpload = true,
                             )
                             return@launch
@@ -1202,7 +1204,7 @@ class ActiveClientSession private constructor(
                         if (totalBytes > MAX_STAGED_TOTAL_BYTES) {
                             emitErrorStatus(
                                 rootName,
-                                "Dimensione massima superata (16 GiB)",
+                                tr("Dimensione massima superata (16 GiB)"),
                                 isUpload = true,
                             )
                             return@launch
@@ -1245,7 +1247,7 @@ class ActiveClientSession private constructor(
             } catch (e: FfiException) {
                 emitErrorStatus(rootName, formatFfiError(e), isUpload = true)
             } catch (e: RuntimeException) {
-                emitErrorStatus(rootName, e.message ?: "Errore durante l'invio cartella", isUpload = true)
+                emitErrorStatus(rootName, e.message ?: tr("Errore durante l'invio cartella"), isUpload = true)
             } finally {
                 clearAndDeleteStageDir(stageDir)
                 transferOpActive.set(false)
@@ -1285,7 +1287,7 @@ class ActiveClientSession private constructor(
                         currentPath = path,
                         parentPath = null,
                         entries = emptyList(),
-                        error = e.message ?: "Sessione non attiva",
+                        error = e.message ?: tr("Sessione non attiva"),
                     )
                 }
             } finally {
@@ -1305,7 +1307,7 @@ class ActiveClientSession private constructor(
         if (closed.get() || cleanRemote.isEmpty() || !::handle.isInitialized) return
         val ctx = appContext ?: return
         if (!transferOpActive.compareAndSet(false, true)) {
-            postTransferNotice("Trasferimento già in corso")
+            postTransferNotice(tr("Trasferimento già in corso"))
             return
         }
         stagingCancelled.set(false)
@@ -1314,7 +1316,7 @@ class ActiveClientSession private constructor(
             val fallbackName = cleanRemote.trimEnd('/', '\\')
                 .substringAfterLast('/')
                 .substringAfterLast('\\')
-                .ifBlank { "Download" }
+                .ifBlank { tr("Download") }
             try {
                 val destDir = ensureReceiveDirLocked(ctx)
                 val transferId = handle.pullRemotePath(
@@ -1328,7 +1330,7 @@ class ActiveClientSession private constructor(
             } catch (e: FfiException) {
                 emitErrorStatus(fallbackName, formatFfiError(e), isUpload = false)
             } catch (e: IllegalStateException) {
-                emitErrorStatus(fallbackName, e.message ?: "Sessione chiusa", isUpload = false)
+                emitErrorStatus(fallbackName, e.message ?: tr("Sessione chiusa"), isUpload = false)
             } finally {
                 transferOpActive.set(false)
             }
@@ -1423,8 +1425,8 @@ class ActiveClientSession private constructor(
     fun sendPowerAction(action: FfiRemotePowerAction) {
         if (closed.get() || !::handle.isInitialized) return
         val successNotice = when (action) {
-            FfiRemotePowerAction.LOCK -> "Comando Blocca schermo inviato"
-            FfiRemotePowerAction.SLEEP -> "Comando Sospendi PC inviato"
+            FfiRemotePowerAction.LOCK -> tr("Comando Blocca schermo inviato")
+            FfiRemotePowerAction.SLEEP -> tr("Comando Sospendi PC inviato")
         }
         sessionScope.launch {
             controlMutex.withLock {
@@ -1434,7 +1436,7 @@ class ActiveClientSession private constructor(
                     postTransferNotice(successNotice)
                 } catch (_: FfiException) {
                     if (!closed.get()) {
-                        postTransferNotice("Impossibile inviare il comando al PC")
+                        postTransferNotice(tr("Impossibile inviare il comando al PC"))
                     }
                 } catch (_: IllegalStateException) {
                     // Handle already destroyed.
@@ -1523,7 +1525,7 @@ class ActiveClientSession private constructor(
                     handle.sendMediaAction(action)
                 } catch (_: FfiException) {
                     if (!closed.get()) {
-                        postTransferNotice("Impossibile inviare il comando multimediale")
+                        postTransferNotice(tr("Impossibile inviare il comando multimediale"))
                     }
                 } catch (_: IllegalStateException) {
                     // Handle already destroyed.
@@ -1547,11 +1549,11 @@ class ActiveClientSession private constructor(
                 try {
                     handle.sendOpenUrl(valid)
                     if (!closed.get()) {
-                        postTransferNotice("Link aperto sul PC")
+                        postTransferNotice(tr("Link aperto sul PC"))
                     }
                 } catch (_: FfiException) {
                     if (!closed.get()) {
-                        postTransferNotice("Impossibile aprire il link sul PC")
+                        postTransferNotice(tr("Impossibile aprire il link sul PC"))
                     }
                 } catch (_: IllegalStateException) {
                     // Handle already destroyed.
@@ -1595,13 +1597,13 @@ class ActiveClientSession private constructor(
                     handle.setPrivacyMode(enabled)
                     if (!closed.get()) {
                         postTransferNotice(
-                            if (enabled) "Schermo nero PC attivato" else "Schermo nero PC disattivato",
+                            if (enabled) tr("Schermo nero PC attivato") else tr("Schermo nero PC disattivato"),
                         )
                     }
                 } catch (_: FfiException) {
                     if (!closed.get()) {
                         _privacyModeEnabled.value = previous
-                        postTransferNotice("Modalità schermo nero non disponibile sull'host")
+                        postTransferNotice(tr("Modalità schermo nero non disponibile sull'host"))
                     }
                 } catch (_: IllegalStateException) {
                     _privacyModeEnabled.value = previous
@@ -1625,9 +1627,9 @@ class ActiveClientSession private constructor(
                     if (showNotice && !closed.get()) {
                         postTransferNotice(
                             if (mode == FfiChromaMode.SHARP444) {
-                                "Nitidezza 4:4:4 attivata"
+                                tr("Nitidezza 4:4:4 attivata")
                             } else {
-                                "Modalità colore Standard 4:2:0"
+                                tr("Modalità colore Standard 4:2:0")
                             },
                         )
                     }
@@ -1635,7 +1637,7 @@ class ActiveClientSession private constructor(
                     if (!closed.get()) {
                         _chromaMode.value = previous
                         if (showNotice) {
-                            postTransferNotice("Cambio chroma 4:4:4 non supportato dall'host")
+                            postTransferNotice(tr("Cambio chroma 4:4:4 non supportato dall'host"))
                         }
                     }
                 } catch (_: IllegalStateException) {
@@ -1706,7 +1708,7 @@ class ActiveClientSession private constructor(
             onPcmFrame = { pcm -> sendMicPcm(pcm) },
             onStoppedUnexpectedly = {
                 _micEnabled.value = false
-                postTransferNotice("Microfono interrotto")
+                postTransferNotice(tr("Microfono interrotto"))
             },
         )
         _micEnabled.value = true
@@ -1714,11 +1716,11 @@ class ActiveClientSession private constructor(
         if (!started) {
             _micEnabled.value = false
             micCapture = null
-            postTransferNotice("Impossibile avviare il microfono")
+            postTransferNotice(tr("Impossibile avviare il microfono"))
             return false
         }
         micCapture = capture
-        postTransferNotice("Microfono attivo")
+        postTransferNotice(tr("Microfono attivo"))
         true
     }
 
@@ -1735,7 +1737,7 @@ class ActiveClientSession private constructor(
             captureToStop?.stop()
         }
         if (notifyUser && wasEnabled && !closed.get()) {
-            postTransferNotice("Microfono disattivato")
+            postTransferNotice(tr("Microfono disattivato"))
         }
     }
 
@@ -1870,12 +1872,12 @@ class ActiveClientSession private constructor(
             _fileTransferStatus.value = finalSnapshot
             if (finalSnapshot.finished && finalSnapshot.success && finalSnapshot.isUpload) {
                 val count = finalSnapshot.filesDone.toInt().coerceAtLeast(0)
-                val suffix = if (count == 1) "1 file" else "$count file"
-                postTransferNotice("Inviato ${finalSnapshot.rootName} ($suffix)")
+                val suffix = if (count == 1) tr("1 file") else trf("%d file", count)
+                postTransferNotice(trf("Inviato %s (%s)", finalSnapshot.rootName, suffix))
             } else if (finalSnapshot.finished && !finalSnapshot.success) {
                 val err = finalSnapshot.error?.trim().orEmpty()
                 if (err.isNotEmpty()) {
-                    postTransferNotice("Trasferimento fallito: $err")
+                    postTransferNotice(trf("Trasferimento fallito: %s", err))
                 }
             }
         }
@@ -1954,13 +1956,13 @@ class ActiveClientSession private constructor(
             finished = true,
             success = false,
             savedPath = null,
-            error = "Trasferimento annullato",
+            error = tr("Trasferimento annullato"),
         )
-        postTransferNotice("Trasferimento annullato")
+        postTransferNotice(tr("Trasferimento annullato"))
     }
 
     private fun emitErrorStatus(rootName: String, message: String, isUpload: Boolean = true) {
-        val clean = message.trim().ifEmpty { "Errore trasferimento" }
+        val clean = message.trim().ifEmpty { tr("Errore trasferimento") }
         _fileTransferStatus.value = FfiFileTransferStatus(
             active = false,
             transferId = 0uL,
@@ -2060,7 +2062,7 @@ class ActiveClientSession private constructor(
         }
         return try {
             val input = resolver.openInputStream(uri)
-                ?: return CopyOutcome.Error("Impossibile aprire '$label'")
+                ?: return CopyOutcome.Error(trf("Impossibile aprire '%s'", label))
             input.use { src ->
                 destFile.outputStream().use { dst ->
                     val buf = ByteArray(COPY_BUFFER_BYTES)
@@ -2082,26 +2084,26 @@ class ActiveClientSession private constructor(
             }
         } catch (_: SecurityException) {
             destFile.delete()
-            CopyOutcome.Error("Permesso negato durante la lettura di '$label'")
+            CopyOutcome.Error(trf("Permesso negato durante la lettura di '%s'", label))
         } catch (e: IOException) {
             destFile.delete()
             val detail = e.message?.trim().orEmpty()
             CopyOutcome.Error(
                 if (detail.isNotEmpty()) {
-                    "Errore I/O su '$label': $detail"
+                    trf("Errore I/O su '%s': %s", label, detail)
                 } else {
-                    "Errore I/O durante la lettura di '$label'"
+                    trf("Errore I/O durante la lettura di '%s'", label)
                 },
             )
         } catch (_: IllegalArgumentException) {
             destFile.delete()
-            CopyOutcome.Error("Percorso non valido per '$label'")
+            CopyOutcome.Error(trf("Percorso non valido per '%s'", label))
         }
     }
 
     private fun formatFfiError(e: FfiException): String {
         val raw = (e as Throwable).message?.trim().orEmpty()
-        return raw.removePrefix("detail=").removePrefix("message=").ifBlank { "Errore trasferimento FFI" }
+        return raw.removePrefix("detail=").removePrefix("message=").ifBlank { tr("Errore trasferimento FFI") }
     }
 
     /**

@@ -3,7 +3,10 @@
 > Mappa di navigazione del progetto (aggiornare a ogni aggiunta/spostamento di moduli, simboli pubblici o dipendenze).
 
 ## 0. Stato Progetto & Matrice Dispositivi
-- **Stato attuale:** **TUTTE LE FASI 1–5 + PARSEC WARP & TWINDESK KILLER (`v0.20.0`): GLOBAL ZERO-TOKEN AUTO-UPDATER (`https://velox-signaling.vercel.app/api/v1/latest-release`), E2E UDP RELAY (`RLY1`), ZERO-DRIVER PRIVACY MODE (`Ctrl+Alt+P`), MULTI-CLIENT FAN-OUT (FINO A 4), 120 FPS NATIVO (`Ultra120`), AV1 HW CODEC, NITIDEZZA TESTO 4:4:4, GAMEPAD PASSTHROUGH (`ViGEmClient.dll` / `xinput1_4.dll` / Android BT+USB + RUMBLE), MICROFONO BIDIREZIONALE OPUS (ANTI-LARSEN) & VIRTUAL DISPLAY DETECTION — IMPLEMENTATI, VERIFICATI & AUDITATI (`v0.20.0`, `376/376` test Rust OK, `2/2` test Node OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`, Audit Ostile 2 round `PASS`)**
+- **Stato attuale:** **VELOX `v0.21.0` — BILINGUISMO COMPLETO ITALIANO/INGLESE + SCELTA LINGUA ALL'INSTALLAZIONE (PC & ANDROID) + CONNETTIVITÀ CROSS-NETWORK P2P POTENZIATA (FIREWALL `edge=yes` + PUNCH SIMULTANEO MULTI-PORTA + NAT SYMMETRIC PROBE + LOG DIAGNOSTICI ROTANTI) + PARSEC WARP & TWINDESK KILLER IMPLEMENTATI, VERIFICATI & AUDITATI (`v0.21.0`, `389/389` test Rust OK, `2/2` test Node OK, `0` warning Clippy/Inno/Kotlin, `0` errori `lintDebug`, Audit Ostile 2 round `PASS`)**
+  - **Connettività Cross-Network P2P (senza relay) & Bilinguismo IT/EN (`v0.21.0`):**
+    - **Cross-Network P2P & Diagnostica NAT (`nat.rs`, `core-ffi/lib.rs`, `service.rs`, `host-windows/lib.rs`, `client-windows/{cloud_punch.rs,lib.rs}`, `CloudSignalingClient.kt`, `ConnectScreen.kt`):** regola Windows Firewall dedicata `Velox Service P2P (UDP 47984)` con `edge=yes` (protetta dal Pre-QUIC Stealth Blackhole: 0 byte a traffico WAN non autenticato), refresh STUN `<20s` prima del `punch_ack`, polling inbox `1.5s`, **punching simultaneo multi-porta** (`punch_neighbor_targets`: `base + [-2..+4]`, `3.0s` / `25` wave in background con cap `MAX_CONCURRENT_BG_PUNCHES = 8` sull'host + `8` wave / `9s` sui client), `probe_nat_behavior_on_socket` (`NatBehavior::Symmetric` / `VeloxPunchSocketHandle.natIsSymmetric()`) con messaggio chiaro quando serve un Relay UDP/Tailscale, e file log diagnostici rotanti anti-reparse (`C:\ProgramData\Velox\velox.log` `256 KiB` solo `SYSTEM+Admins` + `velox-viewer.log` `128 KiB`, zero segreti/PIN/query string).
+    - **Bilinguismo Completo IT / EN + Scelta Lingua all'Installazione (`core/i18n.rs`, `settings.rs::ui_language`, `host-windows/src/i18n/*`, `client-windows/src/i18n.rs`, `installer/velox.iss`, `client-android/.../i18n/*`, `LanguagePickerScreen.kt`, `res/values-en/strings.xml`):** wizard Windows Inno Setup con dialog iniziale *"Seleziona lingua"* (`ShowLanguageDialog=yes`, `LanguageDetectionMethod=uilanguage`, `--install-service --language it|en` solo su installazioni interattive preservando la scelta sugli update `/VERYSILENT`), schermata full-screen `LanguagePickerScreen` al primo avvio su Android (preserva `PendingDeepLinkBridge`/`PendingShareBridge`), selettore `Lingua` (`Italiano`/`English`) in `Impostazioni` su Windows e Android con aggiornamento istantaneo di Dashboard, Tray, Viewer (`--lang`), notifiche, Tile e risorse Android.
   - **Parsec Warp + TwinDesk Killer Engine (`v0.20.0`, `signaling-cloud/api/v1/index.mjs`, `crates/core`, `crates/signaling`, `crates/core-ffi`, `crates/client-windows`, `crates/host-windows`, `client-android`):**
     - **Global Zero-Token Auto-Updater (`GET /api/v1/latest-release` su Vercel `fra1`):** cache 180s + cooldown `?fresh=1` 90s (anti-quota DoS), manifest JSON con digest SHA-256 GitHub & `android_version_code`, validazione stretta prefisso `https://github.com/cosminministeri/velox/releases/download/` e SHA-256 obbligatorio pre-install su Windows (`updater.rs`) e Android (`AppUpdater.kt`, `versionCode = 29`).
     - **E2E UDP Relay (`RLY1`) per Double Symmetric NAT / CGNAT:** integrato in `velox-signaling` (`--enable-relay`, `--relay-bind 0.0.0.0:47988`, `peer_a`/`peer_b` idle TTL separati `25s`, 0x amplification, anti-hijack), `RelayUdpBridge` in `core/transport.rs`, token canonico unico `resolve_canonical_relay_token` condiviso tra Host, Client Windows, Tray e Android, trust boundary `is_relayed` (`"Relay E2E (WAN)"`, personal key bloccata, `relay_blocked_until` su Kick & Blocca senza mai bannare `127.0.0.1`).
@@ -94,16 +97,17 @@ Parsec ma Meglio/
 ├── PROJECT_GRAPH.md                            # Questa mappa
 ├── docs/assets/                                # `hero-banner.png`, `velox-icon.png`, `windows-dashboard.png`, `android-connect.png`, `android-share.png`
 ├── installer/
-│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 (`Velox-Setup.exe`, `v0.20.0`, `AppPublisher=Velox`)**: `PrivilegesRequired=admin`, pagina custom *"Scegli il tuo Username Velox"* (`--username`, saltata in `/VERYSILENT`), stop pulito `VeloxService`, installa `%ProgramFiles%\Velox\Velox.exe`, `--install-service --silent --no-relaunch --no-desktop-shortcut`, `[UninstallRun]` `--uninstall-service --silent`, 0 warning
+│   └── velox.iss                               # **Wizard unico Windows Inno Setup 6 bilingue IT/EN (`Velox-Setup.exe`, `v0.21.0`, `AppPublisher=Velox`)**: `ShowLanguageDialog=yes`, `PrivilegesRequired=admin`, pagina custom Username (`--username`), `--install-service --silent --no-relaunch --no-desktop-shortcut` + `--language it|en` (omesso in `/VERYSILENT`), `[UninstallRun]` `--uninstall-service --silent`, 0 warning
 ├── signaling-cloud/                            # **Micro-server Globale HTTPS 24/7 Vercel (`fra1`, `https://velox-signaling.vercel.app`)**: `api/v1/index.mjs` (Fluid Compute + `@vercel/functions` Runtime Cache: `/latest-release` 180s cache + 90s cooldown, `/register`, `/unregister`, `/search`, `/presence`, `/friend-request`, `/friend-response` anti-injection, `/inbox`, `/inbox-ack`, `/punch`, `GET/POST /punch-ack` per-punchId, `/connect-code`), `vercel.json`, `test/signaling.test.mjs`
 ├── scripts/
 │   ├── build-android-ffi.ps1                   # Build arm64-v8a (-P 26) + uniffi-bindgen Kotlin
 │   ├── build-installer.ps1                     # Compila release `Velox.exe` + `ISCC.exe installer\velox.iss` -> `target\release\Velox-Setup.exe` + SHA-256
 │   └── install-host-elevated.ps1               # Script CLI opzionale dev/enterprise (sostituito nelle release da `Velox-Setup.exe`)
 ├── crates/
-│   ├── core/                                   # Crate `velox-core` (139 unit/integration test)
+│   ├── core/                                   # Crate `velox-core` (142 unit/integration test)
 │   │   └── src/
-│   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984), export `cloud_signaling`, `fec`, `file_sync`, `settings`, `friends`, `nat`, `qr`, `mdns`, `wol`, `clipboard_history`, `resolve_canonical_relay_token`, `ChromaMode`, `GamepadState`
+│   │       ├── lib.rs                          # CORE_VERSION, PROTOCOL_VERSION(1), VIDEO_HEADER_LEN(16), MAX_DATAGRAM_PAYLOAD(1120), MAX_FRAME_BYTES(8MiB), MAX_FRAGMENTS(7490), DEFAULT_PORT(47984), export `i18n`, `cloud_signaling`, `fec`, `file_sync`, `settings`, `friends`, `nat`, `qr`, `mdns`, `wol`, `clipboard_history`, `resolve_canonical_relay_token`, `ChromaMode`, `GamepadState`
+│   │       ├── i18n.rs                         # **Bilinguismo IT/EN (`v0.21.0`, zero-dep)**: `UiLanguage::{Italian, English}`, `set_ui_language`, `ui_language`, `is_english`, `tr_with`, `pick`
 │   │       ├── cloud_signaling.rs              # **E2E Zero-Knowledge Cloud Crypto (`v0.19.0`)**: `DEFAULT_CLOUD_SIGNALING_URL`, RFC 7748 X25519 constant-time pure-Rust + `ring` HKDF-SHA256 + AES-256-GCM, `InboxKeypair` (zeroize on `Drop`), `validate_punch_target_addr` (literal-only zero-DNS), `parse_universal_connect_input` & `parse_home_search_connect_input`, `hash_connect_code`, `derive_mutual_security_code`
 │   │       ├── clipboard_history.rs            # **Cronologia Appunti Sicura (`v0.18.0`, zero-dep)**: `ClipboardHistory` cap 20, 64 KiB, dedup SHA-256, preview single-line 96 char anti-Bidi
 │   │       ├── qr.rs                           # Pure-Rust ISO/IEC 18004 QR Encoder (zero-dep): v1..=16 Byte EC-M, GF(256) RS, `build_velox_qr_uri`/`parse_velox_qr_uri`
@@ -113,7 +117,7 @@ Parsec ma Meglio/
 │   │       ├── file_sync.rs                    # **Ag-Sync `fx2`-Beater Resumable Engine (`v0.18.0`)**: `.velox-resume/<sha256>.part` con handle `File` anti-TOCTOU/reparse (`VerifiedLocalResume`), prefix+full SHA-256, `PushStartResumable`/`PullStartResumable` + fallback `v0.17` (`send_push_stream_legacy`/`request_pull_stream_legacy`), Smart Exclude, `StagingCommitter`
 │   │       ├── fec.rs                          # Reed-Solomon sistematico GF(256) (`0x11D`, matrice di Cauchy, Gauss-Jordan 0-RTT recovery)
 │   │       ├── settings.rs                     # `VeloxSettings` (+ **`host_max_clients`**, **`host_privacy_mode_default`**, **`client_chroma_mode`**, **`client_target_fps`**, **`relay_server`**, `cloud_signaling_enabled`, `cloud_signaling_url`, `kvm_edge`, `device_name`, `host_accepting_connections`, `user_name`, `client_graphics_engine`, `auto_start_windows`, `close_to_tray`, `host_allow_public_wan`), JSON atomico zero-dep
-│   │       ├── nat.rs                          # RFC 5389 STUN (+ helper pubblici packet/response) + UPnP IGD SSDP/SOAP (opt-in solo con `host_allow_public_wan=true`)
+│   │       ├── nat.rs                          # RFC 5389 STUN + **`probe_nat_behavior_on_socket` (`NatBehavior::{EndpointIndependent,Symmetric,Unknown}`)** + **`punch_neighbor_targets`** (`[-2..+4]`) + UPnP IGD SSDP/SOAP (opt-in)
 │   │       ├── friends.rs                      # Lista Amici (`Username#12345`, `FriendEntry` + **`inbox_pubkey`** + `mac_address` WoL, `FriendsStore`, `velox://friend?...`)
 │   │       ├── packetizer.rs                   # packetize_frame, FrameReassembler (anti-DoS 16MiB)
 │   │       ├── security.rs                     # HostIdentity ECDSA P-256, TLS 1.3 cert pinning, BBR, **`ExtendedPairingUri` / `parse_extended_pairing_uri`** (`&lan`/`&ts`/`&pub`/`&id`/`&tag`)
@@ -132,9 +136,10 @@ Parsec ma Meglio/
 │   │       ├── protocol.rs                     # SignalMessage (Register..PresenceStatus + `RegisterTag`, `TagRegistered`, `LookupByTag`, `PeerFoundByTag`)
 │   │       ├── server.rs                       # SignalingServer + **`VeloxSignalingRelay` (`RLY1`, `peer_a`/`peer_b` idle TTL 25s separati, 0x amplification, anti-hijack)**
 │   │       └── client.rs                       # register_peer, `register_peer_with_tag`, lookup_peer, `lookup_peer_by_tag`, `punch_and_lookup_by_tag_on_socket`, send_udp_punch_burst, check_presence
-│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 137 test)
-│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.20.0.0) via `llvm-windres`
+│   ├── host-windows/                           # Crate `velox-host-windows` (lib + bin `Velox` GUI/Service & `velox-host` CLI, 142 test)
+│   │   ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.21.0.0) via `llvm-windres`
 │   │   └── src/
+│   │       ├── i18n/{mod.rs,dashboard_table.rs,tray_table.rs,misc_table.rs} # Tabelle traduzione IT→EN (`v0.21.0`, 390+ chiavi statiche + `pick`)
 │   │       ├── privacy.rs                      # **Zero-Driver Privacy Mode Curtain (`v0.20.0`)**: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` fail-closed prima di `ShowWindow` + `WM_DISPLAYCHANGE`, `virtual_screen_rect()`, hotkey locale `Ctrl+Alt+P` (`catch_unwind`), RAII `Drop`
 │   │       ├── cloud_signaling.rs              # **Client WinHTTP TLS 1.3 Cloud Signaling (`v0.20.0`)**: register/unregister/search/presence/friend-request/response/inbox/punch/connect-code + identità persistente `inbox_ecdh.key` & `cloud_owner.token`
 │   │       ├── kvm.rs                          # **Native Software KVM Edge-Crossing (`v0.18.0`)**: `EdgeKvmController`, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` con `catch_unwind` + `PeekMessageW` anti-deadlock + `virtual_screen_rect()` multi-monitor + `SetCursorPos` verificato + `KvmModifierState` (`Ctrl+Alt+S` anti-AltGr) + `Esc×3` + `CoalescedMouseSlot` lock-free + canale discreto unbounded + `tdv2` 0% GPU
@@ -154,9 +159,10 @@ Parsec ma Meglio/
 │   │       ├── clipboard.rs                    # `HostClipboardDaemon` + Password-Manager Safe Clipboard fail-closed
 │   │       ├── ui_d2d.rs                       # Zero-Friction UI GPU Direct2D (`v0.20.0`, Home invariata pulita + in `Impostazioni → Avanzate`: Privacy Mode, Max Client 1..4, 60/120 FPS, Nitidezza 4:4:4, AV1/HEVC/H.264, Server Relay UDP, stato Virtual Display & ViGEm)
 │   │       └── tray.rs                         # Controller Dashboard Direct2D (`v0.20.0`, `WINDOW_TITLE = "Velox v0.20.0"`, forwarding viewer `--codec av1`, `--profile ultra120`, `--chroma 444`, `--relay` + `VELOX_RELAY_TOKEN` canonico)
-│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 71 test)
-│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.20.0.0) via `llvm-windres`
+│   └── client-windows/                         # Crate `velox-client-windows` (lib `velox_client_windows` + bin `velox-client`, 76 test)
+│       ├── build.rs / assets/{velox.rc,velox.ico} # Risorsa PE Windows (icona multi-res + VS_VERSION_INFO 0.21.0.0) via `llvm-windres`
 │       └── src/
+│           ├── i18n.rs                         # Tabelle traduzione Viewer IT→EN (`v0.21.0`, 75 chiavi statiche + 20 `pick`)
 │           ├── gamepad.rs                      # **XInput 120Hz Client Gamepad (`v0.20.0`)**: `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` (`xinput1_4.dll`/`xinput9_1_0.dll`), slot `0..4`, reset neutro anti-drift, rumble `XInputSetState`
 │           ├── cloud_punch.rs                  # Client WinHTTP Cloud STUN Hole-Punch (`v0.20.0`)
 │           ├── lib.rs                          # Core viewer runtime (`--codec av1`, `--profile ultra120`, `--chroma 420|444`, `--privacy-mode`, `--relay` + `resolve_canonical_relay_token`, `GamepadManager`, `MicCapturer`)
@@ -169,13 +175,16 @@ Parsec ma Meglio/
 │           ├── audio.rs                        # WASAPI Render + **`MicCapturer` (`eCapture` 48kHz mono → `OpusMonoEncoder`, default OFF)**
 │           ├── clipboard.rs                    # Rich Clipboard Client + Password-Manager Safe fail-closed
 │           └── window.rs                       # Win32 Viewer (`window_focus_flag` gamepad anti-drift, `mic_enabled_flag`, `SetPrivacyMode`/`SetChromaMode`, `WM_DROPFILES`, `WM_INPUT`, `WH_KEYBOARD_LL`)
-└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.20.0` `versionCode = 29`)
+└── client-android/                             # App Android nativa Dual-Mode (AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.04.01, `zxing:core:3.5.3`, NDK 27.2.12479018, `v0.21.0` `versionCode = 30`)
     └── app/
         ├── build.gradle.kts / proguard-rules.pro
         └── src/main/
-            ├── AndroidManifest.xml             # `CAMERA`, `RECORD_AUDIO` (runtime-only al tap Mic), `VIBRATE`, `REQUEST_INSTALL_PACKAGES`, `FileProvider`, `UpdateInstallReceiver`, `VeloxClipboardTileService`, Share Sheet, Deep Link `velox://pair|qr|friend`
+            ├── AndroidManifest.xml             # `CAMERA`, `RECORD_AUDIO` (runtime-only al tap Mic), `VIBRATE`, `REQUEST_INSTALL_PACKAGES`, `FileProvider`, `UpdateInstallReceiver`, `VeloxClipboardTileService`, Share Sheet (`@string/share_to_pc_label`), Deep Link `velox://pair|qr|friend`
+            ├── res/{values,values-en}/strings.xml # Risorse OS Android localizzate IT / EN (accessibilità, Share Sheet, Quick Tile, notifiche host)
             ├── res/xml/file_paths.xml          # `velox_updates`, `velox_clipboard`, `velox_downloads`, `velox_app_downloads`, `velox_internal_downloads`
             └── java/com/velox/remote/
+                ├── i18n/{I18n.kt,I18nConnectTable.kt,I18nCommonTable.kt,I18nServiceTable.kt} # **Bilinguismo IT/EN Android (`v0.21.0`, 567+ chiavi, ricomposizione Compose istantanea)**
+                ├── ui/LanguagePickerScreen.kt  # **Scelta Lingua Primo Avvio (`Scegli la lingua / Choose your language`)**, preserva deep link & Share Sheet pendenti
                 ├── MainActivity.kt             # ConnectScreen <-> StreamScreen, **`GamepadController` dispatch (`KeyEvent`/`MotionEvent`)**, `PendingDeepLinkBridge`, `ACTION_SEND_CLIPBOARD_QUICK`, ReZume Share Sheet, cleanup Mic/Rumble/Clipboard
                 ├── ffi/velox_core_ffi.kt       # [generato] Binding UniFFI Kotlin v0.20.0 (`FfiCodec.AV1`, `FfiQualityProfile.ULTRA120`, `FfiChromaMode`, `FfiGamepadState`/`Rumble`, `connectViaRelay`, `setPrivacyMode`, `setChromaMode`, `sendMicPcm`)
                 ├── tile/
@@ -230,7 +239,7 @@ client-android (Viewer + Phone Host)      crates/client-windows (PC Viewer)
 ## 3. Comandi Principali (Verificati)
 - **Lint & Test Rust:** `cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 - **Build Release Windows:** `cargo build -p velox-host-windows -p velox-client-windows -p velox-signaling --release`
-- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.20.0`
+- **Build Wizard Unico Windows (`Velox-Setup.exe`):** `.\scripts\build-installer.ps1 -Version 0.21.0`
 - **Avvio Host PC (Tray + DXGI + NVENC + Audio + Clipboard):** `.\target\release\velox-host.exe --serve`
 - **Smoke Test Live DXGI + NVENC:** `.\target\release\velox-host.exe --encode-test`
 - **Avvio Viewer PC (PC->PC o PC->Android):** `.\target\release\velox-client.exe --pair "velox://pair?..."` (oppure `--connect <ip[:port]> --pin <XXXX-XXXX>`)
