@@ -20,7 +20,8 @@ use velox_core::cloud_signaling::{
     CloudPunchPayload,
 };
 use velox_core::nat::{
-    probe_nat_behavior_on_socket, punch_neighbor_targets, NatBehavior, DEFAULT_STUN_SERVERS,
+    discover_public_ipv6_endpoint_stun_with_socket, probe_nat_behavior_on_socket,
+    punch_neighbor_targets, NatBehavior, DEFAULT_STUN_SERVERS,
 };
 use velox_signaling::protocol::generate_auth_token;
 
@@ -35,12 +36,13 @@ const PUNCH_ACK_MAX_SKEW_SECS: u64 = 60;
 #[cfg(windows)]
 const HTTP_TIMEOUT_MS: i32 = 5_000;
 const STUN_TIMEOUT: Duration = Duration::from_secs(2);
+const STUN_IPV6_TIMEOUT: Duration = Duration::from_millis(900);
 const POLL_INTERVAL: Duration = Duration::from_millis(350);
 const POLL_DEADLINE: Duration = Duration::from_millis(9_000);
 const PUNCH_BURST_COUNT: usize = 8;
 const PUNCH_BURST_INTERVAL: Duration = Duration::from_millis(30);
 #[cfg(windows)]
-const USER_AGENT: &str = "Velox-Client/0.21.0";
+const USER_AGENT: &str = "Velox-Client/0.22.0";
 
 const PUNCH_ENC_CONTEXT: &str = "velox-punch-v1";
 const PUNCH_ACK_ENC_CONTEXT: &str = "velox-punch-ack-v1";
@@ -400,6 +402,7 @@ pub(crate) fn parse_punch_ack_response(body: &str) -> Result<Option<PunchAckEntr
     }
 }
 
+#[cfg(test)]
 fn validate_punch_ack_payload_with_policy(
     decoded: &CloudPunchPayload,
     socket_is_v6: bool,
@@ -428,10 +431,71 @@ fn validate_punch_ack_payload_with_policy(
     Ok(addr)
 }
 
-/// Output of a completed Cloud STUN hole-punch handshake including NAT behavior diagnostics.
+fn validate_punch_ack_v6_with_policy(
+    decoded: &CloudPunchPayload,
+    allow_loopback: bool,
+) -> Option<SocketAddr> {
+    let raw = decoded.pub_v6.as_deref()?;
+    match validate_punch_target_addr(raw, allow_loopback) {
+        Ok(addr) if addr.is_ipv6() => Some(addr),
+        Ok(other) => {
+            tracing::debug!(
+                pub_v6 = %other,
+                "ignoring non-IPv6 socket address inside cloud punch ack pub_v6"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "ignoring invalid cloud punch ack pub_v6 target"
+            );
+            None
+        }
+    }
+}
+
+fn validate_punch_ack_targets_with_policy(
+    decoded: &CloudPunchPayload,
+    socket_is_v6: bool,
+    now_unix: u64,
+    allow_loopback: bool,
+) -> Result<(Option<SocketAddr>, Option<SocketAddr>), String> {
+    if now_unix == 0 {
+        return Err("local system clock is unavailable for punch ack freshness check".to_owned());
+    }
+    if decoded.ts_unix == 0 || now_unix.abs_diff(decoded.ts_unix) > PUNCH_ACK_MAX_SKEW_SECS {
+        return Err(format!(
+            "cloud punch ack timestamp ts_unix={} is zero or stale (now={}, max_skew={}s)",
+            decoded.ts_unix, now_unix, PUNCH_ACK_MAX_SKEW_SECS
+        ));
+    }
+    let host_v6 = validate_punch_ack_v6_with_policy(decoded, allow_loopback);
+    let primary = match decoded.pub_addr.as_deref() {
+        Some(pub_str) => {
+            let addr = validate_punch_target_addr(pub_str, allow_loopback)?;
+            if addr.is_ipv6() != socket_is_v6 {
+                return Err(format!(
+                    "cloud punch ack host pub_addr '{addr}' IP family does not match bound UDP socket"
+                ));
+            }
+            Some(addr)
+        }
+        None => None,
+    };
+    if primary.is_none() && host_v6.is_none() {
+        return Err("cloud punch ack missing both host pub_addr and valid pub_v6".to_owned());
+    }
+    Ok((primary, host_v6))
+}
+
+/// Output of a completed Cloud STUN hole-punch handshake including dual-stack IPv6 target and
+/// NAT behavior diagnostics.
 pub struct CloudPunchPrepared {
     pub socket: UdpSocket,
+    pub v6_socket: Option<UdpSocket>,
     pub host_pub_addr: SocketAddr,
+    pub host_pub_v6: Option<SocketAddr>,
     pub nat_behavior: NatBehavior,
     pub nat_symmetric: bool,
 }
@@ -508,10 +572,28 @@ pub fn prepare_cloud_punched_socket_with_diagnostics(
 
     let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         .map_err(|e| format!("failed to bind UDP socket for cloud STUN punch: {e}"))?;
+    let (v4_probe_res, v6_stun_pair) = std::thread::scope(|s| {
+        let v6_handle = s.spawn(|| {
+            discover_public_ipv6_endpoint_stun_with_socket(DEFAULT_STUN_SERVERS, STUN_IPV6_TIMEOUT)
+                .ok()
+        });
+        let v4_res = probe_nat_behavior_on_socket(&sock, DEFAULT_STUN_SERVERS, STUN_TIMEOUT);
+        let v6_opt = v6_handle.join().ok().flatten();
+        (v4_res, v6_opt)
+    });
+    let (client_pub_v6, mut v6_socket) = match v6_stun_pair {
+        Some((addr, s6)) => (Some(addr), Some(s6)),
+        None => (None, None),
+    };
     let (client_pub_addr, nat_behavior) =
-        probe_nat_behavior_on_socket(&sock, DEFAULT_STUN_SERVERS, STUN_TIMEOUT)
-            .map_err(|e| format!("cloud STUN discovery failed: {e}"))?;
+        v4_probe_res.map_err(|e| format!("cloud STUN discovery failed: {e}"))?;
     let nat_symmetric = nat_behavior == NatBehavior::Symmetric;
+    if let Some(v6) = client_pub_v6 {
+        tracing::info!(
+            client_pub_v6 = %v6,
+            "discovered global IPv6 endpoint via STUN for dual-stack cloud punch"
+        );
+    }
     if nat_symmetric {
         tracing::warn!(
             client_pub_addr = %client_pub_addr,
@@ -520,14 +602,16 @@ pub fn prepare_cloud_punched_socket_with_diagnostics(
         );
     }
 
-    let (socket, host_pub_addr) = prepare_cloud_punched_socket_with_endpoint(
+    let (socket, host_pub_addr, host_pub_v6) = prepare_cloud_punched_socket_with_endpoint(
         &parsed_url,
         &from_id,
         &owner_token,
         &target_id,
         cfg,
         sock,
+        &mut v6_socket,
         client_pub_addr,
+        client_pub_v6,
         nat_behavior,
         POLL_INTERVAL,
         POLL_DEADLINE,
@@ -535,7 +619,9 @@ pub fn prepare_cloud_punched_socket_with_diagnostics(
 
     Ok(CloudPunchPrepared {
         socket,
+        v6_socket,
         host_pub_addr,
+        host_pub_v6,
         nat_behavior,
         nat_symmetric,
     })
@@ -558,11 +644,13 @@ fn prepare_cloud_punched_socket_with_endpoint(
     target_id: &str,
     cfg: &CloudPunchConfig,
     sock: UdpSocket,
+    v6_socket: &mut Option<UdpSocket>,
     client_pub_addr: SocketAddr,
+    client_pub_v6: Option<SocketAddr>,
     nat_behavior: NatBehavior,
     poll_interval: Duration,
     poll_deadline: Duration,
-) -> Result<(UdpSocket, SocketAddr), String> {
+) -> Result<(UdpSocket, SocketAddr, Option<SocketAddr>), String> {
     let local_addr = sock
         .local_addr()
         .map_err(|e| format!("failed to inspect local UDP socket address: {e}"))?;
@@ -572,6 +660,7 @@ fn prepare_cloud_punched_socket_with_endpoint(
     let punch_id = generate_punch_id()?;
     let payload = CloudPunchPayload {
         pub_addr: Some(client_pub_addr.to_string()),
+        pub_v6: client_pub_v6.map(|a| a.to_string()),
         lan_ip: cfg.local_lan_ip.clone(),
         tailscale_ip: cfg.local_tailscale_ip.clone(),
         port: local_port,
@@ -644,7 +733,7 @@ fn prepare_cloud_punched_socket_with_endpoint(
     let ack_aad = format!("{target_id}:{from_id}:{punch_id}");
 
     let deadline = Instant::now() + poll_deadline;
-    let mut host_pub_addr: Option<SocketAddr> = None;
+    let mut host_targets: Option<(Option<SocketAddr>, Option<SocketAddr>)> = None;
 
     loop {
         match winhttp_request(
@@ -680,14 +769,14 @@ fn prepare_cloud_punched_socket_with_endpoint(
                                         Ok(plain_str) => {
                                             match CloudPunchPayload::from_json_str(plain_str) {
                                                 Ok(decoded) => {
-                                                    match validate_punch_ack_payload_with_policy(
+                                                    match validate_punch_ack_targets_with_policy(
                                                         &decoded,
                                                         socket_is_v6,
                                                         now_unix_secs(),
                                                         cfg!(test),
                                                     ) {
-                                                        Ok(addr) => {
-                                                            host_pub_addr = Some(addr);
+                                                        Ok(targets) => {
+                                                            host_targets = Some(targets);
                                                         }
                                                         Err(err) => {
                                                             tracing::warn!(
@@ -750,7 +839,7 @@ fn prepare_cloud_punched_socket_with_endpoint(
             }
         }
 
-        if host_pub_addr.is_some() {
+        if host_targets.is_some() {
             break;
         }
         let now = Instant::now();
@@ -764,31 +853,63 @@ fn prepare_cloud_punched_socket_with_endpoint(
         std::thread::sleep(sleep_for);
     }
 
-    let target_pub_addr = host_pub_addr.ok_or_else(|| {
+    let (primary_opt, host_pub_v6) = host_targets.ok_or_else(|| {
         format!(
             "timed out waiting for cloud punch ack from {target_id} after {}ms",
             poll_deadline.as_millis()
         )
     })?;
 
-    let burst_target_count = send_multi_port_punch_burst(
-        &sock,
-        target_pub_addr,
-        PUNCH_BURST_COUNT,
-        PUNCH_BURST_INTERVAL,
-    )?;
+    let (final_sock, target_pub_addr) = match primary_opt {
+        Some(primary_addr) => {
+            let burst_target_count = send_multi_port_punch_burst(
+                &sock,
+                primary_addr,
+                PUNCH_BURST_COUNT,
+                PUNCH_BURST_INTERVAL,
+            )?;
+            tracing::info!(
+                target_velox_id = %target_id,
+                host_pub_addr = %primary_addr,
+                host_pub_v6 = ?host_pub_v6,
+                nat_behavior = ?nat_behavior,
+                burst_waves = PUNCH_BURST_COUNT,
+                burst_targets = burst_target_count,
+                local_port,
+                "cloud STUN multi-port UDP pinhole burst completed; handing pre-bound socket to QUIC"
+            );
+            (sock, primary_addr)
+        }
+        None => {
+            let v6_addr = host_pub_v6.ok_or_else(|| {
+                "cloud punch ack missing both host pub_addr and valid pub_v6".to_owned()
+            })?;
+            // Reuse the exact `[::]:P` socket used for IPv6 STUN discovery when available so
+            // RFC 6092 stateful IPv6 CPE firewalls allow the host's punched reply back immediately.
+            let v6_sock = match v6_socket.take() {
+                Some(prebound) => prebound,
+                None => UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+                    .map_err(|e| format!("failed to bind IPv6 UDP socket for cloud punch: {e}"))?,
+            };
+            let burst_target_count = send_multi_port_punch_burst(
+                &v6_sock,
+                v6_addr,
+                PUNCH_BURST_COUNT,
+                PUNCH_BURST_INTERVAL,
+            )?;
+            tracing::info!(
+                target_velox_id = %target_id,
+                host_pub_v6 = %v6_addr,
+                nat_behavior = ?nat_behavior,
+                burst_waves = PUNCH_BURST_COUNT,
+                burst_targets = burst_target_count,
+                "cloud STUN IPv6-only UDP pinhole burst completed; handing pre-bound IPv6 socket to QUIC"
+            );
+            (v6_sock, v6_addr)
+        }
+    };
 
-    tracing::info!(
-        target_velox_id = %target_id,
-        host_pub_addr = %target_pub_addr,
-        nat_behavior = ?nat_behavior,
-        burst_waves = PUNCH_BURST_COUNT,
-        burst_targets = burst_target_count,
-        local_port,
-        "cloud STUN multi-port UDP pinhole burst completed; handing pre-bound socket to QUIC"
-    );
-
-    Ok((sock, target_pub_addr))
+    Ok((final_sock, target_pub_addr, host_pub_v6))
 }
 
 // ============================================================================
@@ -1466,6 +1587,7 @@ mod tests {
         let now = 1_735_170_000u64;
         let base = CloudPunchPayload {
             pub_addr: Some("203.0.113.42:51820".to_owned()),
+            pub_v6: None,
             lan_ip: None,
             tailscale_ip: None,
             port: 47984,
@@ -1574,9 +1696,56 @@ mod tests {
 
         let wrong_family = CloudPunchPayload {
             pub_addr: Some("[2001:db8::1]:47984".to_owned()),
-            ..base
+            ..base.clone()
         };
         assert!(validate_punch_ack_payload_with_policy(&wrong_family, false, now, false).is_err());
+
+        // Dual-stack pub_v6 validation extracts valid global IPv6 and rejects invalid/IPv4/loopback.
+        let dual_stack = CloudPunchPayload {
+            pub_v6: Some("[2001:db8::42]:47984".to_owned()),
+            ..base.clone()
+        };
+        let (v4, v6) = validate_punch_ack_targets_with_policy(&dual_stack, false, now, false)
+            .expect("dual-stack ack valid");
+        assert_eq!(
+            v4,
+            Some("203.0.113.42:51820".parse::<SocketAddr>().expect("v4"))
+        );
+        assert_eq!(
+            v6,
+            Some("[2001:db8::42]:47984".parse::<SocketAddr>().expect("v6"))
+        );
+
+        let v6_only = CloudPunchPayload {
+            pub_addr: None,
+            pub_v6: Some("[2001:db8::99]:47984".to_owned()),
+            ..base.clone()
+        };
+        let (v4_none, v6_only_res) =
+            validate_punch_ack_targets_with_policy(&v6_only, false, now, false)
+                .expect("v6-only ack valid");
+        assert_eq!(v4_none, None);
+        assert_eq!(
+            v6_only_res,
+            Some("[2001:db8::99]:47984".parse::<SocketAddr>().expect("v6"))
+        );
+
+        // Invalid / loopback / IPv4-in-pub_v6 are safely ignored while valid pub_addr remains usable.
+        for bad_v6 in [
+            "203.0.113.42:47984",
+            "[::1]:47984",
+            "[ff02::1]:47984",
+            "evil.example:47984",
+        ] {
+            let payload = CloudPunchPayload {
+                pub_v6: Some(bad_v6.to_owned()),
+                ..base.clone()
+            };
+            let (_, extracted_v6) =
+                validate_punch_ack_targets_with_policy(&payload, false, now, false)
+                    .expect("valid v4 still accepted when bad v6 ignored");
+            assert_eq!(extracted_v6, None, "must ignore invalid pub_v6={bad_v6}");
+        }
     }
 
     #[cfg(windows)]
@@ -1693,6 +1862,10 @@ mod tests {
                             parsed_client.pub_addr.as_deref(),
                             Some("198.51.100.7:54321")
                         );
+                        assert_eq!(
+                            parsed_client.pub_v6.as_deref(),
+                            Some("[2001:db8::7]:54321")
+                        );
                         assert_eq!(parsed_client.pin.as_deref(), Some("1234-5678"));
 
                         let ok_body = format!(r#"{{"ok":true,"punch_id":"{punch_id}"}}"#);
@@ -1752,6 +1925,7 @@ mod tests {
 
                         let ack_payload = CloudPunchPayload {
                             pub_addr: Some(host_udp_addr.to_string()),
+                            pub_v6: Some("[2001:db8::42]:47984".to_owned()),
                             lan_ip: None,
                             tailscale_ip: None,
                             port: host_udp_addr.port(),
@@ -1795,21 +1969,29 @@ mod tests {
         let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client sock");
         let client_local = client_sock.local_addr().expect("client local");
 
-        let (returned_sock, returned_host) = prepare_cloud_punched_socket_with_endpoint(
-            &parsed_url,
-            from_id,
-            owner_token,
-            target_id,
-            &cfg,
-            client_sock,
-            "198.51.100.7:54321".parse().expect("pub addr"),
-            NatBehavior::EndpointIndependent,
-            Duration::from_millis(50),
-            Duration::from_secs(2),
-        )
-        .expect("end-to-end cloud punch succeeds");
+        let mut unused_v6: Option<UdpSocket> = None;
+        let (returned_sock, returned_host, returned_v6) =
+            prepare_cloud_punched_socket_with_endpoint(
+                &parsed_url,
+                from_id,
+                owner_token,
+                target_id,
+                &cfg,
+                client_sock,
+                &mut unused_v6,
+                "198.51.100.7:54321".parse().expect("pub addr"),
+                Some("[2001:db8::7]:54321".parse().expect("pub v6")),
+                NatBehavior::EndpointIndependent,
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            )
+            .expect("end-to-end cloud punch succeeds");
 
         assert_eq!(returned_host, host_udp_addr);
+        assert_eq!(
+            returned_v6,
+            Some("[2001:db8::42]:47984".parse().expect("host v6"))
+        );
         assert_eq!(
             returned_sock.local_addr().expect("returned local"),
             client_local
@@ -1832,7 +2014,7 @@ mod tests {
         assert_eq!(PUNCH_BURST_COUNT, 8);
         assert_eq!(PUNCH_BURST_INTERVAL, Duration::from_millis(30));
         #[cfg(windows)]
-        assert_eq!(USER_AGENT, "Velox-Client/0.21.0");
+        assert_eq!(USER_AGENT, "Velox-Client/0.22.0");
 
         // Bind a primary socket and an adjacent (+1) neighbor socket to prove the multi-port burst
         // hits both primary and port-shifted neighbor targets across all 8 waves.

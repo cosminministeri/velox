@@ -10,9 +10,11 @@ import com.velox.remote.ffi.FfiFriendRequestDecision
 import com.velox.remote.ffi.FfiIncomingFriendRequest
 import com.velox.remote.ffi.PhoneFriendRequestCallback
 import com.velox.remote.ffi.VeloxFriendInboxHandle
+import com.velox.remote.ffi.decryptWolRelayPayloadFfi
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.generateFriendSecretFfi
+import com.velox.remote.ffi.sendWakeOnLanFfi
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
@@ -25,6 +27,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -35,9 +38,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -304,6 +310,15 @@ object AndroidFriendInbox {
     private const val SUSPEND_WAIT_MS = 1_500L
     private const val RETRY_BIND_DELAY_MS = 160L
     private const val CONFIG_CHANGE_GRACE_MS = 500L
+    private const val WOL_FRESHNESS_WINDOW_SEC = 60L
+    private const val RECENT_WOL_TTL_MS = 120_000L
+    private const val RECENT_WOL_CAP = 128
+
+    @Volatile
+    private var appContext: Context? = null
+
+    private val recentWolLock = Any()
+    private val recentWolIds = LinkedHashMap<String, Long>()
 
     private val controlExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "velox-friend-inbox-ctrl").apply { isDaemon = true }
@@ -345,6 +360,7 @@ object AndroidFriendInbox {
 
     fun onAppForegrounded(context: Context) {
         val appCtx = context.applicationContext ?: context
+        appContext = appCtx
         startedActivities.incrementAndGet()
         controlExecutor.execute {
             cancelDeferredStopOnControlThread()
@@ -410,6 +426,7 @@ object AndroidFriendInbox {
      */
     fun resumeAfterScreenHost(context: Context) {
         val appCtx = context.applicationContext ?: context
+        appContext = appCtx
         suspendedByScreenHost.set(false)
         controlExecutor.execute {
             if (isAppInForeground() && !suspendedByScreenHost.get()) {
@@ -448,6 +465,136 @@ object AndroidFriendInbox {
         }
     }
 
+    internal suspend fun dispatchWolRequestsIfReady(
+        myVeloxId: String,
+        wolRequests: List<CloudRawWolItem>,
+    ): Int {
+        if (wolRequests.isEmpty()) return 0
+        val ctx = appContext ?: return 0
+        return handleIncomingCloudWolRequests(ctx, myVeloxId, wolRequests)
+    }
+
+    /**
+     * Authenticates, anti-replay checks (`recentWolIds`, cap 128, ±60s freshness), decrypts via
+     * authorized inbound friend grants ONLY, and broadcasts local LAN Wake-on-LAN Magic Packets
+     * on [Dispatchers.IO]. Never throws or crashes inbox polling.
+     */
+    suspend fun handleIncomingCloudWolRequests(
+        context: Context,
+        myVeloxId: String,
+        wolRequests: List<CloudRawWolItem>,
+    ): Int = withContext(Dispatchers.IO) {
+        if (wolRequests.isEmpty()) return@withContext 0
+        val appCtx = context.applicationContext ?: context
+        appContext = appCtx
+        val cleanMyId = myVeloxId.trim().uppercase(Locale.US)
+        if (cleanMyId.isEmpty()) return@withContext 0
+
+        val inboundGrants = VeloxPrefs.getInboundFriendSecrets(appCtx)
+        if (inboundGrants.isEmpty()) return@withContext 0
+
+        val localLanHint = try {
+            NetworkAddressProbe.discoverLocalIpv4Addresses().firstOrNull { isPrivateLanIpv4(it) }
+        } catch (_: RuntimeException) {
+            null
+        }
+
+        var sentCount = 0
+        val nowSec = System.currentTimeMillis() / 1_000L
+
+        for (wol in wolRequests) {
+            val cleanWolId = wol.wolId.trim()
+            val cleanFromId = wol.fromVeloxId.trim().uppercase(Locale.US)
+            val cleanEnc = wol.encryptedPayload.trim()
+            if (cleanWolId.isEmpty() ||
+                cleanFromId.isEmpty() ||
+                cleanFromId == cleanMyId ||
+                cleanEnc.isEmpty()
+            ) {
+                continue
+            }
+            if (wol.createdAt <= 0L || abs(nowSec - wol.createdAt) > WOL_FRESHNESS_WINDOW_SEC) {
+                continue
+            }
+
+            val wolKey = cleanWolId.lowercase(Locale.US)
+            val alreadySeen = synchronized(recentWolLock) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val iter = recentWolIds.entries.iterator()
+                while (iter.hasNext()) {
+                    if (nowElapsed - iter.next().value > RECENT_WOL_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+                recentWolIds.containsKey(wolKey)
+            }
+            if (alreadySeen) continue
+
+            val matchingGrants = inboundGrants.filter { grant ->
+                grant.veloxId.trim().equals(cleanFromId, ignoreCase = true) &&
+                    grant.secret.trim().isNotEmpty()
+            }
+            if (matchingGrants.isEmpty()) continue
+
+            var targetMac: String? = null
+            for (grant in matchingGrants) {
+                val decrypted = try {
+                    decryptWolRelayPayloadFfi(
+                        sharedSecret = grant.secret.trim(),
+                        fromId = cleanFromId,
+                        bridgeId = cleanMyId,
+                        wolId = cleanWolId,
+                        encryptedB64 = cleanEnc,
+                    ).trim().takeIf { it.isNotEmpty() }
+                } catch (_: FfiException) {
+                    null
+                } catch (_: LinkageError) {
+                    return@withContext sentCount
+                } catch (_: RuntimeException) {
+                    null
+                }
+                if (decrypted != null) {
+                    targetMac = decrypted
+                    break
+                }
+            }
+            val validatedMac = targetMac ?: continue
+
+            val acceptedForProcessing = synchronized(recentWolLock) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val iter = recentWolIds.entries.iterator()
+                while (iter.hasNext()) {
+                    if (nowElapsed - iter.next().value > RECENT_WOL_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+                if (recentWolIds.containsKey(wolKey)) {
+                    false
+                } else {
+                    while (recentWolIds.size >= RECENT_WOL_CAP) {
+                        val oldestKey = recentWolIds.keys.firstOrNull() ?: break
+                        recentWolIds.remove(oldestKey)
+                    }
+                    recentWolIds[wolKey] = nowElapsed
+                    true
+                }
+            }
+            if (!acceptedForProcessing) continue
+
+            try {
+                sendWakeOnLanFfi(validatedMac, localLanHint)
+                sentCount += 1
+            } catch (_: FfiException) {
+                // Best-effort local LAN WoL relay; never crash inbox polling.
+            } catch (_: LinkageError) {
+                return@withContext sentCount
+            } catch (_: RuntimeException) {
+                // Best-effort local LAN WoL relay; never crash inbox polling.
+            }
+        }
+        sentCount
+    }
+
     /**
      * Unified, security-hardened handler for encrypted incoming TLS 1.3 friend requests shared by
      * both [AndroidFriendInbox] (app foreground) and [VeloxScreenHostService] (Share Phone).
@@ -462,6 +609,7 @@ object AndroidFriendInbox {
         cancelNotification: (() -> Unit)? = null,
     ): FfiFriendRequestDecision {
         val appCtx = context.applicationContext ?: context
+        appContext = appCtx
         I18n.init(appCtx)
         fun reject(reason: String) = FfiFriendRequestDecision(
             accepted = false,

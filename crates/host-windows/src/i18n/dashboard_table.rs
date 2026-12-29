@@ -211,6 +211,11 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Server Relay UDP" => "UDP Relay Server",
         "Relay attivo (rimuovi)" => "Relay active (remove)",
         "Driver opzionali" => "Optional Drivers",
+        "Display Virtuale" => "Virtual Display",
+        "Driver monitor virtuale 1-click (headless, 20:9, 120Hz)" => {
+            "1-click virtual monitor driver (headless, 20:9, 120Hz)"
+        }
+        "Installa Display Virtuale" => "Install Virtual Display",
         "Chiavi ospite attive (clicca × per revocare):" => {
             "Active guest keys (click × to revoke):"
         }
@@ -294,6 +299,12 @@ mod tests {
             ("Bordo Sinistro", "Left Edge"),
             ("CONTROLLO REMOTO ATTIVO", "REMOTE CONTROL ACTIVE"),
             ("Kick & Blocca (5m)", "Kick & Block (5m)"),
+            ("Display Virtuale", "Virtual Display"),
+            ("Installa Display Virtuale", "Install Virtual Display"),
+            (
+                "Driver monitor virtuale 1-click (headless, 20:9, 120Hz)",
+                "1-click virtual monitor driver (headless, 20:9, 120Hz)",
+            ),
         ];
         for (it, en) in samples {
             assert_eq!(lookup(it), Some(en));

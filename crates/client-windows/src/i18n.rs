@@ -40,6 +40,8 @@ fn lookup(italian: &str) -> Option<&'static str> {
         "Microfono" => "Microphone",
         "Nitidezza 4:4:4" => "Sharpness 4:4:4",
         "Schermo Nero PC (Privacy)" => "Blank Host Screen (Privacy)",
+        "Puntatore Laser (Ctrl+Shift+L)" => "Laser Pointer (Ctrl+Shift+L)",
+        "Laser" => "Laser",
         "Finestra / Fullscreen (F11)" => "Window / Fullscreen (F11)",
         "Finestra" => "Window",
         "File & Progetti (Ag-Sync) →" => "Files & Projects (Ag-Sync) →",
@@ -128,6 +130,17 @@ fn lookup(italian: &str) -> Option<&'static str> {
         }
         "Download annullato" => "Download cancelled",
 
+        // Co-op Laser Pointer & Auto-Reconnect / Roaming (v0.22.0)
+        "Laser attivo · clic o Alt+Clic sul video" => {
+            "Laser active · click or Alt+Click on video"
+        }
+        "Laser disattivato" => "Laser disabled",
+        "✓ Riconnesso automaticamente" => "✓ Reconnected automatically",
+        "Riconnessione annullata" => "Reconnection cancelled",
+        "Connessione persa: riconnessione non riuscita" => {
+            "Connection lost: reconnection failed"
+        }
+
         _ => return None,
     })
 }
@@ -187,6 +200,19 @@ mod tests {
             assert_eq!(tr("Microfono"), "Microphone");
             assert_eq!(tr("Nitidezza 4:4:4"), "Sharpness 4:4:4");
             assert_eq!(tr("Schermo Nero PC (Privacy)"), "Blank Host Screen (Privacy)");
+            assert_eq!(
+                tr("Puntatore Laser (Ctrl+Shift+L)"),
+                "Laser Pointer (Ctrl+Shift+L)"
+            );
+            assert_eq!(
+                tr("✓ Riconnesso automaticamente"),
+                "✓ Reconnected automatically"
+            );
+            assert_eq!(
+                tr("Laser attivo · clic o Alt+Clic sul video"),
+                "Laser active · click or Alt+Click on video"
+            );
+            assert_eq!(tr("Laser disattivato"), "Laser disabled");
             assert_eq!(
                 tr("File & Progetti (Ag-Sync) →"),
                 "Files & Projects (Ag-Sync) →"

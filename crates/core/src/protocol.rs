@@ -28,6 +28,63 @@ pub const MAX_VIDEO_FPS: u8 = 240;
 pub const MAX_DISPLAYS: usize = 16;
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
+/// Maximum width/height in pixels for a transmitted remote cursor RGBA bitmap (`64x64`).
+pub const MAX_CURSOR_SHAPE_DIM: u16 = 64;
+/// Maximum raw RGBA byte payload for a cursor shape (`64 * 64 * 4 = 16_384` bytes).
+pub const MAX_CURSOR_RGBA_BYTES: usize =
+    (MAX_CURSOR_SHAPE_DIM as usize) * (MAX_CURSOR_SHAPE_DIM as usize) * 4;
+/// Exclusive upper bound for co-op `LaserPing::color_idx` (`0..8`).
+pub const MAX_LASER_COLOR_IDX: u8 = 8;
+
+const _: () = assert!(MAX_CONTROL_MESSAGE_BYTES >= 20_480);
+
+/// Native host cursor bitmap (`RGBA8` premultiplied/straight) and hotspot metadata transmitted
+/// from Host to Client (`ControlMessage::CursorShape`, wire tag `23`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorShapeData {
+    pub visible: bool,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub shape_hash: u64,
+    pub rgba: Vec<u8>,
+}
+
+impl CursorShapeData {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !self.visible && self.width == 0 && self.height == 0 {
+            if self.hotspot_x != 0 || self.hotspot_y != 0 || !self.rgba.is_empty() {
+                return Err(ProtocolError::InvalidField(
+                    "hidden 0x0 cursor_shape must have zero hotspot and empty rgba",
+                ));
+            }
+            return Ok(());
+        }
+        if self.width == 0
+            || self.width > MAX_CURSOR_SHAPE_DIM
+            || self.height == 0
+            || self.height > MAX_CURSOR_SHAPE_DIM
+        {
+            return Err(ProtocolError::InvalidField(
+                "cursor_shape width/height must be 1..=64",
+            ));
+        }
+        if self.hotspot_x >= self.width || self.hotspot_y >= self.height {
+            return Err(ProtocolError::InvalidField(
+                "cursor_shape hotspot must be strictly inside width/height",
+            ));
+        }
+        let expected_bytes = usize::from(self.width) * usize::from(self.height) * 4;
+        if expected_bytes > MAX_CURSOR_RGBA_BYTES || self.rgba.len() != expected_bytes {
+            return Err(ProtocolError::InvalidField(
+                "cursor_shape rgba length must equal width * height * 4",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// TwinDesk `tdv2`-style zero-HoL mouse move QUIC datagram magic byte (`'I'`).
 pub const INPUT_DATAGRAM_MAGIC: u8 = 0x49;
 /// Fixed wire length of a mouse move QUIC datagram (`[0x49, seq: u64 BE, x_norm: u16 BE, y_norm: u16 BE]`).
@@ -711,6 +768,12 @@ pub enum ControlMessage {
         large_motor: u8,
         small_motor: u8,
     },
+    CursorShape(CursorShapeData),
+    LaserPing {
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
+    },
 }
 
 /// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
@@ -1160,6 +1223,16 @@ impl ControlMessage {
                 if *controller_idx >= MAX_GAMEPAD_CONTROLLERS {
                     return Err(ProtocolError::InvalidField(
                         "gamepad_rumble controller_idx must be < 4",
+                    ));
+                }
+            }
+            Self::CursorShape(shape) => {
+                shape.validate()?;
+            }
+            Self::LaserPing { color_idx, .. } => {
+                if *color_idx >= MAX_LASER_COLOR_IDX {
+                    return Err(ProtocolError::InvalidField(
+                        "laser_ping color_idx must be < 8",
                     ));
                 }
             }
@@ -2522,5 +2595,151 @@ mod tests {
             decode_mic_datagram(&vec![MIC_DATAGRAM_MAGIC; MAX_MIC_DATAGRAM_LEN + 1]),
             None
         );
+    }
+
+    #[test]
+    fn v022_cursor_shape_and_laser_ping_wire_compat_and_validation() {
+        assert_eq!(MAX_CURSOR_SHAPE_DIM, 64);
+        assert_eq!(MAX_CURSOR_RGBA_BYTES, 16_384);
+        const { assert!(MAX_CONTROL_MESSAGE_BYTES >= 20_480) };
+
+        // Full 64x64 RGBA cursor shape encodes cleanly under MAX_CONTROL_MESSAGE_BYTES at wire tag 23.
+        let full_cursor = CursorShapeData {
+            visible: true,
+            width: 64,
+            height: 64,
+            hotspot_x: 63,
+            hotspot_y: 0,
+            shape_hash: 0xDEAD_BEEF_CAFE_BABE,
+            rgba: vec![0xAB; MAX_CURSOR_RGBA_BYTES],
+        };
+        let msg = ControlMessage::CursorShape(full_cursor.clone());
+        msg.validate().expect("64x64 cursor shape valid");
+        let wire = encode_message(&msg).expect("encode 64x64 cursor shape");
+        assert_eq!(wire[0], 23);
+        assert!(wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+        assert_eq!(
+            decode_message::<ControlMessage>(&wire).expect("decode 64x64 cursor shape"),
+            msg
+        );
+
+        // Hidden 0x0 cursor with empty rgba is valid.
+        let hidden = CursorShapeData {
+            visible: false,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            shape_hash: 0,
+            rgba: Vec::new(),
+        };
+        hidden.validate().expect("hidden 0x0 cursor valid");
+        let hidden_msg = ControlMessage::CursorShape(hidden);
+        let hidden_wire = encode_message(&hidden_msg).expect("encode hidden cursor");
+        assert_eq!(hidden_wire[0], 23);
+        assert_eq!(
+            decode_message::<ControlMessage>(&hidden_wire).expect("decode hidden cursor"),
+            hidden_msg
+        );
+
+        // Invalid cursor shapes MUST fail validate().
+        for bad in [
+            CursorShapeData {
+                visible: true,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                shape_hash: 1,
+                rgba: Vec::new(),
+            },
+            CursorShapeData {
+                visible: true,
+                width: 65,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                shape_hash: 2,
+                rgba: vec![0u8; 65 * 4],
+            },
+            CursorShapeData {
+                visible: true,
+                width: 16,
+                height: 16,
+                hotspot_x: 16,
+                hotspot_y: 0,
+                shape_hash: 3,
+                rgba: vec![0u8; 16 * 16 * 4],
+            },
+            CursorShapeData {
+                visible: true,
+                width: 16,
+                height: 16,
+                hotspot_x: 0,
+                hotspot_y: 16,
+                shape_hash: 4,
+                rgba: vec![0u8; 16 * 16 * 4],
+            },
+            CursorShapeData {
+                visible: true,
+                width: 16,
+                height: 16,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                shape_hash: 5,
+                rgba: vec![0u8; 16 * 16 * 4 - 4],
+            },
+            CursorShapeData {
+                visible: false,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                shape_hash: 6,
+                rgba: vec![1, 2, 3, 4],
+            },
+            CursorShapeData {
+                visible: false,
+                width: 0,
+                height: 0,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                shape_hash: 7,
+                rgba: Vec::new(),
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid cursor: {bad:?}");
+            assert!(ControlMessage::CursorShape(bad).validate().is_err());
+        }
+
+        // LaserPing wire tag 24: color_idx 0..8 valid, >= 8 rejected.
+        for c in 0..8u8 {
+            let ping = ControlMessage::LaserPing {
+                x_norm: 32_768,
+                y_norm: 65_535,
+                color_idx: c,
+            };
+            ping.validate().expect("valid laser ping");
+            let wire = encode_message(&ping).expect("encode laser ping");
+            assert_eq!(wire[0], 24);
+            assert_eq!(
+                decode_message::<ControlMessage>(&wire).expect("decode laser ping"),
+                ping
+            );
+        }
+        assert!(ControlMessage::LaserPing {
+            x_norm: 0,
+            y_norm: 0,
+            color_idx: 8,
+        }
+        .validate()
+        .is_err());
+        assert!(ControlMessage::LaserPing {
+            x_norm: 100,
+            y_norm: 200,
+            color_idx: 255,
+        }
+        .validate()
+        .is_err());
     }
 }

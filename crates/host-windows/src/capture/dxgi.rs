@@ -1,4 +1,6 @@
 use thiserror::Error;
+#[cfg(any(windows, test))]
+use velox_core::{CursorShapeData, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM};
 
 /// Result of a single DXGI desktop duplication BGRA capture attempt.
 #[allow(dead_code)]
@@ -144,14 +146,19 @@ mod platform {
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
-        IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO,
+        IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_MORE_DATA,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
 
+    use velox_core::CursorShapeData;
+
     use super::{
-        compute_target_stream_dims, CaptureError, CaptureOutcome, D3d11Nv12CaptureOutcome,
-        DxgiError, Nv12CaptureOutcome,
+        compute_target_stream_dims, convert_dxgi_pointer_shape_to_rgba, CaptureError,
+        CaptureOutcome, D3d11Nv12CaptureOutcome, DxgiError, Nv12CaptureOutcome,
     };
+
+    /// Defensive upper bound for raw DXGI pointer shape buffers (`2 MiB`).
+    const MAX_RAW_POINTER_SHAPE_BYTES: usize = 2 * 1024 * 1024;
 
     /// 8-slot GPU-only NV12 ring pool so async hardware encoders (NVENC/QSV/AMF) that buffer
     /// 2-3 frames internally never race with `VideoProcessorBlt` overwriting an in-flight surface.
@@ -783,6 +790,11 @@ mod platform {
         duplicate_output1_active: bool,
         consecutive_unsupported_zc_fmt: u8,
         hdr_lut: Box<[u8; 65_536]>,
+        pointer_shape_buf: Vec<u8>,
+        last_visible_cursor: Option<CursorShapeData>,
+        last_cursor_visible: Option<bool>,
+        last_emitted_cursor: Option<(bool, u64)>,
+        pending_cursor_shape: Option<CursorShapeData>,
     }
 
     impl DxgiCapturer {
@@ -846,6 +858,11 @@ mod platform {
                 duplicate_output1_active,
                 consecutive_unsupported_zc_fmt: 0,
                 hdr_lut,
+                pointer_shape_buf: Vec::new(),
+                last_visible_cursor: None,
+                last_cursor_visible: None,
+                last_emitted_cursor: None,
+                pending_cursor_shape: None,
             })
         }
 
@@ -855,6 +872,103 @@ mod platform {
 
         pub fn d3d11_device(&self) -> Option<&ID3D11Device> {
             Some(&self.device)
+        }
+
+        /// Returns the latest changed hardware cursor shape or visibility transition captured by
+        /// DXGI Desktop Duplication (deduplicated via FNV-1a hash + visibility).
+        pub fn take_cursor_shape(&mut self) -> Option<CursorShapeData> {
+            self.pending_cursor_shape.take()
+        }
+
+        fn update_pointer_shape(
+            &mut self,
+            dup: &IDXGIOutputDuplication,
+            frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+        ) {
+            if frame_info.LastMouseUpdateTime == 0 && frame_info.PointerShapeBufferSize == 0 {
+                return;
+            }
+            if frame_info.LastMouseUpdateTime != 0 {
+                self.last_cursor_visible = Some(frame_info.PointerPosition.Visible.as_bool());
+            }
+            let visible = self.last_cursor_visible.unwrap_or(true);
+
+            let mut needed = frame_info.PointerShapeBufferSize as usize;
+            if needed > 0 && needed <= MAX_RAW_POINTER_SHAPE_BYTES {
+                if self.pointer_shape_buf.len() < needed {
+                    self.pointer_shape_buf.resize(needed, 0);
+                }
+                let mut required = 0u32;
+                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let mut res = unsafe {
+                    dup.GetFramePointerShape(
+                        self.pointer_shape_buf.len() as u32,
+                        self.pointer_shape_buf.as_mut_ptr().cast(),
+                        &mut required,
+                        &mut shape_info,
+                    )
+                };
+                if res
+                    .as_ref()
+                    .is_err_and(|err| err.code() == DXGI_ERROR_MORE_DATA)
+                    && required > 0
+                    && (required as usize) <= MAX_RAW_POINTER_SHAPE_BYTES
+                {
+                    needed = required as usize;
+                    self.pointer_shape_buf.resize(needed, 0);
+                    required = 0;
+                    shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    res = unsafe {
+                        dup.GetFramePointerShape(
+                            self.pointer_shape_buf.len() as u32,
+                            self.pointer_shape_buf.as_mut_ptr().cast(),
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    };
+                }
+                if res.is_ok() {
+                    let valid_len = if required > 0 {
+                        (required as usize).min(self.pointer_shape_buf.len())
+                    } else {
+                        needed.min(self.pointer_shape_buf.len())
+                    };
+                    if let Some(shape) = convert_dxgi_pointer_shape_to_rgba(
+                        shape_info.Type,
+                        shape_info.Width,
+                        shape_info.Height,
+                        shape_info.Pitch,
+                        shape_info.HotSpot.x,
+                        shape_info.HotSpot.y,
+                        &self.pointer_shape_buf[..valid_len],
+                        true,
+                    ) {
+                        self.last_visible_cursor = Some(shape);
+                    }
+                }
+            }
+
+            let candidate = if !visible {
+                Some(CursorShapeData {
+                    visible: false,
+                    width: 0,
+                    height: 0,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    shape_hash: 0,
+                    rgba: Vec::new(),
+                })
+            } else {
+                self.last_visible_cursor.clone()
+            };
+
+            if let Some(shape) = candidate {
+                let key = (shape.visible, shape.shape_hash);
+                if self.last_emitted_cursor != Some(key) {
+                    self.last_emitted_cursor = Some(key);
+                    self.pending_cursor_shape = Some(shape);
+                }
+            }
         }
 
         fn recreate_duplication(&mut self) -> Result<(), CaptureError> {
@@ -867,6 +981,8 @@ mod platform {
             self.vp_failed_key = None;
             self.has_presented_frame = false;
             self.consecutive_unsupported_zc_fmt = 0;
+            self.last_emitted_cursor = None;
+            self.pending_cursor_shape = None;
 
             // Attach capture thread to the currently active Windows input desktop (e.g. Winlogon
             // during UAC / Lock Screen, or back to Default) before recreating OutputDuplication.
@@ -1104,6 +1220,7 @@ mod platform {
                 match acquire_res {
                     Ok(()) => {
                         let _release_guard = FrameReleaseGuard(&dup);
+                        self.update_pointer_shape(&dup, &frame_info);
                         if self.has_presented_frame
                             && frame_info.LastPresentTime == 0
                             && frame_info.AccumulatedFrames == 0
@@ -1272,6 +1389,7 @@ mod platform {
                 match acquire_res {
                     Ok(()) => {
                         let _release_guard = FrameReleaseGuard(&dup);
+                        self.update_pointer_shape(&dup, &frame_info);
                         if self.has_presented_frame
                             && frame_info.LastPresentTime == 0
                             && frame_info.AccumulatedFrames == 0
@@ -1568,6 +1686,7 @@ mod platform {
                 match acquire_res {
                     Ok(()) => {
                         let _release_guard = FrameReleaseGuard(&dup);
+                        self.update_pointer_shape(&dup, &frame_info);
                         // Skip pure hardware-cursor-only updates after the initial frame: the
                         // desktop texture has not changed (`LastPresentTime == 0`), and feeding
                         // duplicate unchanged frames on every mouse poll causes NVENC QP pumping.
@@ -1775,6 +1894,10 @@ mod platform {
             0
         }
 
+        pub fn take_cursor_shape(&mut self) -> Option<velox_core::CursorShapeData> {
+            None
+        }
+
         pub fn capture_frame_nv12(
             &mut self,
             _timeout_ms: u32,
@@ -1796,6 +1919,287 @@ mod platform {
 }
 
 pub use platform::DxgiCapturer;
+
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME` (`1`).
+#[cfg(any(windows, test))]
+const POINTER_SHAPE_MONOCHROME: u32 = 1;
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR` (`2`).
+#[cfg(any(windows, test))]
+const POINTER_SHAPE_COLOR: u32 = 2;
+/// DXGI `DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR` (`4`).
+#[cfg(any(windows, test))]
+const POINTER_SHAPE_MASKED_COLOR: u32 = 4;
+/// Defensive upper bound on raw cursor dimensions returned by a GPU driver.
+#[cfg(any(windows, test))]
+const MAX_RAW_CURSOR_DIM: u32 = 512;
+
+#[cfg(any(windows, test))]
+fn fnv1a_64_cursor(
+    visible: bool,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: &[u8],
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&[u8::from(visible)]);
+    feed(&width.to_le_bytes());
+    feed(&height.to_le_bytes());
+    feed(&hotspot_x.to_le_bytes());
+    feed(&hotspot_y.to_le_bytes());
+    feed(rgba);
+    hash
+}
+
+/// Adds a crisp 1px dark outline onto transparent neighbors of XOR/inverted cursor pixels
+/// (such as Windows monochrome I-beam text carets) so they remain legible on both white and dark
+/// backgrounds without needing screen readback XOR compositing on the client.
+#[cfg(any(windows, test))]
+fn apply_xor_outline_pass(rgba: &mut [u8], xor_mask: &[bool], w: usize, h: usize) {
+    if !xor_mask.iter().any(|&flag| flag) {
+        return;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let off = idx * 4;
+            if rgba[off + 3] != 0 {
+                continue;
+            }
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut touches_xor = false;
+            'nbr: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if xor_mask[ny * w + nx] {
+                        touches_xor = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if touches_xor {
+                rgba[off] = 20;
+                rgba[off + 1] = 20;
+                rgba[off + 2] = 20;
+                rgba[off + 3] = 220;
+            }
+        }
+    }
+}
+
+/// Converts any DXGI Desktop Duplication pointer shape (`MONOCHROME`, `COLOR`, or `MASKED_COLOR`)
+/// into a validated, `<= 64×64` straight `RGBA8` [`CursorShapeData`] with FNV-1a 64-bit hash and
+/// clamped hotspot coordinates.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convert_dxgi_pointer_shape_to_rgba(
+    shape_type: u32,
+    raw_width: u32,
+    raw_height: u32,
+    pitch: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    raw_buf: &[u8],
+    visible: bool,
+) -> Option<CursorShapeData> {
+    if raw_width == 0 || raw_height == 0 || pitch == 0 {
+        return None;
+    }
+
+    let (src_w, src_h) = match shape_type {
+        POINTER_SHAPE_MONOCHROME => {
+            if raw_height < 2 || raw_width > MAX_RAW_CURSOR_DIM || raw_height > MAX_RAW_CURSOR_DIM * 2
+            {
+                return None;
+            }
+            (raw_width as usize, (raw_height / 2) as usize)
+        }
+        POINTER_SHAPE_COLOR | POINTER_SHAPE_MASKED_COLOR => {
+            if raw_width > MAX_RAW_CURSOR_DIM || raw_height > MAX_RAW_CURSOR_DIM {
+                return None;
+            }
+            (raw_width as usize, raw_height as usize)
+        }
+        _ => return None,
+    };
+
+    let pitch_us = pitch as usize;
+    let pixel_count = src_w.checked_mul(src_h)?;
+    let mut full_rgba = vec![0u8; pixel_count.checked_mul(4)?];
+
+    match shape_type {
+        POINTER_SHAPE_MONOCHROME => {
+            let row_bytes = src_w.div_ceil(8);
+            if pitch_us < row_bytes {
+                return None;
+            }
+            let total_rows = src_h.checked_mul(2)?;
+            let min_bytes = (total_rows - 1)
+                .checked_mul(pitch_us)?
+                .checked_add(row_bytes)?;
+            if raw_buf.len() < min_bytes {
+                return None;
+            }
+            let mut xor_mask = vec![false; pixel_count];
+            for y in 0..src_h {
+                let and_row = y * pitch_us;
+                let xor_row = (y + src_h) * pitch_us;
+                for x in 0..src_w {
+                    let byte_idx = x >> 3;
+                    let bit_mask = 0x80u8 >> (x & 7);
+                    let and_bit = (raw_buf[and_row + byte_idx] & bit_mask) != 0;
+                    let xor_bit = (raw_buf[xor_row + byte_idx] & bit_mask) != 0;
+                    let idx = y * src_w + x;
+                    let off = idx * 4;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            // Opaque black
+                            full_rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                        }
+                        (false, true) => {
+                            // Opaque white
+                            full_rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                        (true, false) => {
+                            // Transparent
+                            full_rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        }
+                        (true, true) => {
+                            // Inverted / XOR pixel (e.g. I-beam caret) -> crisp white + dark halo
+                            full_rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                            xor_mask[idx] = true;
+                        }
+                    }
+                }
+            }
+            apply_xor_outline_pass(&mut full_rgba, &xor_mask, src_w, src_h);
+        }
+        POINTER_SHAPE_COLOR => {
+            let row_bytes = src_w.checked_mul(4)?;
+            if pitch_us < row_bytes {
+                return None;
+            }
+            let min_bytes = (src_h - 1).checked_mul(pitch_us)?.checked_add(row_bytes)?;
+            if raw_buf.len() < min_bytes {
+                return None;
+            }
+            for y in 0..src_h {
+                let src_row = &raw_buf[y * pitch_us..y * pitch_us + row_bytes];
+                let dst_row = &mut full_rgba[y * row_bytes..(y + 1) * row_bytes];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    // BGRA -> RGBA
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            }
+        }
+        POINTER_SHAPE_MASKED_COLOR => {
+            let row_bytes = src_w.checked_mul(4)?;
+            if pitch_us < row_bytes {
+                return None;
+            }
+            let min_bytes = (src_h - 1).checked_mul(pitch_us)?.checked_add(row_bytes)?;
+            if raw_buf.len() < min_bytes {
+                return None;
+            }
+            let mut xor_mask = vec![false; pixel_count];
+            for y in 0..src_h {
+                let src_row = &raw_buf[y * pitch_us..y * pitch_us + row_bytes];
+                for x in 0..src_w {
+                    let s = &src_row[x * 4..x * 4 + 4];
+                    let (b, g, r, mask) = (s[0], s[1], s[2], s[3]);
+                    let idx = y * src_w + x;
+                    let off = idx * 4;
+                    if mask == 0x00 {
+                        // Opaque RGB replacement pixel
+                        full_rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                    } else if r == 0 && g == 0 && b == 0 {
+                        // XOR with 0x000000 -> unchanged screen pixel (transparent)
+                        full_rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        // Non-zero XOR color -> visible opaque pixel + subtle dark outline
+                        full_rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                        xor_mask[idx] = true;
+                    }
+                }
+            }
+            apply_xor_outline_pass(&mut full_rgba, &xor_mask, src_w, src_h);
+        }
+        _ => return None,
+    }
+
+    let max_dim = usize::from(MAX_CURSOR_SHAPE_DIM);
+    let (dst_w, dst_h, rgba) = if src_w <= max_dim && src_h <= max_dim {
+        (src_w as u16, src_h as u16, full_rgba)
+    } else {
+        // Aspect-preserving nearest-neighbor downscale into `<= 64×64`.
+        let (dw, dh) = if src_w >= src_h {
+            let h = ((src_h * max_dim + src_w / 2) / src_w).clamp(1, max_dim);
+            (max_dim, h)
+        } else {
+            let w = ((src_w * max_dim + src_h / 2) / src_h).clamp(1, max_dim);
+            (w, max_dim)
+        };
+        let mut scaled = vec![0u8; dw * dh * 4];
+        for dy in 0..dh {
+            let sy = ((dy * src_h) / dh).min(src_h - 1);
+            for dx in 0..dw {
+                let sx = ((dx * src_w) / dw).min(src_w - 1);
+                let s_off = (sy * src_w + sx) * 4;
+                let d_off = (dy * dw + dx) * 4;
+                scaled[d_off..d_off + 4].copy_from_slice(&full_rgba[s_off..s_off + 4]);
+            }
+        }
+        (dw as u16, dh as u16, scaled)
+    };
+
+    if rgba.len() > MAX_CURSOR_RGBA_BYTES || rgba.len() != usize::from(dst_w) * usize::from(dst_h) * 4
+    {
+        return None;
+    }
+
+    let hx_scaled = if src_w > usize::from(dst_w) {
+        ((hotspot_x.max(0) as u64) * u64::from(dst_w)) / (src_w as u64)
+    } else {
+        hotspot_x.max(0) as u64
+    };
+    let hy_scaled = if src_h > usize::from(dst_h) {
+        ((hotspot_y.max(0) as u64) * u64::from(dst_h)) / (src_h as u64)
+    } else {
+        hotspot_y.max(0) as u64
+    };
+    let hx = hx_scaled.min(u64::from(dst_w.saturating_sub(1))) as u16;
+    let hy = hy_scaled.min(u64::from(dst_h.saturating_sub(1))) as u16;
+    let shape_hash = fnv1a_64_cursor(visible, dst_w, dst_h, hx, hy, &rgba);
+
+    let shape = CursorShapeData {
+        visible,
+        width: dst_w,
+        height: dst_h,
+        hotspot_x: hx,
+        hotspot_y: hy,
+        shape_hash,
+        rgba,
+    };
+    shape.validate().ok()?;
+    Some(shape)
+}
 
 #[cfg(any(windows, test))]
 fn f16_bits_to_f32(bits: u16) -> f32 {
@@ -2051,5 +2455,97 @@ mod tests {
         let mut dst10 = [0u8; 4];
         convert_r10g10b10a2_row_to_bgra(&packed.to_le_bytes(), &mut dst10);
         assert_eq!(dst10, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn cursor_shape_conversion_supports_color_masked_monochrome_and_downscale() {
+        // 1. COLOR (2x2 BGRA -> RGBA) with hotspot clamped strictly inside dims.
+        let bgra = [
+            10u8, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 0, 100, 110, 120, 255,
+        ];
+        let color = convert_dxgi_pointer_shape_to_rgba(
+            POINTER_SHAPE_COLOR,
+            2,
+            2,
+            8,
+            99,
+            -5,
+            &bgra,
+            true,
+        )
+        .expect("color cursor");
+        assert_eq!((color.width, color.height), (2, 2));
+        assert_eq!((color.hotspot_x, color.hotspot_y), (1, 0));
+        assert_eq!(&color.rgba[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&color.rgba[4..8], &[60, 50, 40, 128]);
+        assert_eq!(&color.rgba[8..12], &[90, 80, 70, 0]);
+        assert_eq!(&color.rgba[12..16], &[120, 110, 100, 255]);
+
+        // 2. MASKED_COLOR: alpha 0x00 -> opaque, 0xFF+black -> transparent, 0xFF+white -> visible.
+        let masked_raw = [
+            10u8, 20, 30, 0x00, // opaque RGB
+            0, 0, 0, 0xFF, // transparent
+            255, 255, 255, 0xFF, // visible XOR white
+            0, 0, 0, 0xFF, // transparent neighbor gets crisp dark outline
+        ];
+        let masked = convert_dxgi_pointer_shape_to_rgba(
+            POINTER_SHAPE_MASKED_COLOR,
+            2,
+            2,
+            8,
+            0,
+            0,
+            &masked_raw,
+            true,
+        )
+        .expect("masked color cursor");
+        assert_eq!(&masked.rgba[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&masked.rgba[8..12], &[255, 255, 255, 255]);
+        assert_eq!(masked.rgba[15], 220); // crisp outline around XOR pixel
+
+        // 3. MONOCHROME (8x2 logical -> raw_height = 4, 1 byte/row):
+        //    Row 0: x=0 black (AND=0,XOR=0), x=1 white (AND=0,XOR=1), x=2..7 transparent (AND=1,XOR=0)
+        //    Row 1: x=4 inverted/XOR (AND=1,XOR=1), others transparent
+        let mono_raw = [
+            0b0011_1111u8, // AND row 0
+            0b1111_1111u8, // AND row 1
+            0b0100_0000u8, // XOR row 0
+            0b0000_1000u8, // XOR row 1 (bit x=4)
+        ];
+        let mono = convert_dxgi_pointer_shape_to_rgba(
+            POINTER_SHAPE_MONOCHROME,
+            8,
+            4,
+            1,
+            1,
+            0,
+            &mono_raw,
+            true,
+        )
+        .expect("monochrome cursor");
+        assert_eq!((mono.width, mono.height), (8, 2));
+        assert_eq!(&mono.rgba[0..4], &[0, 0, 0, 255]); // black
+        assert_eq!(&mono.rgba[4..8], &[255, 255, 255, 255]); // white
+        let xor_px = (8 + 4) * 4;
+        assert_eq!(&mono.rgba[xor_px..xor_px + 4], &[255, 255, 255, 255]);
+        let nbr_px = (8 + 3) * 4;
+        assert_eq!(mono.rgba[nbr_px + 3], 220); // dark halo around XOR caret
+
+        // 4. Oversized 128x128 COLOR cursor safely downscales to 64x64 with scaled hotspot.
+        let big = vec![0xFFu8; 128 * 128 * 4];
+        let scaled = convert_dxgi_pointer_shape_to_rgba(
+            POINTER_SHAPE_COLOR,
+            128,
+            128,
+            128 * 4,
+            32,
+            64,
+            &big,
+            true,
+        )
+        .expect("downscaled cursor");
+        assert_eq!((scaled.width, scaled.height), (64, 64));
+        assert_eq!((scaled.hotspot_x, scaled.hotspot_y), (16, 32));
+        assert_eq!(scaled.rgba.len(), MAX_CURSOR_RGBA_BYTES);
     }
 }

@@ -1,13 +1,17 @@
-//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu, discreet `V` badge,
-//! and integrated `File & Progetti (Ag-Sync)` transfer & remote browser panel.
+//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu ("Obsidian Glass Studio"),
+//! discreet `V` badge, Reconnecting banner, Co-op Laser Pointer layer, and integrated
+//! `File & Progetti (Ag-Sync)` transfer & remote browser panel.
 //!
-//! Rendered into an owned `WS_POPUP | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
-//! window composited directly by DWM via `UpdateLayeredWindow` (`D2D1_ALPHA_MODE_PREMULTIPLIED`),
+//! Rendered into owned `WS_POPUP | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+//! windows composited directly by DWM via `UpdateLayeredWindow` (`D2D1_ALPHA_MODE_PREMULTIPLIED`),
 //! guaranteeing:
 //! - Zero WebView / Electron overhead and zero interference with DXGI `FLIP_DISCARD` rendering
 //! - Never steals keyboard focus from the viewer window (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`)
 //! - Stays properly anchored on top in both Windowed mode (default) and Borderless Fullscreen (`F11`)
-//! - Midnight Obsidian + Electric Cyan visual identity matching `Velox.exe`.
+//! - Obsidian Glass Studio visual identity (`#0B1324` 92% glass, `#1F3150` border, 1px top-rim,
+//!   `#00D4FF -> #2563EB` cyan-to-blue active accents) matching `Velox.exe`.
+
+use std::time::{Duration, Instant};
 
 use velox_core::abr::QualityProfile;
 use velox_core::clipboard_history::ClipboardHistoryEntry;
@@ -16,6 +20,8 @@ use velox_core::protocol::{validate_safe_http_url, ChromaMode, DisplayInfo, Plat
 use velox_core::stats::SessionStats;
 
 use crate::input_map::{format_overlay_stats_line, HudTelemetry};
+#[cfg(windows)]
+use crate::input_map::VideoRect;
 
 /// Discreet collapsed `V` badge size in DIPs.
 pub const BADGE_SIZE_DIP: f32 = 34.0;
@@ -33,6 +39,10 @@ pub const BADGE_TOAST_WIDTH_DIP: f32 = 256.0;
 /// Total collapsed toast toolbar width (`V` + gap + toast pill) in DIPs (`296.0`).
 pub const BADGE_TOAST_TOTAL_WIDTH_DIP: f32 =
     BADGE_SIZE_DIP + BADGE_GAP_DIP + BADGE_TOAST_WIDTH_DIP;
+/// Floating Obsidian Glass reconnecting pill width in DIPs.
+pub const BADGE_RECONNECT_WIDTH_DIP: f32 = 348.0;
+/// Floating Obsidian Glass reconnecting pill height in DIPs.
+pub const BADGE_RECONNECT_HEIGHT_DIP: f32 = 38.0;
 /// Expanded Main Overlay Menu width in DIPs.
 pub const MENU_WIDTH_DIP: f32 = 304.0;
 /// Expanded `File & Progetti (Ag-Sync)` panel width in DIPs.
@@ -45,6 +55,61 @@ pub const OVERLAY_MARGIN_DIP: f32 = 12.0;
 pub const REMOTE_LIST_VISIBLE_ROWS: usize = 8;
 /// Visible rows in the scrollable clipboard history list.
 pub const CLIPBOARD_LIST_VISIBLE_ROWS: usize = 10;
+/// Lifetime of a co-op laser pointer pulse ring before fading out completely.
+pub const LASER_PING_TTL: Duration = Duration::from_millis(1_800);
+/// Maximum concurrent active co-op laser pings retained in the overlay layer.
+pub const MAX_ACTIVE_LASER_PINGS: usize = 16;
+
+/// Single co-op laser pointer ping rendered as glowing concentric pulse rings over the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaserPing {
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub color_idx: u8,
+    pub created_at: Instant,
+}
+
+/// Bounded, auto-expiring store for active co-op laser pings (`TTL = 1.8s`, cap `16`).
+#[derive(Debug, Default)]
+pub struct LaserPingStore {
+    pings: Vec<LaserPing>,
+}
+
+impl LaserPingStore {
+    pub fn push(&mut self, x_norm: u16, y_norm: u16, color_idx: u8, now: Instant) {
+        self.prune(now);
+        if self.pings.len() >= MAX_ACTIVE_LASER_PINGS {
+            let overflow = self.pings.len() + 1 - MAX_ACTIVE_LASER_PINGS;
+            self.pings.drain(0..overflow);
+        }
+        self.pings.push(LaserPing {
+            x_norm,
+            y_norm,
+            color_idx: color_idx % 8,
+            created_at: now,
+        });
+    }
+
+    pub fn prune(&mut self, now: Instant) -> bool {
+        self.pings
+            .retain(|p| now.saturating_duration_since(p.created_at) < LASER_PING_TTL);
+        !self.pings.is_empty()
+    }
+
+    pub fn snapshot(&mut self, now: Instant) -> Vec<LaserPing> {
+        self.prune(now);
+        self.pings.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.pings.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.pings.len()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DipRect {
@@ -311,6 +376,9 @@ pub enum OverlayAction {
     TogglePrivacyMode,
     ToggleMicrophone,
     ToggleChroma444,
+    // Co-op Laser Pointer & Auto-Reconnect v0.22.0 actions
+    ToggleLaserMode,
+    CancelReconnect,
 }
 
 /// Encodes an [`OverlayAction`] into `(WPARAM, LPARAM)` for lock-free `PostMessageW` delivery.
@@ -356,6 +424,8 @@ pub const fn encode_overlay_action(action: OverlayAction) -> (usize, isize) {
         OverlayAction::TogglePrivacyMode => (32, 0),
         OverlayAction::ToggleMicrophone => (33, 0),
         OverlayAction::ToggleChroma444 => (34, 0),
+        OverlayAction::ToggleLaserMode => (35, 0),
+        OverlayAction::CancelReconnect => (36, 0),
     }
 }
 
@@ -444,6 +514,8 @@ pub const fn decode_overlay_action(wparam: usize, lparam: isize) -> Option<Overl
         32 => Some(OverlayAction::TogglePrivacyMode),
         33 => Some(OverlayAction::ToggleMicrophone),
         34 => Some(OverlayAction::ToggleChroma444),
+        35 => Some(OverlayAction::ToggleLaserMode),
+        36 => Some(OverlayAction::CancelReconnect),
         _ => None,
     }
 }
@@ -466,6 +538,8 @@ pub struct OverlayRenderVm {
     pub mic_enabled: bool,
     pub privacy_mode_enabled: bool,
     pub chroma_mode: ChromaMode,
+    pub laser_mode_enabled: bool,
+    pub reconnecting: Option<(u8, u8)>,
     pub is_fullscreen: bool,
     pub smart_exclude: bool,
     pub transfer: OverlayTransferStatus,
@@ -543,12 +617,32 @@ pub struct OverlayLayout {
 }
 
 /// Computes single-source-of-truth DIP dimensions and hit regions for:
+/// - Floating Obsidian Glass Reconnecting pill (`348×38` DIP) whenever auto-reconnect is active
 /// - Collapsed `102×34` idle bar (`V` `34×34` + `6 DIP` gap + `⇄ File` `62×34`),
 ///   `168×34` live progress pill during active transfers, or `296×34` (`V` + toast pill)
 ///   while a transient transfer toast is active
 /// - Expanded `Main` menu (`304 DIP` wide)
 /// - Expanded `Files` (`File & Progetti (Ag-Sync)`) view (`360 DIP` wide).
 pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
+    if vm.reconnecting.is_some() {
+        let cancel_btn = DipRect::new(BADGE_RECONNECT_WIDTH_DIP - 30.0, 7.0, 24.0, 24.0);
+        return OverlayLayout {
+            width_dip: BADGE_RECONNECT_WIDTH_DIP,
+            height_dip: BADGE_RECONNECT_HEIGHT_DIP,
+            stats_rect: DipRect::default(),
+            quality_label_y: 0.0,
+            monitor_label_y: 0.0,
+            resolution_label_y: 0.0,
+            toggles_label_y: 0.0,
+            files_layout: FilesViewLayout::default(),
+            clipboard_layout: ClipboardViewLayout::default(),
+            hits: vec![HitRegion {
+                rect: cancel_btn,
+                action: OverlayAction::CancelReconnect,
+            }],
+        };
+    }
+
     if !vm.menu_open {
         if vm.transfer.active {
             let badge = DipRect::new(0.0, 0.0, BADGE_TRANSFER_WIDTH_DIP, BADGE_SIZE_DIP);
@@ -687,19 +781,20 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     // 4. Quick toggles (compact rows; Privacy Mode hidden on Android hosts).
     let toggles_label_y = y;
     y += 16.0;
-    let mut toggle_actions: Vec<OverlayAction> = Vec::with_capacity(8);
+    let mut toggle_actions: Vec<OverlayAction> = Vec::with_capacity(9);
     toggle_actions.push(OverlayAction::ToggleVsync);
     toggle_actions.push(OverlayAction::ToggleRelativeMouse);
     toggle_actions.push(OverlayAction::ToggleImmersiveKeys);
     toggle_actions.push(OverlayAction::ToggleAudioMute);
     toggle_actions.push(OverlayAction::ToggleMicrophone);
     toggle_actions.push(OverlayAction::ToggleChroma444);
+    toggle_actions.push(OverlayAction::ToggleLaserMode);
     if vm.host_platform == PlatformKind::Windows {
         toggle_actions.push(OverlayAction::TogglePrivacyMode);
     }
     toggle_actions.push(OverlayAction::ToggleFullscreen);
-    let row_h = 23.0f32;
-    let row_gap = 3.5f32;
+    let row_h = 22.0f32;
+    let row_gap = 3.0f32;
     for action in toggle_actions {
         hits.push(HitRegion {
             rect: DipRect::new(pad, y, inner_w, row_h),
@@ -1051,6 +1146,7 @@ mod win_impl {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     use velox_core::abr::QualityProfile;
     use velox_core::file_sync::FileTransferDirection;
@@ -1059,11 +1155,13 @@ mod win_impl {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-        D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+        D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+        D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
+        ID2D1LinearGradientBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
         D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
         D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -1091,17 +1189,18 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect,
         IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
-        GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        GWLP_USERDATA, HMENU, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     use super::{
         compute_overlay_layout, encode_overlay_action, format_byte_size, format_transfer_speed,
-        hit_test_overlay, DipRect, OverlayAction, OverlayLayout, OverlayRenderVm,
-        OverlayResolutionChoice, OverlayView, CLIPBOARD_LIST_VISIBLE_ROWS, OVERLAY_MARGIN_DIP,
-        REMOTE_LIST_VISIBLE_ROWS,
+        hit_test_overlay, DipRect, LaserPing, OverlayAction, OverlayLayout, OverlayRenderVm,
+        OverlayResolutionChoice, OverlayView, VideoRect, CLIPBOARD_LIST_VISIBLE_ROWS,
+        LASER_PING_TTL, OVERLAY_MARGIN_DIP, REMOTE_LIST_VISIBLE_ROWS,
     };
     use crate::i18n::{pick, tr};
 
@@ -1114,33 +1213,45 @@ mod win_impl {
         }
     }
 
+    // Obsidian Glass Studio palette (`#0B1324` 92% glass, `#1F3150` border, 1px top-rim,
+    // `#00D4FF -> #2563EB` cyan-to-blue accents, WCAG AA+ contrast throughout).
     const C_TRANSPARENT: D2D1_COLOR_F = rgba(0, 0, 0, 0.0);
-    const C_BADGE_BG: D2D1_COLOR_F = rgba(0x0B, 0x11, 0x1E, 0.84);
-    const C_BADGE_HOVER: D2D1_COLOR_F = rgba(0x11, 0x20, 0x36, 0.96);
-    const C_BADGE_BORDER: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 0.62);
-    const C_PANEL_BG: D2D1_COLOR_F = rgba(0x09, 0x0F, 0x1B, 0.95);
-    const C_PANEL_BORDER: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 0.38);
-    const C_INSET_BG: D2D1_COLOR_F = rgba(0x0F, 0x18, 0x2A, 0.94);
-    const C_INSET_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x4E, 0.95);
-    const C_PILL_BG: D2D1_COLOR_F = rgba(0x14, 0x20, 0x35, 0.92);
-    const C_PILL_HOVER: D2D1_COLOR_F = rgba(0x1D, 0x2E, 0x4A, 0.96);
-    const C_PILL_ACTIVE_BG: D2D1_COLOR_F = rgba(0x0B, 0x36, 0x47, 0.98);
-    const C_PILL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(0x0E, 0x44, 0x59, 0.98);
-    const C_PILL_ACTIVE_BORDER: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 0.95);
-    const C_TRACK_BG: D2D1_COLOR_F = rgba(0x1A, 0x28, 0x42, 1.0);
-    const C_CYAN: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 1.0);
+    const C_BADGE_BG: D2D1_COLOR_F = rgba(0x0B, 0x13, 0x24, 0.92);
+    const C_BADGE_HOVER: D2D1_COLOR_F = rgba(0x13, 0x22, 0x3D, 0.96);
+    const C_BADGE_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.98);
+    const C_PANEL_TOP: D2D1_COLOR_F = rgba(0x0F, 0x19, 0x2F, 0.93);
+    const C_PANEL_BOT: D2D1_COLOR_F = rgba(0x0B, 0x13, 0x24, 0.92);
+    const C_PANEL_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.98);
+    const C_TOP_RIM: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.14);
+    const C_TOP_RIM_ACCENT: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.24);
+    const C_INSET_BG: D2D1_COLOR_F = rgba(0x08, 0x0F, 0x1E, 0.92);
+    const C_INSET_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.96);
+    const C_PILL_BG: D2D1_COLOR_F = rgba(0x11, 0x1C, 0x33, 0.90);
+    const C_PILL_HOVER: D2D1_COLOR_F = rgba(0x19, 0x28, 0x46, 0.96);
+    const C_PILL_ACTIVE_BG: D2D1_COLOR_F = rgba(0x0B, 0x26, 0x42, 0.96);
+    const C_PILL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(0x10, 0x34, 0x5A, 0.98);
+    const C_PILL_ACTIVE_BORDER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.88);
+    const C_GRAD_CYAN: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 1.0);
+    const C_GRAD_BLUE: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 1.0);
+    const C_ACTIVE_GRAD_START: D2D1_COLOR_F = rgba(0x03, 0x69, 0xA1, 0.96);
+    const C_ACTIVE_GRAD_END: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 0.96);
+    const C_ACTIVE_GRAD_HOVER_START: D2D1_COLOR_F = rgba(0x02, 0x84, 0xC7, 0.98);
+    const C_ACTIVE_GRAD_HOVER_END: D2D1_COLOR_F = rgba(0x1D, 0x4E, 0xD8, 0.98);
+    const C_TRACK_BG: D2D1_COLOR_F = rgba(0x17, 0x25, 0x40, 1.0);
+    const C_CYAN: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 1.0);
+    const C_WHITE: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 1.0);
     const C_EMERALD: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 1.0);
-    const C_TOAST_OK_BG: D2D1_COLOR_F = rgba(0x0A, 0x22, 0x1E, 0.94);
-    const C_TOAST_OK_HOVER: D2D1_COLOR_F = rgba(0x0E, 0x33, 0x2A, 0.98);
+    const C_TOAST_OK_BG: D2D1_COLOR_F = rgba(0x09, 0x21, 0x22, 0.93);
+    const C_TOAST_OK_HOVER: D2D1_COLOR_F = rgba(0x0E, 0x30, 0x30, 0.97);
     const C_TOAST_OK_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.84);
     const C_AMBER: D2D1_COLOR_F = rgba(0xFB, 0xBF, 0x24, 1.0);
-    const C_ROSE: D2D1_COLOR_F = rgba(0xF8, 0x71, 0x71, 1.0);
-    const C_ROSE_BG: D2D1_COLOR_F = rgba(0x31, 0x14, 0x1B, 0.92);
-    const C_ROSE_HOVER: D2D1_COLOR_F = rgba(0x47, 0x1C, 0x26, 0.98);
-    const C_ROSE_BORDER: D2D1_COLOR_F = rgba(0x7F, 0x2D, 0x3A, 0.95);
-    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgba(0xF1, 0xF5, 0xF9, 1.0);
+    const C_ROSE: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 1.0);
+    const C_ROSE_BG: D2D1_COLOR_F = rgba(0x2D, 0x13, 0x20, 0.92);
+    const C_ROSE_HOVER: D2D1_COLOR_F = rgba(0x43, 0x1B, 0x2D, 0.98);
+    const C_ROSE_BORDER: D2D1_COLOR_F = rgba(0x88, 0x2C, 0x44, 0.95);
+    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgba(0xF8, 0xFA, 0xFC, 1.0);
     const C_TEXT_SECONDARY: D2D1_COLOR_F = rgba(0x94, 0xA3, 0xB8, 1.0);
-    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x64, 0x74, 0x8B, 1.0);
+    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x78, 0x8B, 0xA5, 1.0);
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1432,7 +1543,84 @@ mod win_impl {
             );
         }
 
-        unsafe fn draw_velox_mark(&self, cx: f32, cy: f32, half: f32, color: D2D1_COLOR_F) {
+        unsafe fn make_linear_gradient(
+            &self,
+            start_pt: D2D_POINT_2F,
+            end_pt: D2D_POINT_2F,
+            start: D2D1_COLOR_F,
+            end: D2D1_COLOR_F,
+        ) -> windows::core::Result<ID2D1Brush> {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: start,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: end,
+                },
+            ];
+            let col = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start_pt,
+                endPoint: end_pt,
+            };
+            let brush: ID2D1LinearGradientBrush =
+                self.rt.CreateLinearGradientBrush(&props, None, &col)?;
+            Ok(brush.into())
+        }
+
+        unsafe fn draw_top_rim(&self, rect: DipRect, radius: f32, color: D2D1_COLOR_F) {
+            let inset = radius.min(rect.w * 0.45);
+            if rect.w <= inset * 2.0 + 1.0 {
+                return;
+            }
+            if let Ok(rim) = self.rt.CreateSolidColorBrush(&color, None) {
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: rect.x + inset,
+                        y: rect.y + 1.0,
+                    },
+                    D2D_POINT_2F {
+                        x: rect.x + rect.w - inset,
+                        y: rect.y + 1.0,
+                    },
+                    &rim,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        unsafe fn draw_glass_panel_card(&self, rect: DipRect, radius: f32) {
+            let rr = to_rounded(rect, radius);
+            if let Ok(grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y + rect.h,
+                },
+                C_PANEL_TOP,
+                C_PANEL_BOT,
+            ) {
+                self.rt.FillRoundedRectangle(&rr, &grad);
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_PANEL_BOT, None) {
+                self.rt.FillRoundedRectangle(&rr, &fb);
+            }
+            self.draw_top_rim(rect, radius, C_TOP_RIM);
+            if let Ok(sb) = self.rt.CreateSolidColorBrush(&C_PANEL_BORDER, None) {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.1, None);
+            }
+        }
+
+        unsafe fn draw_velox_mark(&self, cx: f32, cy: f32, half: f32, accent_gradient: bool) {
             let Ok(geo) = self.factory.CreatePathGeometry() else {
                 return;
             };
@@ -1458,7 +1646,24 @@ mod win_impl {
             if sink.Close().is_err() {
                 return;
             }
-            if let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) {
+            if accent_gradient {
+                if let Ok(grad) = self.make_linear_gradient(
+                    D2D_POINT_2F {
+                        x: cx - half,
+                        y: cy - half,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + half,
+                        y: cy + half,
+                    },
+                    C_GRAD_CYAN,
+                    C_GRAD_BLUE,
+                ) {
+                    self.rt.DrawGeometry(&geo, &grad, 2.3, None);
+                    return;
+                }
+            }
+            if let Ok(brush) = self.rt.CreateSolidColorBrush(&C_WHITE, None) {
                 self.rt.DrawGeometry(&geo, &brush, 2.2, None);
             }
         }
@@ -1482,6 +1687,153 @@ mod win_impl {
             }
         }
 
+        unsafe fn fill_cyan_blue_gradient_pill(
+            &self,
+            rect: DipRect,
+            radius: f32,
+            hovered: bool,
+        ) {
+            let rr = to_rounded(rect, radius);
+            let (start, end) = if hovered {
+                (C_ACTIVE_GRAD_HOVER_START, C_ACTIVE_GRAD_HOVER_END)
+            } else {
+                (C_ACTIVE_GRAD_START, C_ACTIVE_GRAD_END)
+            };
+            if let Ok(grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                D2D_POINT_2F {
+                    x: rect.x + rect.w,
+                    y: rect.y + rect.h,
+                },
+                start,
+                end,
+            ) {
+                self.rt.FillRoundedRectangle(&rr, &grad);
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_PILL_ACTIVE_BG, None) {
+                self.rt.FillRoundedRectangle(&rr, &fb);
+            }
+            self.draw_top_rim(rect, radius, C_TOP_RIM_ACCENT);
+            if let Ok(border_grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                D2D_POINT_2F {
+                    x: rect.x + rect.w,
+                    y: rect.y,
+                },
+                C_GRAD_CYAN,
+                C_GRAD_BLUE,
+            ) {
+                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.15, None);
+            }
+        }
+
+        unsafe fn paint_reconnecting_banner(
+            &self,
+            attempt: u8,
+            max_attempts: u8,
+            layout: &OverlayLayout,
+            hovered: Option<OverlayAction>,
+            pressed: Option<OverlayAction>,
+        ) {
+            let pill = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
+            let rr = to_rounded(pill, 10.0);
+            if let Ok(grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: pill.x,
+                    y: pill.y,
+                },
+                D2D_POINT_2F {
+                    x: pill.x,
+                    y: pill.y + pill.h,
+                },
+                C_PANEL_TOP,
+                C_BADGE_BG,
+            ) {
+                self.rt.FillRoundedRectangle(&rr, &grad);
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_BADGE_BG, None) {
+                self.rt.FillRoundedRectangle(&rr, &fb);
+            }
+            self.draw_top_rim(pill, 10.0, C_TOP_RIM_ACCENT);
+            if let Ok(border_grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: pill.x,
+                    y: pill.y,
+                },
+                D2D_POINT_2F {
+                    x: pill.x + pill.w,
+                    y: pill.y,
+                },
+                C_GRAD_CYAN,
+                C_GRAD_BLUE,
+            ) {
+                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.35, None);
+            }
+
+            // Glowing dual-ring status beacon on the left
+            let dot_x = 18.0f32;
+            let dot_y = layout.height_dip * 0.5;
+            if let Ok(halo_b) = self
+                .rt
+                .CreateSolidColorBrush(&rgba(0x00, 0xD4, 0xFF, 0.24), None)
+            {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dot_x, y: dot_y },
+                        radiusX: 7.5,
+                        radiusY: 7.5,
+                    },
+                    &halo_b,
+                );
+            }
+            if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&C_GRAD_CYAN, None) {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dot_x, y: dot_y },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &dot_b,
+                );
+            }
+
+            let msg = pick(
+                format!(
+                    "Riconnessione in corso… ({attempt}/{max_attempts}) · Esc per annullare"
+                ),
+                format!("Reconnecting… ({attempt}/{max_attempts}) · Esc to cancel"),
+            );
+            self.draw_text(
+                &msg,
+                &self.formats.row_label,
+                DipRect::new(32.0, 1.0, layout.width_dip - 68.0, layout.height_dip - 2.0),
+                C_TEXT_PRIMARY,
+            );
+
+            for region in &layout.hits {
+                if region.action == OverlayAction::CancelReconnect {
+                    let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                    self.fill_and_stroke_rounded(
+                        region.rect,
+                        6.0,
+                        if hot { C_ROSE_HOVER } else { C_PILL_BG },
+                        if hot { C_ROSE_BORDER } else { C_INSET_BORDER },
+                        1.0,
+                    );
+                    self.draw_text(
+                        "×",
+                        &self.formats.pill,
+                        region.rect,
+                        if hot { C_ROSE } else { C_TEXT_PRIMARY },
+                    );
+                }
+            }
+        }
+
         unsafe fn paint_collapsed(
             &self,
             vm: &OverlayRenderVm,
@@ -1495,12 +1847,13 @@ mod win_impl {
                 let badge = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
                 self.fill_and_stroke_rounded(
                     badge,
-                    8.0,
+                    9.0,
                     if is_hot { C_BADGE_HOVER } else { C_BADGE_BG },
                     if is_hot { C_CYAN } else { C_BADGE_BORDER },
-                    1.2,
+                    1.15,
                 );
-                self.draw_velox_mark(15.0, layout.height_dip * 0.44, 6.5, C_CYAN);
+                self.draw_top_rim(badge, 9.0, C_TOP_RIM);
+                self.draw_velox_mark(15.0, layout.height_dip * 0.44, 6.5, true);
                 let label = vm.transfer.compact_badge_text();
                 self.draw_text(
                     &label,
@@ -1513,7 +1866,22 @@ mod win_impl {
                 let frac = vm.transfer.progress_fraction();
                 if frac > 0.01 {
                     let fill_r = DipRect::new(track.x, track.y, (track.w * frac).max(3.5), track.h);
-                    self.fill_and_stroke_rounded(fill_r, 1.75, C_CYAN, C_TRANSPARENT, 0.0);
+                    if let Ok(grad) = self.make_linear_gradient(
+                        D2D_POINT_2F {
+                            x: fill_r.x,
+                            y: fill_r.y,
+                        },
+                        D2D_POINT_2F {
+                            x: fill_r.x + fill_r.w,
+                            y: fill_r.y,
+                        },
+                        C_GRAD_CYAN,
+                        C_GRAD_BLUE,
+                    ) {
+                        self.rt.FillRoundedRectangle(&to_rounded(fill_r, 1.75), &grad);
+                    } else {
+                        self.fill_and_stroke_rounded(fill_r, 1.75, C_CYAN, C_TRANSPARENT, 0.0);
+                    }
                 }
                 return;
             }
@@ -1528,18 +1896,24 @@ mod win_impl {
                 );
                 match region.action {
                     OverlayAction::ToggleMenu => {
-                        self.fill_and_stroke_rounded(
-                            pill,
-                            8.0,
-                            if hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                            if hot { C_CYAN } else { C_BADGE_BORDER },
-                            1.2,
-                        );
+                        let laser_glow = vm.laser_mode_enabled;
+                        if laser_glow {
+                            self.fill_cyan_blue_gradient_pill(pill, 9.0, hot);
+                        } else {
+                            self.fill_and_stroke_rounded(
+                                pill,
+                                9.0,
+                                if hot { C_BADGE_HOVER } else { C_BADGE_BG },
+                                if hot { C_CYAN } else { C_BADGE_BORDER },
+                                1.15,
+                            );
+                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
+                        }
                         self.draw_velox_mark(
                             region.rect.x + region.rect.w * 0.5,
                             region.rect.y + region.rect.h * 0.5,
                             8.0,
-                            C_CYAN,
+                            !laser_glow,
                         );
                     }
                     OverlayAction::OpenFilesView => {
@@ -1561,7 +1935,8 @@ mod win_impl {
                                     C_TEXT_PRIMARY,
                                 )
                             };
-                            self.fill_and_stroke_rounded(pill, 8.0, bg, border, 1.2);
+                            self.fill_and_stroke_rounded(pill, 9.0, bg, border, 1.15);
+                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
                             self.draw_text(
                                 toast,
                                 &self.formats.small_left,
@@ -1571,11 +1946,12 @@ mod win_impl {
                         } else {
                             self.fill_and_stroke_rounded(
                                 pill,
-                                8.0,
+                                9.0,
                                 if hot { C_BADGE_HOVER } else { C_BADGE_BG },
                                 if hot { C_CYAN } else { C_BADGE_BORDER },
-                                1.2,
+                                1.15,
                             );
+                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
                             self.draw_text(
                                 tr("⇄ File"),
                                 &self.formats.pill,
@@ -1597,10 +1973,10 @@ mod win_impl {
             pressed: Option<OverlayAction>,
         ) {
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.fill_and_stroke_rounded(card, 12.0, C_PANEL_BG, C_PANEL_BORDER, 1.15);
+            self.draw_glass_panel_card(card, 13.0);
 
             // Header: Velox emblem + title + shortcut hint
-            self.draw_velox_mark(22.0, 22.0, 6.5, C_CYAN);
+            self.draw_velox_mark(22.0, 22.0, 6.5, true);
             self.draw_text(
                 "Velox",
                 &self.formats.title,
@@ -1779,6 +2155,15 @@ mod win_impl {
                             is_hover || is_press,
                         );
                     }
+                    OverlayAction::ToggleLaserMode => {
+                        self.draw_toggle_row(
+                            region.rect,
+                            tr("Puntatore Laser (Ctrl+Shift+L)"),
+                            if vm.laser_mode_enabled { "ON" } else { "OFF" },
+                            vm.laser_mode_enabled,
+                            is_hover || is_press,
+                        );
+                    }
                     OverlayAction::TogglePrivacyMode => {
                         self.draw_toggle_row(
                             region.rect,
@@ -1798,18 +2183,7 @@ mod win_impl {
                         );
                     }
                     OverlayAction::OpenFilesView => {
-                        let bg = if is_hover || is_press {
-                            C_PILL_ACTIVE_HOVER
-                        } else {
-                            C_PILL_ACTIVE_BG
-                        };
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            7.0,
-                            bg,
-                            C_PILL_ACTIVE_BORDER,
-                            1.1,
-                        );
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, is_hover || is_press);
                         self.draw_text(
                             tr("File & Progetti (Ag-Sync) →"),
                             &self.formats.row_label,
@@ -1819,7 +2193,7 @@ mod win_impl {
                                 region.rect.w - 90.0,
                                 region.rect.h,
                             ),
-                            C_TEXT_PRIMARY,
+                            C_WHITE,
                         );
                         let right_badge = if vm.transfer.active {
                             vm.transfer.compact_badge_text()
@@ -1835,7 +2209,7 @@ mod win_impl {
                                 80.0,
                                 region.rect.h,
                             ),
-                            C_CYAN,
+                            C_TEXT_PRIMARY,
                         );
                     }
                     OverlayAction::OpenClipboardView => {
@@ -1926,7 +2300,7 @@ mod win_impl {
         ) {
             let fl = layout.files_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.fill_and_stroke_rounded(card, 12.0, C_PANEL_BG, C_PANEL_BORDER, 1.15);
+            self.draw_glass_panel_card(card, 13.0);
 
             // Title centered between Back and Close buttons
             self.draw_text(
@@ -2084,19 +2458,34 @@ mod win_impl {
             }
             self.fill_and_stroke_rounded(fl.progress_track_rect, 3.0, C_TRACK_BG, C_TRANSPARENT, 0.0);
             if bar_frac > 0.005 {
-                let fill_w = (fl.progress_track_rect.w * bar_frac).clamp(4.0, fl.progress_track_rect.w);
-                self.fill_and_stroke_rounded(
-                    DipRect::new(
-                        fl.progress_track_rect.x,
-                        fl.progress_track_rect.y,
-                        fill_w,
-                        fl.progress_track_rect.h,
-                    ),
-                    3.0,
-                    bar_color,
-                    C_TRANSPARENT,
-                    0.0,
+                let fill_w =
+                    (fl.progress_track_rect.w * bar_frac).clamp(4.0, fl.progress_track_rect.w);
+                let fill_r = DipRect::new(
+                    fl.progress_track_rect.x,
+                    fl.progress_track_rect.y,
+                    fill_w,
+                    fl.progress_track_rect.h,
                 );
+                if t.active {
+                    if let Ok(grad) = self.make_linear_gradient(
+                        D2D_POINT_2F {
+                            x: fill_r.x,
+                            y: fill_r.y,
+                        },
+                        D2D_POINT_2F {
+                            x: fill_r.x + fill_r.w,
+                            y: fill_r.y,
+                        },
+                        C_GRAD_CYAN,
+                        C_GRAD_BLUE,
+                    ) {
+                        self.rt.FillRoundedRectangle(&to_rounded(fill_r, 3.0), &grad);
+                    } else {
+                        self.fill_and_stroke_rounded(fill_r, 3.0, bar_color, C_TRANSPARENT, 0.0);
+                    }
+                } else {
+                    self.fill_and_stroke_rounded(fill_r, 3.0, bar_color, C_TRANSPARENT, 0.0);
+                }
             }
             self.draw_text(&subline, &self.formats.small_left, bottom_r, C_TEXT_SECONDARY);
 
@@ -2355,36 +2744,16 @@ mod win_impl {
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::SendFiles => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            7.0,
-                            if hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            C_PILL_ACTIVE_BORDER,
-                            1.1,
-                        );
-                        self.draw_text(tr("Invia File →"), &self.formats.pill, region.rect, C_CYAN);
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, hot);
+                        self.draw_text(tr("Invia File →"), &self.formats.pill, region.rect, C_WHITE);
                     }
                     OverlayAction::SendFolder => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            7.0,
-                            if hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            C_PILL_ACTIVE_BORDER,
-                            1.1,
-                        );
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, hot);
                         self.draw_text(
                             tr("Invia Progetto →"),
                             &self.formats.pill,
                             region.rect,
-                            C_CYAN,
+                            C_WHITE,
                         );
                     }
                     OverlayAction::ToggleSmartExclude => {
@@ -2546,7 +2915,7 @@ mod win_impl {
         ) {
             let cl = layout.clipboard_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.fill_and_stroke_rounded(card, 12.0, C_PANEL_BG, C_PANEL_BORDER, 1.15);
+            self.draw_glass_panel_card(card, 13.0);
 
             // Title centered between Back and Svuota/Close buttons
             self.draw_text(
@@ -2875,7 +3244,9 @@ mod win_impl {
                 self.rt.BeginDraw();
                 self.rt.Clear(Some(&C_TRANSPARENT));
 
-                if !vm.menu_open {
+                if let Some((attempt, max_attempts)) = vm.reconnecting {
+                    self.paint_reconnecting_banner(attempt, max_attempts, layout, hovered, pressed);
+                } else if !vm.menu_open {
                     self.paint_collapsed(vm, layout, hovered, pressed);
                 } else {
                     match vm.view {
@@ -2937,14 +3308,17 @@ mod win_impl {
             active: bool,
             hovered: bool,
         ) {
-            let (bg, border, text_color) = if active {
-                (C_PILL_ACTIVE_BG, C_PILL_ACTIVE_BORDER, C_CYAN)
-            } else if hovered {
-                (C_PILL_HOVER, C_INSET_BORDER, C_TEXT_PRIMARY)
+            if active {
+                self.fill_cyan_blue_gradient_pill(rect, 6.5, hovered);
+                self.draw_text(label, &self.formats.pill, rect, C_WHITE);
+                return;
+            }
+            let (bg, border, text_color) = if hovered {
+                (C_PILL_HOVER, C_GLASS_BORDER_HOVER, C_TEXT_PRIMARY)
             } else {
                 (C_PILL_BG, C_INSET_BORDER, C_TEXT_SECONDARY)
             };
-            self.fill_and_stroke_rounded(rect, 6.0, bg, border, 1.0);
+            self.fill_and_stroke_rounded(rect, 6.5, bg, border, 1.0);
             self.draw_text(label, &self.formats.pill, rect, text_color);
         }
 
@@ -2957,21 +3331,45 @@ mod win_impl {
             hovered: bool,
         ) {
             let bg = if hovered { C_PILL_HOVER } else { C_PILL_BG };
-            self.fill_and_stroke_rounded(rect, 6.0, bg, C_INSET_BORDER, 1.0);
+            let border = if is_on {
+                rgba(0x00, 0xD4, 0xFF, 0.42)
+            } else if hovered {
+                C_GLASS_BORDER_HOVER
+            } else {
+                C_INSET_BORDER
+            };
+            self.fill_and_stroke_rounded(rect, 6.5, bg, border, 1.0);
+            if is_on {
+                // Luminous cyan->blue vertical accent bar on active toggles
+                let bar = DipRect::new(rect.x + 2.0, rect.y + 4.0, 2.5, (rect.h - 8.0).max(4.0));
+                if let Ok(grad) = self.make_linear_gradient(
+                    D2D_POINT_2F { x: bar.x, y: bar.y },
+                    D2D_POINT_2F {
+                        x: bar.x,
+                        y: bar.y + bar.h,
+                    },
+                    C_GRAD_CYAN,
+                    C_GRAD_BLUE,
+                ) {
+                    self.rt.FillRoundedRectangle(&to_rounded(bar, 1.25), &grad);
+                }
+            }
             self.draw_text(
                 label,
                 &self.formats.row_label,
-                DipRect::new(rect.x + 8.0, rect.y, rect.w - 72.0, rect.h),
+                DipRect::new(rect.x + 9.0, rect.y, rect.w - 73.0, rect.h),
                 C_TEXT_PRIMARY,
             );
             self.draw_text(
                 state_text,
                 &self.formats.row_value,
                 DipRect::new(rect.x + rect.w - 70.0, rect.y, 62.0, rect.h),
-                if is_on { C_EMERALD } else { C_TEXT_SECONDARY },
+                if is_on { C_CYAN } else { C_TEXT_SECONDARY },
             );
         }
     }
+
+    const C_GLASS_BORDER_HOVER: D2D1_COLOR_F = rgba(0x2E, 0x4A, 0x75, 1.0);
 
     struct OverlayPopupState {
         owner_hwnd: HWND,
@@ -3307,7 +3705,8 @@ mod win_impl {
             let should_show = with_overlay_mut(self.hwnd, |st| {
                 st.last_anchor = anchor;
                 let want_visible = !owner_hidden
-                    && (st.vm.menu_open
+                    && (st.vm.reconnecting.is_some()
+                        || st.vm.menu_open
                         || st.vm.show_button
                         || st.vm.transfer.active
                         || st.vm.transfer.active_toast().is_some());
@@ -3371,6 +3770,8 @@ mod win_impl {
                     let menu_or_view_changed = vm.menu_open != st.vm.menu_open
                         || vm.view != st.vm.view
                         || vm.show_button != st.vm.show_button
+                        || vm.laser_mode_enabled != st.vm.laser_mode_enabled
+                        || vm.reconnecting != st.vm.reconnecting
                         || vm.transfer.active != st.vm.transfer.active
                         || prev_toast != next_toast
                         || (next_toast.is_some() && prev_ok != next_ok);
@@ -3394,7 +3795,8 @@ mod win_impl {
                 st.last_anchor = anchor;
 
                 let want_visible = !owner_hidden
-                    && (st.vm.menu_open
+                    && (st.vm.reconnecting.is_some()
+                        || st.vm.menu_open
                         || st.vm.show_button
                         || st.vm.transfer.active
                         || st.vm.transfer.active_toast().is_some());
@@ -3465,10 +3867,359 @@ mod win_impl {
             }
         }
     }
+
+    // =========================================================================
+    // Co-op Laser Pointer Transparent Direct2D Layer (visible even when menu closed)
+    // =========================================================================
+
+    const LASER_PALETTE: [(u8, u8, u8); 8] = [
+        (0x00, 0xD4, 0xFF), // 0: Electric Cyan
+        (0xFF, 0x4D, 0x6D), // 1: Coral Rose
+        (0x34, 0xD3, 0x99), // 2: Emerald
+        (0xFB, 0xBF, 0x24), // 3: Amber Gold
+        (0xA8, 0x55, 0xF7), // 4: Vivid Violet
+        (0x38, 0xBD, 0xF8), // 5: Sky Blue
+        (0xA3, 0xE6, 0x35), // 6: Acid Lime
+        (0xF4, 0x72, 0xB6), // 7: Neon Pink
+    ];
+
+    unsafe extern "system" fn laser_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// Click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`) Direct2D layer
+    /// anchored over the viewer's `video_rect` that renders glowing pulsing co-op laser rings
+    /// with smooth cubic fade-out even when the Overlay Menu is closed.
+    pub struct LaserOverlayLayer {
+        hwnd: HWND,
+        owner_hwnd: HWND,
+        hinstance: HINSTANCE,
+        class_name: Vec<u16>,
+        factory: ID2D1Factory,
+        rt: ID2D1DCRenderTarget,
+        dpi: u32,
+        surface: DibSurface,
+        visible: bool,
+    }
+
+    impl LaserOverlayLayer {
+        pub fn new(owner_hwnd: HWND, hinstance: HINSTANCE) -> Result<Self, String> {
+            let dpi = unsafe { GetDpiForWindow(owner_hwnd) }.clamp(96, 384);
+            let factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .map_err(|e| format!("D2D1CreateFactory(laser): {e}"))?;
+            let rt = unsafe { create_dc_rt(&factory, dpi)? };
+
+            static LASER_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = LASER_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+            let class_name = to_wide_nul(&format!("VeloxLaserLayerClass_{seq}"));
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: Default::default(),
+                lpfnWndProc: Some(laser_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: Default::default(),
+                hCursor: Default::default(),
+                hbrBackground: HBRUSH::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+                hIconSm: Default::default(),
+            };
+            if unsafe { RegisterClassExW(&wc) } == 0 {
+                return Err("RegisterClassExW(laser) failed".to_owned());
+            }
+
+            let ex_style =
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    PCWSTR::from_raw(class_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    owner_hwnd,
+                    HMENU::default(),
+                    hinstance,
+                    None,
+                )
+            };
+            let hwnd = match hwnd {
+                Ok(h) if !h.is_invalid() => h,
+                Ok(_) => {
+                    let _ = unsafe {
+                        UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), hinstance)
+                    };
+                    return Err("CreateWindowExW(laser) returned invalid HWND".to_owned());
+                }
+                Err(err) => {
+                    let _ = unsafe {
+                        UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), hinstance)
+                    };
+                    return Err(format!("CreateWindowExW(laser): {err}"));
+                }
+            };
+
+            Ok(Self {
+                hwnd,
+                owner_hwnd,
+                hinstance,
+                class_name,
+                factory,
+                rt,
+                dpi,
+                surface: DibSurface::new(),
+                visible: false,
+            })
+        }
+
+        pub fn hide(&mut self) {
+            if self.visible && !self.hwnd.is_invalid() {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+            }
+        }
+
+        pub fn render(&mut self, video_rect: VideoRect, pings: &[LaserPing], now: Instant) {
+            if self.hwnd.is_invalid() {
+                return;
+            }
+            let owner_hidden = unsafe {
+                IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
+            };
+            if owner_hidden || pings.is_empty() || video_rect.width <= 0 || video_rect.height <= 0 {
+                self.hide();
+                return;
+            }
+
+            let dpi = unsafe { GetDpiForWindow(self.owner_hwnd) }.clamp(96, 384);
+            if dpi != self.dpi {
+                self.dpi = dpi;
+                unsafe {
+                    self.rt.SetDpi(dpi as f32, dpi as f32);
+                }
+            }
+            let scale = (self.dpi as f32) / 96.0;
+            let px_w = video_rect.width;
+            let px_h = video_rect.height;
+            let dip_w = (px_w as f32) / scale;
+            let dip_h = (px_h as f32) / scale;
+
+            let mut anchor_pt = POINT {
+                x: video_rect.x,
+                y: video_rect.y,
+            };
+            let _ = unsafe { ClientToScreen(self.owner_hwnd, &mut anchor_pt) };
+
+            let screen_dc = unsafe { GetDC(HWND::default()) };
+            if screen_dc.is_invalid() {
+                return;
+            }
+            let Some(mem_dc) = (unsafe { self.surface.ensure(screen_dc, px_w, px_h) }) else {
+                let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+                return;
+            };
+
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: px_w,
+                bottom: px_h,
+            };
+            let ttl_secs = LASER_PING_TTL.as_secs_f32();
+
+            let mut painted = false;
+            for attempt in 0..2 {
+                if unsafe { self.rt.BindDC(mem_dc, &bind_rect) }.is_err() {
+                    if attempt == 0 {
+                        if let Ok(new_rt) = unsafe { create_dc_rt(&self.factory, self.dpi) } {
+                            self.rt = new_rt;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                unsafe {
+                    self.rt.BeginDraw();
+                    self.rt.Clear(Some(&C_TRANSPARENT));
+
+                    for ping in pings {
+                        let elapsed = now.saturating_duration_since(ping.created_at);
+                        if elapsed >= LASER_PING_TTL {
+                            continue;
+                        }
+                        let t = (elapsed.as_secs_f32() / ttl_secs).clamp(0.0, 1.0);
+                        let fade = (1.0 - t).powf(1.35);
+                        let (r, g, b) = LASER_PALETTE[(ping.color_idx % 8) as usize];
+                        let cx = (f32::from(ping.x_norm) / 65_535.0) * dip_w;
+                        let cy = (f32::from(ping.y_norm) / 65_535.0) * dip_h;
+                        let pt = D2D_POINT_2F { x: cx, y: cy };
+
+                        // 1. Expanding primary sonar ring
+                        let ease_out_1 = 1.0 - (1.0 - t).powi(3);
+                        let r1 = 10.0 + 36.0 * ease_out_1;
+                        if let Ok(br) =
+                            self.rt.CreateSolidColorBrush(&rgba(r, g, b, 0.62 * fade), None)
+                        {
+                            self.rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt,
+                                    radiusX: r1,
+                                    radiusY: r1,
+                                },
+                                &br,
+                                2.2,
+                                None,
+                            );
+                        }
+
+                        // 2. Secondary delayed ripple ring
+                        if t > 0.12 {
+                            let t2 = ((t - 0.12) / 0.88).clamp(0.0, 1.0);
+                            let fade2 = (1.0 - t2).powf(1.4);
+                            let r2 = 8.0 + 28.0 * (1.0 - (1.0 - t2).powi(2));
+                            if let Ok(br) =
+                                self.rt.CreateSolidColorBrush(&rgba(r, g, b, 0.48 * fade2), None)
+                            {
+                                self.rt.DrawEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: pt,
+                                        radiusX: r2,
+                                        radiusY: r2,
+                                    },
+                                    &br,
+                                    1.6,
+                                    None,
+                                );
+                            }
+                        }
+
+                        // 3. Soft pulsing glow core halo
+                        let pulse = 0.5 + 0.5 * (elapsed.as_secs_f32() * 14.0).sin();
+                        let r_glow = 9.0 + 2.5 * pulse;
+                        if let Ok(br) =
+                            self.rt.CreateSolidColorBrush(&rgba(r, g, b, 0.24 * fade), None)
+                        {
+                            self.rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt,
+                                    radiusX: r_glow,
+                                    radiusY: r_glow,
+                                },
+                                &br,
+                            );
+                        }
+
+                        // 4. Crisp inner glowing ring
+                        let r_inner = 7.0 + 1.5 * pulse;
+                        if let Ok(br) =
+                            self.rt.CreateSolidColorBrush(&rgba(r, g, b, 0.95 * fade), None)
+                        {
+                            self.rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt,
+                                    radiusX: r_inner,
+                                    radiusY: r_inner,
+                                },
+                                &br,
+                                2.0,
+                                None,
+                            );
+                        }
+
+                        // 5. High-contrast luminous center dot
+                        if let Ok(br) = self
+                            .rt
+                            .CreateSolidColorBrush(&rgba(0xFF, 0xFF, 0xFF, 0.96 * fade), None)
+                        {
+                            self.rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: pt,
+                                    radiusX: 3.2,
+                                    radiusY: 3.2,
+                                },
+                                &br,
+                            );
+                        }
+                    }
+
+                    if self.rt.EndDraw(None, None).is_ok() {
+                        painted = true;
+                        break;
+                    }
+                    if attempt == 0 {
+                        if let Ok(new_rt) = create_dc_rt(&self.factory, self.dpi) {
+                            self.rt = new_rt;
+                        }
+                    }
+                }
+            }
+
+            if painted {
+                let pt_src = POINT { x: 0, y: 0 };
+                let size = SIZE { cx: px_w, cy: px_h };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                if unsafe {
+                    UpdateLayeredWindow(
+                        self.hwnd,
+                        screen_dc,
+                        Some(&anchor_pt),
+                        Some(&size),
+                        mem_dc,
+                        Some(&pt_src),
+                        windows::Win32::Foundation::COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                }
+                .is_ok()
+                    && !self.visible
+                {
+                    let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    self.visible = true;
+                }
+            }
+            let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+        }
+    }
+
+    impl Drop for LaserOverlayLayer {
+        fn drop(&mut self) {
+            if !self.hwnd.is_invalid() {
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+                self.hwnd = HWND::default();
+            }
+            if !self.class_name.is_empty() {
+                let _ = unsafe {
+                    UnregisterClassW(PCWSTR::from_raw(self.class_name.as_ptr()), self.hinstance)
+                };
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_impl::NativeOverlay;
+pub use win_impl::{LaserOverlayLayer, NativeOverlay};
 
 #[cfg(test)]
 mod tests {
@@ -3500,6 +4251,8 @@ mod tests {
             mic_enabled: false,
             privacy_mode_enabled: false,
             chroma_mode: ChromaMode::Standard420,
+            laser_mode_enabled: false,
+            reconnecting: None,
             is_fullscreen: false,
             smart_exclude: true,
             transfer: OverlayTransferStatus::default(),
@@ -3605,6 +4358,8 @@ mod tests {
             OverlayAction::TogglePrivacyMode,
             OverlayAction::ToggleMicrophone,
             OverlayAction::ToggleChroma444,
+            OverlayAction::ToggleLaserMode,
+            OverlayAction::CancelReconnect,
         ];
         for action in actions {
             let (wp, lp) = encode_overlay_action(action);
@@ -3696,6 +4451,7 @@ mod tests {
             OverlayAction::ToggleAudioMute,
             OverlayAction::ToggleMicrophone,
             OverlayAction::ToggleChroma444,
+            OverlayAction::ToggleLaserMode,
             OverlayAction::TogglePrivacyMode,
             OverlayAction::ToggleFullscreen,
             OverlayAction::OpenFilesView,
@@ -3730,7 +4486,23 @@ mod tests {
         assert!(android_expanded
             .hits
             .iter()
+            .any(|r| r.action == OverlayAction::ToggleLaserMode));
+        assert!(android_expanded
+            .hits
+            .iter()
             .any(|r| r.action == OverlayAction::SetProfile(QualityProfile::Ultra120)));
+
+        // Reconnecting pill layout takes precedence cleanly with CancelReconnect hit target.
+        let mut reconn_vm = sample_vm(false, 1);
+        reconn_vm.reconnecting = Some((2, 4));
+        let reconn_layout = compute_overlay_layout(&reconn_vm);
+        assert_eq!(reconn_layout.width_dip, BADGE_RECONNECT_WIDTH_DIP);
+        assert_eq!(reconn_layout.height_dip, BADGE_RECONNECT_HEIGHT_DIP);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&reconn_layout);
+        assert!(reconn_layout
+            .hits
+            .iter()
+            .any(|r| r.action == OverlayAction::CancelReconnect));
 
         // Verify multi-row monitor layout grows cleanly when 4 monitors are connected.
         let four_monitors = compute_overlay_layout(&sample_vm(true, 4));
@@ -3982,5 +4754,30 @@ mod tests {
                 "Android clip row must span full width without Apri chip"
             );
         }
+    }
+
+    #[test]
+    fn laser_ping_store_enforces_cap_16_and_1800ms_ttl() {
+        let mut store = LaserPingStore::default();
+        let t0 = Instant::now();
+        for i in 0..20u16 {
+            store.push(
+                i * 1000,
+                i * 500,
+                (i % 10) as u8,
+                t0 + Duration::from_millis(u64::from(i) * 10),
+            );
+        }
+        assert_eq!(store.len(), MAX_ACTIVE_LASER_PINGS);
+        let snap = store.snapshot(t0 + Duration::from_millis(500));
+        assert_eq!(snap.len(), MAX_ACTIVE_LASER_PINGS);
+        // Oldest 4 pings (0..4) evicted; first remaining is index 4.
+        assert_eq!(snap[0].x_norm, 4000);
+        // Color indices normalized into 0..8.
+        assert!(snap.iter().all(|p| p.color_idx < 8));
+
+        // After 1.8s + last ping offset, all pings expire cleanly.
+        assert!(!store.prune(t0 + LASER_PING_TTL + Duration::from_millis(250)));
+        assert_eq!(store.len(), 0);
     }
 }

@@ -81,6 +81,9 @@ internal object I18nCommonTable {
         "Disconnetti" to "Disconnect",
         "Tasto modificatore attivo…" to "Modifier key active…",
         "Scrivi sul PC…" to "Type on PC…",
+        "Laser" to "Laser",
+        "Puntatore co-op" to "Co-op pointer",
+        "Tocca per puntare" to "Tap to point",
 
         // StreamScreen.kt
         "Permesso microfono negato" to "Microphone permission denied",
@@ -97,6 +100,13 @@ internal object I18nCommonTable {
         "Reimposta zoom da %.1f per" to "Reset zoom from %.1fx",
         "Chiudi controlli Velox" to "Close Velox controls",
         "Apri controlli Velox" to "Open Velox controls",
+        "Laser attivo · Chiudi" to "Laser on · Exit",
+        "Disattiva modalità Laser" to "Disable Laser mode",
+        "Riconnessione in corso… (%d/4)" to "Reconnecting… (%d/4)",
+        "Riconnessione annullata." to "Reconnection cancelled.",
+        "Riconnessione non riuscita." to "Reconnection failed.",
+        "Connessione persa: impossibile riconnettersi dopo 4 tentativi." to
+            "Connection lost: unable to reconnect after 4 attempts.",
 
         // QrScannerDialog.kt
         "Scansiona QR" to "Scan QR",

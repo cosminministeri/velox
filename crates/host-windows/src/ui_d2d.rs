@@ -1,10 +1,12 @@
 //! Hardware-accelerated Direct2D + DirectWrite UI renderer for Velox Desktop (`Velox.exe`).
 //!
-//! Zero-Friction v0.17.0 redesign (`860 × 560` DIPs, Dark Obsidian `#0B111B`):
-//! - Clean 2-view navigation (`NavView::Home` & `NavView::Settings`) with zero sidebar bloat
-//! - Compact "Questo PC" strip (rename, live `ON`/`OFF` availability toggle, pixel-perfect QR modal)
-//! - Prominent full-width search bar + spacious 2-column device grid (only 3 elements per card)
-//! - Ordered Settings view with collapsible `▸ Avanzate` accordion and smooth wheel scrolling
+//! Obsidian Glass Studio v0.22.0 flagship redesign (`860 × 560` DIPs, Deep Obsidian `#060A14`):
+//! - Atmospheric Obsidian canvas (`#060A14 → #09101F → #050811`) with dual radial aurora blooms
+//! - Translucent frosted glass cards (`#0D1526`, ~92% alpha) with 1px specular top-rim highlights
+//! - Clean 2-view zero-friction navigation (`NavView::Home` & `NavView::Settings`)
+//! - Two-zone "Questo PC" hero strip (clickable monospace `#XXXXX` tag chip, modern `Pronto ON/OFF` pill, luminous `QR Code`)
+//! - Elevated Spotlight search bar (`Ctrl+K`) + circular refresh pill + 2-column device grid with platform medallions
+//! - Ordered Settings view with collapsible `▸ Avanzate` accordion (including 1-click Virtual Display install)
 //! - Single-source-of-truth DIP hit-testing (`HitRegion`) and DPI scaling (100%..200%).
 
 #![cfg(windows)]
@@ -61,12 +63,12 @@ pub const RECT_BTN_SETTINGS: DipRect = DipRect::new(700.0, 13.0, 136.0, 32.0);
 pub const RECT_BTN_UPDATE_HEADER: DipRect = DipRect::new(506.0, 13.0, 184.0, 32.0);
 pub const RECT_BTN_BACK: DipRect = DipRect::new(24.0, 13.0, 108.0, 32.0);
 
-/// Compact "Questo PC" strip directly below header (`y: 68..144`, `76 DIP`).
+/// Compact "Questo PC" two-zone hero strip directly below header (`y: 68..144`, `76 DIP`).
 pub const STRIP_RECT: DipRect = DipRect::new(PAD_X, 68.0, CONTENT_W, 76.0);
-pub const RECT_BTN_RENAME: DipRect = DipRect::new(286.0, 86.0, 78.0, 24.0);
-pub const RECT_BTN_COPY_MY_TAG: DipRect = DipRect::new(286.0, 114.0, 78.0, 24.0);
-pub const RECT_TOGGLE_READY: DipRect = DipRect::new(594.0, 88.0, 94.0, 36.0);
-pub const RECT_BTN_QR: DipRect = DipRect::new(714.0, 88.0, 108.0, 36.0);
+pub const RECT_BTN_RENAME: DipRect = DipRect::new(298.0, 87.0, 80.0, 24.0);
+pub const RECT_BTN_COPY_MY_TAG: DipRect = DipRect::new(42.0, 115.0, 272.0, 22.0);
+pub const RECT_TOGGLE_READY: DipRect = DipRect::new(592.0, 88.0, 102.0, 36.0);
+pub const RECT_BTN_QR: DipRect = DipRect::new(708.0, 88.0, 114.0, 36.0);
 
 /// Optional active connected-client banner (`y: 152..192`, `40 DIP`, shown only when connected).
 pub const ACTIVE_BANNER_RECT: DipRect = DipRect::new(PAD_X, 152.0, CONTENT_W, 40.0);
@@ -214,9 +216,14 @@ const SETTINGS_VIDEO_ROW_COUNT: usize = 17;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
-const SETTINGS_NET_BASE_H: f32 = 38.0 + 10.0 * SETTINGS_NET_ROW_H;
+const SETTINGS_NET_BASE_H: f32 = 38.0 + 11.0 * SETTINGS_NET_ROW_H;
 const SETTINGS_GUEST_EXTRA_H: f32 = 64.0;
 const SETTINGS_RESET_GAP_H: f32 = 52.0;
+
+fn install_virtual_display_btn_rect(vp_x: f32, net_card_y: f32) -> DipRect {
+    let row_y = net_card_y + 34.0 + 10.0 * SETTINGS_NET_ROW_H;
+    DipRect::new(vp_x + CONTENT_W - 220.0, row_y + 11.0, 204.0, 32.0)
+}
 
 /// Standalone Direct2D modal dialog sizes & input boxes (DIPs).
 pub const MODAL_RENAME_W: i32 = 420;
@@ -367,7 +374,7 @@ pub fn compute_settings_max_scroll(show_advanced: bool, guest_count: usize) -> f
     (total_h - SETTINGS_VIEWPORT.h).max(0.0)
 }
 
-// ── Palette ("Dark Obsidian + Electric Cyan + Emerald + Rose") ────────────────────────────────
+// ── Palette ("Obsidian Glass Studio" — Deep Obsidian + Frosted Glass + Cyan→Hyper Blue) ───────
 
 const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -382,52 +389,71 @@ const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     rgba(r, g, b, 1.0)
 }
 
-const C_BG_MAIN: D2D1_COLOR_F = rgb(0x0B, 0x11, 0x1B);
-const C_BG_HEADER: D2D1_COLOR_F = rgb(0x0E, 0x15, 0x22);
-const C_DIVIDER: D2D1_COLOR_F = rgb(0x1A, 0x26, 0x3C);
+const C_BG_MAIN: D2D1_COLOR_F = rgb(0x06, 0x0A, 0x14);
+const C_BG_MID: D2D1_COLOR_F = rgb(0x09, 0x10, 0x1F);
+const C_BG_DEEP: D2D1_COLOR_F = rgb(0x05, 0x08, 0x11);
+const C_BG_HEADER: D2D1_COLOR_F = rgba(0x07, 0x0D, 0x1B, 0.84);
+const C_DIVIDER: D2D1_COLOR_F = rgba(0x1E, 0x2E, 0x4A, 0.85);
 
-const C_CARD_TOP: D2D1_COLOR_F = rgb(0x14, 0x1E, 0x30);
-const C_CARD_BOT: D2D1_COLOR_F = rgb(0x11, 0x19, 0x28);
-const C_CARD_HOVER_TOP: D2D1_COLOR_F = rgb(0x19, 0x26, 0x3D);
-const C_CARD_HOVER_BOT: D2D1_COLOR_F = rgb(0x14, 0x1E, 0x31);
-const C_CARD_BORDER: D2D1_COLOR_F = rgb(0x1F, 0x2E, 0x47);
-const C_CARD_BORDER_HOVER: D2D1_COLOR_F = rgb(0x2F, 0x48, 0x6E);
-const C_GLASS_HIGHLIGHT: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.05);
+const C_CARD_TOP: D2D1_COLOR_F = rgba(0x0F, 0x18, 0x2B, 0.92);
+const C_CARD_BOT: D2D1_COLOR_F = rgba(0x0B, 0x12, 0x21, 0.94);
+const C_CARD_HOVER_TOP: D2D1_COLOR_F = rgba(0x13, 0x1F, 0x36, 0.95);
+const C_CARD_HOVER_BOT: D2D1_COLOR_F = rgba(0x0E, 0x17, 0x2A, 0.96);
+const C_CARD_BORDER: D2D1_COLOR_F = rgb(0x1E, 0x2E, 0x4A);
+const C_CARD_BORDER_HOVER: D2D1_COLOR_F = rgb(0x28, 0x45, 0x6E);
+const C_CARD_SHADOW: D2D1_COLOR_F = rgba(0x00, 0x00, 0x00, 0.30);
 
+// Pixel-matched to native Win32 dark EDIT brush (`tray.rs::COL_INPUT_BG = #0D1524`)
 const C_INPUT_BG: D2D1_COLOR_F = rgb(0x0D, 0x15, 0x24);
-const C_INPUT_BORDER: D2D1_COLOR_F = rgb(0x23, 0x34, 0x52);
-const C_TRACK_BG: D2D1_COLOR_F = rgb(0x0A, 0x10, 0x1B);
+const C_INPUT_BORDER: D2D1_COLOR_F = rgb(0x1E, 0x2E, 0x4A);
+const C_TRACK_BG: D2D1_COLOR_F = rgba(0x07, 0x0C, 0x17, 0.92);
 
-const C_BTN_SEC: D2D1_COLOR_F = rgb(0x18, 0x24, 0x3A);
-const C_BTN_SEC_HOVER: D2D1_COLOR_F = rgb(0x21, 0x31, 0x4D);
-const C_BTN_SEC_PRESS: D2D1_COLOR_F = rgb(0x13, 0x1D, 0x30);
+const C_BTN_SEC: D2D1_COLOR_F = rgba(0x11, 0x1B, 0x30, 0.92);
+const C_BTN_SEC_HOVER: D2D1_COLOR_F = rgba(0x19, 0x27, 0x42, 0.96);
+const C_BTN_SEC_PRESS: D2D1_COLOR_F = rgba(0x0C, 0x14, 0x24, 0.96);
 
-const C_CYAN: D2D1_COLOR_F = rgb(0x22, 0xD3, 0xEE);
-const C_CYAN_BRIGHT: D2D1_COLOR_F = rgb(0x52, 0xE8, 0xFF);
+const C_CYAN: D2D1_COLOR_F = rgb(0x00, 0xD4, 0xFF);
+const C_CYAN_BRIGHT: D2D1_COLOR_F = rgb(0x67, 0xE8, 0xF9);
 const C_SKY: D2D1_COLOR_F = rgb(0x0E, 0xA5, 0xE9);
 const C_SKY_DEEP: D2D1_COLOR_F = rgb(0x02, 0x84, 0xC7);
-const C_CYAN_BG: D2D1_COLOR_F = rgb(0x0B, 0x2A, 0x38);
-const C_CYAN_BG_HOVER: D2D1_COLOR_F = rgb(0x10, 0x39, 0x4D);
-const C_CYAN_BORDER: D2D1_COLOR_F = rgb(0x1C, 0x62, 0x7A);
-const C_ON_CYAN: D2D1_COLOR_F = rgb(0x04, 0x15, 0x1E);
+const C_HYPER_BLUE: D2D1_COLOR_F = rgb(0x25, 0x63, 0xEB);
+const C_BLUE_BRIGHT: D2D1_COLOR_F = rgb(0x3B, 0x82, 0xF6);
+const C_HYPER_BLUE_DEEP: D2D1_COLOR_F = rgb(0x1D, 0x4E, 0xD8);
+const C_CYAN_BG: D2D1_COLOR_F = rgba(0x08, 0x24, 0x38, 0.88);
+const C_CYAN_BG_HOVER: D2D1_COLOR_F = rgba(0x0D, 0x34, 0x50, 0.94);
+const C_CYAN_BORDER: D2D1_COLOR_F = rgb(0x1B, 0x5E, 0x82);
 
 const C_EMERALD: D2D1_COLOR_F = rgb(0x34, 0xD3, 0x99);
-const C_EMERALD_BG: D2D1_COLOR_F = rgb(0x0B, 0x2B, 0x23);
-const C_EMERALD_BORDER: D2D1_COLOR_F = rgb(0x16, 0x5A, 0x48);
+const C_EMERALD_BRIGHT: D2D1_COLOR_F = rgb(0x6E, 0xE7, 0xB7);
+const C_EMERALD_BG: D2D1_COLOR_F = rgba(0x07, 0x2B, 0x22, 0.90);
+const C_EMERALD_BORDER: D2D1_COLOR_F = rgb(0x14, 0x66, 0x50);
 
 const C_AMBER: D2D1_COLOR_F = rgb(0xFB, 0xBF, 0x24);
-const C_AMBER_BG: D2D1_COLOR_F = rgb(0x2C, 0x21, 0x09);
-const C_AMBER_BG_HOVER: D2D1_COLOR_F = rgb(0x3D, 0x2E, 0x0D);
-const C_AMBER_BG_PRESS: D2D1_COLOR_F = rgb(0x22, 0x19, 0x07);
-const C_AMBER_BORDER: D2D1_COLOR_F = rgb(0x61, 0x43, 0x0D);
+const C_AMBER_BG: D2D1_COLOR_F = rgba(0x2A, 0x1E, 0x08, 0.90);
+const C_AMBER_BG_HOVER: D2D1_COLOR_F = rgba(0x3D, 0x2C, 0x0C, 0.95);
+const C_AMBER_BG_PRESS: D2D1_COLOR_F = rgba(0x20, 0x16, 0x06, 0.95);
+const C_AMBER_BORDER: D2D1_COLOR_F = rgb(0x69, 0x49, 0x0F);
 
 const C_ROSE: D2D1_COLOR_F = rgb(0xF4, 0x3F, 0x5E);
-const C_ROSE_TEXT: D2D1_COLOR_F = rgb(0xFB, 0x71, 0x85);
-const C_ROSE_BG: D2D1_COLOR_F = rgb(0x2E, 0x12, 0x1A);
-const C_ROSE_BG_HOVER: D2D1_COLOR_F = rgb(0x41, 0x18, 0x24);
-const C_ROSE_BORDER: D2D1_COLOR_F = rgb(0x7A, 0x23, 0x35);
+const C_ROSE_TEXT: D2D1_COLOR_F = rgb(0xFD, 0xA4, 0xAF);
+const C_ROSE_BG: D2D1_COLOR_F = rgba(0x2C, 0x11, 0x1C, 0.90);
+const C_ROSE_BG_HOVER: D2D1_COLOR_F = rgba(0x43, 0x18, 0x28, 0.96);
+const C_ROSE_BORDER: D2D1_COLOR_F = rgb(0x88, 0x26, 0x3B);
 
-const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF1, 0xF5, 0xF9);
+// Platform medallion gradients (PC = cyan-teal, Android = violet-indigo)
+const C_PC_GRAD_TOP: D2D1_COLOR_F = rgba(0x06, 0xB6, 0xD4, 0.28);
+const C_PC_GRAD_BOT: D2D1_COLOR_F = rgba(0x0D, 0x94, 0x88, 0.34);
+const C_PC_BORDER: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 0.42);
+const C_PC_OFF_TOP: D2D1_COLOR_F = rgba(0x0A, 0x2A, 0x38, 0.65);
+const C_PC_OFF_BOT: D2D1_COLOR_F = rgba(0x09, 0x1F, 0x29, 0.65);
+const C_ANDROID_GRAD_TOP: D2D1_COLOR_F = rgba(0x8B, 0x5C, 0xF6, 0.30);
+const C_ANDROID_GRAD_BOT: D2D1_COLOR_F = rgba(0x4F, 0x46, 0xE5, 0.34);
+const C_ANDROID_BORDER: D2D1_COLOR_F = rgba(0xA7, 0x8B, 0xFA, 0.45);
+const C_ANDROID_FG: D2D1_COLOR_F = rgb(0xC4, 0xB5, 0xFD);
+const C_ANDROID_OFF_TOP: D2D1_COLOR_F = rgba(0x23, 0x18, 0x40, 0.65);
+const C_ANDROID_OFF_BOT: D2D1_COLOR_F = rgba(0x16, 0x14, 0x33, 0.65);
+
+const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF8, 0xFA, 0xFC);
 const C_TEXT_SECONDARY: D2D1_COLOR_F = rgb(0x94, 0xA3, 0xB8);
 const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x64, 0x74, 0x8B);
 
@@ -509,6 +535,7 @@ pub enum DashboardHit {
     CycleKvmTarget,
     CycleHostMaxClients,
     ConfigureRelayServer,
+    InstallVirtualDisplay,
     SettingsResetDefaults,
     ExitApp,
 }
@@ -1383,20 +1410,37 @@ impl D2dUiRenderer {
 
     // ── Main Dashboard Scene ──────────────────────────────────────────────────────────────────
 
+    unsafe fn draw_obsidian_canvas(&self, w: f32, h: f32) {
+        let full = DipRect::new(0.0, 0.0, w, h);
+        if let Ok(bg_grad) = vertical_gradient_3(&self.rt, full, C_BG_MAIN, C_BG_MID, 0.50, C_BG_DEEP)
+        {
+            self.rt.FillRectangle(&full.to_d2d(), &bg_grad);
+        }
+        // Dual discrete top aurora blooms (soft electric cyan top-left + muted indigo top-right)
+        self.fill_radial_glow(
+            w * 0.16,
+            26.0,
+            w * 0.40,
+            175.0,
+            rgba(0x00, 0xD4, 0xFF, 0.11),
+            rgba(0x00, 0xD4, 0xFF, 0.0),
+        );
+        self.fill_radial_glow(
+            w * 0.85,
+            34.0,
+            w * 0.38,
+            170.0,
+            rgba(0x63, 0x66, 0xF1, 0.10),
+            rgba(0x63, 0x66, 0xF1, 0.0),
+        );
+    }
+
     unsafe fn draw_dashboard_scene(
         &self,
         vm: &DashboardRenderVm,
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
-        // Subtle ambient aurora glow at top-left
-        self.fill_radial_glow(
-            120.0,
-            24.0,
-            280.0,
-            150.0,
-            rgba(0x22, 0xD3, 0xEE, 0.08),
-            rgba(0x22, 0xD3, 0xEE, 0.0),
-        );
+        self.draw_obsidian_canvas(DASHBOARD_W as f32, DASHBOARD_H as f32);
 
         match vm.active_view {
             NavView::Home => {
@@ -1415,7 +1459,7 @@ impl D2dUiRenderer {
         }
     }
 
-    // ── Home View (Zero-Friction, Clean, Minimal) ─────────────────────────────────────────────
+    // ── Home View (Zero-Friction, Obsidian Glass Studio) ──────────────────────────────────────
 
     unsafe fn draw_home_scene(
         &self,
@@ -1424,7 +1468,7 @@ impl D2dUiRenderer {
     ) {
         let rt = &self.rt;
 
-        // 1. Compact Header (`58 DIP`)
+        // 1. Frosted Glass Header (`58 DIP`)
         if let Ok(hb) = solid(rt, C_BG_HEADER) {
             rt.FillRectangle(
                 &DipRect::new(0.0, 0.0, DASHBOARD_W as f32, HEADER_H).to_d2d(),
@@ -1444,27 +1488,45 @@ impl D2dUiRenderer {
             );
         }
 
-        // Left: Velox Emblem + "Velox" + discrete version
+        // Left: Velox Emblem with soft ambient glow + crisp wordmark + frosted glass version chip
         let badge = DipRect::new(PAD_X, 13.0, 32.0, 32.0);
-        if let Ok(grad) = linear_gradient(rt, badge, C_CYAN, C_SKY_DEEP) {
-            rt.FillRoundedRectangle(&badge.rounded(9.0), &grad);
+        self.fill_radial_glow(
+            badge.x + badge.w * 0.5,
+            badge.y + badge.h * 0.5,
+            34.0,
+            26.0,
+            rgba(0x00, 0xD4, 0xFF, 0.24),
+            rgba(0x00, 0xD4, 0xFF, 0.0),
+        );
+        if let Ok(grad) = linear_gradient(rt, badge, C_CYAN, C_BLUE_BRIGHT) {
+            rt.FillRoundedRectangle(&badge.rounded(9.5), &grad);
         }
-        if let Ok(sheen) = solid(rt, rgba(0xFF, 0xFF, 0xFF, 0.25)) {
-            rt.DrawRoundedRectangle(&badge.rounded(9.0), &sheen, 1.0, None);
+        self.draw_top_rim(badge, 9.5, 0.42);
+        if let Ok(sheen) = solid(rt, rgba(0xFF, 0xFF, 0xFF, 0.24)) {
+            rt.DrawRoundedRectangle(&badge.rounded(9.5), &sheen, 1.0, None);
         }
         self.draw_velox_v_emblem(badge.x - 2.0, badge.y - 2.0);
 
         self.draw_text(
             "Velox",
             &self.formats.brand,
-            DipRect::new(66.0, 14.0, 68.0, 28.0),
+            DipRect::new(66.0, 14.0, 66.0, 28.0),
             C_TEXT_PRIMARY,
         );
+        let ver_chip = DipRect::new(136.0, 18.0, 62.0, 22.0);
+        self.fill_and_stroke_rrect(
+            ver_chip,
+            11.0,
+            rgba(0x0F, 0x1A, 0x30, 0.86),
+            C_CARD_BORDER,
+            1.0,
+        );
+        self.draw_top_rim(ver_chip, 11.0, 0.14);
         self.draw_text(
             &vm.version_tag,
-            &self.formats.small,
-            DipRect::new(134.0, 18.0, 66.0, 22.0),
-            C_TEXT_MUTED,
+            &self.formats.pill_small,
+            ver_chip,
+            C_TEXT_SECONDARY,
         );
 
         // Right: Optional update pill (ONLY when an update is available or downloading!)
@@ -1484,14 +1546,21 @@ impl D2dUiRenderer {
                 });
             } else {
                 self.fill_and_stroke_rrect(upd_rc, 10.0, C_CYAN_BG, C_CYAN_BORDER, 1.0);
+                self.draw_top_rim(upd_rc, 10.0, 0.16);
                 self.draw_text(upd_label, &self.formats.pill_small, upd_rc, C_CYAN_BRIGHT);
             }
         }
 
-        // Right: Clean `⚙ Impostazioni` button
+        // Right: Refined frosted glass `⚙ Impostazioni` button
         let set_rc = RECT_BTN_SETTINGS;
         let set_hov = vm.hovered == Some(DashboardHit::NavSelect(NavView::Settings));
         let set_prs = vm.pressed == Some(DashboardHit::NavSelect(NavView::Settings));
+        if set_hov && !set_prs {
+            let halo = DipRect::new(set_rc.x - 1.0, set_rc.y - 1.0, set_rc.w + 2.0, set_rc.h + 2.0);
+            if let Ok(hb) = solid(rt, rgba(0x00, 0xD4, 0xFF, 0.18)) {
+                rt.DrawRoundedRectangle(&halo.rounded(11.0), &hb, 2.2, None);
+            }
+        }
         self.fill_and_stroke_rrect(
             set_rc,
             10.0,
@@ -1502,9 +1571,10 @@ impl D2dUiRenderer {
             } else {
                 C_BTN_SEC
             },
-            if set_hov { C_CYAN_BORDER } else { C_CARD_BORDER },
+            if set_hov { C_CYAN } else { C_CARD_BORDER },
             1.0,
         );
+        self.draw_top_rim(set_rc, 10.0, if set_hov { 0.18 } else { 0.12 });
         self.draw_icon_gear(
             set_rc.x + 20.0,
             set_rc.y + set_rc.h * 0.5,
@@ -1521,27 +1591,21 @@ impl D2dUiRenderer {
             hit: DashboardHit::NavSelect(NavView::Settings),
         });
 
-        // 2. Compact "Questo PC" Strip (`y: 68..144`, `76 DIP`)
-        self.draw_glass_card(STRIP_RECT, 14.0, false);
+        // 2. Hero Strip "Questo PC" (`y: 68..144`, `76 DIP`, clean two-zone frosted glass)
+        self.draw_glass_card(STRIP_RECT, 15.0, false);
 
-        // Left: Device Name + Always-Visible `#XXXXX` User Tag + 1-Click Rinomina & Copia Tag
+        // Left zone: Eyebrow + prominent PC name + discrete `Rinomina` + clickable monospace `#XXXXX` chip
         self.draw_text(
             tr("QUESTO PC"),
             &self.formats.section,
-            DipRect::new(42.0, 72.0, 120.0, 14.0),
+            DipRect::new(42.0, 73.0, 120.0, 13.0),
             C_TEXT_MUTED,
         );
         self.draw_text(
             &vm.device_name,
             &self.formats.device_name,
-            DipRect::new(42.0, 86.0, 236.0, 24.0),
+            DipRect::new(42.0, 87.0, 248.0, 24.0),
             C_TEXT_PRIMARY,
-        );
-        self.draw_text(
-            &vm.user_tag_display,
-            &self.formats.mono_small,
-            DipRect::new(42.0, 114.0, 236.0, 22.0),
-            C_CYAN_BRIGHT,
         );
         let ren_rc = RECT_BTN_RENAME;
         let ren_hov = vm.hovered == Some(DashboardHit::RenameThisPc);
@@ -1551,43 +1615,66 @@ impl D2dUiRenderer {
             rect: ren_rc,
             hit: DashboardHit::RenameThisPc,
         });
-        let copy_tag_rc = RECT_BTN_COPY_MY_TAG;
-        let copy_tag_hov = vm.hovered == Some(DashboardHit::CopyMyTag);
-        let copy_tag_prs = vm.pressed == Some(DashboardHit::CopyMyTag);
-        self.draw_accent_outline_button(
-            copy_tag_rc,
-            tr("Copia Tag"),
-            copy_tag_hov,
-            copy_tag_prs,
+
+        // Clickable monospace `#XXXXX` tag chip (1-click copy)
+        let tag_chip_rc = RECT_BTN_COPY_MY_TAG;
+        let tag_hov = vm.hovered == Some(DashboardHit::CopyMyTag);
+        let tag_prs = vm.pressed == Some(DashboardHit::CopyMyTag);
+        self.fill_and_stroke_rrect(
+            tag_chip_rc,
+            8.0,
+            if tag_prs {
+                rgba(0x06, 0x1B, 0x2B, 0.96)
+            } else if tag_hov {
+                C_CYAN_BG_HOVER
+            } else {
+                rgba(0x07, 0x1C, 0x2C, 0.82)
+            },
+            if tag_hov {
+                C_CYAN
+            } else {
+                rgba(0x00, 0xD4, 0xFF, 0.28)
+            },
+            1.0,
+        );
+        self.draw_top_rim(tag_chip_rc, 8.0, if tag_hov { 0.20 } else { 0.11 });
+        self.draw_text(
+            &vm.user_tag_display,
+            &self.formats.mono_small,
+            DipRect::new(
+                tag_chip_rc.x + 9.0,
+                tag_chip_rc.y,
+                tag_chip_rc.w - 34.0,
+                tag_chip_rc.h,
+            ),
+            if tag_hov { C_WHITE } else { C_CYAN_BRIGHT },
+        );
+        self.draw_icon_copy(
+            tag_chip_rc.x + tag_chip_rc.w - 13.0,
+            tag_chip_rc.y + tag_chip_rc.h * 0.5,
+            if tag_hov { C_CYAN } else { C_TEXT_SECONDARY },
         );
         hits.push(HitRegion {
-            rect: copy_tag_rc,
+            rect: tag_chip_rc,
             hit: DashboardHit::CopyMyTag,
         });
 
-        // Divider 1
+        // Vertical glass divider between Left Zone and Right Zone
         if let Ok(db) = solid(rt, C_DIVIDER) {
             rt.DrawLine(
-                D2D_POINT_2F { x: 378.0, y: 82.0 },
-                D2D_POINT_2F { x: 378.0, y: 130.0 },
-                &db,
-                1.0,
-                None,
-            );
-            rt.DrawLine(
-                D2D_POINT_2F { x: 700.0, y: 82.0 },
-                D2D_POINT_2F { x: 700.0, y: 130.0 },
+                D2D_POINT_2F { x: 394.0, y: 80.0 },
+                D2D_POINT_2F { x: 394.0, y: 132.0 },
                 &db,
                 1.0,
                 None,
             );
         }
 
-        // Center-Right: "Pronto per la connessione" + tactile ON / OFF pill
+        // Right zone: "Pronto per la connessione" + modern ON/OFF pill toggle + luminous QR button
         self.draw_text(
             tr("Pronto per la connessione"),
             &self.formats.setting_label,
-            DipRect::new(394.0, 84.0, 192.0, 20.0),
+            DipRect::new(408.0, 84.0, 176.0, 20.0),
             C_TEXT_PRIMARY,
         );
         self.draw_text(
@@ -1597,7 +1684,7 @@ impl D2dUiRenderer {
                 tr("In pausa")
             },
             &self.formats.small,
-            DipRect::new(394.0, 106.0, 192.0, 18.0),
+            DipRect::new(408.0, 106.0, 176.0, 18.0),
             if vm.accepting_connections {
                 C_EMERALD
             } else {
@@ -1609,10 +1696,19 @@ impl D2dUiRenderer {
         let tog_hov = vm.hovered == Some(DashboardHit::ToggleAcceptingConnections);
         let tog_prs = vm.pressed == Some(DashboardHit::ToggleAcceptingConnections);
         if vm.accepting_connections {
+            // Soft emerald halo around active Pronto ON switch
+            self.fill_radial_glow(
+                tog_rc.x + tog_rc.w * 0.5,
+                tog_rc.y + tog_rc.h * 0.5,
+                tog_rc.w * 0.65,
+                tog_rc.h * 0.82,
+                rgba(0x10, 0xB9, 0x81, 0.22),
+                rgba(0x10, 0xB9, 0x81, 0.0),
+            );
             let bg = if tog_prs {
-                rgb(0x08, 0x20, 0x1A)
+                rgba(0x06, 0x24, 0x1D, 0.96)
             } else if tog_hov {
-                rgb(0x10, 0x3A, 0x2F)
+                rgba(0x0D, 0x3D, 0x31, 0.96)
             } else {
                 C_EMERALD_BG
             };
@@ -1620,23 +1716,59 @@ impl D2dUiRenderer {
                 tog_rc,
                 18.0,
                 bg,
-                if tog_hov { C_EMERALD } else { C_EMERALD_BORDER },
-                1.3,
+                if tog_hov { C_EMERALD_BRIGHT } else { C_EMERALD },
+                1.25,
             );
-            self.draw_glow_dot(tog_rc.x + 24.0, tog_rc.y + tog_rc.h * 0.5, 4.5, C_EMERALD);
+            self.draw_top_rim(tog_rc, 18.0, 0.22);
             self.draw_text(
                 "ON",
                 &self.formats.body_center_bold,
-                DipRect::new(tog_rc.x + 30.0, tog_rc.y, tog_rc.w - 36.0, tog_rc.h),
-                C_EMERALD,
+                DipRect::new(tog_rc.x + 8.0, tog_rc.y, 52.0, tog_rc.h),
+                C_EMERALD_BRIGHT,
             );
+            // Glowing sliding knob on the right
+            let knob_x = tog_rc.x + tog_rc.w - 19.0;
+            let knob_y = tog_rc.y + tog_rc.h * 0.5;
+            if let Ok(glow_b) = solid(rt, rgba(0x34, 0xD3, 0x99, 0.32)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: knob_x, y: knob_y },
+                        radiusX: 13.5,
+                        radiusY: 13.5,
+                    },
+                    &glow_b,
+                );
+            }
+            if let Ok(knob_b) = solid(rt, C_EMERALD) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: knob_x, y: knob_y },
+                        radiusX: 10.5,
+                        radiusY: 10.5,
+                    },
+                    &knob_b,
+                );
+            }
+            if let Ok(core_b) = solid(rt, rgba(0xFF, 0xFF, 0xFF, 0.82)) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: knob_x - 2.0,
+                            y: knob_y - 2.2,
+                        },
+                        radiusX: 3.2,
+                        radiusY: 2.2,
+                    },
+                    &core_b,
+                );
+            }
         } else {
             let bg = if tog_prs {
                 C_BTN_SEC_PRESS
             } else if tog_hov {
                 C_BTN_SEC_HOVER
             } else {
-                C_BTN_SEC
+                C_TRACK_BG
             };
             self.fill_and_stroke_rrect(
                 tog_rc,
@@ -1647,27 +1779,26 @@ impl D2dUiRenderer {
                 } else {
                     C_CARD_BORDER
                 },
-                1.2,
+                1.15,
             );
-            if let Ok(b) = solid(rt, C_TEXT_MUTED) {
-                rt.DrawEllipse(
+            self.draw_top_rim(tog_rc, 18.0, 0.10);
+            // Neutral sliding knob on the left
+            let knob_x = tog_rc.x + 19.0;
+            let knob_y = tog_rc.y + tog_rc.h * 0.5;
+            if let Ok(knob_b) = solid(rt, C_TEXT_MUTED) {
+                rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: tog_rc.x + 24.0,
-                            y: tog_rc.y + tog_rc.h * 0.5,
-                        },
-                        radiusX: 4.2,
-                        radiusY: 4.2,
+                        point: D2D_POINT_2F { x: knob_x, y: knob_y },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
                     },
-                    &b,
-                    1.6,
-                    None,
+                    &knob_b,
                 );
             }
             self.draw_text(
                 "OFF",
                 &self.formats.body_center_bold,
-                DipRect::new(tog_rc.x + 30.0, tog_rc.y, tog_rc.w - 36.0, tog_rc.h),
+                DipRect::new(tog_rc.x + 36.0, tog_rc.y, tog_rc.w - 44.0, tog_rc.h),
                 C_TEXT_SECONDARY,
             );
         }
@@ -1676,29 +1807,40 @@ impl D2dUiRenderer {
             hit: DashboardHit::ToggleAcceptingConnections,
         });
 
-        // Right: QR Code button
+        // Right: QR Code button with luminous cyan border
         let qr_rc = RECT_BTN_QR;
         let qr_hov = vm.hovered == Some(DashboardHit::OpenQrModal);
         let qr_prs = vm.pressed == Some(DashboardHit::OpenQrModal);
+        if qr_hov && !qr_prs {
+            let halo = DipRect::new(qr_rc.x - 1.5, qr_rc.y - 1.5, qr_rc.w + 3.0, qr_rc.h + 3.0);
+            if let Ok(hb) = solid(rt, rgba(0x00, 0xD4, 0xFF, 0.22)) {
+                rt.DrawRoundedRectangle(&halo.rounded(12.5), &hb, 2.4, None);
+            }
+        }
         self.fill_and_stroke_rrect(
             qr_rc,
-            10.0,
+            11.0,
             if qr_prs {
-                C_CYAN_BG
+                rgba(0x06, 0x1E, 0x30, 0.95)
             } else if qr_hov {
                 C_CYAN_BG_HOVER
             } else {
                 C_CYAN_BG
             },
-            if qr_hov { C_CYAN } else { C_CYAN_BORDER },
-            1.15,
+            if qr_hov {
+                C_CYAN_BRIGHT
+            } else {
+                rgba(0x00, 0xD4, 0xFF, 0.65)
+            },
+            1.2,
         );
-        self.draw_icon_qr(qr_rc.x + 15.0, qr_rc.y + 10.0, C_CYAN_BRIGHT);
+        self.draw_top_rim(qr_rc, 11.0, if qr_hov { 0.26 } else { 0.16 });
+        self.draw_icon_qr(qr_rc.x + 14.0, qr_rc.y + 10.0, C_CYAN_BRIGHT);
         self.draw_text(
             "QR Code",
             &self.formats.body_center_bold,
-            DipRect::new(qr_rc.x + 28.0, qr_rc.y, qr_rc.w - 34.0, qr_rc.h),
-            C_CYAN_BRIGHT,
+            DipRect::new(qr_rc.x + 32.0, qr_rc.y, qr_rc.w - 38.0, qr_rc.h),
+            if qr_hov { C_WHITE } else { C_CYAN_BRIGHT },
         );
         hits.push(HitRegion {
             rect: qr_rc,
@@ -1710,11 +1852,12 @@ impl D2dUiRenderer {
         if let Some(ref client_name) = vm.active_client_name {
             self.fill_and_stroke_rrect(
                 ACTIVE_BANNER_RECT,
-                11.0,
-                rgb(0x0B, 0x26, 0x2D),
+                12.0,
+                rgba(0x08, 0x24, 0x2E, 0.92),
                 C_CYAN_BORDER,
                 1.1,
             );
+            self.draw_top_rim(ACTIVE_BANNER_RECT, 12.0, 0.16);
             self.draw_glow_dot(44.0, ACTIVE_BANNER_RECT.y + 20.0, 4.2, C_EMERALD);
             let label = pick(
                 format!("Collegato: {client_name}"),
@@ -1738,16 +1881,16 @@ impl D2dUiRenderer {
             });
         }
 
-        // 3. Prominent Search Bar + `Codice / Link` + Refresh (`↻`)
+        // 3. Elevated Spotlight Search Bar + `Codice / Link` + Circular Refresh Pill (`↻`)
         let search_rc = search_box_rect(has_active_client);
-        self.draw_input_box(search_rc, vm.search_focused, 12.0);
+        self.draw_input_box(search_rc, vm.search_focused, 13.0);
         self.draw_icon_search(
             search_rc.x + 22.0,
             search_rc.y + search_rc.h * 0.5,
             if vm.search_focused {
                 C_CYAN
             } else {
-                C_TEXT_MUTED
+                C_TEXT_SECONDARY
             },
         );
         if vm.search_query.is_empty() && !vm.search_focused {
@@ -1762,15 +1905,22 @@ impl D2dUiRenderer {
                 ),
                 C_TEXT_MUTED,
             );
-            // Discreet `Ctrl+K` shortcut keycap hint on the right inside the empty search bar.
+            // Frosted glass `Ctrl+K` keycap badge on the right inside the empty Spotlight bar
             let hint_rc = DipRect::new(
                 search_rc.x + search_rc.w - 62.0,
                 search_rc.y + (search_rc.h - 22.0) * 0.5,
                 50.0,
                 22.0,
             );
-            self.fill_and_stroke_rrect(hint_rc, 6.0, C_BG_MAIN, C_CARD_BORDER, 0.9);
-            self.draw_text("Ctrl+K", &self.formats.micro_center, hint_rc, C_TEXT_MUTED);
+            self.fill_and_stroke_rrect(
+                hint_rc,
+                6.5,
+                rgba(0x16, 0x23, 0x3A, 0.90),
+                C_CARD_BORDER_HOVER,
+                0.95,
+            );
+            self.draw_top_rim(hint_rc, 6.5, 0.14);
+            self.draw_text("Ctrl+K", &self.formats.micro_center, hint_rc, C_TEXT_SECONDARY);
         }
         hits.push(HitRegion {
             rect: search_rc,
@@ -1810,9 +1960,15 @@ impl D2dUiRenderer {
         let ref_rc = search_refresh_rect(has_active_client);
         let ref_hov = vm.hovered == Some(DashboardHit::RefreshPeers);
         let ref_prs = vm.pressed == Some(DashboardHit::RefreshPeers);
+        if ref_hov && !ref_prs {
+            let halo = DipRect::new(ref_rc.x - 1.5, ref_rc.y - 1.5, ref_rc.w + 3.0, ref_rc.h + 3.0);
+            if let Ok(hb) = solid(rt, rgba(0x00, 0xD4, 0xFF, 0.20)) {
+                rt.DrawRoundedRectangle(&halo.rounded(23.5), &hb, 2.2, None);
+            }
+        }
         self.fill_and_stroke_rrect(
             ref_rc,
-            12.0,
+            22.0,
             if ref_prs {
                 C_BTN_SEC_PRESS
             } else if ref_hov {
@@ -1820,13 +1976,14 @@ impl D2dUiRenderer {
             } else {
                 C_BTN_SEC
             },
-            if ref_hov { C_CYAN_BORDER } else { C_CARD_BORDER },
-            1.0,
+            if ref_hov { C_CYAN } else { C_CARD_BORDER },
+            1.05,
         );
+        self.draw_top_rim(ref_rc, 22.0, if ref_hov { 0.22 } else { 0.12 });
         self.draw_icon_refresh(
             ref_rc.x + ref_rc.w * 0.5,
             ref_rc.y + ref_rc.h * 0.5,
-            if ref_hov { C_CYAN } else { C_TEXT_PRIMARY },
+            if ref_hov { C_CYAN_BRIGHT } else { C_TEXT_PRIMARY },
         );
         hits.push(HitRegion {
             rect: ref_rc,
@@ -2019,6 +2176,49 @@ impl D2dUiRenderer {
         }
     }
 
+    unsafe fn draw_platform_medallion(
+        &self,
+        rc: DipRect,
+        radius: f32,
+        icon: DeviceIconKind,
+        online: bool,
+    ) {
+        let (c0, c1, border, fg) = match (icon, online) {
+            (DeviceIconKind::WindowsPc, true) => {
+                (C_PC_GRAD_TOP, C_PC_GRAD_BOT, C_PC_BORDER, C_CYAN_BRIGHT)
+            }
+            (DeviceIconKind::WindowsPc, false) => {
+                (C_PC_OFF_TOP, C_PC_OFF_BOT, C_CARD_BORDER, C_TEXT_MUTED)
+            }
+            (DeviceIconKind::AndroidPhone, true) => (
+                C_ANDROID_GRAD_TOP,
+                C_ANDROID_GRAD_BOT,
+                C_ANDROID_BORDER,
+                C_ANDROID_FG,
+            ),
+            (DeviceIconKind::AndroidPhone, false) => (
+                C_ANDROID_OFF_TOP,
+                C_ANDROID_OFF_BOT,
+                C_CARD_BORDER,
+                C_TEXT_MUTED,
+            ),
+        };
+        if let Ok(grad) = linear_gradient(&self.rt, rc, c0, c1) {
+            self.rt.FillRoundedRectangle(&rc.rounded(radius), &grad);
+        }
+        self.draw_top_rim(rc, radius, if online { 0.24 } else { 0.10 });
+        if let Ok(bb) = solid(&self.rt, border) {
+            self.rt
+                .DrawRoundedRectangle(&rc.rounded(radius), &bb, 1.0, None);
+        }
+        let cx = rc.x + rc.w * 0.5;
+        let cy = rc.y + rc.h * 0.5;
+        match icon {
+            DeviceIconKind::WindowsPc => self.draw_icon_monitor(cx, cy, fg),
+            DeviceIconKind::AndroidPhone => self.draw_icon_phone(cx, cy, fg),
+        }
+    }
+
     unsafe fn draw_device_card(
         &self,
         rc: DipRect,
@@ -2034,35 +2234,26 @@ impl D2dUiRenderer {
                 | Some(DashboardHit::CardRemove(i))
                 if i == card.index
         );
-        self.draw_glass_card(rc, 14.0, is_card_hov);
+        self.draw_glass_card(rc, 15.0, is_card_hov);
 
-        // 1. Device Icon Avatar (`44 × 44`)
-        let avatar_rc = DipRect::new(rc.x + 16.0, rc.y + 25.0, 44.0, 44.0);
-        let (av_bg, av_border, av_fg) = if card.online {
-            (C_EMERALD_BG, C_EMERALD_BORDER, C_EMERALD)
-        } else {
-            (C_BTN_SEC, C_CARD_BORDER, C_TEXT_MUTED)
-        };
-        self.fill_and_stroke_rrect(avatar_rc, 12.0, av_bg, av_border, 1.0);
-        match card.icon {
-            DeviceIconKind::WindowsPc => self.draw_icon_monitor(rc.x + 38.0, rc.y + 47.0, av_fg),
-            DeviceIconKind::AndroidPhone => self.draw_icon_phone(rc.x + 38.0, rc.y + 47.0, av_fg),
-        }
+        // 1. Platform Gradient Medallion (`46 × 46`: PC = cyan-teal, Android = violet-indigo)
+        let avatar_rc = DipRect::new(rc.x + 16.0, rc.y + 24.0, 46.0, 46.0);
+        self.draw_platform_medallion(avatar_rc, 13.0, card.icon, card.online);
 
-        // 2. Large Readable Name + Clean Online/Offline Status Dot (ZERO IP, ZERO ports, ZERO technical badges)
+        // 2. Clean Device Title + Online/Offline Status with emerald outer halo
         let dual_offline_btns = !card.online && card.can_wake;
-        let text_max_w = if dual_offline_btns { 132.0 } else { 184.0 };
+        let text_max_w = if dual_offline_btns { 138.0 } else { 190.0 };
         self.draw_text(
             &card.title,
             &self.formats.card_title,
-            DipRect::new(rc.x + 74.0, rc.y + 22.0, text_max_w, 24.0),
+            DipRect::new(rc.x + 76.0, rc.y + 21.0, text_max_w, 24.0),
             C_TEXT_PRIMARY,
         );
 
-        let status_y = rc.y + 54.0;
-        let status_max_w = if dual_offline_btns { 114.0 } else { 166.0 };
+        let status_y = rc.y + 53.0;
+        let status_max_w = if dual_offline_btns { 120.0 } else { 172.0 };
         if card.online {
-            self.draw_glow_dot(rc.x + 80.0, status_y + 4.0, 3.8, C_EMERALD);
+            self.draw_glow_dot(rc.x + 82.0, status_y + 4.0, 3.8, C_EMERALD);
             let status_txt = match card.user_tag.as_deref() {
                 Some(tag) if card.saved && !dual_offline_btns => format!("Online · {tag}"),
                 _ if card.saved => "Online".to_owned(),
@@ -2071,19 +2262,19 @@ impl D2dUiRenderer {
             self.draw_text(
                 &status_txt,
                 &self.formats.small,
-                DipRect::new(rc.x + 92.0, status_y - 5.0, status_max_w, 18.0),
-                C_EMERALD,
+                DipRect::new(rc.x + 94.0, status_y - 5.0, status_max_w, 18.0),
+                C_EMERALD_BRIGHT,
             );
         } else {
             if let Ok(b) = solid(&self.rt, C_TEXT_MUTED) {
                 self.rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
-                            x: rc.x + 80.0,
+                            x: rc.x + 82.0,
                             y: status_y + 4.0,
                         },
-                        radiusX: 3.6,
-                        radiusY: 3.6,
+                        radiusX: 3.5,
+                        radiusY: 3.5,
                     },
                     &b,
                     1.5,
@@ -2098,25 +2289,25 @@ impl D2dUiRenderer {
             self.draw_text(
                 &status_txt,
                 &self.formats.small,
-                DipRect::new(rc.x + 92.0, status_y - 5.0, status_max_w, 18.0),
+                DipRect::new(rc.x + 94.0, status_y - 5.0, status_max_w, 18.0),
                 C_TEXT_MUTED,
             );
         }
 
-        // Tiny subtle `×` ONLY on saved devices to remove if desired
+        // Subtle `×` ONLY on saved devices (positioned cleanly above action buttons with 5px gap)
         if card.saved {
-            let rem_rc = DipRect::new(rc.x + rc.w - 28.0, rc.y + 7.0, 20.0, 20.0);
+            let rem_rc = DipRect::new(rc.x + rc.w - 28.0, rc.y + 7.0, 19.0, 19.0);
             let rem_hov = vm.hovered == Some(DashboardHit::CardRemove(card.index));
             if rem_hov {
                 self.fill_and_stroke_rrect(rem_rc, 6.0, C_ROSE_BG_HOVER, C_ROSE_BORDER, 1.0);
             }
             self.draw_icon_close(
-                rem_rc.x + 10.0,
-                rem_rc.y + 10.0,
+                rem_rc.x + rem_rc.w * 0.5,
+                rem_rc.y + rem_rc.h * 0.5,
                 if rem_hov {
                     C_ROSE_TEXT
                 } else {
-                    rgba(0x94, 0xA3, 0xB8, 0.55)
+                    rgba(0x94, 0xA3, 0xB8, 0.52)
                 },
             );
             if let Some(clipped) = intersect_rects(rem_rc, clip_bounds) {
@@ -2127,11 +2318,9 @@ impl D2dUiRenderer {
             }
         }
 
-        // 3. ONE Primary Action Button:
-        //    - Online -> Electric Cyan "Connetti"
-        //    - Offline + saved MAC -> discrete Amber "Accendi" (1-tap Wake-on-LAN)
-        //    - Offline without MAC -> soft muted "Connetti"
-        let btn_rc = DipRect::new(rc.x + rc.w - 126.0, rc.y + 30.0, 110.0, 36.0);
+        // 3. Primary Action Button (`Connetti` vibrant cyan→hyper-blue gradient when Online,
+        //    `Accendi` WoL + `Connetti` side-by-side when Offline with MAC, subtle glass otherwise)
+        let btn_rc = DipRect::new(rc.x + rc.w - 122.0, rc.y + 31.0, 106.0, 36.0);
         if card.online {
             let btn_hov = vm.hovered == Some(DashboardHit::CardConnect(card.index));
             let btn_prs = vm.pressed == Some(DashboardHit::CardConnect(card.index));
@@ -2145,7 +2334,7 @@ impl D2dUiRenderer {
         } else if card.can_wake {
             // Keep BOTH "Accendi" (LAN Wake-on-LAN) and "Connetti" accessible so remote
             // Tailscale/WAN hosts remain reachable even if LAN discovery marks them Offline.
-            let wake_rc = DipRect::new(rc.x + rc.w - 178.0, rc.y + 30.0, 74.0, 36.0);
+            let wake_rc = DipRect::new(rc.x + rc.w - 176.0, rc.y + 31.0, 72.0, 36.0);
             let wake_hov = vm.hovered == Some(DashboardHit::CardWake(card.index));
             let wake_prs = vm.pressed == Some(DashboardHit::CardWake(card.index));
             self.fill_and_stroke_rrect(
@@ -2161,6 +2350,7 @@ impl D2dUiRenderer {
                 if wake_hov { C_AMBER } else { C_AMBER_BORDER },
                 1.0,
             );
+            self.draw_top_rim(wake_rc, 10.0, if wake_hov { 0.20 } else { 0.11 });
             self.draw_text(
                 tr("Accendi"),
                 &self.formats.body_center_bold,
@@ -2174,7 +2364,7 @@ impl D2dUiRenderer {
                 });
             }
 
-            let conn_rc = DipRect::new(rc.x + rc.w - 98.0, rc.y + 30.0, 82.0, 36.0);
+            let conn_rc = DipRect::new(rc.x + rc.w - 98.0, rc.y + 31.0, 82.0, 36.0);
             let conn_hov = vm.hovered == Some(DashboardHit::CardConnect(card.index));
             let conn_prs = vm.pressed == Some(DashboardHit::CardConnect(card.index));
             self.fill_and_stroke_rrect(
@@ -2194,6 +2384,7 @@ impl D2dUiRenderer {
                 },
                 1.0,
             );
+            self.draw_top_rim(conn_rc, 10.0, if conn_hov { 0.16 } else { 0.10 });
             self.draw_text(
                 tr("Connetti"),
                 &self.formats.body_center_bold,
@@ -2230,6 +2421,7 @@ impl D2dUiRenderer {
                 },
                 1.0,
             );
+            self.draw_top_rim(btn_rc, 10.0, if btn_hov { 0.16 } else { 0.10 });
             self.draw_text(
                 tr("Connetti"),
                 &self.formats.body_center_bold,
@@ -2260,6 +2452,7 @@ impl D2dUiRenderer {
         let cy = rc.y + rc.h * 0.5;
         let badge = DipRect::new(cx - 24.0, cy - 68.0, 48.0, 48.0);
         self.fill_and_stroke_rrect(badge, 14.0, C_CYAN_BG, C_CYAN_BORDER, 1.0);
+        self.draw_top_rim(badge, 14.0, 0.20);
         self.draw_icon_monitor(cx, cy - 44.0, C_CYAN);
 
         let (headline, subtitle) = if !vm.search_query.trim().is_empty() {
@@ -2324,8 +2517,8 @@ impl D2dUiRenderer {
         let rt = &self.rt;
         let full = DipRect::new(0.0, 0.0, DASHBOARD_W as f32, DASHBOARD_H as f32);
 
-        // Dimmed backdrop: clicking anywhere outside modal card closes it cleanly
-        if let Ok(dim) = solid(rt, rgba(0x04, 0x08, 0x12, 0.78)) {
+        // Dimmed Obsidian backdrop (`#03060D` at 74% alpha): clicking outside closes modal cleanly
+        if let Ok(dim) = solid(rt, rgba(0x03, 0x06, 0x0D, 0.74)) {
             rt.FillRectangle(&full.to_d2d(), &dim);
         }
         hits.push(HitRegion {
@@ -2333,9 +2526,9 @@ impl D2dUiRenderer {
             hit: DashboardHit::CloseQrModal,
         });
 
-        // Modal Card (absorbs clicks inside the card so only outside/Chiudi/ESC dismisses)
+        // Frosted Glass Modal Card with luminous top-rim (absorbs clicks inside the card)
         let card = QR_MODAL_RECT;
-        self.fill_and_stroke_rrect(card, 18.0, rgb(0x11, 0x1A, 0x2B), C_CYAN_BORDER, 1.3);
+        self.draw_modal_glass_card(card, 18.0, C_CYAN_BORDER, 1.3);
         hits.push(HitRegion {
             rect: card,
             hit: DashboardHit::ModalBackdropConsume,
@@ -2440,7 +2633,14 @@ impl D2dUiRenderer {
 
         // Tag + Prominent Global 8-Char Access Code box beneath QR
         let info_rc = QR_INFO_BOX_RECT;
-        self.fill_and_stroke_rrect(info_rc, 12.0, rgb(0x09, 0x1D, 0x2A), C_CYAN_BORDER, 1.15);
+        self.fill_and_stroke_rrect(
+            info_rc,
+            12.0,
+            rgba(0x07, 0x1A, 0x29, 0.92),
+            C_CYAN_BORDER,
+            1.15,
+        );
+        self.draw_top_rim(info_rc, 12.0, 0.16);
         let tag_label = format!("Tag: {}", vm.user_tag_display);
         self.draw_text(
             &tag_label,
@@ -2532,9 +2732,10 @@ impl D2dUiRenderer {
             if hovered { C_CYAN } else { C_CYAN_BORDER },
             1.25,
         );
+        self.draw_top_rim(rc, 14.0, if hovered { 0.22 } else { 0.14 });
 
         let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
-        self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
+        self.fill_and_stroke_rrect(badge, 11.0, rgba(0x0B, 0x1E, 0x2B, 0.92), C_CYAN_BORDER, 1.0);
         self.draw_icon_qr(badge.x + 11.0, badge.y + 11.0, C_CYAN_BRIGHT);
 
         self.draw_text(
@@ -2571,7 +2772,11 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
-        self.fill_and_stroke_rrect(rc, 14.0, rgb(0x13, 0x1F, 0x33), C_AMBER_BORDER, 1.25);
+        self.draw_glass_card(rc, 14.0, false);
+        if let Ok(ab) = solid(&self.rt, C_AMBER_BORDER) {
+            self.rt
+                .DrawRoundedRectangle(&rc.rounded(14.0), &ab, 1.25, None);
+        }
         let lay = compute_pending_friend_card_layout(rc);
 
         // Notification badge ("Richiesta di amicizia")
@@ -2657,20 +2862,7 @@ impl D2dUiRenderer {
         self.draw_glass_card(rc, 12.0, hovered);
 
         let avatar = DipRect::new(rc.x + 14.0, rc.y + 12.0, 38.0, 38.0);
-        let (av_bg, av_bd, av_fg) = if peer.online {
-            (C_EMERALD_BG, C_EMERALD_BORDER, C_EMERALD)
-        } else {
-            (C_BTN_SEC, C_CARD_BORDER, C_TEXT_MUTED)
-        };
-        self.fill_and_stroke_rrect(avatar, 10.0, av_bg, av_bd, 1.0);
-        match peer.icon {
-            DeviceIconKind::WindowsPc => {
-                self.draw_icon_monitor(avatar.x + 19.0, avatar.y + 19.0, av_fg)
-            }
-            DeviceIconKind::AndroidPhone => {
-                self.draw_icon_phone(avatar.x + 19.0, avatar.y + 19.0, av_fg)
-            }
-        }
+        self.draw_platform_medallion(avatar, 11.0, peer.icon, peer.online);
 
         self.draw_text(
             &peer.display_name,
@@ -2745,9 +2937,10 @@ impl D2dUiRenderer {
             if hovered { C_CYAN } else { C_CYAN_BORDER },
             1.25,
         );
+        self.draw_top_rim(rc, 14.0, if hovered { 0.22 } else { 0.14 });
 
         let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
-        self.fill_and_stroke_rrect(badge, 11.0, rgb(0x0B, 0x1E, 0x2B), C_CYAN_BORDER, 1.0);
+        self.fill_and_stroke_rrect(badge, 11.0, rgba(0x0B, 0x1E, 0x2B, 0.92), C_CYAN_BORDER, 1.0);
         self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, C_CYAN_BRIGHT);
 
         let title = pick(
@@ -2792,9 +2985,9 @@ impl D2dUiRenderer {
         let rt = &self.rt;
         let full = DipRect::new(0.0, 0.0, DASHBOARD_W as f32, DASHBOARD_H as f32);
 
-        // Dark translucent backdrop across the entire window: consumes all background clicks
+        // Dark translucent Obsidian backdrop (`#03060D` at 74% alpha): consumes all background clicks
         // so the user cannot accidentally dismiss without making an explicit decision.
-        if let Ok(dim) = solid(rt, rgba(0x04, 0x08, 0x10, 0.78)) {
+        if let Ok(dim) = solid(rt, rgba(0x03, 0x06, 0x0D, 0.74)) {
             rt.FillRectangle(&full.to_d2d(), &dim);
         }
         hits.push(HitRegion {
@@ -2802,18 +2995,18 @@ impl D2dUiRenderer {
             hit: DashboardHit::ModalBackdropConsume,
         });
 
-        // Subtle cyan radial halo behind the modal card
+        // Subtle cyan radial halo behind the frosted glass modal card
         let card = APPROVAL_MODAL_RECT;
         self.fill_radial_glow(
             card.x + card.w * 0.5,
             card.y + 30.0,
             260.0,
             110.0,
-            rgba(0x22, 0xD3, 0xEE, 0.14),
-            rgba(0x22, 0xD3, 0xEE, 0.0),
+            rgba(0x00, 0xD4, 0xFF, 0.14),
+            rgba(0x00, 0xD4, 0xFF, 0.0),
         );
 
-        self.fill_and_stroke_rrect(card, 18.0, rgb(0x11, 0x1A, 0x2B), C_CYAN, 1.5);
+        self.draw_modal_glass_card(card, 18.0, C_CYAN, 1.5);
         hits.push(HitRegion {
             rect: card,
             hit: DashboardHit::ModalBackdropConsume,
@@ -2918,10 +3111,11 @@ impl D2dUiRenderer {
             self.fill_and_stroke_rrect(
                 center_box,
                 14.0,
-                rgb(0x09, 0x1D, 0x2A),
+                rgba(0x07, 0x1B, 0x2A, 0.92),
                 C_CYAN_BORDER,
                 1.35,
             );
+            self.draw_top_rim(center_box, 14.0, 0.18);
             self.draw_text(
                 tr("CODICE DI SICUREZZA"),
                 &self.formats.micro_center,
@@ -3051,10 +3245,23 @@ impl D2dUiRenderer {
             hit: DashboardHit::NavSelect(NavView::Home),
         });
 
+        let active_gear_rc = DipRect::new(146.0, 15.0, 28.0, 28.0);
+        self.fill_radial_glow(
+            active_gear_rc.x + 14.0,
+            active_gear_rc.y + 14.0,
+            24.0,
+            20.0,
+            rgba(0x00, 0xD4, 0xFF, 0.22),
+            rgba(0x00, 0xD4, 0xFF, 0.0),
+        );
+        self.fill_and_stroke_rrect(active_gear_rc, 8.5, C_CYAN_BG, C_CYAN, 1.1);
+        self.draw_top_rim(active_gear_rc, 8.5, 0.24);
+        self.draw_icon_gear(active_gear_rc.x + 14.0, active_gear_rc.y + 14.0, C_CYAN_BRIGHT);
+
         self.draw_text(
             tr("Impostazioni"),
             &self.formats.h1,
-            DipRect::new(148.0, 14.0, 210.0, 30.0),
+            DipRect::new(182.0, 14.0, 180.0, 30.0),
             C_TEXT_PRIMARY,
         );
 
@@ -3740,9 +3947,33 @@ impl D2dUiRenderer {
                 C_TEXT_SECONDARY,
             );
 
+            // Net Row 10: Display Virtuale (1-click driver installer)
+            self.draw_settings_row_header(
+                vp.x,
+                net_row_y(10),
+                SETTINGS_NET_ROW_H,
+                true,
+                &div_brush,
+                tr("Display Virtuale"),
+                tr("Driver monitor virtuale 1-click (headless, 20:9, 120Hz)"),
+            );
+            let vdd_btn = install_virtual_display_btn_rect(vp.x, net_card.y);
+            self.draw_accent_outline_button(
+                vdd_btn,
+                tr("Installa Display Virtuale"),
+                vm.hovered == Some(DashboardHit::InstallVirtualDisplay),
+                vm.pressed == Some(DashboardHit::InstallVirtualDisplay),
+            );
+            if let Some(c) = intersect_rects(vdd_btn, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::InstallVirtualDisplay,
+                });
+            }
+
             // Optional active guest invites strip inside Net Card (revocable with ×)
             if has_guests {
-                let gy = net_row_y(10) + 4.0;
+                let gy = net_row_y(11) + 4.0;
                 if let Some(ref db) = div_brush {
                     rt.DrawLine(
                         D2D_POINT_2F {
@@ -3929,14 +4160,13 @@ impl D2dUiRenderer {
             ModalVmKind::AddFriend => (MODAL_ADD_W as f32, MODAL_ADD_H as f32),
             ModalVmKind::EditUsername => (MODAL_USERNAME_W as f32, MODAL_USERNAME_H as f32),
         };
-        self.fill_radial_glow(
-            80.0,
-            24.0,
-            240.0,
-            140.0,
-            rgba(0x22, 0xD3, 0xEE, 0.10),
-            rgba(0x22, 0xD3, 0xEE, 0.0),
-        );
+        self.draw_obsidian_canvas(w, h);
+        // Subtle inner frosted glass frame & specular top-rim around standalone modal dialog
+        let frame = DipRect::new(0.5, 0.5, w - 1.0, h - 1.0);
+        if let Ok(fb) = solid(&self.rt, C_CARD_BORDER) {
+            self.rt.DrawRectangle(&frame.to_d2d(), &fb, 1.0, None);
+        }
+        self.draw_top_rim(DipRect::new(0.0, 0.0, w, h), 8.0, 0.18);
 
         self.draw_text(
             &vm.title,
@@ -4456,48 +4686,90 @@ impl D2dUiRenderer {
         ]);
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         if sink.Close().is_ok() {
-            if let Ok(b) = solid(&self.rt, C_ON_CYAN) {
+            if let Ok(b) = solid(&self.rt, C_WHITE) {
                 self.rt.FillGeometry(&path, &b, None);
             }
         }
     }
 
-    unsafe fn draw_glass_card(&self, rc: DipRect, radius: f32, hovered: bool) {
-        let (top_c, bot_c, border_c, border_w) = if hovered {
-            (C_CARD_HOVER_TOP, C_CARD_HOVER_BOT, C_CARD_BORDER_HOVER, 1.1)
-        } else {
-            (C_CARD_TOP, C_CARD_BOT, C_CARD_BORDER, 1.0)
-        };
-        if let Ok(grad) = vertical_gradient(&self.rt, rc, top_c, bot_c) {
-            self.rt.FillRoundedRectangle(&rc.rounded(radius), &grad);
+    unsafe fn draw_top_rim(&self, rc: DipRect, radius: f32, peak_alpha: f32) {
+        let inset = (radius * 0.72).max(4.0);
+        let x0 = rc.x + inset;
+        let x1 = rc.x + rc.w - inset;
+        let y = rc.y + 1.0;
+        if x1 <= x0 + 4.0 {
+            return;
         }
-        if let Ok(hl) = solid(&self.rt, C_GLASS_HIGHLIGHT) {
+        if let Ok(rim) = horizontal_top_rim_brush(&self.rt, x0, x1, y, peak_alpha) {
             self.rt.DrawLine(
-                D2D_POINT_2F {
-                    x: rc.x + radius,
-                    y: rc.y + 1.0,
-                },
-                D2D_POINT_2F {
-                    x: rc.x + rc.w - radius,
-                    y: rc.y + 1.0,
-                },
-                &hl,
+                D2D_POINT_2F { x: x0, y },
+                D2D_POINT_2F { x: x1, y },
+                &rim,
                 1.0,
                 None,
             );
         }
+    }
+
+    unsafe fn draw_glass_card(&self, rc: DipRect, radius: f32, hovered: bool) {
+        // Soft ambient drop shadow to lift frosted glass off the Obsidian canvas
+        let shadow_rc = DipRect::new(rc.x, rc.y + 2.0, rc.w, rc.h);
+        self.fill_rrect(shadow_rc, radius, C_CARD_SHADOW);
+
+        let (top_c, bot_c, border_c, border_w, rim_alpha) = if hovered {
+            (C_CARD_HOVER_TOP, C_CARD_HOVER_BOT, C_CARD_BORDER_HOVER, 1.15, 0.16)
+        } else {
+            (C_CARD_TOP, C_CARD_BOT, C_CARD_BORDER, 1.0, 0.12)
+        };
+        if let Ok(grad) = vertical_gradient(&self.rt, rc, top_c, bot_c) {
+            self.rt.FillRoundedRectangle(&rc.rounded(radius), &grad);
+        }
+        self.draw_top_rim(rc, radius, rim_alpha);
         if let Ok(border_b) = solid(&self.rt, border_c) {
             self.rt
                 .DrawRoundedRectangle(&rc.rounded(radius), &border_b, border_w, None);
         }
     }
 
+    unsafe fn draw_modal_glass_card(
+        &self,
+        rc: DipRect,
+        radius: f32,
+        border_color: D2D1_COLOR_F,
+        border_w: f32,
+    ) {
+        let outer_shadow = DipRect::new(rc.x - 2.0, rc.y + 6.0, rc.w + 4.0, rc.h + 4.0);
+        self.fill_rrect(outer_shadow, radius + 2.0, rgba(0x00, 0x00, 0x00, 0.45));
+
+        if let Ok(grad) = vertical_gradient(
+            &self.rt,
+            rc,
+            rgba(0x10, 0x1A, 0x2F, 0.96),
+            rgba(0x0A, 0x11, 0x20, 0.98),
+        ) {
+            self.rt.FillRoundedRectangle(&rc.rounded(radius), &grad);
+        }
+        self.draw_top_rim(rc, radius, 0.22);
+        if let Ok(bb) = solid(&self.rt, border_color) {
+            self.rt
+                .DrawRoundedRectangle(&rc.rounded(radius), &bb, border_w, None);
+        }
+    }
+
     unsafe fn draw_input_box(&self, rc: DipRect, focused: bool, radius: f32) {
+        let shadow_rc = DipRect::new(rc.x, rc.y + 2.0, rc.w, rc.h);
+        self.fill_rrect(shadow_rc, radius, rgba(0x00, 0x00, 0x00, 0.28));
+
         if focused {
-            let halo = DipRect::new(rc.x - 1.5, rc.y - 1.5, rc.w + 3.0, rc.h + 3.0);
-            if let Ok(hb) = solid(&self.rt, rgba(0x22, 0xD3, 0xEE, 0.24)) {
+            let outer_halo = DipRect::new(rc.x - 3.0, rc.y - 3.0, rc.w + 6.0, rc.h + 6.0);
+            if let Ok(hb) = solid(&self.rt, rgba(0x00, 0xD4, 0xFF, 0.11)) {
                 self.rt
-                    .DrawRoundedRectangle(&halo.rounded(radius + 1.5), &hb, 2.5, None);
+                    .DrawRoundedRectangle(&outer_halo.rounded(radius + 3.0), &hb, 3.0, None);
+            }
+            let halo = DipRect::new(rc.x - 1.2, rc.y - 1.2, rc.w + 2.4, rc.h + 2.4);
+            if let Ok(hb) = solid(&self.rt, rgba(0x00, 0xD4, 0xFF, 0.28)) {
+                self.rt
+                    .DrawRoundedRectangle(&halo.rounded(radius + 1.2), &hb, 2.0, None);
             }
         }
         self.fill_and_stroke_rrect(
@@ -4505,13 +4777,15 @@ impl D2dUiRenderer {
             radius,
             C_INPUT_BG,
             if focused { C_CYAN } else { C_INPUT_BORDER },
-            if focused { 1.3 } else { 1.0 },
+            if focused { 1.35 } else { 1.0 },
         );
+        self.draw_top_rim(rc, radius, if focused { 0.16 } else { 0.09 });
     }
 
     unsafe fn draw_segmented_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
         if active {
             self.fill_and_stroke_rrect(rc, 8.0, C_CYAN_BG, C_CYAN, 1.2);
+            self.draw_top_rim(rc, 8.0, 0.20);
             self.draw_text(label, &self.formats.body_center_bold, rc, C_CYAN_BRIGHT);
         } else {
             if hovered {
@@ -4533,6 +4807,7 @@ impl D2dUiRenderer {
     unsafe fn draw_settings_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
         if active {
             self.fill_and_stroke_rrect(rc, 6.5, C_CYAN_BG, C_CYAN, 1.15);
+            self.draw_top_rim(rc, 6.5, 0.18);
             self.draw_text(label, &self.formats.pill_small, rc, C_CYAN_BRIGHT);
         } else {
             if hovered {
@@ -4559,29 +4834,41 @@ impl D2dUiRenderer {
         pressed: bool,
         with_play_icon: bool,
     ) {
-        let (c0, c1) = if pressed {
-            (C_SKY, C_SKY_DEEP)
+        let (c0, c1, c2) = if pressed {
+            (C_SKY_DEEP, C_HYPER_BLUE, C_HYPER_BLUE_DEEP)
         } else if hovered {
-            (C_CYAN_BRIGHT, C_CYAN)
+            (C_CYAN_BRIGHT, C_CYAN, C_BLUE_BRIGHT)
         } else {
-            (C_CYAN, C_SKY)
+            (C_CYAN, C_SKY, C_HYPER_BLUE)
         };
         if hovered && !pressed {
-            let halo = DipRect::new(rc.x - 1.0, rc.y - 1.0, rc.w + 2.0, rc.h + 2.0);
-            if let Ok(hb) = solid(&self.rt, rgba(0x22, 0xD3, 0xEE, 0.25)) {
+            let halo = DipRect::new(rc.x - 1.5, rc.y - 1.5, rc.w + 3.0, rc.h + 3.0);
+            if let Ok(hb) = solid(&self.rt, rgba(0x00, 0xD4, 0xFF, 0.28)) {
                 self.rt
-                    .DrawRoundedRectangle(&halo.rounded(11.0), &hb, 2.5, None);
+                    .DrawRoundedRectangle(&halo.rounded(11.5), &hb, 2.8, None);
             }
         }
-        if let Ok(grad) = linear_gradient(&self.rt, rc, c0, c1) {
+        if let Ok(grad) = linear_gradient_3(&self.rt, rc, c0, c1, 0.36, c2) {
             self.rt.FillRoundedRectangle(&rc.rounded(10.0), &grad);
         }
-        if with_play_icon {
-            let text_rc = DipRect::new(rc.x, rc.y, rc.w - 14.0, rc.h);
-            self.draw_text(label, &self.formats.body_center_bold, text_rc, C_ON_CYAN);
-        } else {
-            self.draw_text(label, &self.formats.body_center_bold, rc, C_ON_CYAN);
+        self.draw_top_rim(rc, 10.0, if hovered { 0.48 } else { 0.36 });
+        if let Ok(sheen) = solid(&self.rt, rgba(0xFF, 0xFF, 0xFF, if hovered { 0.28 } else { 0.16 }))
+        {
+            self.rt
+                .DrawRoundedRectangle(&rc.rounded(10.0), &sheen, 0.95, None);
         }
+        let text_rc = if with_play_icon {
+            DipRect::new(rc.x, rc.y, rc.w - 14.0, rc.h)
+        } else {
+            rc
+        };
+        self.draw_text_shadowed(
+            label,
+            &self.formats.body_center_bold,
+            text_rc,
+            C_WHITE,
+            rgba(0x03, 0x0A, 0x1A, 0.50),
+        );
     }
 
     unsafe fn draw_secondary_button(
@@ -4602,6 +4889,9 @@ impl D2dUiRenderer {
             (C_BTN_SEC, C_CARD_BORDER, C_TEXT_PRIMARY)
         };
         self.fill_and_stroke_rrect(rc, 9.0, bg, border, 1.0);
+        if !disabled {
+            self.draw_top_rim(rc, 9.0, if hovered { 0.16 } else { 0.10 });
+        }
         self.draw_text(label, &self.formats.body_center_bold, rc, fg);
     }
 
@@ -4613,7 +4903,7 @@ impl D2dUiRenderer {
         pressed: bool,
     ) {
         let bg = if pressed {
-            C_CYAN_BG
+            rgba(0x06, 0x1E, 0x30, 0.95)
         } else if hovered {
             C_CYAN_BG_HOVER
         } else {
@@ -4621,17 +4911,23 @@ impl D2dUiRenderer {
         };
         self.fill_and_stroke_rrect(
             rc,
-            9.0,
+            9.5,
             bg,
             if hovered { C_CYAN } else { C_CYAN_BORDER },
             1.1,
         );
-        self.draw_text(label, &self.formats.pill_small, rc, C_CYAN_BRIGHT);
+        self.draw_top_rim(rc, 9.5, if hovered { 0.24 } else { 0.14 });
+        self.draw_text(
+            label,
+            &self.formats.pill_small,
+            rc,
+            if hovered { C_WHITE } else { C_CYAN_BRIGHT },
+        );
     }
 
     unsafe fn draw_danger_button(&self, rc: DipRect, label: &str, hovered: bool, pressed: bool) {
         let bg = if pressed {
-            C_ROSE_BG
+            rgba(0x21, 0x0C, 0x15, 0.96)
         } else if hovered {
             C_ROSE_BG_HOVER
         } else {
@@ -4644,7 +4940,13 @@ impl D2dUiRenderer {
             if hovered { C_ROSE } else { C_ROSE_BORDER },
             1.1,
         );
-        self.draw_text(label, &self.formats.body_center_bold, rc, C_ROSE_TEXT);
+        self.draw_top_rim(rc, 9.0, if hovered { 0.18 } else { 0.11 });
+        self.draw_text(
+            label,
+            &self.formats.body_center_bold,
+            rc,
+            if hovered { C_WHITE } else { C_ROSE_TEXT },
+        );
     }
 
     unsafe fn draw_compact_secondary_button(
@@ -4665,17 +4967,31 @@ impl D2dUiRenderer {
             (C_BTN_SEC, C_CARD_BORDER, C_TEXT_PRIMARY)
         };
         self.fill_and_stroke_rrect(rc, 8.0, bg, border, 1.0);
+        if !disabled {
+            self.draw_top_rim(rc, 8.0, if hovered { 0.16 } else { 0.10 });
+        }
         self.draw_text(label, &self.formats.pill_small, rc, fg);
     }
 
     unsafe fn draw_glow_dot(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
-        let halo = D2D1_COLOR_F { a: 0.28, ..color };
-        if let Ok(hb) = solid(&self.rt, halo) {
+        let outer_halo = D2D1_COLOR_F { a: 0.15, ..color };
+        if let Ok(ob) = solid(&self.rt, outer_halo) {
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: radius + 3.0,
-                    radiusY: radius + 3.0,
+                    radiusX: radius + 4.5,
+                    radiusY: radius + 4.5,
+                },
+                &ob,
+            );
+        }
+        let mid_halo = D2D1_COLOR_F { a: 0.32, ..color };
+        if let Ok(hb) = solid(&self.rt, mid_halo) {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius + 2.2,
+                    radiusY: radius + 2.2,
                 },
                 &hb,
             );
@@ -4690,6 +5006,42 @@ impl D2dUiRenderer {
                 &cb,
             );
         }
+    }
+
+    unsafe fn draw_icon_copy(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        let front = DipRect::new(cx - 2.0, cy - 2.0, 6.5, 7.5);
+        self.rt
+            .DrawRoundedRectangle(&front.rounded(1.4), &b, 1.25, None);
+        // Back offset sheet L-corner (top & left edges only so it never clashes with front box)
+        self.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 4.5,
+                y: cy - 4.5,
+            },
+            D2D_POINT_2F {
+                x: cx + 1.8,
+                y: cy - 4.5,
+            },
+            &b,
+            1.25,
+            None,
+        );
+        self.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 4.5,
+                y: cy - 4.5,
+            },
+            D2D_POINT_2F {
+                x: cx - 4.5,
+                y: cy + 2.5,
+            },
+            &b,
+            1.25,
+            None,
+        );
     }
 
     // ── Crisp Direct2D Vector Icons ───────────────────────────────────────────────────────────
@@ -4986,6 +5338,23 @@ impl D2dUiRenderer {
         }
     }
 
+    unsafe fn draw_text_shadowed(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rc: DipRect,
+        color: D2D1_COLOR_F,
+        shadow: D2D1_COLOR_F,
+    ) {
+        self.draw_text(
+            text,
+            fmt,
+            DipRect::new(rc.x, rc.y + 1.0, rc.w, rc.h),
+            shadow,
+        );
+        self.draw_text(text, fmt, rc, color);
+    }
+
     unsafe fn draw_text(
         &self,
         text: &str,
@@ -5074,6 +5443,40 @@ unsafe fn linear_gradient(
     Ok(b.into())
 }
 
+unsafe fn linear_gradient_3(
+    rt: &ID2D1DCRenderTarget,
+    rc: DipRect,
+    start: D2D1_COLOR_F,
+    mid: D2D1_COLOR_F,
+    mid_pos: f32,
+    end: D2D1_COLOR_F,
+) -> windows::core::Result<ID2D1Brush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: start,
+        },
+        D2D1_GRADIENT_STOP {
+            position: mid_pos,
+            color: mid,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: end,
+        },
+    ];
+    let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: rc.x, y: rc.y },
+        endPoint: D2D_POINT_2F {
+            x: rc.x + rc.w,
+            y: rc.y + rc.h,
+        },
+    };
+    let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col)?;
+    Ok(b.into())
+}
+
 unsafe fn vertical_gradient(
     rt: &ID2D1DCRenderTarget,
     rc: DipRect,
@@ -5097,6 +5500,74 @@ unsafe fn vertical_gradient(
             x: rc.x,
             y: rc.y + rc.h,
         },
+    };
+    let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col)?;
+    Ok(b.into())
+}
+
+unsafe fn vertical_gradient_3(
+    rt: &ID2D1DCRenderTarget,
+    rc: DipRect,
+    top: D2D1_COLOR_F,
+    mid: D2D1_COLOR_F,
+    mid_pos: f32,
+    bot: D2D1_COLOR_F,
+) -> windows::core::Result<ID2D1Brush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: top,
+        },
+        D2D1_GRADIENT_STOP {
+            position: mid_pos,
+            color: mid,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: bot,
+        },
+    ];
+    let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: rc.x, y: rc.y },
+        endPoint: D2D_POINT_2F {
+            x: rc.x,
+            y: rc.y + rc.h,
+        },
+    };
+    let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col)?;
+    Ok(b.into())
+}
+
+unsafe fn horizontal_top_rim_brush(
+    rt: &ID2D1DCRenderTarget,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    peak_alpha: f32,
+) -> windows::core::Result<ID2D1Brush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(0xFF, 0xFF, 0xFF, 0.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.16,
+            color: rgba(0xFF, 0xFF, 0xFF, peak_alpha),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.84,
+            color: rgba(0xFF, 0xFF, 0xFF, peak_alpha),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(0xFF, 0xFF, 0xFF, 0.0),
+        },
+    ];
+    let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: x0, y },
+        endPoint: D2D_POINT_2F { x: x1, y },
     };
     let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col)?;
     Ok(b.into())
@@ -5425,12 +5896,44 @@ mod tests {
                 );
             }
         }
-        // Verify QUESTO PC text labels (device name + visible #XXXXX tag) do not overlap Rinomina/Copia Tag
-        let pc_name_rc = DipRect::new(42.0, 86.0, 236.0, 24.0);
-        let pc_tag_rc = DipRect::new(42.0, 114.0, 236.0, 22.0);
-        assert!(intersect_rects(pc_name_rc, pc_tag_rc).is_none());
+        // Verify QUESTO PC two-zone hero strip: device name, discrete Rinomina, and clickable
+        // monospace #XXXXX tag chip (`RECT_BTN_COPY_MY_TAG`) have zero overlap.
+        let pc_name_rc = DipRect::new(42.0, 87.0, 248.0, 24.0);
+        let ready_title_rc = DipRect::new(408.0, 84.0, 176.0, 20.0);
+        let ready_sub_rc = DipRect::new(408.0, 106.0, 176.0, 18.0);
         assert!(intersect_rects(pc_name_rc, RECT_BTN_RENAME).is_none());
-        assert!(intersect_rects(pc_tag_rc, RECT_BTN_COPY_MY_TAG).is_none());
+        assert!(intersect_rects(pc_name_rc, RECT_BTN_COPY_MY_TAG).is_none());
+        assert!(intersect_rects(ready_title_rc, ready_sub_rc).is_none());
+        assert!(intersect_rects(ready_title_rc, RECT_TOGGLE_READY).is_none());
+        assert!(intersect_rects(ready_sub_rc, RECT_TOGGLE_READY).is_none());
+
+        // Verify Device Card layout has zero overlap across medallion, title, status, remove `×`,
+        // single primary `Connetti` button, and dual offline `Accendi` + `Connetti` buttons.
+        let card = DipRect::new(PAD_X, 220.0, CARD_W, CARD_H);
+        let card_avatar = DipRect::new(card.x + 16.0, card.y + 24.0, 46.0, 46.0);
+        let card_rem = DipRect::new(card.x + card.w - 28.0, card.y + 7.0, 19.0, 19.0);
+        let card_online_title = DipRect::new(card.x + 76.0, card.y + 21.0, 190.0, 24.0);
+        let card_online_btn = DipRect::new(card.x + card.w - 122.0, card.y + 31.0, 106.0, 36.0);
+        for (a, b) in [
+            (card_avatar, card_online_title),
+            (card_online_title, card_online_btn),
+            (card_online_title, card_rem),
+            (card_rem, card_online_btn),
+        ] {
+            assert!(intersect_rects(a, b).is_none());
+        }
+        let card_dual_title = DipRect::new(card.x + 76.0, card.y + 21.0, 138.0, 24.0);
+        let card_wake_btn = DipRect::new(card.x + card.w - 176.0, card.y + 31.0, 72.0, 36.0);
+        let card_conn_btn = DipRect::new(card.x + card.w - 98.0, card.y + 31.0, 82.0, 36.0);
+        for (a, b) in [
+            (card_avatar, card_dual_title),
+            (card_dual_title, card_wake_btn),
+            (card_wake_btn, card_conn_btn),
+            (card_rem, card_conn_btn),
+            (card_rem, card_wake_btn),
+        ] {
+            assert!(intersect_rects(a, b).is_none());
+        }
 
         for active in [false, true] {
             let s_box = search_box_rect(active);
@@ -5703,6 +6206,37 @@ mod tests {
         assert_eq!(
             classify_approval_location_tone(""),
             ApprovalLocationTone::ExternalWan
+        );
+    }
+
+    #[test]
+    fn install_virtual_display_button_fits_and_hit_tests_cleanly() {
+        let net_card_y = SETTINGS_VIEWPORT.y + SETTINGS_NET_CARD_Y;
+        let vdd_btn = install_virtual_display_btn_rect(SETTINGS_VIEWPORT.x, net_card_y);
+        let row_y = net_card_y + 34.0 + 10.0 * SETTINGS_NET_ROW_H;
+        let row_title = DipRect::new(SETTINGS_VIEWPORT.x + 18.0, row_y + 7.0, 410.0, 18.0);
+        let row_sub = DipRect::new(SETTINGS_VIEWPORT.x + 18.0, row_y + 26.0, 410.0, 16.0);
+        let guests_top = net_card_y + 34.0 + 11.0 * SETTINGS_NET_ROW_H;
+
+        assert!(vdd_btn.x >= SETTINGS_VIEWPORT.x);
+        assert!(vdd_btn.x + vdd_btn.w <= SETTINGS_VIEWPORT.x + CONTENT_W);
+        assert!(vdd_btn.y >= row_y);
+        assert!(vdd_btn.y + vdd_btn.h <= net_card_y + SETTINGS_NET_BASE_H);
+        assert!(vdd_btn.y + vdd_btn.h < guests_top);
+        assert!(intersect_rects(vdd_btn, row_title).is_none());
+        assert!(intersect_rects(vdd_btn, row_sub).is_none());
+
+        let regions = vec![HitRegion {
+            rect: vdd_btn,
+            hit: DashboardHit::InstallVirtualDisplay,
+        }];
+        assert_eq!(
+            hit_test(
+                &regions,
+                vdd_btn.x + vdd_btn.w * 0.5,
+                vdd_btn.y + vdd_btn.h * 0.5
+            ),
+            Some(DashboardHit::InstallVirtualDisplay)
         );
     }
 }

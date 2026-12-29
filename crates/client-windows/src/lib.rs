@@ -72,7 +72,8 @@ use crate::overlay_d2d::OverlayResolutionChoice;
 use crate::probe::{init_dpi_awareness, probe_capabilities};
 use crate::target::{parse_target, TargetEndpoint, TargetParseError};
 use crate::window::{
-    run_viewer_window, FileSyncCommand, ViewerWindowConfig, WindowError, WindowHandle,
+    run_viewer_window, FileSyncCommand, LiveClientSession, ViewerWindowConfig, WindowError,
+    WindowHandle,
 };
 
 const SELF_TEST_FRAME_LEN: usize = 4096;
@@ -84,8 +85,11 @@ const DROP_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1000);
 const MAX_CANDIDATE_ENDPOINTS: usize = 8;
 const LAN_FAST_TIMEOUT: Duration = Duration::from_millis(2_500);
 const TAILSCALE_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
+const IPV6_DIRECT_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
 const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
 const VIEWER_LOG_MAX_BYTES: u64 = 128 * 1024;
+/// Auto-reconnect backoff schedule for transient Wi-Fi <-> 5G drops (4 attempts, ~15s max).
+const RECONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 6];
 
 const USAGE: &str = "\
 velox-client - Velox native Windows remote viewer client (PC->PC & PC->Android)
@@ -1517,7 +1521,7 @@ fn spawn_video_decoder_thread(
     initial_width: u16,
     initial_height: u16,
     window_handle: WindowHandle,
-    session: Arc<QuicClientSession>,
+    live_session: Arc<LiveClientSession>,
 ) -> (
     mpsc::SyncSender<EncodedVideoPacket>,
     Arc<AtomicBool>,
@@ -1589,7 +1593,7 @@ fn spawn_video_decoder_thread(
                 if !seen_keyframe && !pkt.is_keyframe {
                     if last_keyframe_req.is_none_or(|t| t.elapsed() >= KEYFRAME_RETRY_COOLDOWN) {
                         last_keyframe_req = Some(Instant::now());
-                        let _ = session.request_keyframe();
+                        let _ = live_session.current().request_keyframe();
                     }
                     continue;
                 }
@@ -1631,7 +1635,7 @@ fn spawn_video_decoder_thread(
                             if d3d11_changed {
                                 seen_keyframe = pkt.is_keyframe;
                                 if !seen_keyframe {
-                                    let _ = session.request_keyframe();
+                                    let _ = live_session.current().request_keyframe();
                                     continue;
                                 }
                             }
@@ -1674,7 +1678,7 @@ fn spawn_video_decoder_thread(
                                 .is_none_or(|t| t.elapsed() >= KEYFRAME_RETRY_COOLDOWN)
                             {
                                 last_keyframe_req = Some(Instant::now());
-                                let _ = session.request_keyframe();
+                                let _ = live_session.current().request_keyframe();
                             }
                         }
                     }
@@ -1898,6 +1902,73 @@ fn is_non_retryable_auth_error(err: &TransportError) -> bool {
     }
 }
 
+/// Returns `true` when a disconnect reason or error message indicates an explicit server
+/// rejection, authentication/PIN failure, kick/block, or user-initiated shutdown — cases where
+/// transparent auto-reconnect MUST NEVER run.
+fn is_explicit_non_retryable_disconnect_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const DENY_KEYWORDS: &[&str] = &[
+        "rifiutat",
+        "kick",
+        "espuls",
+        "auth",
+        "pin",
+        "bloccat",
+        "rejected",
+        "kicked",
+        "unauthorized",
+        "denied",
+        "invalid",
+        "banned",
+        "rate limit",
+        "too many failed",
+        "certificate",
+        "fingerprint",
+        "approval timed out",
+        "another approval prompt",
+        "host paused",
+        "host shutdown",
+        "host client limit reached",
+        "no active user session",
+        "approvazione richiesta sul telefono",
+        "replaced by new session",
+        "protocol mismatch",
+        "condivisione schermo non attiva",
+        "disconnesso dall'host",
+        "disconnected by host",
+        "viewer closed",
+        "ctrl-c",
+        "client closed",
+    ];
+    DENY_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Decides whether an unexpected mid-session disconnect should trigger transparent auto-reconnect
+/// (Wi-Fi <-> 5G roaming, `ConnectionLost`, `TimedOut`, `Reset`, socket loss).
+fn should_auto_reconnect_on_disconnect(
+    reason: &str,
+    user_requested_close: bool,
+    reconnect_cancelled: bool,
+) -> bool {
+    if user_requested_close || reconnect_cancelled {
+        return false;
+    }
+    !is_explicit_non_retryable_disconnect_reason(reason)
+}
+
+/// Returns `true` when a reconnect attempt's `ClientError` is a terminal auth/kick/cert rejection
+/// that must immediately abort remaining backoff attempts.
+fn is_non_retryable_connect_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Transport(t_err) if is_non_retryable_auth_error(t_err) => true,
+        ClientError::Security(_) | ClientError::InvalidPin => true,
+        other => is_explicit_non_retryable_disconnect_reason(&other.to_string()),
+    }
+}
+
 fn detect_local_socket_addr_for(remote: SocketAddr, port: u16) -> Option<SocketAddr> {
     if port == 0 {
         return None;
@@ -2034,6 +2105,42 @@ fn finalize_fallback_error(
     last_err.unwrap_or(ClientError::MissingConnectTarget)
 }
 
+async fn connect_ipv6_direct_p2p(
+    prebound_v6_sock: Option<std::net::UdpSocket>,
+    v6_addr: SocketAddr,
+    cert_sha256: Option<&str>,
+    hello: &ControlMessage,
+    profile: QualityProfile,
+    fec_enabled: bool,
+    fast_timeout: Option<Duration>,
+) -> Result<(QuicClientSession, tokio::sync::mpsc::Receiver<ClientEvent>), TransportError> {
+    // Reuse the exact `[::]:P` STUN-punched socket when available (RFC 6092 stateful IPv6 CPE
+    // firewalls), falling back to a fresh `[::]:0` socket and firing a short pinhole burst.
+    let v6_sock = prebound_v6_sock
+        .or_else(|| std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).ok())
+        .inspect(|sock| {
+            for _ in 0..3 {
+                let _ = sock.send_to(cloud_punch::VELOX_PUNCH_MAGIC, v6_addr);
+            }
+        });
+    let mut cfg = ClientConnectOptions {
+        fec_enabled,
+        ..ClientConnectOptions::default()
+    };
+    if let Some(timeout) = fast_timeout {
+        cfg.open_timeout = timeout;
+    }
+    QuicClientSession::connect_with_config(
+        v6_sock,
+        v6_addr,
+        cert_sha256,
+        hello.clone(),
+        profile,
+        cfg,
+    )
+    .await
+}
+
 async fn connect_via_cloud_stun_punch(
     cfg: cloud_punch::CloudPunchConfig,
     cert_sha256: Option<&str>,
@@ -2053,15 +2160,57 @@ async fn connect_via_cloud_stun_punch(
 
     let cloud_punch::CloudPunchPrepared {
         socket: prebound_sock,
+        mut v6_socket,
         host_pub_addr,
+        host_pub_v6,
         nat_behavior,
         nat_symmetric,
     } = punch_result.map_err(ClientError::CloudPunch)?;
     tried_direct_addrs.insert(host_pub_addr);
 
+    let distinct_v6 = host_pub_v6.filter(|v6| *v6 != host_pub_addr);
+
+    // When IPv4 is behind symmetric CGNAT and the host advertised a global IPv6 endpoint, try
+    // 0-hop direct IPv6 FIRST to bypass IPv4 CGNAT completely!
+    if nat_symmetric {
+        if let Some(v6_addr) = distinct_v6 {
+            tried_direct_addrs.insert(v6_addr);
+            tracing::info!(
+                target_velox_id = %target_id,
+                host_pub_v6 = %v6_addr,
+                "attempting 0-hop direct IPv6 P2P first to bypass IPv4 symmetric NAT/CGNAT"
+            );
+            match connect_ipv6_direct_p2p(
+                v6_socket.take(),
+                v6_addr,
+                cert_sha256,
+                hello,
+                profile,
+                fec_enabled,
+                Some(IPV6_DIRECT_FAST_TIMEOUT),
+            )
+            .await
+            {
+                Ok(pair) => return Ok(pair),
+                Err(err) if is_non_retryable_auth_error(&err) => {
+                    return Err(ClientError::Transport(err));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target_velox_id = %target_id,
+                        host_pub_v6 = %v6_addr,
+                        error = %err,
+                        "direct IPv6 P2P attempt failed; falling back to punched IPv4 socket"
+                    );
+                }
+            }
+        }
+    }
+
     tracing::info!(
         target_velox_id = %target_id,
         host_pub_addr = %host_pub_addr,
+        host_pub_v6 = ?distinct_v6,
         nat_behavior = ?nat_behavior,
         nat_symmetric,
         pinned_tls = cert_sha256.is_some(),
@@ -2092,18 +2241,60 @@ async fn connect_via_cloud_stun_punch(
         .await
     };
 
-    attempt.map_err(|err| {
-        let classified = classify_cloud_punch_quic_error(err, nat_symmetric);
-        if matches!(classified, ClientError::SymmetricNatBlocked) {
-            tracing::warn!(
-                target_velox_id = %target_id,
-                host_pub_addr = %host_pub_addr,
-                nat_behavior = ?nat_behavior,
-                "QUIC P2P connect failed after cloud punch under symmetric NAT"
-            );
+    match attempt {
+        Ok(pair) => Ok(pair),
+        Err(err) if is_non_retryable_auth_error(&err) => Err(ClientError::Transport(err)),
+        Err(v4_err) => {
+            // If IPv4 punch failed and we haven't tried the host's global IPv6 target yet, try it
+            // directly (0-hop IPv6 bypasses IPv4 NAT/firewall drops).
+            if !nat_symmetric {
+                if let Some(v6_addr) = distinct_v6 {
+                    tried_direct_addrs.insert(v6_addr);
+                    tracing::info!(
+                        target_velox_id = %target_id,
+                        host_pub_v6 = %v6_addr,
+                        v4_error = %v4_err,
+                        "IPv4 cloud punch failed; attempting direct dual-stack IPv6 P2P target"
+                    );
+                    match connect_ipv6_direct_p2p(
+                        v6_socket.take(),
+                        v6_addr,
+                        cert_sha256,
+                        hello,
+                        profile,
+                        fec_enabled,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(pair) => return Ok(pair),
+                        Err(err) if is_non_retryable_auth_error(&err) => {
+                            return Err(ClientError::Transport(err));
+                        }
+                        Err(v6_err) => {
+                            tracing::warn!(
+                                target_velox_id = %target_id,
+                                host_pub_v6 = %v6_addr,
+                                error = %v6_err,
+                                "direct dual-stack IPv6 P2P fallback also failed"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let classified = classify_cloud_punch_quic_error(v4_err, nat_symmetric);
+            if matches!(classified, ClientError::SymmetricNatBlocked) {
+                tracing::warn!(
+                    target_velox_id = %target_id,
+                    host_pub_addr = %host_pub_addr,
+                    nat_behavior = ?nat_behavior,
+                    "QUIC P2P connect failed after cloud punch under symmetric NAT"
+                );
+            }
+            Err(classified)
         }
-        classified
-    })
+    }
 }
 
 async fn connect_via_p2p_signaling(
@@ -2519,6 +2710,112 @@ async fn connect_with_fallbacks(
     ))
 }
 
+struct CancelRegistrationGuard {
+    key: u64,
+    cancels: Arc<Mutex<Vec<(u64, FileTransferCancelToken)>>>,
+    outgoing_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for CancelRegistrationGuard {
+    fn drop(&mut self) {
+        if let Some(ref flag) = self.outgoing_flag {
+            flag.store(false, Ordering::Release);
+        }
+        if let Ok(mut list) = self.cancels.lock() {
+            list.retain(|(k, _)| *k != self.key);
+        }
+    }
+}
+
+fn install_incoming_file_sync_handler(
+    session: &QuicClientSession,
+    wh_incoming: WindowHandle,
+    cancels_in: Arc<Mutex<Vec<(u64, FileTransferCancelToken)>>>,
+    key_gen_in: Arc<AtomicU64>,
+) {
+    session.set_file_sync_handler(Some(Arc::new(move |send, recv| {
+        let wh = wh_incoming.clone();
+        let cancels = Arc::clone(&cancels_in);
+        let key_gen = Arc::clone(&key_gen_in);
+        Box::pin(async move {
+            let receive_dir = default_client_receive_dir();
+            if let Err(err) = std::fs::create_dir_all(&receive_dir) {
+                tracing::warn!(
+                    dir = %receive_dir.display(),
+                    error = %err,
+                    "failed to ensure client receive dir exists"
+                );
+            }
+
+            let cancel_token: FileTransferCancelToken = Arc::new(AtomicBool::new(false));
+            let key = key_gen.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut list) = cancels.lock() {
+                list.push((key, Arc::clone(&cancel_token)));
+            }
+            let _guard = CancelRegistrationGuard {
+                key,
+                cancels,
+                outgoing_flag: None,
+            };
+
+            let wh_prog = wh.clone();
+            let wh_done = wh.clone();
+            let cfg = IncomingFileSyncConfig {
+                receive_dir: Some(receive_dir),
+                allow_push: true,
+                allow_browse_and_pull: false,
+                allowed_browse_roots: None,
+                path_filter: None,
+                cancel: Some(cancel_token),
+                on_progress: Some(Arc::new(move |prog: FileTransferProgress| {
+                    wh_prog.update_file_transfer_progress(prog);
+                })),
+                on_push_received: Some(Arc::new(move |res: ReceivedPushResult| {
+                    let saved_first = res.saved_paths.first().cloned();
+                    if res.place_in_clipboard && !res.saved_paths.is_empty() {
+                        let paths: Vec<PathBuf> =
+                            res.saved_paths.iter().map(PathBuf::from).collect();
+                        wh_done.apply_remote_clipboard_files(paths);
+                        wh_done.set_file_transfer_success(
+                            res.root_name,
+                            saved_first,
+                            res.files_count,
+                            res.total_bytes,
+                            res.excluded_dirs_count,
+                            Some(tr("✓ File copiati da Host: premi Ctrl+V sul PC").to_owned()),
+                        );
+                    } else {
+                        wh_done.set_file_transfer_success(
+                            res.root_name,
+                            saved_first,
+                            res.files_count,
+                            res.total_bytes,
+                            res.excluded_dirs_count,
+                            None,
+                        );
+                    }
+                })),
+                fs_scope: None,
+            };
+
+            if let Err(err) = handle_incoming_file_sync_stream(send, recv, cfg).await {
+                match err {
+                    FileSyncError::Cancelled => {
+                        wh.set_file_transfer_error(tr("Trasferimento annullato"));
+                    }
+                    other => {
+                        tracing::warn!(error = %other, "incoming Host -> Client Ag-Sync stream failed");
+                        wh.set_file_transfer_error(pick(
+                            format!("Ricezione fallita: {other}"),
+                            format!("Receive failed: {other}"),
+                        ));
+                    }
+                }
+            }
+        })
+    })));
+}
+
 fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     if let Some(lang) = opts.language {
         set_ui_language(lang);
@@ -2622,6 +2919,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         rt.block_on(async { connect_with_fallbacks(&opts, &hello).await })?;
 
     let session = Arc::new(session);
+    let live_session = Arc::new(LiveClientSession::new(Arc::clone(&session)));
     let welcome = session.welcome().clone();
     tracing::info!(
         host_platform = ?welcome.host_platform,
@@ -2691,12 +2989,15 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     if active_chroma_mode != ChromaMode::Standard420 {
         window_handle.set_chroma_mode(active_chroma_mode);
     }
+    if active_privacy_mode {
+        window_handle.set_privacy_mode_active(true);
+    }
     let (video_tx, video_drop_flag, video_thread) = spawn_video_decoder_thread(
         welcome.selected_codec,
         welcome.width,
         welcome.height,
         window_handle.clone(),
-        Arc::clone(&session),
+        Arc::clone(&live_session),
     );
     let audio_player = if opts.enable_audio {
         Some(AudioPlayer::spawn())
@@ -2707,7 +3008,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
 
     // Privacy-strict client microphone capturer (DEFAULT OFF; opens WASAPI eCapture ONLY when toggled ON).
     let wh_mic_status = window_handle.clone();
-    let mut mic_capturer = MicCapturer::spawn(
+    let mic_capturer = MicCapturer::spawn(
         Arc::clone(&session),
         Some(Arc::new(move |msg: &str| {
             wh_mic_status.set_file_transfer_toast(msg.to_owned());
@@ -2715,16 +3016,16 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     );
     let mic_enabled_flag = Some(mic_capturer.enabled_flag());
     let mic_wake_fn = Some(mic_capturer.wake_notifier());
+    let mic_slot: Arc<Mutex<Option<MicCapturer>>> = Arc::new(Mutex::new(Some(mic_capturer)));
 
     // 120 Hz XInput gamepad passthrough + rumble feedback manager bound to viewer focus state.
     let window_focus_flag = Arc::new(AtomicBool::new(false));
-    let gamepad_mgr = Arc::new(GamepadManager::spawn(
-        Arc::clone(&session),
-        Arc::clone(&window_focus_flag),
-    ));
+    let gamepad_slot: Arc<Mutex<Arc<GamepadManager>>> = Arc::new(Mutex::new(Arc::new(
+        GamepadManager::spawn(Arc::clone(&session), Arc::clone(&window_focus_flag)),
+    )));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let pump_session = Arc::clone(&session);
+    let pump_live_session = Arc::clone(&live_session);
     let pump_window = window_handle.clone();
     let supports_clipboard = welcome.capabilities.supports_clipboard;
 
@@ -2736,110 +3037,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     let next_cancel_key = Arc::new(AtomicU64::new(1));
     let outgoing_in_flight = Arc::new(AtomicBool::new(false));
 
-    struct CancelRegistrationGuard {
-        key: u64,
-        cancels: Arc<Mutex<Vec<(u64, FileTransferCancelToken)>>>,
-        outgoing_flag: Option<Arc<AtomicBool>>,
-    }
-    impl Drop for CancelRegistrationGuard {
-        fn drop(&mut self) {
-            if let Some(ref flag) = self.outgoing_flag {
-                flag.store(false, Ordering::Release);
-            }
-            if let Ok(mut list) = self.cancels.lock() {
-                list.retain(|(k, _)| *k != self.key);
-            }
-        }
-    }
-
     // Register incoming Host -> Client Ag-Sync handler (`allow_push = true`,
     // `allow_browse_and_pull = false` for local client privacy by default).
-    {
-        let wh_incoming = window_handle.clone();
-        let cancels_in = Arc::clone(&active_cancels);
-        let key_gen_in = Arc::clone(&next_cancel_key);
-        session.set_file_sync_handler(Some(Arc::new(move |send, recv| {
-            let wh = wh_incoming.clone();
-            let cancels = Arc::clone(&cancels_in);
-            let key_gen = Arc::clone(&key_gen_in);
-            Box::pin(async move {
-                let receive_dir = default_client_receive_dir();
-                if let Err(err) = std::fs::create_dir_all(&receive_dir) {
-                    tracing::warn!(
-                        dir = %receive_dir.display(),
-                        error = %err,
-                        "failed to ensure client receive dir exists"
-                    );
-                }
-
-                let cancel_token: FileTransferCancelToken = Arc::new(AtomicBool::new(false));
-                let key = key_gen.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut list) = cancels.lock() {
-                    list.push((key, Arc::clone(&cancel_token)));
-                }
-                let _guard = CancelRegistrationGuard {
-                    key,
-                    cancels,
-                    outgoing_flag: None,
-                };
-
-                let wh_prog = wh.clone();
-                let wh_done = wh.clone();
-                let cfg = IncomingFileSyncConfig {
-                    receive_dir: Some(receive_dir),
-                    allow_push: true,
-                    allow_browse_and_pull: false,
-                    allowed_browse_roots: None,
-                    path_filter: None,
-                    cancel: Some(cancel_token),
-                    on_progress: Some(Arc::new(move |prog: FileTransferProgress| {
-                        wh_prog.update_file_transfer_progress(prog);
-                    })),
-                    on_push_received: Some(Arc::new(move |res: ReceivedPushResult| {
-                        let saved_first = res.saved_paths.first().cloned();
-                        if res.place_in_clipboard && !res.saved_paths.is_empty() {
-                            let paths: Vec<PathBuf> =
-                                res.saved_paths.iter().map(PathBuf::from).collect();
-                            wh_done.apply_remote_clipboard_files(paths);
-                            wh_done.set_file_transfer_success(
-                                res.root_name,
-                                saved_first,
-                                res.files_count,
-                                res.total_bytes,
-                                res.excluded_dirs_count,
-                                Some(tr("✓ File copiati da Host: premi Ctrl+V sul PC").to_owned()),
-                            );
-                        } else {
-                            wh_done.set_file_transfer_success(
-                                res.root_name,
-                                saved_first,
-                                res.files_count,
-                                res.total_bytes,
-                                res.excluded_dirs_count,
-                                None,
-                            );
-                        }
-                    })),
-                    fs_scope: None,
-                };
-
-                if let Err(err) = handle_incoming_file_sync_stream(send, recv, cfg).await {
-                    match err {
-                        FileSyncError::Cancelled => {
-                            wh.set_file_transfer_error(tr("Trasferimento annullato"));
-                        }
-                        other => {
-                            tracing::warn!(error = %other, "incoming Host -> Client Ag-Sync stream failed");
-                            wh.set_file_transfer_error(pick(
-                                format!("Ricezione fallita: {other}"),
-                                format!("Receive failed: {other}"),
-                            ));
-                        }
-                    }
-                }
-            })
-        })));
-    }
+    install_incoming_file_sync_handler(
+        &session,
+        window_handle.clone(),
+        Arc::clone(&active_cancels),
+        Arc::clone(&next_cancel_key),
+    );
 
     // Offload WIC PNG -> DIB decoding onto Tokio's blocking pool with latest-wins coalescing,
     // then hand the pre-decoded clipboard item to the viewer UI thread so `OpenClipboard` ALWAYS
@@ -2871,12 +3076,13 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         None
     };
 
-    // Outbound Ag-Sync worker handling Drag&Drop, PickFiles/Folder, Ctrl+C CF_HDROP auto-push,
-    // remote directory browsing (`ListDir`), and remote download (`PullStart`).
+    // Outbound Ag-Sync & control worker handling Drag&Drop, PickFiles/Folder, Ctrl+C CF_HDROP
+    // auto-push, remote directory browsing (`ListDir`), remote download (`PullStart`),
+    // Privacy/Chroma toggles, and Co-op Laser Pings.
     let (file_sync_tx, mut file_sync_rx) =
         tokio::sync::mpsc::unbounded_channel::<FileSyncCommand>();
     let mut file_sync_handle = {
-        let fs_session = Arc::clone(&session);
+        let fs_session = Arc::clone(&live_session);
         let fs_window = window_handle.clone();
         let fs_cancels = Arc::clone(&active_cancels);
         let fs_key_gen = Arc::clone(&next_cancel_key);
@@ -2909,7 +3115,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 }
                             }
                             FileSyncCommand::SetPrivacyMode(enabled) => {
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 tokio::spawn(async move {
                                     if let Err(err) = sess.set_privacy_mode(enabled).await {
@@ -2926,7 +3132,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 });
                             }
                             FileSyncCommand::SetChromaMode(mode) => {
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 tokio::spawn(async move {
                                     if let Err(err) = sess.set_chroma_mode(mode).await {
@@ -2942,10 +3148,30 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     }
                                 });
                             }
+                            FileSyncCommand::SendLaserPing {
+                                x_norm,
+                                y_norm,
+                                color_idx,
+                            } => {
+                                let sess = fs_session.current();
+                                tokio::spawn(async move {
+                                    if let Err(err) =
+                                        sess.send_laser_ping(x_norm, y_norm, color_idx).await
+                                    {
+                                        tracing::debug!(
+                                            x_norm,
+                                            y_norm,
+                                            color_idx,
+                                            error = %err,
+                                            "failed to send co-op laser ping to host"
+                                        );
+                                    }
+                                });
+                            }
                             FileSyncCommand::EncodeAndSendDib { dib_bytes } => {
                                 let seq = latest_dib_seq.fetch_add(1, Ordering::AcqRel) + 1;
                                 let latest_seq = Arc::clone(&latest_dib_seq);
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 tokio::spawn(async move {
                                     let encoded = tokio::task::spawn_blocking(move || {
@@ -2982,7 +3208,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                             }
                             FileSyncCommand::ListRemoteDir { path } => {
                                 fs_window.set_remote_dir_loading(true);
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 tokio::spawn(async move {
                                     match sess.open_file_transfer_stream().await {
@@ -3022,7 +3248,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     ));
                                     continue;
                                 }
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 let cancels = Arc::clone(&fs_cancels);
                                 let key = fs_key_gen.fetch_add(1, Ordering::Relaxed);
@@ -3165,7 +3391,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     ));
                                     continue;
                                 }
-                                let sess = Arc::clone(&fs_session);
+                                let sess = fs_session.current();
                                 let wh = fs_window.clone();
                                 let cancels = Arc::clone(&fs_cancels);
                                 let key = fs_key_gen.fetch_add(1, Ordering::Relaxed);
@@ -3275,32 +3501,40 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         })
     };
 
-    let pump_gamepad = Arc::clone(&gamepad_mgr);
+    let pump_gamepad = Arc::clone(&gamepad_slot);
+    let pump_mic = Arc::clone(&mic_slot);
+    let pump_focus_flag = Arc::clone(&window_focus_flag);
+    let pump_audio_mute = audio_mute_flag.clone();
+    let pump_cancels = Arc::clone(&active_cancels);
+    let pump_cancel_key = Arc::clone(&next_cancel_key);
+    let reconnect_opts = opts.clone();
+    let reconnect_hello = hello.clone();
+    let reconnect_host_platform = welcome.host_platform;
     let mut pump_handle = rt.spawn(async move {
         let mut last_drop_idr: Option<Instant> = None;
+        let cancel_notify = pump_window.reconnect_cancel_notify();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
         loop {
-            tokio::select! {
+            let disconnect_reason: Option<String> = tokio::select! {
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                    None
                 }
                 _ = &mut ctrl_c => {
                     tracing::info!("Ctrl+C received; closing Velox viewer");
-                    pump_session.disconnect("ctrl-c");
+                    pump_window.mark_user_close_requested();
+                    pump_live_session.current().disconnect("ctrl-c");
                     pump_window.request_close();
                     break;
                 }
                 maybe_event = client_events.recv() => {
-                    let Some(event) = maybe_event else {
-                        pump_window.request_close();
-                        break;
-                    };
-                    match event {
-                        ClientEvent::VideoFrame(frame) => {
+                    match maybe_event {
+                        None => Some("connection lost".to_owned()),
+                        Some(ClientEvent::VideoFrame(frame)) => {
                             let work = EncodedVideoPacket {
                                 codec: frame.codec,
                                 timestamp_us: frame.timestamp_us,
@@ -3317,42 +3551,43 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     .is_none_or(|t| t.elapsed() >= DROP_KEYFRAME_COOLDOWN)
                                 {
                                     last_drop_idr = Some(Instant::now());
-                                    let _ = pump_session.request_keyframe();
+                                    let _ = pump_live_session.current().request_keyframe();
                                 }
                             }
+                            None
                         }
-                        ClientEvent::AudioFrame(frame) => {
+                        Some(ClientEvent::AudioFrame(frame)) => {
                             if let Some(ref player) = audio_player {
                                 player.push_opus_packet(frame.payload);
                             }
+                            None
                         }
-                        ClientEvent::ClipboardReceived(payload) => {
+                        Some(ClientEvent::ClipboardReceived(payload)) => {
                             if supports_clipboard {
                                 let _ = clip_tx.send(Some(payload));
                             }
+                            None
                         }
-                        ClientEvent::Stats(stats) => {
+                        Some(ClientEvent::Stats(stats)) => {
                             pump_window.update_stats(stats);
+                            None
                         }
-                        ClientEvent::Disconnected { reason } => {
-                            tracing::info!(reason = %reason, "remote host disconnected");
-                            pump_window.request_close();
-                            break;
-                        }
-                        ClientEvent::DisplayListUpdated {
+                        Some(ClientEvent::Disconnected { reason }) => Some(reason),
+                        Some(ClientEvent::DisplayListUpdated {
                             displays,
                             active_index,
-                        } => {
+                        }) => {
                             pump_window.update_displays(displays, active_index);
+                            None
                         }
-                        ClientEvent::HostTelemetryUpdated {
+                        Some(ClientEvent::HostTelemetryUpdated {
                             capture_us,
                             encode_us,
                             active_display,
                             display_count,
                             zero_copy,
                             fec_active,
-                        } => {
+                        }) => {
                             pump_window.update_host_telemetry(
                                 capture_us,
                                 encode_us,
@@ -3361,17 +3596,272 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 zero_copy,
                                 fec_active,
                             );
+                            None
                         }
-                        ClientEvent::GamepadRumble {
+                        Some(ClientEvent::GamepadRumble {
                             controller_idx,
                             large_motor,
                             small_motor,
-                        } => {
-                            pump_gamepad.apply_rumble(controller_idx, large_motor, small_motor);
+                        }) => {
+                            if let Ok(gp) = pump_gamepad.lock() {
+                                gp.apply_rumble(controller_idx, large_motor, small_motor);
+                            }
+                            None
+                        }
+                        Some(ClientEvent::CursorShape(shape)) => {
+                            pump_window.update_cursor_shape(shape);
+                            None
+                        }
+                        Some(ClientEvent::LaserPing {
+                            x_norm,
+                            y_norm,
+                            color_idx,
+                        }) => {
+                            pump_window.push_laser_ping(x_norm, y_norm, color_idx);
+                            None
                         }
                     }
                 }
+            };
+
+            let Some(reason) = disconnect_reason else {
+                continue;
+            };
+
+            if !should_auto_reconnect_on_disconnect(
+                &reason,
+                pump_window.is_user_close_requested(),
+                pump_window.is_reconnect_cancelled(),
+            ) {
+                tracing::info!(
+                    reason = %reason,
+                    "remote host disconnected (non-retryable or user closed); closing viewer"
+                );
+                pump_window.request_close();
+                break;
             }
+
+            // Transient network / roaming drop (Wi-Fi <-> 5G): keep the ViewerWindow alive and
+            // run exponential backoff `1s -> 2s -> 4s -> 6s` (4 attempts) with instant Esc abort.
+            tracing::warn!(
+                reason = %reason,
+                "transient network disconnect detected; starting transparent auto-reconnect"
+            );
+
+            if let Ok(list) = pump_cancels.lock() {
+                for (_, token) in list.iter() {
+                    token.store(true, Ordering::SeqCst);
+                }
+            }
+            let old_sess = pump_live_session.current();
+            old_sess.set_file_sync_handler(None);
+            old_sess.disconnect("reconnecting");
+
+            // Zero any active gamepad vibration immediately while offline.
+            if let Ok(gp) = pump_gamepad.lock() {
+                for slot in 0..4u8 {
+                    gp.apply_rumble(slot, 0, 0);
+                }
+            }
+
+            let total_attempts = RECONNECT_BACKOFF_SECS.len() as u8;
+            let mut reconnected_events: Option<tokio::sync::mpsc::Receiver<ClientEvent>> = None;
+
+            for (idx, &delay_secs) in RECONNECT_BACKOFF_SECS.iter().enumerate() {
+                let attempt = (idx + 1) as u8;
+                if pump_window.is_user_close_requested()
+                    || pump_window.is_reconnect_cancelled()
+                    || *shutdown_rx.borrow()
+                {
+                    break;
+                }
+
+                pump_window.set_reconnecting(Some((attempt, total_attempts)));
+                tracing::info!(
+                    attempt,
+                    total_attempts,
+                    backoff_secs = delay_secs,
+                    "waiting before auto-reconnect attempt"
+                );
+
+                // Register cancel waiter BEFORE checking atomic flags so wakeups can never be lost.
+                let sleep_cancelled = {
+                    let cancel_fut = cancel_notify.notified();
+                    tokio::pin!(cancel_fut);
+                    cancel_fut.as_mut().enable();
+                    if pump_window.is_user_close_requested()
+                        || pump_window.is_reconnect_cancelled()
+                        || *shutdown_rx.borrow()
+                    {
+                        true
+                    } else {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => false,
+                            _ = cancel_fut => true,
+                            res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+                            _ = &mut ctrl_c => {
+                                pump_window.mark_user_close_requested();
+                                true
+                            }
+                        }
+                    }
+                };
+                if sleep_cancelled {
+                    tracing::info!(attempt, "auto-reconnect cancelled by user during backoff");
+                    break;
+                }
+
+                // Attempt full multi-path reconnection (LAN -> Tailscale -> IPv6 -> Cloud Punch -> Relay).
+                let attempt_res = {
+                    let cancel_fut = cancel_notify.notified();
+                    tokio::pin!(cancel_fut);
+                    cancel_fut.as_mut().enable();
+                    if pump_window.is_user_close_requested()
+                        || pump_window.is_reconnect_cancelled()
+                        || *shutdown_rx.borrow()
+                    {
+                        None
+                    } else {
+                        tokio::select! {
+                            res = connect_with_fallbacks(&reconnect_opts, &reconnect_hello) => Some(res),
+                            _ = cancel_fut => None,
+                            _ = shutdown_rx.changed() => None,
+                            _ = &mut ctrl_c => {
+                                pump_window.mark_user_close_requested();
+                                None
+                            }
+                        }
+                    }
+                };
+
+                let Some(connect_res) = attempt_res else {
+                    tracing::info!(attempt, "auto-reconnect aborted by user during dial");
+                    break;
+                };
+
+                match connect_res {
+                    Ok((new_session, new_events)) => {
+                        if pump_window.is_user_close_requested()
+                            || pump_window.is_reconnect_cancelled()
+                            || *shutdown_rx.borrow()
+                        {
+                            new_session.disconnect("reconnect cancelled");
+                            break;
+                        }
+
+                        let new_session = Arc::new(new_session);
+                        let new_welcome = new_session.welcome().clone();
+                        install_incoming_file_sync_handler(
+                            &new_session,
+                            pump_window.clone(),
+                            Arc::clone(&pump_cancels),
+                            Arc::clone(&pump_cancel_key),
+                        );
+
+                        let replaced = pump_live_session.replace(Arc::clone(&new_session));
+                        replaced.set_file_sync_handler(None);
+                        replaced.disconnect("replaced by auto-reconnect");
+
+                        // Re-attach GamepadManager to the fresh QUIC session off the async worker.
+                        let new_gp = Arc::new(GamepadManager::spawn(
+                            Arc::clone(&new_session),
+                            Arc::clone(&pump_focus_flag),
+                        ));
+                        let prev_gp = pump_gamepad
+                            .lock()
+                            .ok()
+                            .map(|mut guard| std::mem::replace(&mut *guard, new_gp));
+                        if let Some(old_gp) = prev_gp {
+                            let _ = tokio::task::spawn_blocking(move || old_gp.stop()).await;
+                        }
+
+                        // Re-attach MicCapturer preserving the user's live ON/OFF toggle state.
+                        let prev_mic = pump_mic.lock().ok().and_then(|mut g| g.take());
+                        let was_mic_enabled = prev_mic
+                            .as_ref()
+                            .is_some_and(|m| m.enabled_flag().load(Ordering::Acquire));
+                        if let Some(mut old_mic) = prev_mic {
+                            let _ = tokio::task::spawn_blocking(move || old_mic.stop()).await;
+                        }
+                        let wh_mic_re = pump_window.clone();
+                        let new_mic = MicCapturer::spawn(
+                            Arc::clone(&new_session),
+                            Some(Arc::new(move |msg: &str| {
+                                wh_mic_re.set_file_transfer_toast(msg.to_owned());
+                            })),
+                        );
+                        let new_mic_flag = new_mic.enabled_flag();
+                        let new_mic_wake = new_mic.wake_notifier();
+                        if was_mic_enabled {
+                            new_mic_flag.store(true, Ordering::Release);
+                            new_mic_wake();
+                        }
+                        pump_window.swap_mic_binding(new_mic_flag, new_mic_wake);
+                        if let Ok(mut guard) = pump_mic.lock() {
+                            *guard = Some(new_mic);
+                        }
+
+                        // Force clean IDR resync in the video decoder and re-apply live prefs.
+                        video_drop_flag.store(true, Ordering::Release);
+                        pump_window.set_codec(new_welcome.selected_codec);
+                        let _ = new_session.request_keyframe();
+
+                        let (saved_profile, saved_chroma, saved_privacy, saved_display) =
+                            pump_window.live_session_prefs();
+                        let _ = new_session.set_quality_profile(saved_profile);
+                        if let Some(ref mute_flag) = pump_audio_mute {
+                            let muted = mute_flag.load(Ordering::Relaxed);
+                            if muted {
+                                let _ = new_session.set_audio_mute(true);
+                            }
+                        }
+                        if saved_display != 0 {
+                            let _ = new_session.switch_display(saved_display);
+                        }
+                        if saved_chroma != ChromaMode::Standard420 {
+                            let _ = new_session.set_chroma_mode(saved_chroma).await;
+                        }
+                        if saved_privacy && reconnect_host_platform == PlatformKind::Windows {
+                            let _ = new_session.set_privacy_mode(true).await;
+                        }
+
+                        pump_window.set_reconnecting(None);
+                        pump_window.set_file_transfer_toast(tr("✓ Riconnesso automaticamente"));
+                        tracing::info!(
+                            attempt,
+                            codec = ?new_welcome.selected_codec,
+                            "auto-reconnect succeeded; session channels re-attached"
+                        );
+                        reconnected_events = Some(new_events);
+                        break;
+                    }
+                    Err(err) => {
+                        if is_non_retryable_connect_error(&err) {
+                            tracing::error!(
+                                attempt,
+                                error = %err,
+                                "auto-reconnect rejected by host/auth; aborting retries immediately"
+                            );
+                            break;
+                        }
+                        tracing::warn!(
+                            attempt,
+                            total_attempts,
+                            error = %err,
+                            "auto-reconnect attempt failed"
+                        );
+                    }
+                }
+            }
+
+            if let Some(new_events) = reconnected_events {
+                client_events = new_events;
+                continue;
+            }
+
+            pump_window.set_reconnecting(None);
+            pump_window.request_close();
+            break;
         }
         // Explicitly drop channels and player inside the task so background workers exit cleanly.
         drop(video_tx);
@@ -3403,31 +3893,39 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             mic_enabled_flag,
             mic_wake_fn,
             window_focus_flag: Arc::clone(&window_focus_flag),
-            session: Arc::clone(&session),
+            session: Arc::clone(&live_session),
             file_sync_tx,
         },
-        window_handle,
+        window_handle.clone(),
     );
 
-    // Immediately stop microphone capture and gamepad rumble/polling on viewer close/disconnect.
+    // Ensure any active auto-reconnect loop wakes and aborts immediately on viewer window close.
+    window_handle.mark_user_close_requested();
     window_focus_flag.store(false, Ordering::Release);
-    mic_capturer.stop();
-    gamepad_mgr.stop();
+    let _ = shutdown_tx.send(true);
 
-    session.set_file_sync_handler(None);
+    let active_sess = live_session.current();
+    active_sess.set_file_sync_handler(None);
     if let Ok(list) = active_cancels.lock() {
         for (_, token) in list.iter() {
             token.store(true, Ordering::SeqCst);
         }
     }
-    session.disconnect("viewer closed");
-    let _ = shutdown_tx.send(true);
+    active_sess.disconnect("viewer closed");
     rt.block_on(async {
         if tokio::time::timeout(Duration::from_secs(2), &mut pump_handle)
             .await
             .is_err()
         {
             pump_handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(500), &mut pump_handle).await;
+        }
+        // If auto-reconnect swapped in a brand-new session right before shutdown finished, ensure
+        // it also receives a clean Disconnect frame and detaches its file-sync handler.
+        let final_sess = live_session.current();
+        if !Arc::ptr_eq(&final_sess, &active_sess) {
+            final_sess.set_file_sync_handler(None);
+            final_sess.disconnect("viewer closed");
         }
         if tokio::time::timeout(Duration::from_secs(1), &mut file_sync_handle)
             .await
@@ -3444,6 +3942,14 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
             }
         }
     });
+    if let Ok(mut guard) = mic_slot.lock() {
+        if let Some(mut mic) = guard.take() {
+            mic.stop();
+        }
+    }
+    if let Ok(gp) = gamepad_slot.lock() {
+        gp.stop();
+    }
     if let Some(thread) = video_thread {
         let _ = thread.join();
     }
@@ -5236,5 +5742,66 @@ mod tests {
         assert_eq!(std::fs::read(&log_path).expect("read active"), vec![b'C'; 80]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_reconnect_classifier_blocks_manual_close_esc_and_auth_kick_reasons() {
+        assert_eq!(RECONNECT_BACKOFF_SECS, [1, 2, 4, 6]);
+
+        // NEVER reconnect on manual window close or Esc cancel.
+        assert!(!should_auto_reconnect_on_disconnect("ConnectionLost", true, false));
+        assert!(!should_auto_reconnect_on_disconnect("TimedOut", false, true));
+
+        // NEVER reconnect on explicit server rejection, kick, auth, PIN, or block messages.
+        for non_retryable in [
+            "Connessione rifiutata dall'host",
+            "Client kicked by host",
+            "Utente espulso dalla sessione",
+            "Auth failure",
+            "PIN errato",
+            "IP bloccato per 5 minuti",
+            "Connection REJECTED",
+            "Session KICKED",
+            "Unauthorized access",
+            "Permission denied",
+            "Invalid pairing code",
+            "Certificate fingerprint mismatch",
+            "Host paused (not accepting connections)",
+            "host shutdown",
+            "replaced by new session",
+            "protocol mismatch",
+            "Host client limit reached (max 4)",
+            "no active user session on host",
+            "Approvazione richiesta sul telefono",
+        ] {
+            assert!(
+                !should_auto_reconnect_on_disconnect(non_retryable, false, false),
+                "must NEVER auto-reconnect for reason: {non_retryable}"
+            );
+        }
+
+        // YES reconnect on transient network / Wi-Fi <-> 5G roaming drops.
+        for transient in [
+            "ConnectionLost",
+            "TimedOut",
+            "timed out",
+            "connection reset by peer",
+            "network unreachable",
+            "socket closed unexpectedly",
+            "",
+        ] {
+            assert!(
+                should_auto_reconnect_on_disconnect(transient, false, false),
+                "must auto-reconnect for transient drop: {transient:?}"
+            );
+        }
+
+        assert!(is_non_retryable_connect_error(&ClientError::Transport(
+            TransportError::PairingRejected
+        )));
+        assert!(is_non_retryable_connect_error(&ClientError::InvalidPin));
+        assert!(!is_non_retryable_connect_error(&ClientError::Transport(
+            TransportError::Connection("timed out".to_owned())
+        )));
     }
 }

@@ -734,10 +734,11 @@ export async function handleSignalingRequest(request, customStore = null, custom
     const auth = await verifyPeerAuth(store, veloxId, ownerToken);
     if (auth.error) return jsonResponse({ ok: false, error: auth.error }, auth.status);
 
-    const [rawFr, rawResp, rawPunch] = await Promise.all([
+    const [rawFr, rawResp, rawPunch, rawWol] = await Promise.all([
       store.get(`inbox_fr:${veloxId}`),
       store.get(`inbox_resp:${veloxId}`),
       store.get(`inbox_punch:${veloxId}`),
+      store.get(`inbox_wol:${veloxId}`),
     ]);
 
     const friendRequests = Array.isArray(rawFr)
@@ -749,8 +750,12 @@ export async function handleSignalingRequest(request, customStore = null, custom
     const punches = Array.isArray(rawPunch)
       ? rawPunch.filter((i) => i && now - Number(i.created_at || 0) < PUNCH_TTL_SEC)
       : [];
+    const wolRequests = Array.isArray(rawWol)
+      ? rawWol.filter((i) => i && now - Number(i.created_at || 0) < PUNCH_TTL_SEC)
+      : [];
 
     if (punches.length > 0) await store.del(`inbox_punch:${veloxId}`);
+    if (wolRequests.length > 0) await store.del(`inbox_wol:${veloxId}`);
 
     return jsonResponse({
       ok: true,
@@ -758,6 +763,7 @@ export async function handleSignalingRequest(request, customStore = null, custom
       friend_responses: friendResponses,
       punches,
       punch_acks: [],
+      wol_requests: wolRequests,
       now,
     });
   }
@@ -927,6 +933,54 @@ export async function handleSignalingRequest(request, customStore = null, custom
       return jsonResponse({ ok: false, error: 'code_not_found' }, 404);
     }
     return jsonResponse({ ok: true, entry });
+  }
+
+  // 12. Zero-Knowledge E2E-Encrypted Remote Wake-on-LAN Bridge Request
+  if (method === 'POST' && path === '/api/v1/wol-relay') {
+    if (!(await checkRateLimit(store, 'wol', ip, 10))) {
+      return jsonResponse({ ok: false, error: 'rate_limited' }, 429);
+    }
+    const parsed = await readJsonBody(request);
+    if (parsed.error) return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+    const b = parsed.data;
+
+    const fromId = typeof b.from_velox_id === 'string' ? b.from_velox_id.trim().toUpperCase() : '';
+    const ownerToken = typeof b.owner_token === 'string' ? b.owner_token.trim() : '';
+    const auth = await verifyPeerAuth(store, fromId, ownerToken);
+    if (auth.error) return jsonResponse({ ok: false, error: auth.error }, auth.status);
+
+    const wolId = typeof b.wol_id === 'string' ? b.wol_id.trim() : '';
+    const bridgeId = typeof b.bridge_velox_id === 'string' ? b.bridge_velox_id.trim().toUpperCase() : '';
+    const encryptedPayload = typeof b.encrypted_payload === 'string' ? b.encrypted_payload.trim() : '';
+    if (!RE_HEX_ID.test(wolId) || !RE_VELOX_ID.test(bridgeId) || !RE_B64.test(encryptedPayload)) {
+      return jsonResponse({ ok: false, error: 'invalid_fields' }, 400);
+    }
+    if (bridgeId === fromId) {
+      return jsonResponse({ ok: false, error: 'invalid_bridge' }, 400);
+    }
+    const bridgePeer = await store.get(`peer:${bridgeId}`);
+    if (!bridgePeer) {
+      return jsonResponse({ ok: false, error: 'bridge_not_found' }, 404);
+    }
+
+    const key = `inbox_wol:${bridgeId}`;
+    const existing = await store.get(key);
+    const list = Array.isArray(existing) ? existing : [];
+    const cleaned = list.filter(
+      (i) =>
+        i &&
+        i.from_velox_id !== fromId &&
+        i.wol_id !== wolId &&
+        now - Number(i.created_at || 0) < PUNCH_TTL_SEC
+    );
+    cleaned.unshift({
+      wol_id: wolId,
+      from_velox_id: fromId,
+      encrypted_payload: encryptedPayload,
+      created_at: now,
+    });
+    await store.set(key, cleaned.slice(0, MAX_PUNCH_ITEMS), PUNCH_TTL_SEC);
+    return jsonResponse({ ok: true, wol_id: wolId });
   }
 
   return jsonResponse({ ok: false, error: 'not_found' }, 404);

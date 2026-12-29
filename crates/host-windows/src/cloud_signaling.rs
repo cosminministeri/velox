@@ -40,7 +40,7 @@ const CLOUD_HTTP_TIMEOUT_MS: i32 = 6_000;
 const MAX_JSON_DEPTH: usize = 16;
 
 #[cfg(windows)]
-const CLOUD_USER_AGENT: &str = "Velox-CloudSignaling/0.21.0";
+const CLOUD_USER_AGENT: &str = "Velox-Host/0.22.0";
 
 /// Cryptographic HKDF context string for client->host hole-punch envelopes.
 pub const CLOUD_PUNCH_CONTEXT: &str = "velox-punch-v1";
@@ -92,6 +92,15 @@ pub struct CloudInboxPunch {
     pub created_at: u64,
 }
 
+/// Raw encrypted Remote Wake-on-LAN bridge request from `GET /api/v1/inbox`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudRawWolItem {
+    pub wol_id: String,
+    pub from_velox_id: String,
+    pub encrypted_payload: String,
+    pub created_at: u64,
+}
+
 /// Complete response from `GET /api/v1/inbox`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudInboxPoll {
@@ -99,6 +108,7 @@ pub struct CloudInboxPoll {
     pub friend_responses: Vec<CloudInboxFriendResponse>,
     pub punches: Vec<CloudInboxPunch>,
     pub punch_acks: Vec<CloudInboxPunch>,
+    pub wol_requests: Vec<CloudRawWolItem>,
     pub now: u64,
 }
 
@@ -585,6 +595,35 @@ pub fn cloud_send_punch_ack(
         target_velox_id,
         encrypted_payload,
     )
+}
+
+/// Dispatches an E2E-encrypted Remote Wake-on-LAN relay request to an online home LAN bridge
+/// peer via `POST /api/v1/wol-relay` (zero-knowledge: target MAC stays inside AEAD ciphertext).
+pub fn cloud_send_wol_relay(
+    base_url: &str,
+    from_velox_id: &str,
+    owner_token: &str,
+    wol_id: &str,
+    bridge_velox_id: &str,
+    encrypted_payload: &str,
+) -> Result<(), String> {
+    let mut body = String::with_capacity(encrypted_payload.len() + 256);
+    body.push('{');
+    push_kv_str(&mut body, "from_velox_id", &from_velox_id.trim().to_ascii_uppercase(), true);
+    push_kv_str(&mut body, "owner_token", owner_token.trim(), true);
+    push_kv_str(&mut body, "wol_id", wol_id.trim(), true);
+    push_kv_str(
+        &mut body,
+        "bridge_velox_id",
+        &bridge_velox_id.trim().to_ascii_uppercase(),
+        true,
+    );
+    push_kv_str(&mut body, "encrypted_payload", encrypted_payload.trim(), false);
+    body.push('}');
+
+    let (status, resp_text) =
+        https_json_request(base_url, "POST", "/api/v1/wol-relay", &[], Some(&body))?;
+    ensure_ok_response(status, &resp_text)
 }
 
 fn cloud_send_punch_impl(
@@ -1141,6 +1180,15 @@ fn parse_inbox_poll_response(input: &str) -> Result<CloudInboxPoll, String> {
                     }
                 }
             }
+            ("wol_requests", JsonValue::Array(items)) => {
+                for item in items {
+                    if let JsonValue::Object(obj) = item {
+                        if let Ok(w) = parse_inbox_wol_request(obj) {
+                            poll.wol_requests.push(w);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1255,6 +1303,31 @@ fn parse_inbox_punch(fields: Vec<(String, JsonValue)>) -> Result<CloudInboxPunch
 
     Ok(CloudInboxPunch {
         punch_id: punch_id.ok_or_else(|| "missing punch_id".to_owned())?,
+        from_velox_id: from_velox_id.ok_or_else(|| "missing from_velox_id".to_owned())?,
+        encrypted_payload: encrypted_payload
+            .ok_or_else(|| "missing encrypted_payload".to_owned())?,
+        created_at,
+    })
+}
+
+fn parse_inbox_wol_request(fields: Vec<(String, JsonValue)>) -> Result<CloudRawWolItem, String> {
+    let mut wol_id = None;
+    let mut from_velox_id = None;
+    let mut encrypted_payload = None;
+    let mut created_at = 0u64;
+
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("wol_id", JsonValue::Str(s)) => wol_id = Some(s),
+            ("from_velox_id", JsonValue::Str(s)) => from_velox_id = Some(s),
+            ("encrypted_payload", JsonValue::Str(s)) => encrypted_payload = Some(s),
+            ("created_at", JsonValue::Int(n)) => created_at = u64::try_from(n).unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    Ok(CloudRawWolItem {
+        wol_id: wol_id.ok_or_else(|| "missing wol_id".to_owned())?,
         from_velox_id: from_velox_id.ok_or_else(|| "missing from_velox_id".to_owned())?,
         encrypted_payload: encrypted_payload
             .ok_or_else(|| "missing encrypted_payload".to_owned())?,
@@ -1672,11 +1745,16 @@ mod tests {
         let pres = parse_presence_response(pres_json).expect("presence parse");
         assert!(pres.get("VLX-1111-2222").is_some_and(|p| p.online));
 
-        let inbox_json = r#"{"ok":true,"friend_requests":[{"request_id":"abcdef1234567890","from_velox_id":"VLX-AAAA-BBBB","from_tag":"Bob#54321","from_name":"Bob Phone","from_os":"android","from_cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","from_inbox_pubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","encrypted_payload":"c29tZWNpcGhlcnRleHQ=","created_at":1700000001}],"friend_responses":[],"punches":[{"punch_id":"1122334455667788","from_velox_id":"VLX-AAAA-BBBB","encrypted_payload":"cHVuY2h0ZXN0","created_at":1700000002}],"punch_acks":[],"now":1700000003}"#;
+        let inbox_json = r#"{"ok":true,"friend_requests":[{"request_id":"abcdef1234567890","from_velox_id":"VLX-AAAA-BBBB","from_tag":"Bob#54321","from_name":"Bob Phone","from_os":"android","from_cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","from_inbox_pubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","encrypted_payload":"c29tZWNpcGhlcnRleHQ=","created_at":1700000001}],"friend_responses":[],"punches":[{"punch_id":"1122334455667788","from_velox_id":"VLX-AAAA-BBBB","encrypted_payload":"cHVuY2h0ZXN0","created_at":1700000002}],"punch_acks":[],"wol_requests":[{"wol_id":"9988776655443322","from_velox_id":"VLX-AAAA-BBBB","encrypted_payload":"d29scmVsYXk=","created_at":1700000004}],"now":1700000003}"#;
         let inbox = parse_inbox_poll_response(inbox_json).expect("inbox parse");
         assert_eq!(inbox.friend_requests.len(), 1);
         assert_eq!(inbox.friend_requests[0].from_tag, "Bob#54321");
         assert_eq!(inbox.punches.len(), 1);
+        assert_eq!(inbox.wol_requests.len(), 1);
+        assert_eq!(inbox.wol_requests[0].wol_id, "9988776655443322");
+        assert_eq!(inbox.wol_requests[0].from_velox_id, "VLX-AAAA-BBBB");
+        assert_eq!(inbox.wol_requests[0].encrypted_payload, "d29scmVsYXk=");
+        assert_eq!(inbox.wol_requests[0].created_at, 1700000004);
         assert_eq!(inbox.now, 1700000003);
 
         let code_json = r#"{"ok":true,"entry":{"velox_id":"VLX-1111-2222","user_tag":"Alice#12345","display_name":"Alice PC","os":"windows","cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","inbox_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","encrypted_payload":"ZW5jcnlwdGVk","created_at":1700000005}}"#;
@@ -1742,6 +1820,7 @@ mod tests {
 
         let punch = CloudPunchPayload {
             pub_addr: Some("203.0.113.4:55123".to_owned()),
+            pub_v6: Some("[2001:db8::42]:47984".to_owned()),
             lan_ip: Some("192.168.1.50".to_owned()),
             tailscale_ip: None,
             port: 47984,
@@ -1776,6 +1855,7 @@ mod tests {
             lan_ip: Some("192.168.1.10".to_owned()),
             tailscale_ip: None,
             pub_addr: Some("198.51.100.8:47984".to_owned()),
+            pub_v6: Some("[2001:db8::10]:47984".to_owned()),
             port: 47984,
             pin: "AB23-CD45".to_owned(),
         };

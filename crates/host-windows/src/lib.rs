@@ -10,6 +10,7 @@ pub mod file_sync_host;
 mod i18n;
 pub mod input;
 pub mod kvm;
+pub mod laser_overlay;
 pub mod privacy;
 mod probe;
 pub mod service;
@@ -2819,7 +2820,7 @@ fn resolve_system32_rundll_open_url(clean_url: &str) -> Result<ResolvedRundllOpe
 ///   `GetShellWindow` -> `DuplicateTokenEx` -> `CreateProcessWithTokenW` (fail-closed if
 ///   de-elevation fails).
 /// - Calls `ShellExecuteW` ONLY when confirmed non-SYSTEM and non-elevated.
-fn execute_remote_open_url(raw_url: &str) -> Result<&'static str, String> {
+pub(crate) fn execute_remote_open_url(raw_url: &str) -> Result<&'static str, String> {
     let clean_url = validate_safe_http_url(raw_url)
         .map_err(|e| format!("URL rifiutato dalla validazione di sicurezza: {e}"))?;
     if clean_url
@@ -3480,9 +3481,13 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                 Ok(addrs) => {
                     let mut chosen: Option<SocketAddr> = None;
                     for addr in addrs {
-                        if addr.is_ipv6() == server_is_v6 {
+                        if (!addr.is_ipv6() || server_is_v6)
+                            && (chosen.is_none() || addr.is_ipv4())
+                        {
                             chosen = Some(addr);
-                            break;
+                            if addr.is_ipv4() {
+                                break;
+                            }
                         }
                     }
                     chosen
@@ -3732,7 +3737,7 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                         if !server.is_accepting_connections() {
                                             break;
                                         }
-                                        if from_public_addr.is_ipv6() == server_is_v6 {
+                                        if !from_public_addr.is_ipv6() || server_is_v6 {
                                             let _ = server.send_raw_udp(
                                                 from_public_addr,
                                                 PUNCH_DATAGRAM_MAGIC,
@@ -3741,7 +3746,7 @@ fn spawn_signaling_task(cfg: SignalingTaskConfig) -> tokio::task::JoinHandle<()>
                                         if idx < 2
                                             && from_local_addr != from_public_addr
                                             && from_local_addr.port() != 0
-                                            && from_local_addr.is_ipv6() == server_is_v6
+                                            && (!from_local_addr.is_ipv6() || server_is_v6)
                                         {
                                             let _ = server.send_raw_udp(
                                                 from_local_addr,
@@ -3852,12 +3857,57 @@ const CLOUD_REGISTER_INTERVAL: Duration = Duration::from_secs(25);
 const CLOUD_STUN_INTERVAL: Duration = Duration::from_secs(45);
 const CLOUD_INBOX_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
 const CLOUD_CONNECT_CODE_PUBLISH_INTERVAL: Duration = Duration::from_secs(180);
+const CLOUD_IPV6_STUN_CACHE_TTL: Duration = Duration::from_secs(60);
 const CLOUD_PUNCH_MAX_CLOCK_SKEW_SECS: u64 = 60;
 const CLOUD_RECENT_PUNCH_CAP: usize = 64;
+const CLOUD_RECENT_WOL_CAP: usize = 128;
 const CLOUD_PUNCH_FRESH_STUN_MAX_AGE: Duration = Duration::from_secs(20);
 const CLOUD_PUNCH_BG_WAVES: usize = 25;
 const CLOUD_PUNCH_BG_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_CONCURRENT_BG_PUNCHES: usize = 8;
+
+async fn refresh_cached_ipv6_endpoint(
+    server_is_v6: bool,
+    host_port: u16,
+    cached_pub_v6: &mut Option<String>,
+    last_ipv6_stun_at: &mut Option<Instant>,
+) {
+    if !server_is_v6 || host_port == 0 {
+        *cached_pub_v6 = None;
+        return;
+    }
+    if last_ipv6_stun_at.is_some_and(|t| t.elapsed() < CLOUD_IPV6_STUN_CACHE_TTL) {
+        return;
+    }
+    *last_ipv6_stun_at = Some(Instant::now());
+    let res = tokio::task::spawn_blocking(move || {
+        velox_core::nat::discover_public_ipv6_endpoint_stun(
+            velox_core::nat::DEFAULT_STUN_SERVERS,
+            Duration::from_millis(900),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(mapped)) => {
+            let ep = SocketAddr::new(mapped.ip(), host_port).to_string();
+            if cached_pub_v6.as_deref() != Some(ep.as_str()) {
+                tracing::info!(
+                    public_ipv6_endpoint = %ep,
+                    "discovered global IPv6 endpoint via STUN"
+                );
+            }
+            *cached_pub_v6 = Some(ep);
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                error = %err,
+                "IPv6 STUN endpoint unavailable (IPv4-only network)"
+            );
+            *cached_pub_v6 = None;
+        }
+        Err(_) => {}
+    }
+}
 
 struct CloudSignalingTaskConfig {
     server: Arc<QuicHostServer>,
@@ -3941,12 +3991,15 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
             .map(|r| r.request_id)
             .collect();
         let mut recent_punch_ids: VecDeque<String> = VecDeque::with_capacity(CLOUD_RECENT_PUNCH_CAP);
+        let mut recent_wol_ids: VecDeque<String> = VecDeque::with_capacity(CLOUD_RECENT_WOL_CAP);
         let active_bg_punches = Arc::new(AtomicUsize::new(0));
 
         let mut registered_url: Option<String> = None;
         let mut last_reg_at: Option<Instant> = None;
         let mut last_reg_sig: Option<(String, String, String, bool)> = None;
         let mut last_stun_at: Option<Instant> = None;
+        let mut cached_pub_v6: Option<String> = None;
+        let mut last_ipv6_stun_at: Option<Instant> = None;
         let mut last_code_pub_at: Option<Instant> = None;
         let mut last_code_pub_sig: Option<String> = None;
         let mut last_poll_at: Option<Instant> = None;
@@ -4037,6 +4090,17 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                 }
             }
 
+            // 1b. Best-effort global IPv6 STUN discovery (cached 60s) when listening dual-stack.
+            if accepting {
+                refresh_cached_ipv6_endpoint(
+                    server_is_v6,
+                    host_port,
+                    &mut cached_pub_v6,
+                    &mut last_ipv6_stun_at,
+                )
+                .await;
+            }
+
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
@@ -4125,6 +4189,7 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                         lan_ip,
                         tailscale_ip: snap.tailscale_ip.clone(),
                         pub_addr: snap.public_endpoint.clone(),
+                        pub_v6: cached_pub_v6.clone(),
                         port: host_port,
                         pin: norm_pin.clone(),
                     };
@@ -4636,32 +4701,90 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                             }
                             recent_punch_ids.push_back(punch.punch_id.clone());
 
-                            let Some(pub_str) = payload.pub_addr.as_deref() else {
-                                continue;
-                            };
-                            let client_pub = match velox_core::cloud_signaling::validate_punch_target_addr(
-                                pub_str,
-                                false,
-                            ) {
-                                Ok(addr) if addr.is_ipv6() == server_is_v6 => addr,
-                                Ok(_) => continue,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        punch_id = %punch.punch_id,
-                                        from = %from_vid_upper,
-                                        error = %err,
-                                        "rejected invalid cloud punch target address"
-                                    );
-                                    continue;
+                            let client_pub_v4 = payload
+                                .pub_addr
+                                .as_deref()
+                                .and_then(|pub_str| {
+                                    match velox_core::cloud_signaling::validate_punch_target_addr(
+                                        pub_str,
+                                        false,
+                                    ) {
+                                        Ok(addr) if !addr.is_ipv6() || server_is_v6 => Some(addr),
+                                        Ok(_) => None,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                punch_id = %punch.punch_id,
+                                                from = %from_vid_upper,
+                                                error = %err,
+                                                "rejected invalid cloud punch target address"
+                                            );
+                                            None
+                                        }
+                                    }
+                                })
+                                .filter(|addr| {
+                                    if server.is_ip_locked_out(addr.ip()) {
+                                        tracing::warn!(
+                                            punch_id = %punch.punch_id,
+                                            from = %from_vid_upper,
+                                            client_ip = %addr.ip(),
+                                            "rejected cloud punch from locked-out/blocked IP"
+                                        );
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            let client_pub_v6 = payload
+                                .pub_v6
+                                .as_deref()
+                                .and_then(|v6_str| {
+                                    match velox_core::cloud_signaling::validate_punch_target_addr(
+                                        v6_str,
+                                        false,
+                                    ) {
+                                        Ok(addr) if addr.is_ipv6() && server_is_v6 => Some(addr),
+                                        Ok(_) => None,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                punch_id = %punch.punch_id,
+                                                from = %from_vid_upper,
+                                                error = %err,
+                                                "rejected invalid cloud punch IPv6 target address"
+                                            );
+                                            None
+                                        }
+                                    }
+                                })
+                                .filter(|addr| {
+                                    if server.is_ip_locked_out(addr.ip()) {
+                                        tracing::warn!(
+                                            punch_id = %punch.punch_id,
+                                            from = %from_vid_upper,
+                                            client_ip = %addr.ip(),
+                                            "rejected cloud IPv6 punch from locked-out/blocked IP"
+                                        );
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+
+                            let mut punch_targets: Vec<SocketAddr> = Vec::new();
+                            let mut punched_ips: Vec<IpAddr> = Vec::new();
+                            if let Some(addr) = client_pub_v4 {
+                                punched_ips.push(addr.ip());
+                                punch_targets.extend(velox_core::nat::punch_neighbor_targets(addr));
+                            }
+                            if let Some(v6_addr) = client_pub_v6 {
+                                if !punched_ips.contains(&v6_addr.ip()) {
+                                    punched_ips.push(v6_addr.ip());
                                 }
-                            };
-                            if server.is_ip_locked_out(client_pub.ip()) {
-                                tracing::warn!(
-                                    punch_id = %punch.punch_id,
-                                    from = %from_vid_upper,
-                                    client_ip = %client_pub.ip(),
-                                    "rejected cloud punch from locked-out/blocked IP"
-                                );
+                                if !punch_targets.contains(&v6_addr) {
+                                    punch_targets.push(v6_addr);
+                                }
+                            }
+                            if punch_targets.is_empty() {
                                 continue;
                             }
 
@@ -4704,19 +4827,27 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                     }
                                 }
                             }
+                            refresh_cached_ipv6_endpoint(
+                                server_is_v6,
+                                host_port,
+                                &mut cached_pub_v6,
+                                &mut last_ipv6_stun_at,
+                            )
+                            .await;
                             if !server.is_accepting_connections()
                                 || shutdown.load(Ordering::Relaxed)
                             {
                                 continue;
                             }
 
-                            // 2) Immediate 2-wave multi-port burst across sequential neighbor ports
-                            //    (+1..+4 / -1..-2) to open our local NAT pinhole before punch_ack.
-                            let punch_targets = velox_core::nat::punch_neighbor_targets(client_pub);
+                            // 2) Immediate 2-wave multi-port burst across IPv4 neighbor ports
+                            //    (+1..+4 / -1..-2) and global IPv6 target (also allowlists peer
+                            //    IPs on the Pre-QUIC Stealth Blackhole via `send_raw_udp`).
                             let initial_client_count = server.connected_client_count().await;
                             tracing::info!(
                                 from = %from_vid_upper,
-                                client_pub = %client_pub,
+                                client_pub_v4 = ?client_pub_v4,
+                                client_pub_v6 = ?client_pub_v6,
                                 target_ports = punch_targets.len(),
                                 "received authenticated Global Cloud punch; firing multi-port burst + 3s simultaneous punch"
                             );
@@ -4739,10 +4870,11 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 continue;
                             }
 
-                            // 3) Post punch_ack immediately with fresh public endpoint.
-                            if snap.public_endpoint.is_some() {
+                            // 3) Post punch_ack immediately with fresh IPv4 and/or IPv6 endpoints.
+                            if snap.public_endpoint.is_some() || cached_pub_v6.is_some() {
                                 let ack_payload = CloudPunchPayload {
                                     pub_addr: snap.public_endpoint.clone(),
+                                    pub_v6: cached_pub_v6.clone(),
                                     lan_ip: (!snap.lan_ip.trim().is_empty()
                                         && snap.lan_ip.trim() != "127.0.0.1")
                                         .then(|| snap.lan_ip.trim().to_owned()),
@@ -4781,7 +4913,6 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 let bg_server = Arc::clone(&server);
                                 let bg_shutdown = Arc::clone(&shutdown);
                                 let bg_active = Arc::clone(&active_bg_punches);
-                                let client_ip = client_pub.ip();
                                 tokio::spawn(async move {
                                     struct BgPunchGuard(Arc<AtomicUsize>);
                                     impl Drop for BgPunchGuard {
@@ -4793,7 +4924,9 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                     for wave in 0..CLOUD_PUNCH_BG_WAVES {
                                         if !bg_server.is_accepting_connections()
                                             || bg_shutdown.load(Ordering::Relaxed)
-                                            || bg_server.is_ip_locked_out(client_ip)
+                                            || punched_ips
+                                                .iter()
+                                                .all(|ip| bg_server.is_ip_locked_out(*ip))
                                             || bg_server.connected_client_count().await
                                                 > initial_client_count
                                         {
@@ -4810,6 +4943,137 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                 });
                             } else {
                                 active_bg_punches.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                    }
+
+                    // 4d. Incoming E2E-encrypted Remote Wake-on-LAN LAN Bridge requests:
+                    //     strictly authenticated against inbound `INV-*` friend grants ONLY
+                    //     (never unknown peers, never outbound `VLX-*` entries, never pairing PIN),
+                    //     deduplicated via `recent_wol_ids` (cap 128), and bounded by ±60s skew.
+                    if !poll.wol_requests.is_empty() {
+                        let now_unix = current_unix_secs_host();
+                        let lan_hint = network_snapshot
+                            .lock()
+                            .ok()
+                            .map(|g| g.lan_ip.trim().to_owned())
+                            .filter(|s| !s.is_empty() && s != "127.0.0.1");
+
+                        for wol in poll.wol_requests {
+                            if recent_wol_ids.iter().any(|id| id == &wol.wol_id) {
+                                continue;
+                            }
+                            let from_vid_upper = wol.from_velox_id.trim().to_ascii_uppercase();
+                            if from_vid_upper.is_empty() || from_vid_upper == velox_id_upper {
+                                continue;
+                            }
+                            let inv_id = format!(
+                                "INV-{}",
+                                from_vid_upper
+                                    .strip_prefix("VLX-")
+                                    .unwrap_or(&from_vid_upper)
+                            );
+
+                            let candidate_secrets: Vec<String> = friends_store
+                                .read()
+                                .map(|store| {
+                                    let mut secrets: Vec<String> = Vec::new();
+                                    for e in store
+                                        .entries
+                                        .iter()
+                                        .filter(|e| e.velox_id.eq_ignore_ascii_case(&inv_id))
+                                    {
+                                        if secrets.len() >= 32 {
+                                            break;
+                                        }
+                                        secrets.push(e.friend_secret.clone());
+                                    }
+                                    for e in store.entries.iter().filter(|e| {
+                                        e.velox_id.starts_with("INV-")
+                                            && !e.velox_id.eq_ignore_ascii_case(&inv_id)
+                                    }) {
+                                        if secrets.len() >= 32 {
+                                            break;
+                                        }
+                                        secrets.push(e.friend_secret.clone());
+                                    }
+                                    secrets
+                                })
+                                .unwrap_or_default();
+
+                            let mut decrypted_payload = None;
+                            for secret in candidate_secrets {
+                                if let Ok(payload) =
+                                    velox_core::cloud_signaling::decrypt_wol_relay_payload(
+                                        &secret,
+                                        &from_vid_upper,
+                                        &velox_id_upper,
+                                        &wol.wol_id,
+                                        &wol.encrypted_payload,
+                                    )
+                                {
+                                    decrypted_payload = Some(payload);
+                                    break;
+                                }
+                            }
+
+                            let Some(payload) = decrypted_payload else {
+                                tracing::debug!(
+                                    wol_id = %wol.wol_id,
+                                    from = %from_vid_upper,
+                                    "rejected unauthenticated cloud WoL relay request"
+                                );
+                                continue;
+                            };
+
+                            if now_unix.abs_diff(payload.ts_unix) > CLOUD_PUNCH_MAX_CLOCK_SKEW_SECS
+                            {
+                                tracing::debug!(
+                                    wol_id = %wol.wol_id,
+                                    ts_unix = payload.ts_unix,
+                                    now_unix,
+                                    "rejected stale/replayed cloud WoL relay outside ±60s window"
+                                );
+                                continue;
+                            }
+
+                            if recent_wol_ids.len() >= CLOUD_RECENT_WOL_CAP {
+                                recent_wol_ids.pop_front();
+                            }
+                            recent_wol_ids.push_back(wol.wol_id.clone());
+
+                            let mac = payload.target_mac;
+                            let hint = lan_hint.clone();
+                            let wol_id_log = wol.wol_id;
+                            let from_log = from_vid_upper;
+                            let send_res = tokio::task::spawn_blocking(move || {
+                                velox_core::wol::send_wake_on_lan(&mac, hint.as_deref())
+                            })
+                            .await;
+                            match send_res {
+                                Ok(Ok(())) => {
+                                    tracing::info!(
+                                        wol_id = %wol_id_log,
+                                        from = %from_log,
+                                        "relayed authenticated remote Wake-on-LAN Magic Packet onto local LAN"
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        wol_id = %wol_id_log,
+                                        from = %from_log,
+                                        error = %err,
+                                        "failed to transmit local Wake-on-LAN packet for remote bridge request"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        wol_id = %wol_id_log,
+                                        from = %from_log,
+                                        error = %err,
+                                        "remote WoL bridge task panicked"
+                                    );
+                                }
                             }
                         }
                     }
@@ -4847,6 +5111,7 @@ fn set_display_keep_awake(_active: bool) {}
 fn run_video_pipeline_thread(
     state: VideoPipelineState,
     video_tx: mpsc::Sender<EncodedVideoOut>,
+    cursor_tx: mpsc::Sender<velox_core::CursorShapeData>,
 ) {
     let mut capturer: Option<DxgiCapturer> = None;
     let mut encoder: Option<MfHardwareEncoder> = None;
@@ -5016,6 +5281,9 @@ fn run_video_pipeline_thread(
                     width,
                     height,
                 }) => {
+                    if let Some(shape) = cap.take_cursor_shape() {
+                        let _ = cursor_tx.try_send(shape);
+                    }
                     let cap_us = cap_t0
                         .elapsed()
                         .as_micros()
@@ -5094,6 +5362,9 @@ fn run_video_pipeline_thread(
                     true
                 }
                 Ok(D3d11Nv12CaptureOutcome::Timeout) => {
+                    if let Some(shape) = cap.take_cursor_shape() {
+                        let _ = cursor_tx.try_send(shape);
+                    }
                     if state.force_keyframe.load(Ordering::Acquire) {
                         if let Some((ref tex, w, h)) = cached_d3d11_frame {
                             let d3d_dev = cap.d3d11_device().cloned();
@@ -5193,6 +5464,9 @@ fn run_video_pipeline_thread(
             );
             match capture_res {
                 Ok(Nv12CaptureOutcome::Frame { width, height, .. }) => {
+                    if let Some(shape) = cap.take_cursor_shape() {
+                        let _ = cursor_tx.try_send(shape);
+                    }
                     let cap_us = cap_t0
                         .elapsed()
                         .as_micros()
@@ -5214,6 +5488,9 @@ fn run_video_pipeline_thread(
                     );
                 }
                 Ok(Nv12CaptureOutcome::Timeout) => {
+                    if let Some(shape) = cap.take_cursor_shape() {
+                        let _ = cursor_tx.try_send(shape);
+                    }
                     if state.force_keyframe.load(Ordering::Acquire) {
                         if let Some((w, h)) = cached_nv12_dims {
                             encode_and_dispatch_nv12(
@@ -5732,9 +6009,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             require_pairing_code: opts.require_pairing,
         };
 
-        let bind_addr = SocketAddr::from(([0, 0, 0, 0], opts.port));
-        let (server, mut event_rx) = QuicHostServer::bind(bind_addr, identity, host_cfg)
-            .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
+        let std_sock = match velox_core::bind_dual_stack_udp(opts.port) {
+            Ok(sock) => sock,
+            Err(err) => {
+                tracing::debug!(
+                    port = opts.port,
+                    error = %err,
+                    "dual-stack UDP bind failed; falling back to IPv4 0.0.0.0"
+                );
+                UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
+                    .map_err(|e| HostError::Runtime(format!("QUIC UDP socket bind failed: {e}")))?
+            }
+        };
+        let (server, mut event_rx) =
+            QuicHostServer::bind_with_socket(std_sock, identity, host_cfg)
+                .await
+                .map_err(|e| HostError::Runtime(format!("QUIC server bind failed: {e}")))?;
         let server = Arc::new(server);
         let (has_hw_av1, has_hw_hevc) = probe_hw_encoder_support();
         server.set_host_av1_encode_supported(has_hw_av1);
@@ -6480,6 +6770,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         // Video capture + hardware encode -> QUIC video transport (capacity 4 = ~66ms burst cushion
         // for mobile/WAN BBR pacing without adding latency on uncongested links).
         let (video_tx, mut video_rx) = mpsc::channel::<EncodedVideoOut>(4);
+        let (cursor_tx, mut cursor_rx) = mpsc::channel::<velox_core::CursorShapeData>(8);
         let video_state = VideoPipelineState {
             server: Arc::clone(&server),
             shutdown: Arc::clone(&shutdown),
@@ -6500,8 +6791,15 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         };
         let video_thread = std::thread::Builder::new()
             .name("velox-video".to_owned())
-            .spawn(move || run_video_pipeline_thread(video_state, video_tx))
+            .spawn(move || run_video_pipeline_thread(video_state, video_tx, cursor_tx))
             .map_err(|e| HostError::Runtime(format!("failed to spawn video thread: {e}")))?;
+
+        let cursor_server = Arc::clone(&server);
+        let cursor_task = tokio::spawn(async move {
+            while let Some(shape) = cursor_rx.recv().await {
+                let _ = cursor_server.send_cursor_shape(shape).await;
+            }
+        });
 
         let video_server = Arc::clone(&server);
         let video_force_kf = Arc::clone(&force_keyframe);
@@ -6625,6 +6923,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         })));
         let mic_renderer =
             HostMicRenderer::spawn_with_loopback_exclusion(Arc::clone(&self_pid_loopback_excluded));
+        let laser_overlay = laser_overlay::LaserOverlayController::new();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
@@ -7818,14 +8117,34 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         HostEvent::MicAudioPacket { seq, opus_data } => {
                             mic_renderer.push_packet(seq, opus_data);
                         }
+                        HostEvent::LaserPing {
+                            client_name,
+                            x_norm,
+                            y_norm,
+                            color_idx,
+                        } => {
+                            let target_rect = active_display_rect
+                                .unwrap_or_else(laser_overlay::virtual_screen_rect);
+                            let (screen_x, screen_y) =
+                                laser_overlay::map_norm_to_screen_point(x_norm, y_norm, target_rect);
+                            tracing::trace!(
+                                client = %client_name,
+                                screen_x,
+                                screen_y,
+                                color_idx,
+                                "received co-op laser ping"
+                            );
+                            laser_overlay.trigger(screen_x, screen_y, color_idx);
+                        }
                     }
                 }
             }
         }
 
-        // Graceful shutdown order: unconditionally tear down Privacy Curtain, virtual gamepads,
-        // mic renderer, and display resolution BEFORE stopping network & threads.
+        // Graceful shutdown order: unconditionally tear down Privacy Curtain, laser overlay,
+        // virtual gamepads, mic renderer, and display resolution BEFORE stopping network & threads.
         drop(privacy_curtain);
+        drop(laser_overlay);
         vigem_manager.release_all();
         drop(mic_renderer);
         drop(resolution_guard);
@@ -7853,6 +8172,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         drop(audio_tx_template);
         audio_task.abort();
         video_task.abort();
+        cursor_task.abort();
 
         if let Some(daemon) = clipboard_daemon {
             daemon.stop();

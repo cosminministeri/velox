@@ -265,6 +265,35 @@ test('full worldwide directory, E2E friend request/response, punch & access code
   const cGet = await (await handleSignalingRequest(req(`/api/v1/connect-code?hash=${codeHash}`), store)).json();
   assert.equal(cGet.ok, true);
   assert.equal(cGet.entry.user_tag, 'BobDesktop#54321');
+
+  // 11. Zero-knowledge Remote Wake-on-LAN Relay (Alice -> Bob LAN bridge -> consumed via inbox)
+  const wRes = await handleSignalingRequest(
+    req('/api/v1/wol-relay', 'POST', {
+      wol_id: 'aabbccddeeff0011',
+      from_velox_id: 'VLX-AAAA-1111',
+      owner_token: TOK_A,
+      bridge_velox_id: 'VLX-BBBB-2222',
+      encrypted_payload: Buffer.from('enc-wol-mac-payload').toString('base64'),
+    }),
+    store
+  );
+  assert.equal(wRes.status, 200);
+  const inboxBWol = await (
+    await handleSignalingRequest(
+      req('/api/v1/inbox', 'GET', null, { 'x-velox-id': 'VLX-BBBB-2222', 'x-velox-token': TOK_B }),
+      store
+    )
+  ).json();
+  assert.equal(inboxBWol.wol_requests.length, 1);
+  assert.equal(inboxBWol.wol_requests[0].wol_id, 'aabbccddeeff0011');
+  // Consumed after single inbox poll (no duplicate wake packets).
+  const inboxBWol2 = await (
+    await handleSignalingRequest(
+      req('/api/v1/inbox', 'GET', null, { 'x-velox-id': 'VLX-BBBB-2222', 'x-velox-token': TOK_B }),
+      store
+    )
+  ).json();
+  assert.equal(inboxBWol2.wol_requests.length, 0);
 });
 
 test('latest-release proxy parses GitHub digests, enforces download URL prefix, and caches', async () => {

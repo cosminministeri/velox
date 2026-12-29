@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.21.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.22.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,8 +27,11 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.21.0 (Italiano & English · Cross-Network P2P Multi-Port Punch · Privacy Mode · 120 FPS / AV1 / 4:4:4 · Multi-Client 4x · Gamepad & Mic · Global Auto-Updater)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.22.0 (Obsidian Glass Studio UI · Dual-Stack IPv6 P2P · Cursore 0ms · Auto-Reconnect Roaming · Smart Auto-Zoom IME · Laser Co-op · Remote WoL Bridge)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
+| **UI Flagship "Obsidian Glass Studio" (PC + Android)** | **Restyling nativo completo Direct2D + Jetpack Compose**: canvas atmosferico `#060A14` con aurora glow cyan/indigo, card frosted glass con top-rim speculare `1px`, medaglioni piattaforma PC/Android, pallino Online con halo smeraldo, CTA gradiente cyan→blue **`Connetti`**, **Home 100% Zero-Attrito** e pulsante 1-click **`Installa Display Virtuale`** in `Avanzate` | Interfacce Electron piatte o sovraffollate di opzioni tecniche |
+| **Dual-Stack IPv6 P2P & Auto-Reconnect Wi-Fi ↔ 5G** | **Connessioni P2P 0-hop dirette via IPv6 globale (`[::]:47984`)** su fibra/5G con bypass automatico di CGNAT IPv4 (riuso socket `[::]:P` RFC 6092 + Stealth Blackhole IPv4/IPv6) · **Auto-Reconnect trasparente** su cadute Wi-Fi↔5G (`Riconnessione in corso…`, backoff `1s→6s` senza chiudere la finestra; mai su chiusura manuale, `Esc`, kick o rifiuto auth) | Disconnessioni improvvise o dipendenza da relay su 5G/CGNAT |
+| **Cursore Hardware 0ms, Laser Co-op, Smart IME Zoom & Remote WoL** | **Forma cursore Windows reale 0ms** (`GetFramePointerShape` → `HCURSOR` Win32 / `ImageBitmap` Android) · **Puntatore Laser Co-op (`Alt+Click` / `Ctrl+Shift+L` / Android)** clic-through `WDA_EXCLUDEFROMCAPTURE` (anche `ViewOnly`, rate-limited) · **Smart Auto-Zoom Android su tastiera Gboard** (`WindowInsets.ime`) · **Wake-on-LAN Remoto E2E** via dispositivo bridge nella LAN domestica + **CI GitHub Actions & script 1-comando Oracle Cloud Free Relay** | Cursore laggoso, nessun laser co-op, tastiera che copre lo schermo o WoL solo in LAN |
 | **Bilingue Italiano / English + Scelta all'Installazione** | **Scelta lingua integrata al primo avvio / installazione**: dialog iniziale *"Seleziona lingua"* nell'installer Windows (`Velox-Setup.exe`, preservata sugli aggiornamenti automatici) + schermata **Scegli la lingua / Choose your language** al primo avvio Android + selettore istantaneo `Lingua` in `Impostazioni` su entrambe le piattaforme (Dashboard, Tray, Viewer, Overlay, notifiche, Tile e risorse Android) | Interfaccia fissa o cambio lingua con riavvio |
 | **Cross-Network P2P Potenziato (Multi-Port Punch & NAT Probe)** | **Firewall P2P `edge=yes` protetto da Stealth Blackhole**, refresh STUN pre-ack `<20s`, polling inbox `1.5s`, **punching simultaneo multi-porta (`[-2..+4]`, 3.0s sull'host + 8 wave sui client)**, rilevamento automatico **NAT Simmetrico** con diagnostica chiara e log diagnostici rotanti (`velox.log`, zero segreti) | Timeout silenti dietro NAT o porte aperte senza protezione |
 | **Global Zero-Token Auto-Updater & E2E UDP Relay (`RLY1`)** | **Aggiornamenti In-App globali senza Tailscale e senza Token GitHub** via `https://velox-signaling.vercel.app/api/v1/latest-release` (cache 180s + SHA-256 obbligatorio pre-install su PC e Android) · **Fallback E2E UDP Relay (`RLY1`)** integrato in `velox-signaling` (`--enable-relay`, 100% QUIC/TLS 1.3 opaco anche dietro Double Symmetric NAT / CGNAT) | Rate-limit GitHub o relay cloud a pagamento |
@@ -122,7 +125,7 @@ flowchart LR
     UI_IN --> BI --> INP_IN
 ```
 
-### Scelte tecniche chiave (Velox v0.21.0 — Italiano/English, Cross-Network P2P Multi-Port Punch, Privacy Mode, 120 FPS / AV1 / 4:4:4, Multi-Client 4x, Gamepad + Mic & Global Auto-Updater)
+### Scelte tecniche chiave (Velox v0.22.0 — Obsidian Glass Studio, Dual-Stack IPv6 P2P, Cursore 0ms, Auto-Reconnect, Smart Auto-Zoom IME, Laser Co-op & Remote WoL)
 - **Software KVM Edge-Crossing (`kvm.rs` — 0% GPU, `< 1 ms` LAN):** in **`⚙ Impostazioni → Avanzate`** imposta un bordo schermo (`Destro / Sinistro / Superiore / Inferiore`) e il PC/telefono target. Spingendo il mouse oltre il bordo esterno (multi-monitor safe via `virtual_screen_rect`, anti-bounce `80ms`), Velox apre una sessione `kvm_only` (**0% encoding video DXGI/NVENC**), trasmette il mouse su datagrammi QUIC `tdv2` da 13 byte con slot atomico `CoalescedMouseSlot` (zero drop a 1000–8000 Hz) + tastiera + clipboard privacy-safe. Rientro istantaneo dal bordo opposto, `Ctrl+Alt+S` (immune ad `AltGr`) o `Esc×3`.
 - **Trasferimenti File Riprendibili `fx2` (`file_sync.rs`):** ogni file `>= 256 KiB` interrotto viene conservato in `.velox-resume/` (handle `File` verificato anti-TOCTOU/reparse); al riavvio mittente e ricevente verificano lo SHA-256 del prefisso e trasmettono solo i byte rimanenti (con fallback automatico per peer `v0.17`).
 - **ReZume URL Handoff (`OpenUrl`) Zero-SYSTEM-Browser & Cronologia Appunti (20 clip):** `validate_safe_http_url` impone US-ASCII stampabile + `%[0-9A-Fa-f]{2}` rigoroso (bloccando Unicode best-fit e `%ENV%`); su Windows l'URL viene aperto **sempre nel token utente Medium** (de-elevato via token Explorer in Companion Mode, o `CreateProcessAsUserW` con `UserEnvBlockGuard` obbligatorio in `SYSTEM` — mai browser elevati). Cronologia degli ultimi 20 appunti accessibile sia su Windows Overlay (`Ctrl+Shift+M` → `Cronologia Appunti`) sia su Android (`QuickControlsPanel`), svuotata automaticamente alla disconnessione e 100% blindata contro password manager.
@@ -244,6 +247,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 | **`⇄ File`** *(pillola in alto a sinistra)* o **`Ctrl + Shift + F`** | Apre **`File & Progetti (Ag-Sync)`**: **`INVIA → PC CONTROLLATO`** (Drag & Drop / File / Progetto con Smart Exclude) e **`SCARICA ← PC CONTROLLATO`** (click diretto su file o `↓` su cartelle di `Desktop`, `OneDrive / Desktop`, `Documenti`, `Download`, `D:\`..`Z:\` con auto-copia `CF_HDROP`!) |
 | **`Ctrl + C` / `Ctrl + V`** *(Testo, Screenshot, File)* | Sincronizzazione istantanea bidirezionale tra PC locale e PC remoto (inclusi **screenshot PNG/DIB** e **file/cartelle `CF_HDROP`** in Esplora File!) |
 | **`Ctrl + Shift + M`** *(o badge `V`)* | Apre/chiude l'**Overlay Menu nativo Direct2D** (Monitor, Qualità, Risoluzione, Audio Mute, VSync, Immersive, Relative Mouse, `File & Progetti`, `Ctrl+Alt+Del`) |
+| **`Ctrl + Shift + L`** *(o `Alt + Click`)* | Attiva/disattiva **Puntatore Laser Co-op** / invia un ping luminoso sul PC controllato e sugli altri viewer (funziona anche in Solo Vista) |
 | **`Ctrl + Shift + D`** | Cambia monitor remoto (**Multi-Monitor** live) |
 | **`Ctrl + Shift + R`** | Attiva/disattiva **Relative Mouse** hardware (`WM_INPUT` + `ClipCursor`, per giochi FPS/3D e CAD) |
 | **`Ctrl + Shift + I`** *(o `Ctrl+Alt+Shift+G`)* | Attiva/disattiva **Immersive Keys** (`[Keys: Remote]` / `[Keys: Local]`) |
@@ -301,12 +305,12 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (254 test, inclusi GPU reale DX12, Amici Tag & Signaling)
+# 1. Lint rigoroso & suite completa test Rust (403 test, inclusi GPU reale DX12, Dual-Stack IPv6, Cursore, Laser, WoL, Amici Tag & Signaling)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.21.0
+.\scripts\build-installer.ps1 -Version 0.22.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service

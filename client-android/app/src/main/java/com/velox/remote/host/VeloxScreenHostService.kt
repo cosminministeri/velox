@@ -1304,6 +1304,14 @@ class VeloxScreenHostService : Service() {
                     )
                 }
 
+                if (poll.wolRequests.isNotEmpty()) {
+                    AndroidFriendInbox.handleIncomingCloudWolRequests(
+                        context = appCtx,
+                        myVeloxId = hostVeloxId,
+                        wolRequests = poll.wolRequests,
+                    )
+                }
+
                 if (poll.friendRequests.isNotEmpty()) {
                     val handledIds = VeloxPrefs.getHandledCloudFriendRequestIds(appCtx)
                     val existing = VeloxPrefs.getPendingCloudFriendRequests(appCtx)
@@ -1934,16 +1942,30 @@ class VeloxScreenHostService : Service() {
             }
             if (!acceptedForProcessing) return false
 
-            val clientPubAddr = payload.pubAddr?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-            if (!CloudSignalingClient.isSafePunchTargetAddr(clientPubAddr)) return false
-
-            try {
-                handle.sendPunchToPeer(clientPubAddr)
-            } catch (_: FfiException) {
-                return false
-            } catch (_: RuntimeException) {
-                return false
+            val clientPubAddr = payload.pubAddr?.trim()
+                ?.takeIf { it.isNotEmpty() && CloudSignalingClient.isSafePunchTargetAddr(it) }
+            val clientPubV6 = payload.pubV6?.trim()
+                ?.takeIf { it.isNotEmpty() && CloudSignalingClient.isSafePunchTargetAddr(it) }
+            val punchTargets = buildList {
+                if (clientPubAddr != null) add(clientPubAddr)
+                if (clientPubV6 != null && !clientPubV6.equals(clientPubAddr, ignoreCase = true)) {
+                    add(clientPubV6)
+                }
             }
+            if (punchTargets.isEmpty()) return false
+
+            var anyPunchSent = false
+            for (target in punchTargets) {
+                try {
+                    handle.sendPunchToPeer(target)
+                    anyPunchSent = true
+                } catch (_: FfiException) {
+                    // Best-effort per address family (IPv4 or IPv6); fail only if all fail.
+                } catch (_: RuntimeException) {
+                    // Best-effort per address family.
+                }
+            }
+            if (!anyPunchSent) return false
 
             val nowMs = SystemClock.elapsedRealtime()
             val cachedPub = cachedLiveStunEndpoint

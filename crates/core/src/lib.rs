@@ -21,13 +21,13 @@ pub use abr::QualityProfile;
 pub use audio::{OpusAudioDecoder, OpusAudioEncoder, OpusMonoDecoder, OpusMonoEncoder};
 pub use protocol::{
     decode_gamepad_datagram, decode_mic_datagram, encode_gamepad_datagram, encode_mic_datagram,
-    ChromaMode, CodecId, GamepadState, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC,
-    MAX_GAMEPAD_CONTROLLERS, MAX_MIC_DATAGRAM_LEN, MAX_MIC_OPUS_BYTES, MIC_DATAGRAM_HEADER_LEN,
-    MIC_DATAGRAM_MAGIC,
+    ChromaMode, CodecId, CursorShapeData, GamepadState, GAMEPAD_DATAGRAM_LEN,
+    GAMEPAD_DATAGRAM_MAGIC, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM, MAX_GAMEPAD_CONTROLLERS,
+    MAX_MIC_DATAGRAM_LEN, MAX_MIC_OPUS_BYTES, MIC_DATAGRAM_HEADER_LEN, MIC_DATAGRAM_MAGIC,
 };
 pub use transport::{
-    derive_relay_session_token, resolve_canonical_relay_token, AccessLevel, ConnectedClientInfo,
-    RelayUdpBridge, RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_MAX_PACKET_BYTES,
+    bind_dual_stack_udp, derive_relay_session_token, resolve_canonical_relay_token, AccessLevel,
+    ConnectedClientInfo, RelayUdpBridge, RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_MAX_PACKET_BYTES,
     RELAY_MAX_PAYLOAD_BYTES, RELAY_TOKEN_LEN,
 };
 

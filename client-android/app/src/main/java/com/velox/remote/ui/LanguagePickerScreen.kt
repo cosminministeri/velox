@@ -9,14 +9,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -51,7 +51,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.velox.remote.i18n.I18n
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
+import com.velox.remote.ui.theme.ObsidianCanvasBrush
 import com.velox.remote.ui.theme.VeloxColors
+import com.velox.remote.ui.theme.VeloxCtaGradient
 
 /**
  * Full-screen first-launch language picker matching Velox's Midnight Obsidian + Electric Cyan
@@ -69,26 +73,37 @@ fun LanguagePickerScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(VeloxColors.Obsidian),
+            .background(ObsidianCanvasBrush)
+            .drawBehind {
+                if (size.width <= 0f || size.height <= 0f) return@drawBehind
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            VeloxColors.Cyan.copy(alpha = 0.12f),
+                            VeloxColors.Cyan.copy(alpha = 0.03f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.16f, size.height * 0.08f),
+                        radius = maxOf(size.width, size.height) * 0.62f,
+                    ),
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            VeloxColors.Violet.copy(alpha = 0.09f),
+                            VeloxColors.HyperBlue.copy(alpha = 0.03f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.88f, size.height * 0.14f),
+                        radius = maxOf(size.width, size.height) * 0.54f,
+                    ),
+                )
+            },
         contentAlignment = Alignment.Center,
     ) {
-        // Subtle electric-cyan ambient glow at top of the obsidian backdrop
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(VeloxColors.CyanGlow, Color.Transparent),
-                    center = Offset(size.width * 0.5f, size.height * 0.14f),
-                    radius = maxOf(size.width, size.height) * 0.55f,
-                ),
-                radius = maxOf(size.width, size.height) * 0.55f,
-                center = Offset(size.width * 0.5f, size.height * 0.14f),
-            )
-        }
-
         Column(
             modifier = Modifier
-                .systemBarsPadding()
-                .displayCutoutPadding()
+                .safeDrawingPadding()
                 .widthIn(max = 460.dp)
                 .fillMaxSize()
                 .padding(horizontal = 24.dp, vertical = 20.dp),
@@ -105,8 +120,8 @@ fun LanguagePickerScreen(
                 // Brand badge + Velox title
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = VeloxColors.CyanContainer,
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    color = VeloxColors.GlassCard.copy(alpha = 0.90f),
+                    border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -197,7 +212,7 @@ fun LanguagePickerScreen(
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Brush.horizontalGradient(listOf(VeloxColors.Cyan, VeloxColors.Sky)))
+                    .background(VeloxCtaGradient)
                     .clickable(role = Role.Button) {
                         onLanguageSelected(selectedLang)
                     }
@@ -236,12 +251,13 @@ private fun LanguageOptionCard(
                 selected = isSelected
                 role = Role.RadioButton
             },
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) VeloxColors.CyanContainer else VeloxColors.SlateSurface,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) VeloxColors.Cyan else VeloxColors.SlateBorder,
-        ),
+        shape = RoundedCornerShape(18.dp),
+        color = if (isSelected) VeloxColors.CyanContainer.copy(alpha = 0.85f) else VeloxColors.GlassCard,
+        border = if (isSelected) {
+            BorderStroke(1.4.dp, GlassCardBorderActiveBrush)
+        } else {
+            BorderStroke(1.dp, GlassCardBorderBrush)
+        },
     ) {
         Row(
             modifier = Modifier

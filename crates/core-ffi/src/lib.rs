@@ -15,9 +15,10 @@ use velox_core::audio::{
     MIC_DEFAULT_BITRATE_BPS, MIC_FRAME_PCM_LE_BYTES,
 };
 use velox_core::cloud_signaling::{
-    decrypt_with_inbox_privkey, decrypt_with_shared_secret, derive_mutual_security_code,
-    encrypt_to_inbox_pubkey, encrypt_with_shared_secret, generate_inbox_keypair,
-    generate_owner_token, hash_connect_code, normalize_access_code, validate_punch_target_addr,
+    decrypt_with_inbox_privkey, decrypt_with_shared_secret, decrypt_wol_relay_payload,
+    derive_mutual_security_code, encrypt_to_inbox_pubkey, encrypt_with_shared_secret,
+    encrypt_wol_relay_payload, generate_inbox_keypair, generate_owner_token, hash_connect_code,
+    normalize_access_code, validate_punch_target_addr, CloudWolRelayPayload,
     DEFAULT_CLOUD_SIGNALING_URL,
 };
 use velox_core::file_sync::{
@@ -35,14 +36,14 @@ use velox_core::friends::{
 };
 use velox_core::mdns::{build_mdns_query_packet, parse_mdns_packet, MdnsPacket};
 use velox_core::nat::{
-    discover_public_endpoint_stun, probe_nat_behavior_on_socket, punch_neighbor_targets,
-    NatBehavior, DEFAULT_STUN_SERVERS,
+    discover_public_endpoint_stun, discover_public_ipv6_endpoint_stun,
+    probe_nat_behavior_on_socket, punch_neighbor_targets, NatBehavior, DEFAULT_STUN_SERVERS,
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
     validate_safe_http_url, AndroidAction, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
-    DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind,
-    RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
+    CursorShapeData, DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton,
+    PlatformKind, RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{
@@ -105,6 +106,8 @@ enum ClientCallbackMsg {
     },
     Stats(FfiSessionStats),
     GamepadRumble(FfiGamepadRumble),
+    CursorShape(FfiCursorShape),
+    LaserPing(FfiLaserPing),
     Disconnected(String),
 }
 
@@ -388,6 +391,38 @@ pub struct FfiGamepadRumble {
     pub controller_idx: u8,
     pub large_motor: u8,
     pub small_motor: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCursorShape {
+    pub visible: bool,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub shape_hash: u64,
+    pub rgba: Vec<u8>,
+}
+
+impl From<CursorShapeData> for FfiCursorShape {
+    fn from(value: CursorShapeData) -> Self {
+        Self {
+            visible: value.visible,
+            width: value.width,
+            height: value.height,
+            hotspot_x: value.hotspot_x,
+            hotspot_y: value.hotspot_y,
+            shape_hash: value.shape_hash,
+            rgba: value.rgba,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLaserPing {
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub color_idx: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -843,6 +878,20 @@ pub trait GamepadRumbleCallback: Send + Sync {
     fn on_gamepad_rumble(&self, rumble: FfiGamepadRumble);
 }
 
+/// Optional callback interface for receiving Host -> Client native cursor bitmap updates without
+/// modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait CursorShapeCallback: Send + Sync {
+    fn on_cursor_shape(&self, shape: FfiCursorShape);
+}
+
+/// Optional callback interface for receiving co-op LaserPing pulses from other connected peers
+/// without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait LaserPingCallback: Send + Sync {
+    fn on_laser_ping(&self, ping: FfiLaserPing);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -1016,6 +1065,10 @@ pub struct VeloxClientHandle {
     mic_seq: AtomicU16,
     latest_rumble: Arc<Mutex<Option<FfiGamepadRumble>>>,
     rumble_callback: Arc<Mutex<Option<Arc<dyn GamepadRumbleCallback>>>>,
+    latest_cursor_shape: Arc<Mutex<Option<FfiCursorShape>>>,
+    cursor_shape_callback: Arc<Mutex<Option<Arc<dyn CursorShapeCallback>>>>,
+    latest_laser_ping: Arc<Mutex<Option<FfiLaserPing>>>,
+    laser_ping_callback: Arc<Mutex<Option<Arc<dyn LaserPingCallback>>>>,
     cb_tx: SyncSender<ClientCallbackMsg>,
 }
 
@@ -1142,8 +1195,18 @@ fn finish_client_session(
     let latest_rumble: Arc<Mutex<Option<FfiGamepadRumble>>> = Arc::new(Mutex::new(None));
     let rumble_callback: Arc<Mutex<Option<Arc<dyn GamepadRumbleCallback>>>> =
         Arc::new(Mutex::new(None));
+    let latest_cursor_shape: Arc<Mutex<Option<FfiCursorShape>>> = Arc::new(Mutex::new(None));
+    let cursor_shape_callback: Arc<Mutex<Option<Arc<dyn CursorShapeCallback>>>> =
+        Arc::new(Mutex::new(None));
+    let latest_laser_ping: Arc<Mutex<Option<FfiLaserPing>>> = Arc::new(Mutex::new(None));
+    let laser_ping_callback: Arc<Mutex<Option<Arc<dyn LaserPingCallback>>>> =
+        Arc::new(Mutex::new(None));
     let rumble_cb_thread = Arc::clone(&rumble_callback);
     let latest_rumble_evt = Arc::clone(&latest_rumble);
+    let cursor_cb_thread = Arc::clone(&cursor_shape_callback);
+    let latest_cursor_evt = Arc::clone(&latest_cursor_shape);
+    let laser_cb_thread = Arc::clone(&laser_ping_callback);
+    let latest_laser_evt = Arc::clone(&latest_laser_ping);
     let displays_rx = Arc::clone(&displays);
     let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
@@ -1184,6 +1247,18 @@ fn finish_client_session(
                         let maybe_cb = rumble_cb_thread.lock().ok().and_then(|g| g.clone());
                         if let Some(rcb) = maybe_cb {
                             rcb.on_gamepad_rumble(rumble);
+                        }
+                    }
+                    ClientCallbackMsg::CursorShape(shape) => {
+                        let maybe_cb = cursor_cb_thread.lock().ok().and_then(|g| g.clone());
+                        if let Some(ccb) = maybe_cb {
+                            ccb.on_cursor_shape(shape);
+                        }
+                    }
+                    ClientCallbackMsg::LaserPing(ping) => {
+                        let maybe_cb = laser_cb_thread.lock().ok().and_then(|g| g.clone());
+                        if let Some(lcb) = maybe_cb {
+                            lcb.on_laser_ping(ping);
                         }
                     }
                     ClientCallbackMsg::Disconnected(reason) => {
@@ -1355,6 +1430,28 @@ fn finish_client_session(
                     }
                     let _ = cb_tx.try_send(ClientCallbackMsg::GamepadRumble(rumble));
                 }
+                ClientEvent::CursorShape(shape) => {
+                    let ffi_shape = FfiCursorShape::from(shape);
+                    if let Ok(mut guard) = latest_cursor_evt.lock() {
+                        *guard = Some(ffi_shape.clone());
+                    }
+                    send_reliable_client_cb(&cb_tx, ClientCallbackMsg::CursorShape(ffi_shape));
+                }
+                ClientEvent::LaserPing {
+                    x_norm,
+                    y_norm,
+                    color_idx,
+                } => {
+                    let ping = FfiLaserPing {
+                        x_norm,
+                        y_norm,
+                        color_idx,
+                    };
+                    if let Ok(mut guard) = latest_laser_evt.lock() {
+                        *guard = Some(ping);
+                    }
+                    let _ = cb_tx.try_send(ClientCallbackMsg::LaserPing(ping));
+                }
                 ClientEvent::Disconnected { reason } => {
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
                     break;
@@ -1374,6 +1471,10 @@ fn finish_client_session(
         mic_seq: AtomicU16::new(0),
         latest_rumble,
         rumble_callback,
+        latest_cursor_shape,
+        cursor_shape_callback,
+        latest_laser_ping,
+        laser_ping_callback,
         cb_tx: cb_tx_handle,
     }))
 }
@@ -2408,6 +2509,74 @@ impl VeloxClientHandle {
         self.latest_rumble.lock().ok().and_then(|mut g| g.take())
     }
 
+    pub fn set_cursor_shape_callback(&self, callback: Option<Box<dyn CursorShapeCallback>>) {
+        let has_cb = callback.is_some();
+        if let Ok(mut guard) = self.cursor_shape_callback.lock() {
+            *guard = callback.map(Arc::from);
+        }
+        if has_cb {
+            if let Some(cached) = self
+                .latest_cursor_shape
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+            {
+                if let Err(TrySendError::Full(unsent)) =
+                    self.cb_tx.try_send(ClientCallbackMsg::CursorShape(cached))
+                {
+                    if let Ok(rt) = shared_runtime() {
+                        let tx = self.cb_tx.clone();
+                        rt.spawn_blocking(move || {
+                            let _ = tx.send(unsent);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn poll_cursor_shape(&self) -> Option<FfiCursorShape> {
+        self.latest_cursor_shape
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_laser_ping_callback(&self, callback: Option<Box<dyn LaserPingCallback>>) {
+        if let Ok(mut guard) = self.laser_ping_callback.lock() {
+            *guard = callback.map(Arc::from);
+        }
+    }
+
+    pub fn poll_laser_ping(&self) -> Option<FfiLaserPing> {
+        self.latest_laser_ping
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    pub fn send_laser_ping(
+        &self,
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
+    ) -> Result<(), FfiError> {
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_laser_ping(x_norm, y_norm, color_idx),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_laser_ping timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
     pub fn get_displays(&self) -> Vec<FfiDisplayInfo> {
         self.displays
             .read()
@@ -2478,7 +2647,11 @@ impl VeloxPhoneHostHandle {
             detail: e.to_string(),
         })?;
 
-        let bind_addr = SocketAddr::from(([0, 0, 0, 0], bind_port));
+        let std_sock = velox_core::bind_dual_stack_udp(bind_port)
+            .or_else(|_| std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], bind_port))))
+            .map_err(|e| FfiError::HostError {
+                detail: format!("failed to bind phone host UDP socket on port {bind_port}: {e}"),
+            })?;
         let cfg = HostSessionConfig {
             host_platform: PlatformKind::Android,
             capabilities: DeviceCapabilities {
@@ -2494,7 +2667,7 @@ impl VeloxPhoneHostHandle {
         };
 
         let (server, mut events) = rt
-            .block_on(async { QuicHostServer::bind(bind_addr, identity, cfg) })
+            .block_on(async { QuicHostServer::bind_with_socket(std_sock, identity, cfg).await })
             .map_err(|e| FfiError::HostError {
                 detail: e.to_string(),
             })?;
@@ -2815,7 +2988,8 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::PrivacyModeChanged { .. }
                     | HostEvent::ChromaModeChanged { .. }
                     | HostEvent::GamepadState(_)
-                    | HostEvent::MicAudioPacket { .. } => {}
+                    | HostEvent::MicAudioPacket { .. }
+                    | HostEvent::LaserPing { .. } => {}
                 }
             }
         });
@@ -3970,11 +4144,71 @@ pub fn derive_mutual_security_code_ffi(cert_a: String, cert_b: String) -> String
 }
 
 #[uniffi::export]
+pub fn encrypt_wol_relay_payload_ffi(
+    shared_secret: String,
+    from_id: String,
+    bridge_id: String,
+    wol_id: String,
+    target_mac: String,
+    ts_unix: u64,
+) -> Result<String, FfiError> {
+    let payload = CloudWolRelayPayload {
+        target_mac,
+        ts_unix,
+    };
+    encrypt_wol_relay_payload(&shared_secret, &from_id, &bridge_id, &wol_id, &payload)
+        .map_err(|detail| FfiError::CryptoError { detail })
+}
+
+#[uniffi::export]
+pub fn decrypt_wol_relay_payload_ffi(
+    shared_secret: String,
+    from_id: String,
+    bridge_id: String,
+    wol_id: String,
+    encrypted_b64: String,
+) -> Result<String, FfiError> {
+    const WOL_RELAY_MAX_SKEW_SECS: u64 = 60;
+    let payload = decrypt_wol_relay_payload(
+        &shared_secret,
+        &from_id,
+        &bridge_id,
+        &wol_id,
+        &encrypted_b64,
+    )
+    .map_err(|detail| FfiError::CryptoError { detail })?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if now_unix == 0
+        || payload.ts_unix == 0
+        || now_unix.abs_diff(payload.ts_unix) > WOL_RELAY_MAX_SKEW_SECS
+    {
+        return Err(FfiError::CryptoError {
+            detail: format!(
+                "stale WoL relay payload timestamp (ts_unix={}, max_skew={}s)",
+                payload.ts_unix, WOL_RELAY_MAX_SKEW_SECS
+            ),
+        });
+    }
+    Ok(payload.target_mac)
+}
+
+#[uniffi::export]
 pub fn discover_public_endpoint_stun_ffi(timeout_ms: u32) -> Result<String, FfiError> {
     let clamped_ms = u64::from(timeout_ms.clamp(200, 15_000));
     let addr = discover_public_endpoint_stun(None, Duration::from_millis(clamped_ms)).map_err(
         |detail| FfiError::ConnectionFailed { detail },
     )?;
+    Ok(addr.to_string())
+}
+
+#[uniffi::export]
+pub fn discover_public_ipv6_endpoint_stun_ffi(timeout_ms: u32) -> Result<String, FfiError> {
+    let clamped_ms = u64::from(timeout_ms.clamp(200, 15_000));
+    let addr =
+        discover_public_ipv6_endpoint_stun(DEFAULT_STUN_SERVERS, Duration::from_millis(clamped_ms))
+            .map_err(|detail| FfiError::ConnectionFailed { detail })?;
     Ok(addr.to_string())
 }
 
@@ -5522,6 +5756,244 @@ mod tests {
             server.shutdown().await;
             let _ = relay_sd_tx.send(true);
             let _ = relay_task.await;
+        });
+    }
+
+    #[test]
+    fn ffi_v022_wol_relay_crypto_cursor_shape_and_laser_ping_roundtrip() {
+        // 1. WoL Relay E2E FFI roundtrip & strict AAD / anti-replay / MAC checks.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let ct = encrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-abc-123".to_owned(),
+            "02-1a-2b-3c-4d-5e".to_owned(),
+            now_unix,
+        )
+        .expect("encrypt wol relay ffi");
+        let mac = decrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-abc-123".to_owned(),
+            ct.clone(),
+        )
+        .expect("decrypt wol relay ffi");
+        assert_eq!(mac, "02:1A:2B:3C:4D:5E");
+
+        // Stale authenticated timestamp (> 60s old) MUST be rejected to block cloud replay attacks.
+        let stale_ct = encrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-stale-123".to_owned(),
+            "02:1A:2B:3C:4D:5E".to_owned(),
+            now_unix.saturating_sub(120),
+        )
+        .expect("encrypt stale wol relay ffi");
+        assert!(decrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-stale-123".to_owned(),
+            stale_ct,
+        )
+        .is_err());
+
+        // Wrong AAD or secret MUST fail.
+        assert!(decrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-wrong".to_owned(),
+            ct,
+        )
+        .is_err());
+        // Broadcast/invalid MAC MUST fail before encryption.
+        assert!(encrypt_wol_relay_payload_ffi(
+            "SUPER-SECRET-80BIT".to_owned(),
+            "VLX-SRC".to_owned(),
+            "VLX-BRIDGE".to_owned(),
+            "wol-abc-123".to_owned(),
+            "FF:FF:FF:FF:FF:FF".to_owned(),
+            now_unix,
+        )
+        .is_err());
+
+        // 2. End-to-end CursorShape (cached + live) and LaserPing over FFI VeloxClientHandle.
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(
+                &self,
+                _root_name: String,
+                _saved_path: String,
+                _files_count: u32,
+            ) {
+            }
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, fp, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("host identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                "127.0.0.1:0".parse().expect("bind"),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            server.set_max_clients(4);
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        let cached_shape = CursorShapeData {
+            visible: true,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            shape_hash: 0xCAFE_1234,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+        };
+        rt.block_on(async {
+            server
+                .send_cursor_shape(cached_shape.clone())
+                .await
+                .expect("cache initial shape");
+        });
+
+        let c1 = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(fp.clone()),
+            Some(pin.clone()),
+            "Android-One".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("c1 connect");
+
+        let c2 = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(fp),
+            Some(pin),
+            "Android-Two".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("c2 connect");
+
+        let cursor_seen: Arc<Mutex<Option<FfiCursorShape>>> = Arc::new(Mutex::new(None));
+        struct CaptureCursor(Arc<Mutex<Option<FfiCursorShape>>>);
+        impl CursorShapeCallback for CaptureCursor {
+            fn on_cursor_shape(&self, shape: FfiCursorShape) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = Some(shape);
+                }
+            }
+        }
+        c1.set_cursor_shape_callback(Some(Box::new(CaptureCursor(Arc::clone(&cursor_seen)))));
+
+        let laser_seen: Arc<Mutex<Option<FfiLaserPing>>> = Arc::new(Mutex::new(None));
+        struct CaptureLaser(Arc<Mutex<Option<FfiLaserPing>>>);
+        impl LaserPingCallback for CaptureLaser {
+            fn on_laser_ping(&self, ping: FfiLaserPing) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = Some(ping);
+                }
+            }
+        }
+        c2.set_laser_ping_callback(Some(Box::new(CaptureLaser(Arc::clone(&laser_seen)))));
+
+        // Wait for initial cached cursor to arrive via callback.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if cursor_seen.lock().ok().and_then(|g| g.clone()).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cursor_seen.lock().ok().and_then(|g| g.clone()),
+            Some(FfiCursorShape::from(cached_shape))
+        );
+
+        // Invalid color_idx >= 8 fails cleanly.
+        assert!(c1.send_laser_ping(1000, 2000, 8).is_err());
+
+        // Valid LaserPing from c1 reaches Host AND c2 callback!
+        c1.send_laser_ping(12_345, 54_321, 5)
+            .expect("send_laser_ping");
+
+        let expected_ping = FfiLaserPing {
+            x_norm: 12_345,
+            y_norm: 54_321,
+            color_idx: 5,
+        };
+        let p_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < p_deadline {
+            if laser_seen.lock().ok().and_then(|g| *g).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            laser_seen.lock().ok().and_then(|g| *g),
+            Some(expected_ping)
+        );
+        assert_eq!(c2.poll_laser_ping(), Some(expected_ping));
+
+        let host_saw_ping = rt.block_on(async {
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::LaserPing {
+                        client_name,
+                        x_norm: 12_345,
+                        y_norm: 54_321,
+                        color_idx: 5,
+                    })) if client_name == "Android-One" => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(host_saw_ping, "host must receive LaserPing from Android-One");
+
+        c1.disconnect();
+        c2.disconnect();
+        rt.block_on(async {
+            server.shutdown().await;
         });
     }
 }

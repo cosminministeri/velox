@@ -21,14 +21,17 @@ import androidx.core.content.FileProvider
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
+import com.velox.remote.ffi.CursorShapeCallback
 import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiCursorShape
 import com.velox.remote.ffi.FfiDisplayInfo
 import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiFileTransferStatus
 import com.velox.remote.ffi.FfiGamepadRumble
 import com.velox.remote.ffi.FfiGamepadState
 import com.velox.remote.ffi.FfiHostTelemetry
+import com.velox.remote.ffi.FfiLaserPing
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteDirListing
@@ -39,6 +42,7 @@ import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
 import com.velox.remote.ffi.GamepadRumbleCallback
+import com.velox.remote.ffi.LaserPingCallback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
@@ -415,6 +419,18 @@ internal object FileSyncStorage {
 }
 
 /**
+ * Active transient laser pointer ping rendered on the stream canvas.
+ * [createdAtMs] uses monotonic [SystemClock.elapsedRealtime].
+ */
+data class ActiveLaserPing(
+    val id: Long,
+    val xNorm: Int,
+    val yNorm: Int,
+    val colorIdx: Int,
+    val createdAtMs: Long,
+)
+
+/**
  * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
  * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]) plus Ag-Sync
  * bidirectional file/project transfer and remote PC browsing.
@@ -428,23 +444,27 @@ class ActiveClientSession private constructor(
 ) {
     internal val sessionId: Long = nextSessionId.incrementAndGet()
     private val closed = AtomicBoolean(false)
+    private val intentionalDisconnect = AtomicBoolean(false)
     private val lastKeyframeRequestMs = AtomicLong(0L)
     private val lastDisplaySwitchMs = AtomicLong(0L)
     private val transferOpActive = AtomicBoolean(false)
     private val stagingCancelled = AtomicBoolean(false)
     private val listDirRequestSeq = AtomicLong(0L)
+    private val laserPingIdGen = AtomicLong(1L)
     private val sinkLock = Any()
     private val micLock = Any()
     private val ptsLock = Any()
     private val muteLock = Any()
     private val hostVolumeLock = Any()
     private val stageLock = Any()
+    private val laserPingLock = Any()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlMutex = Mutex()
     private var ptsEpochUs: Long = 0L
     private var lastRawPtsUs: Long = -1L
     private var pendingHostVolume: Pair<Int, Boolean>? = null
     private var volumeSendRunning: Boolean = false
+    private var laserPingPruneJob: Job? = null
 
     @Volatile
     private var appContext: Context? = null
@@ -544,6 +564,15 @@ class ActiveClientSession private constructor(
     private val _transferNotice = MutableStateFlow<String?>(null)
     val transferNotice: StateFlow<String?> = _transferNotice.asStateFlow()
 
+    private val _cursorShape = MutableStateFlow<FfiCursorShape?>(null)
+    val cursorShape: StateFlow<FfiCursorShape?> = _cursorShape.asStateFlow()
+
+    private val _laserPings = MutableStateFlow<List<ActiveLaserPing>>(emptyList())
+    val laserPings: StateFlow<List<ActiveLaserPing>> = _laserPings.asStateFlow()
+
+    private val _lastDisconnectWasNetworkDrop = MutableStateFlow(false)
+    val lastDisconnectWasNetworkDrop: StateFlow<Boolean> = _lastDisconnectWasNetworkDrop.asStateFlow()
+
     val isClosed: Boolean
         get() = closed.get()
 
@@ -625,6 +654,17 @@ class ActiveClientSession private constructor(
 
         override fun onDisconnected(reason: String) {
             val cleaned = reason.trim().ifEmpty { tr("Connessione chiusa dall'host") }
+            val wasNetworkDrop = !intentionalDisconnect.get() &&
+                !closed.get() &&
+                !isExplicitOrAuthDisconnectReason(reason) &&
+                !isExplicitOrAuthDisconnectReason(cleaned)
+            _lastDisconnectWasNetworkDrop.value = wasNetworkDrop
+            _cursorShape.value = null
+            synchronized(laserPingLock) {
+                _laserPings.value = emptyList()
+                laserPingPruneJob?.cancel()
+                laserPingPruneJob = null
+            }
             _disconnectReason.value = cleaned
             stopMicCapture()
             silenceAndDetachRumbleCallback()
@@ -1662,6 +1702,125 @@ class ActiveClientSession private constructor(
     }
 
     /**
+     * Sends a collaborative laser pointer ping at normalized screen coordinates (`0..65535`)
+     * with color index `0..7` off the main thread (`Dispatchers.IO`), appending the local ping
+     * immediately for 0 ms visual feedback without blocking UI gestures.
+     */
+    fun sendLaserPing(xNorm: Int, yNorm: Int, colorIdx: Int = 0): Boolean {
+        if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) return false
+        val clampedX = xNorm.coerceIn(0, 65_535)
+        val clampedY = yNorm.coerceIn(0, 65_535)
+        val clampedColor = colorIdx.coerceIn(0, MAX_LASER_COLOR_IDX)
+        appendLaserPing(
+            xNorm = clampedX,
+            yNorm = clampedY,
+            colorIdx = clampedColor,
+        )
+        sessionScope.launch {
+            if (closed.get() || !::handle.isInitialized) return@launch
+            try {
+                handle.sendLaserPing(
+                    xNorm = clampedX.toUShort(),
+                    yNorm = clampedY.toUShort(),
+                    colorIdx = clampedColor.toUByte(),
+                )
+            } catch (_: FfiException) {
+                // Best-effort transient laser ping send.
+            } catch (_: IllegalStateException) {
+                // Handle already destroyed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+        }
+        return true
+    }
+
+    private fun attachVisualCallbacks(clientHandle: VeloxClientHandle) {
+        try {
+            clientHandle.setCursorShapeCallback(
+                object : CursorShapeCallback {
+                    override fun onCursorShape(shape: FfiCursorShape) {
+                        if (closed.get()) return
+                        _cursorShape.value = shape
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setLaserPingCallback(
+                object : LaserPingCallback {
+                    override fun onLaserPing(ping: FfiLaserPing) {
+                        if (closed.get()) return
+                        appendLaserPing(
+                            xNorm = ping.xNorm.toInt(),
+                            yNorm = ping.yNorm.toInt(),
+                            colorIdx = ping.colorIdx.toInt(),
+                        )
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+    }
+
+    private fun appendLaserPing(xNorm: Int, yNorm: Int, colorIdx: Int) {
+        if (closed.get()) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val entry = ActiveLaserPing(
+            id = laserPingIdGen.getAndIncrement(),
+            xNorm = xNorm.coerceIn(0, 65_535),
+            yNorm = yNorm.coerceIn(0, 65_535),
+            colorIdx = colorIdx.coerceIn(0, MAX_LASER_COLOR_IDX),
+            createdAtMs = nowMs,
+        )
+        synchronized(laserPingLock) {
+            if (closed.get()) return
+            val kept = _laserPings.value.filter { nowMs - it.createdAtMs <= LASER_PING_TTL_MS }
+            _laserPings.value = (kept + entry).takeLast(MAX_ACTIVE_LASER_PINGS)
+            if (laserPingPruneJob?.isActive != true) {
+                laserPingPruneJob = sessionScope.launch { runLaserPingPruneLoop() }
+            }
+        }
+    }
+
+    private suspend fun runLaserPingPruneLoop() {
+        while (true) {
+            val waitMs = synchronized(laserPingLock) {
+                if (closed.get()) {
+                    _laserPings.value = emptyList()
+                    laserPingPruneJob = null
+                    return
+                }
+                val nowMs = SystemClock.elapsedRealtime()
+                val current = _laserPings.value
+                val kept = current.filter { nowMs - it.createdAtMs <= LASER_PING_TTL_MS }
+                if (kept.size != current.size) {
+                    _laserPings.value = kept
+                }
+                val oldest = kept.minOfOrNull { it.createdAtMs }
+                if (oldest == null) {
+                    laserPingPruneJob = null
+                    return
+                }
+                ((oldest + LASER_PING_PRUNE_DELAY_MS) - nowMs).coerceAtLeast(LASER_PING_MIN_WAIT_MS)
+            }
+            delay(waitMs)
+        }
+    }
+
+    private fun isExplicitOrAuthDisconnectReason(reason: String): Boolean {
+        val lower = reason.lowercase(Locale.ROOT)
+        return NON_NETWORK_DROP_REASON_TOKENS.any { token -> lower.contains(token) }
+    }
+
+    /**
      * Attaches or clears the native [GamepadRumbleCallback] delivering host force-feedback packets.
      */
     fun setGamepadRumbleCallback(callback: GamepadRumbleCallback?) {
@@ -2111,6 +2270,14 @@ class ActiveClientSession private constructor(
      * and closes the native QUIC session cleanly. Idempotent.
      */
     fun closeSession() {
+        intentionalDisconnect.set(true)
+        _lastDisconnectWasNetworkDrop.value = false
+        _cursorShape.value = null
+        synchronized(laserPingLock) {
+            _laserPings.value = emptyList()
+            laserPingPruneJob?.cancel()
+            laserPingPruneJob = null
+        }
         val firstClose: Boolean
         val decoderToRelease: HardwareDecoder?
         val audioToRelease: AudioPlayer?
@@ -2144,6 +2311,20 @@ class ActiveClientSession private constructor(
         if (!firstClose) return
         clearSessionRuntimeState()
         if (::handle.isInitialized) {
+            try {
+                handle.setCursorShapeCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setLaserPingCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
             try {
                 handle.setGamepadRumbleCallback(null)
             } catch (_: IllegalStateException) {
@@ -2218,6 +2399,43 @@ class ActiveClientSession private constructor(
         private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31
+        private const val LASER_PING_TTL_MS = 1_900L
+        private const val LASER_PING_PRUNE_DELAY_MS = 1_950L
+        private const val LASER_PING_MIN_WAIT_MS = 50L
+        private const val MAX_ACTIVE_LASER_PINGS = 16
+        private const val MAX_LASER_COLOR_IDX = 7
+        private val NON_NETWORK_DROP_REASON_TOKENS = listOf(
+            "rifiutat",
+            "kick",
+            "espuls",
+            "auth",
+            "pin",
+            "bloccat",
+            "rejected",
+            "kicked",
+            "unauthorized",
+            "denied",
+            "invalid",
+            "banned",
+            "rate limit",
+            "too many failed",
+            "certificate",
+            "fingerprint",
+            "approval timed out",
+            "another approval prompt",
+            "host paused",
+            "host shutdown",
+            "host client limit reached",
+            "no active user session",
+            "approvazione richiesta sul telefono",
+            "replaced by new session",
+            "protocol mismatch",
+            "condivisione schermo non attiva",
+            "disconnesso dall'host",
+            "disconnected by host",
+            "viewer closed",
+            "client closed",
+        )
 
         private val nextSessionId = AtomicLong(0L)
 
@@ -2433,17 +2651,38 @@ class ActiveClientSession private constructor(
                 hostLabel = hostLabel,
                 initialProfile = profile,
             )
-            val clientHandle = VeloxClientHandle.connectWithPunchSocket(
-                punchSocket = punchSocket,
-                host = host,
-                port = port.coerceIn(1, 65_535).toUShort(),
-                certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
-                pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
-                clientName = clientName.trim().ifEmpty { "Velox Android" },
-                preferredCodec = preferredCodec,
-                profile = profile,
-                callback = session.callback,
-            )
+            val targetIsIpv6 = host.contains(':')
+            val punchIsIpv6 = try {
+                punchSocket.publicAddr().trim().startsWith('[')
+            } catch (_: RuntimeException) {
+                false
+            }
+            // Direct 0-hop IPv6 target with an IPv4 punchSocket binds a fresh IPv6 socket instead
+            // of failing IP family validation on the pre-bound IPv4 NAT pinhole socket.
+            val clientHandle = if (targetIsIpv6 && !punchIsIpv6) {
+                VeloxClientHandle.connect(
+                    host = host,
+                    port = port.coerceIn(1, 65_535).toUShort(),
+                    certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
+                    pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                    clientName = clientName.trim().ifEmpty { "Velox Android" },
+                    preferredCodec = preferredCodec,
+                    profile = profile,
+                    callback = session.callback,
+                )
+            } else {
+                VeloxClientHandle.connectWithPunchSocket(
+                    punchSocket = punchSocket,
+                    host = host,
+                    port = port.coerceIn(1, 65_535).toUShort(),
+                    certSha256 = certSha256?.trim()?.takeIf { it.isNotEmpty() },
+                    pairingCode = pairingCode?.trim()?.takeIf { it.isNotEmpty() },
+                    clientName = clientName.trim().ifEmpty { "Velox Android" },
+                    preferredCodec = preferredCodec,
+                    profile = profile,
+                    callback = session.callback,
+                )
+            }
             return finalizeConnectedSession(
                 session = session,
                 clientHandle = clientHandle,
@@ -2511,6 +2750,8 @@ class ActiveClientSession private constructor(
             appCtx: Context?,
             preResolvedReceiveDir: File?,
         ): ActiveClientSession {
+            session.intentionalDisconnect.set(false)
+            session._lastDisconnectWasNetworkDrop.value = false
             if (appCtx != null) {
                 session.appContext = appCtx
                 defaultAppContext = appCtx
@@ -2526,6 +2767,7 @@ class ActiveClientSession private constructor(
             val welcomeInfo = try {
                 clientHandle.welcome()
             } catch (e: RuntimeException) {
+                session.intentionalDisconnect.set(true)
                 session.closed.set(true)
                 session.sessionScope.cancel()
                 try {
@@ -2542,6 +2784,7 @@ class ActiveClientSession private constructor(
             }
             session.handle = clientHandle
             session.welcome = welcomeInfo
+            session.attachVisualCallbacks(clientHandle)
             session._activeCodec.value = welcomeInfo.selectedCodec
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight

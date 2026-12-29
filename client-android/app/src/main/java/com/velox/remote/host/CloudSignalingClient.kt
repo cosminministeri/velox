@@ -20,8 +20,11 @@ import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.decryptWithInboxPrivkeyFfi
 import com.velox.remote.ffi.decryptWithSharedSecretFfi
 import com.velox.remote.ffi.deriveMutualSecurityCodeFfi
+import com.velox.remote.ffi.deriveVeloxId
+import com.velox.remote.ffi.discoverPublicIpv6EndpointStunFfi
 import com.velox.remote.ffi.encryptToInboxPubkeyFfi
 import com.velox.remote.ffi.encryptWithSharedSecretFfi
+import com.velox.remote.ffi.encryptWolRelayPayloadFfi
 import com.velox.remote.ffi.hashConnectCodeFfi
 import com.velox.remote.ffi.normalizeAccessCodeFfi
 import com.velox.remote.i18n.I18n
@@ -83,11 +86,19 @@ data class CloudRawPunchItem(
     val createdAt: Long,
 )
 
+data class CloudRawWolItem(
+    val wolId: String,
+    val fromVeloxId: String,
+    val encryptedPayload: String,
+    val createdAt: Long,
+)
+
 data class CloudInboxPollResult(
     val friendRequests: List<PendingCloudFriendRequest>,
     val friendResponses: List<CloudFriendResponseItem>,
     val punches: List<CloudRawPunchItem>,
     val needsReregister: Boolean = false,
+    val wolRequests: List<CloudRawWolItem> = emptyList(),
 )
 
 data class DecryptedConnectCode(
@@ -102,7 +113,19 @@ data class DecryptedConnectCode(
     val pubAddr: String?,
     val port: Int,
     val pin: String,
+    val pubV6: String? = null,
 ) {
+    /**
+     * Ordered direct P2P endpoints (`lanIp`, `tailscaleIp`, 0-hop `pubV6`, `pubAddr`).
+     */
+    fun directConnectCandidates(): List<String> = CloudSignalingClient.buildDirectConnectCandidates(
+        lanIp = lanIp,
+        tailscaleIp = tailscaleIp,
+        pubV6 = pubV6,
+        pubAddr = pubAddr,
+        defaultPort = port,
+    )
+
     override fun toString(): String =
         "DecryptedConnectCode(veloxId=$veloxId, hostName=$hostName, hostOs=$hostOs, port=$port)"
 }
@@ -114,7 +137,19 @@ data class DecryptedPunchPayload(
     val port: Int,
     val tsUnix: Long,
     val pin: String?,
-)
+    val pubV6: String? = null,
+) {
+    /**
+     * Ordered direct P2P endpoints (`lanIp`, `tailscaleIp`, 0-hop `pubV6`, `pubAddr`).
+     */
+    fun directConnectCandidates(): List<String> = CloudSignalingClient.buildDirectConnectCandidates(
+        lanIp = lanIp,
+        tailscaleIp = tailscaleIp,
+        pubV6 = pubV6,
+        pubAddr = pubAddr,
+        defaultPort = port,
+    )
+}
 
 sealed interface CloudRegisterResult {
     data class Ok(val veloxId: String, val userTag: String, val online: Boolean) : CloudRegisterResult
@@ -156,6 +191,8 @@ object CloudSignalingClient {
     private const val PUNCH_WAIT_TIMEOUT_MS = 9_000L
     private const val PUNCH_POLL_INTERVAL_MS = 350L
     private const val PUNCH_FRESHNESS_WINDOW_SEC = 60L
+    private const val IPV6_STUN_TIMEOUT_MS = 900u
+    private const val MAX_WOL_RELAY_ITEMS = 16
     private const val CTX_CONNECT_CODE = "velox-connect-code-v1"
     private const val CTX_PUNCH = "velox-punch-v1"
     private const val CTX_PUNCH_ACK = "velox-punch-ack-v1"
@@ -659,14 +696,19 @@ object CloudSignalingClient {
             }
         }
 
-        // 3. Parse raw incoming punches (punch_acks are polled via dedicated GET /api/v1/punch-ack)
+        // 3. Parse raw incoming punches & remote WoL relay requests (punch_acks use GET /api/v1/punch-ack)
         val punches = parseRawPunchList(obj.optJSONArray("punches"))
+        val wolRequests = parseRawWolList(obj.optJSONArray("wol_requests"))
+        if (wolRequests.isNotEmpty()) {
+            AndroidFriendInbox.dispatchWolRequestsIfReady(cleanMyId, wolRequests)
+        }
 
         CloudInboxPollResult(
             friendRequests = reqList,
             friendResponses = respList,
             punches = punches,
             needsReregister = false,
+            wolRequests = wolRequests,
         )
     }
 
@@ -730,9 +772,11 @@ object CloudSignalingClient {
         }
         if (codeHash.length != 64) return@withContext false
 
+        val cleanPort = port.coerceIn(1, 65_535)
+        val pubV6 = discoverPublicIpv6BestEffort(cleanPort)
         val cleanName = VeloxPrefs.sanitizeDisplayText(hostName, 64) ?: "Velox Android"
         val cleanTag = VeloxPrefs.sanitizeUserTag(userTag)
-        val innerJson = JSONObject()
+        val innerObj = JSONObject()
             .put("velox_id", cleanId)
             .put("user_tag", cleanTag ?: JSONObject.NULL)
             .put("host_name", cleanName)
@@ -741,9 +785,12 @@ object CloudSignalingClient {
             .put("lan_ip", lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("tailscale_ip", tailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("pub_addr", pubAddr?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
-            .put("port", port.coerceIn(1, 65_535))
+            .put("port", cleanPort)
             .put("pin", normalizedPin)
-            .toString()
+        if (pubV6 != null) {
+            innerObj.put("pub_v6", pubV6)
+        }
+        val innerJson = innerObj.toString()
 
         val encryptedPayload = try {
             encryptWithSharedSecretFfi(normalizedPin, CTX_CONNECT_CODE, codeHash, innerJson)
@@ -824,6 +871,7 @@ object CloudSignalingClient {
             ?.lowercase(Locale.US) ?: "windows"
         val port = inner.optInt("port", DEFAULT_PORT).takeIf { it in 1..65_535 } ?: DEFAULT_PORT
 
+        val safePubV6 = inner.optNonNullString("pub_v6")?.takeIf { isSafePunchTargetAddr(it) }
         DecryptedConnectCode(
             veloxId = veloxId,
             userTag = VeloxPrefs.sanitizeUserTag(inner.optNonNullString("user_tag")),
@@ -836,6 +884,7 @@ object CloudSignalingClient {
             pubAddr = inner.optNonNullString("pub_addr"),
             port = port,
             pin = normalizedPin,
+            pubV6 = safePubV6,
         )
     }
 
@@ -883,14 +932,19 @@ object CloudSignalingClient {
 
         val punchId = generateRandomHexId(12)
         val nowUnix = System.currentTimeMillis() / 1_000L
-        val innerJson = JSONObject()
+        val cleanLocalPort = localPort.coerceIn(1, 65_535)
+        val myPubV6 = discoverPublicIpv6BestEffort(cleanLocalPort)
+        val innerObj = JSONObject()
             .put("pub_addr", myPubAddr)
             .put("lan_ip", lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("tailscale_ip", tailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
-            .put("port", localPort.coerceIn(1, 65_535))
+            .put("port", cleanLocalPort)
             .put("ts_unix", nowUnix)
             .put("pin", pinOpt?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
-            .toString()
+        if (myPubV6 != null) {
+            innerObj.put("pub_v6", myPubV6)
+        }
+        val innerJson = innerObj.toString()
 
         // Exact AAD byte-for-byte identical to Windows: "$fromVeloxId:$targetVeloxId:$punchId"
         val punchAad = "$cleanFromId:$cleanTargetId:$punchId"
@@ -958,19 +1012,33 @@ object CloudSignalingClient {
                             null
                         }
                         val parsed = decryptedJson?.let(::parsePunchPayloadJson)
-                        val hostPubAddr = parsed?.pubAddr?.trim()?.takeIf { it.isNotEmpty() }
-                        if (hostPubAddr != null &&
-                            isSafePunchTargetAddr(hostPubAddr) &&
-                            isPunchTimestampFresh(parsed.tsUnix)
-                        ) {
-                            try {
-                                punchSocket.sendPunchBurst(hostPubAddr)
-                            } catch (_: FfiException) {
-                                // Still return hostPubAddr so QUIC handshake can attempt over the same socket.
-                            } catch (_: RuntimeException) {
-                                // Best-effort punch burst.
+                        if (parsed != null && isPunchTimestampFresh(parsed.tsUnix)) {
+                            val hostPubAddr = parsed.pubAddr?.trim()
+                                ?.takeIf { it.isNotEmpty() && isSafePunchTargetAddr(it) }
+                            val hostPubV6 = parsed.pubV6?.trim()
+                                ?.takeIf { it.isNotEmpty() && isSafePunchTargetAddr(it) }
+                            val socketIsV6 = myPubAddr.startsWith('[')
+                            if (hostPubAddr != null && hostPubAddr.startsWith('[') == socketIsV6) {
+                                try {
+                                    punchSocket.sendPunchBurst(hostPubAddr)
+                                } catch (_: FfiException) {
+                                    // Still return hostPubAddr so QUIC handshake can attempt over the same socket.
+                                } catch (_: RuntimeException) {
+                                    // Best-effort punch burst.
+                                }
                             }
-                            return@withContext hostPubAddr
+                            val preferDirectV6 = hostPubV6 != null &&
+                                (
+                                    hostPubAddr == null ||
+                                        (
+                                            myPubV6 != null &&
+                                                runCatching { punchSocket.natIsSymmetric() }.getOrDefault(false)
+                                            )
+                                    )
+                            val selected = if (preferDirectV6) hostPubV6 else (hostPubAddr ?: hostPubV6)
+                            if (selected != null) {
+                                return@withContext selected
+                            }
                         }
                     }
                 }
@@ -1055,14 +1123,19 @@ object CloudSignalingClient {
         }
 
         val nowUnix = System.currentTimeMillis() / 1_000L
-        val innerJson = JSONObject()
+        val cleanPort = port.coerceIn(1, 65_535)
+        val pubV6 = discoverPublicIpv6BestEffort(cleanPort)
+        val innerObj = JSONObject()
             .put("pub_addr", hostPubAddr?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("lan_ip", lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("tailscale_ip", tailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
-            .put("port", port.coerceIn(1, 65_535))
+            .put("port", cleanPort)
             .put("ts_unix", nowUnix)
             .put("pin", JSONObject.NULL)
-            .toString()
+        if (pubV6 != null) {
+            innerObj.put("pub_v6", pubV6)
+        }
+        val innerJson = innerObj.toString()
 
         // Exact AAD byte-for-byte identical to Windows: "$hostVeloxId:$clientVeloxId:$punchId"
         val aad = "$cleanHostId:$cleanClientId:$cleanPunchId"
@@ -1086,6 +1159,247 @@ object CloudSignalingClient {
         val res = postJson("$cleanBase/api/v1/punch-ack", body) ?: return@withContext false
         if (res.statusCode !in 200..299) return@withContext false
         parseJsonObjectSafe(res.body)?.optBoolean("ok", false) == true
+    }
+
+    /**
+     * Sends a zero-knowledge E2E-encrypted Remote Wake-on-LAN request (`POST /api/v1/wol-relay`)
+     * through an online saved friend device acting as a LAN WoL bridge.
+     *
+     * Returns [Result.success] containing the chosen bridge friend's display name on HTTP 200 `{ok:true}`.
+     */
+    suspend fun sendWolRelayViaOnlineFriend(
+        context: Context,
+        targetMac: String,
+        excludeVeloxId: String? = null,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext ?: context
+        I18n.init(appCtx)
+
+        if (!VeloxPrefs.isCloudSignalingEnabled(appCtx)) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Cloud Signaling disattivato nelle impostazioni.")),
+            )
+        }
+        val cleanMac = targetMac.trim()
+        if (cleanMac.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException(tr("Indirizzo MAC non valido.")),
+            )
+        }
+        val baseUrl = VeloxPrefs.normalizeCloudSignalingUrl(VeloxPrefs.getCloudSignalingUrl(appCtx))
+            ?: return@withContext Result.failure(
+                IllegalStateException(tr("URL Cloud Signaling non valido.")),
+            )
+
+        val certSha = VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.length == 64 }
+            ?: return@withContext Result.failure(
+                IllegalStateException(tr("Identità locale non pronta per il ponte WoL.")),
+            )
+        val myVeloxId = try {
+            deriveVeloxId(certSha).trim().uppercase(Locale.US)
+        } catch (_: LinkageError) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Core nativo non pronto.")),
+            )
+        } catch (_: RuntimeException) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Identità locale non pronta per il ponte WoL.")),
+            )
+        }
+        if (myVeloxId.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Identità locale non pronta per il ponte WoL.")),
+            )
+        }
+        val ownerToken = VeloxPrefs.getOrCreateCloudOwnerToken(appCtx).trim()
+        if (ownerToken.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Identità locale non pronta per il ponte WoL.")),
+            )
+        }
+
+        val excludeId = excludeVeloxId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        val seenIds = HashSet<String>()
+        val candidates = VeloxPrefs.getSavedFriends(appCtx).filter { friend ->
+            val id = friend.veloxId.trim().uppercase(Locale.US)
+            id.startsWith("VLX-") &&
+                id != myVeloxId &&
+                id != excludeId &&
+                friend.friendSecret.trim().isNotEmpty() &&
+                seenIds.add(id)
+        }
+        if (candidates.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Nessun dispositivo amico disponibile come ponte WoL.")),
+            )
+        }
+
+        val candidateIds = candidates.map { it.veloxId.trim().uppercase(Locale.US) }
+        var presence = fetchPresence(baseUrl, myVeloxId, ownerToken, candidateIds)
+        if (presence.isEmpty()) {
+            val inboxKeypair = try {
+                VeloxPrefs.getOrCreateInboxKeypair(appCtx)
+            } catch (_: FfiException) {
+                null
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (inboxKeypair != null) {
+                val deviceName = VeloxPrefs.getDeviceName(appCtx)
+                val userTag = VeloxPrefs.getOrCreateUserTag(appCtx, certSha, deviceName)
+                register(
+                    baseUrl = baseUrl,
+                    veloxId = myVeloxId,
+                    userTag = userTag,
+                    displayName = deviceName,
+                    certSha256 = certSha,
+                    inboxPubkey = inboxKeypair.publicKeyB64,
+                    ownerToken = ownerToken,
+                    accepting = VeloxScreenHostService.isRunning.value,
+                    os = "android",
+                )
+                presence = fetchPresence(baseUrl, myVeloxId, ownerToken, candidateIds)
+            }
+        }
+
+        val onlineCandidates = candidates
+            .filter { presence[it.veloxId.trim().uppercase(Locale.US)]?.online == true }
+            .sortedBy { if (it.os.equals("windows", ignoreCase = true)) 0 else 1 }
+        val selectedBridges = if (onlineCandidates.isNotEmpty()) {
+            onlineCandidates
+        } else if (presence.values.any { it.online }) {
+            listOf(candidates.first())
+        } else {
+            return@withContext Result.failure(
+                IllegalStateException(tr("Nessun dispositivo amico online per inoltrare l'accensione.")),
+            )
+        }
+
+        var lastErrorMsg = tr("Impossibile contattare il server Cloud Velox.")
+        for (bridge in selectedBridges) {
+            val bridgeId = bridge.veloxId.trim().uppercase(Locale.US)
+            val sharedSecret = bridge.friendSecret.trim()
+            val wolId = generateRandomHexId(16)
+            val tsUnix = (System.currentTimeMillis() / 1_000L).coerceAtLeast(1L)
+
+            val encryptedPayload = try {
+                encryptWolRelayPayloadFfi(
+                    sharedSecret = sharedSecret,
+                    fromId = myVeloxId,
+                    bridgeId = bridgeId,
+                    wolId = wolId,
+                    targetMac = cleanMac,
+                    tsUnix = tsUnix.toULong(),
+                )
+            } catch (_: FfiException) {
+                return@withContext Result.failure(
+                    IllegalArgumentException(tr("Indirizzo MAC non valido o cifratura WoL fallita.")),
+                )
+            } catch (_: LinkageError) {
+                return@withContext Result.failure(
+                    IllegalStateException(tr("Core nativo non pronto.")),
+                )
+            } catch (_: RuntimeException) {
+                return@withContext Result.failure(
+                    IllegalStateException(tr("Errore cifratura richiesta WoL.")),
+                )
+            }
+
+            val body = JSONObject()
+                .put("from_velox_id", myVeloxId)
+                .put("owner_token", ownerToken)
+                .put("wol_id", wolId)
+                .put("bridge_velox_id", bridgeId)
+                .put("encrypted_payload", encryptedPayload)
+
+            val res = postJson("$baseUrl/api/v1/wol-relay", body)
+            if (res == null) {
+                return@withContext Result.failure(
+                    IOException(tr("Impossibile contattare il server Cloud Velox.")),
+                )
+            }
+            val obj = parseJsonObjectSafe(res.body)
+            if (res.statusCode in 200..299 && obj?.optBoolean("ok", false) == true) {
+                val bridgeLabel = VeloxPrefs.sanitizeDisplayText(bridge.name, 64) ?: bridgeId
+                return@withContext Result.success(bridgeLabel)
+            }
+            val errCode = obj?.optNonNullString("error") ?: "http_${res.statusCode}"
+            if (errCode == "bridge_not_found") {
+                lastErrorMsg = tr("Nessun dispositivo amico online per inoltrare l'accensione.")
+                continue
+            }
+            lastErrorMsg = when (errCode) {
+                "rate_limited" -> tr("Troppi tentativi: attendi un minuto.")
+                "peer_not_registered", "unauthorized" -> tr("Registrazione cloud in aggiornamento: riprova tra un istante.")
+                else -> trf("Inoltro WoL non riuscito (%s).", errCode)
+            }
+            return@withContext Result.failure(IllegalStateException(lastErrorMsg))
+        }
+
+        Result.failure(IllegalStateException(lastErrorMsg))
+    }
+
+    /**
+     * Builds deduplicated direct P2P endpoint candidates (`lanIp`, `tailscaleIp`, direct 0-hop
+     * `pubV6`, `pubAddr`) with strict validation on `pubV6` and `pubAddr`.
+     */
+    fun buildDirectConnectCandidates(
+        lanIp: String?,
+        tailscaleIp: String?,
+        pubV6: String?,
+        pubAddr: String?,
+        defaultPort: Int = DEFAULT_PORT,
+    ): List<String> {
+        val cleanPort = defaultPort.coerceIn(1, 65_535)
+        val out = ArrayList<String>(4)
+        val seen = HashSet<String>(4)
+
+        fun addHostOrEndpoint(raw: String?, requireSafePunch: Boolean) {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val formatted = if (trimmed.startsWith('[')) {
+                if (trimmed.contains("]:")) trimmed else "$trimmed:$cleanPort"
+            } else if (trimmed.count { it == ':' } == 1) {
+                trimmed
+            } else if (trimmed.contains(':')) {
+                "[$trimmed]:$cleanPort"
+            } else {
+                "$trimmed:$cleanPort"
+            }
+            if (requireSafePunch && !isSafePunchTargetAddr(formatted)) return
+            if (seen.add(formatted.lowercase(Locale.US))) {
+                out.add(formatted)
+            }
+        }
+
+        addHostOrEndpoint(lanIp, requireSafePunch = false)
+        addHostOrEndpoint(tailscaleIp, requireSafePunch = false)
+        addHostOrEndpoint(pubV6, requireSafePunch = true)
+        addHostOrEndpoint(pubAddr, requireSafePunch = true)
+        return out
+    }
+
+    private fun discoverPublicIpv6BestEffort(listenPort: Int? = null): String? {
+        val raw = runCatching { discoverPublicIpv6EndpointStunFfi(IPV6_STUN_TIMEOUT_MS) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val candidate = if (listenPort != null && listenPort in 1..65_535 && raw.startsWith('[')) {
+            val closeIdx = raw.indexOf(']')
+            if (closeIdx > 1) {
+                "${raw.substring(0, closeIdx + 1)}:$listenPort"
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+        return candidate.takeIf { isSafePunchTargetAddr(it) }
     }
 
     /**
@@ -1346,6 +1660,7 @@ object CloudSignalingClient {
     private fun parsePunchPayloadJson(raw: String): DecryptedPunchPayload? {
         val obj = parseJsonObjectSafe(raw) ?: return null
         val port = obj.optInt("port", DEFAULT_PORT).takeIf { it in 1..65_535 } ?: DEFAULT_PORT
+        val safePubV6 = obj.optNonNullString("pub_v6")?.takeIf { isSafePunchTargetAddr(it) }
         return DecryptedPunchPayload(
             pubAddr = obj.optNonNullString("pub_addr"),
             lanIp = obj.optNonNullString("lan_ip"),
@@ -1353,7 +1668,32 @@ object CloudSignalingClient {
             port = port,
             tsUnix = obj.optLong("ts_unix", 0L).coerceAtLeast(0L),
             pin = obj.optNonNullString("pin"),
+            pubV6 = safePubV6,
         )
+    }
+
+    private fun parseRawWolItem(obj: JSONObject?): CloudRawWolItem? {
+        if (obj == null) return null
+        val wolId = obj.optNonNullString("wol_id") ?: return null
+        val fromId = obj.optNonNullString("from_velox_id")?.uppercase(Locale.US) ?: return null
+        val enc = obj.optNonNullString("encrypted_payload") ?: return null
+        val createdAt = obj.optLong("created_at", 0L).coerceAtLeast(0L)
+        return CloudRawWolItem(
+            wolId = wolId,
+            fromVeloxId = fromId,
+            encryptedPayload = enc,
+            createdAt = createdAt,
+        )
+    }
+
+    private fun parseRawWolList(arr: JSONArray?): List<CloudRawWolItem> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<CloudRawWolItem>(minOf(arr.length(), MAX_WOL_RELAY_ITEMS))
+        for (i in 0 until minOf(arr.length(), MAX_WOL_RELAY_ITEMS)) {
+            val item = parseRawWolItem(arr.optJSONObject(i)) ?: continue
+            out.add(item)
+        }
+        return out
     }
 
     private fun parseRawPunchItem(obj: JSONObject?): CloudRawPunchItem? {
@@ -1483,7 +1823,7 @@ object CloudSignalingClient {
         https.instanceFollowRedirects = false
         https.useCaches = false
         https.setRequestProperty("Accept", "application/json")
-        https.setRequestProperty("User-Agent", "Velox-Android/0.21.0")
+        https.setRequestProperty("User-Agent", "Velox-Android/0.22.0")
         for ((k, v) in headers) {
             https.setRequestProperty(k, v)
         }

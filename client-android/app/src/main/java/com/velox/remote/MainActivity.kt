@@ -118,6 +118,8 @@ object PendingShareBridge {
 class MainActivity : ComponentActivity() {
 
     private var activeSession by mutableStateOf<ActiveClientSession?>(null)
+    private var lastReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
+    private var pendingHomeMessage by mutableStateOf<String?>(null)
     private var pendingQuickClipboardSend: Boolean = false
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gamepadController by lazy { GamepadController(applicationContext) }
@@ -129,6 +131,8 @@ class MainActivity : ComponentActivity() {
         if (activeSession == null && retainedSession != null) {
             activeSession = retainedSession
             retainedSession = null
+            lastReconnectFactory = retainedReconnectFactory
+            retainedReconnectFactory = null
         }
         activeSession?.let {
             it.initializeContext(applicationContext)
@@ -162,24 +166,58 @@ class MainActivity : ComponentActivity() {
                 } else if (currentSession == null) {
                     ConnectScreen(
                         onSessionConnected = { newSession ->
+                            pendingHomeMessage = null
                             newSession.initializeContext(applicationContext)
                             val previous = activeSession
                             if (previous != null && previous !== newSession) {
                                 activeSession = null
-                                closeSessionAsync(previous)
+                                closeSessionAsync(previous, clearTileAndHistory = false)
                             }
                             activeSession = newSession
                             liveSessionRef = newSession
                             syncQuickSettingsTile(newSession)
                             dispatchPendingShareToSession(newSession)
                         },
+                        onRegisterReconnectFactory = { factory ->
+                            lastReconnectFactory = factory
+                        },
+                        externalErrorMessage = pendingHomeMessage,
+                        onConsumeExternalError = { pendingHomeMessage = null },
                     )
                 } else {
                     key(currentSession) {
                         StreamScreen(
                             session = currentSession,
                             gamepadController = gamepadController,
+                            onReconnectAttempt = lastReconnectFactory,
+                            onReconnectSucceeded = { reconnectedSession ->
+                                pendingHomeMessage = null
+                                reconnectedSession.initializeContext(applicationContext)
+                                val previous = activeSession
+                                activeSession = reconnectedSession
+                                liveSessionRef = reconnectedSession
+                                syncQuickSettingsTile(reconnectedSession)
+                                if (previous != null && previous !== reconnectedSession) {
+                                    closeSessionAsync(previous, clearTileAndHistory = false)
+                                }
+                            },
+                            onReconnectExitWithMessage = { exitMessage ->
+                                lastReconnectFactory = null
+                                retainedReconnectFactory = null
+                                if (exitMessage.isNotBlank()) {
+                                    pendingHomeMessage = exitMessage
+                                }
+                                if (activeSession === currentSession) {
+                                    activeSession = null
+                                }
+                                if (liveSessionRef === currentSession) {
+                                    liveSessionRef = null
+                                }
+                                closeSessionAsync(currentSession)
+                            },
                             onExitStream = {
+                                lastReconnectFactory = null
+                                retainedReconnectFactory = null
                                 if (activeSession === currentSession) {
                                     activeSession = null
                                 }
@@ -290,12 +328,18 @@ class MainActivity : ComponentActivity() {
         if (session != null) {
             if (isChangingConfigurations) {
                 retainedSession = session
+                retainedReconnectFactory = lastReconnectFactory
             } else {
                 if (retainedSession === session) {
                     retainedSession = null
                 }
+                retainedReconnectFactory = null
+                lastReconnectFactory = null
                 closeSessionAsync(session)
             }
+        } else if (!isChangingConfigurations) {
+            retainedReconnectFactory = null
+            lastReconnectFactory = null
         }
         super.onDestroy()
     }
@@ -587,11 +631,14 @@ class MainActivity : ComponentActivity() {
         return raw
     }
 
-    private fun closeSessionAsync(session: ActiveClientSession) {
+    private fun closeSessionAsync(
+        session: ActiveClientSession,
+        clearTileAndHistory: Boolean = true,
+    ) {
         if (liveSessionRef === session) {
             liveSessionRef = null
         }
-        if (activeSession == null && liveSessionRef == null) {
+        if (clearTileAndHistory && activeSession == null && liveSessionRef == null) {
             syncQuickSettingsTile(null)
             ClipboardHistoryStore.clear()
         }
@@ -617,6 +664,7 @@ class MainActivity : ComponentActivity() {
         private const val MAX_SHARED_TEXT_CHARS = 2_097_152
         private const val MAX_SHARED_TEXT_UTF8_BYTES = 2_097_152
         private var retainedSession: ActiveClientSession? = null
+        private var retainedReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
 
         @Volatile
         private var liveSessionRef: ActiveClientSession? = null

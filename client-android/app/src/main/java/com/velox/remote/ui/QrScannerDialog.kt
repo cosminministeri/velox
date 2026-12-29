@@ -41,6 +41,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,7 +59,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -75,6 +75,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size as ComposeSize
@@ -87,6 +88,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -110,7 +112,10 @@ import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import com.velox.remote.i18n.tr
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
+import com.velox.remote.ui.theme.VeloxCtaGradient
 import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -339,8 +344,8 @@ fun QrScannerDialog(
             ) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = VeloxColors.Obsidian.copy(alpha = 0.78f),
-                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                    color = VeloxColors.GlassCard.copy(alpha = 0.86f),
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
                     Text(
                         text = tr("Scansiona QR"),
@@ -372,11 +377,11 @@ fun QrScannerDialog(
                             color = if (flashEnabled) {
                                 VeloxColors.CyanContainer.copy(alpha = 0.94f)
                             } else {
-                                VeloxColors.Obsidian.copy(alpha = 0.82f)
+                                VeloxColors.GlassCard.copy(alpha = 0.86f)
                             },
                             border = BorderStroke(
                                 width = 1.dp,
-                                color = if (flashEnabled) VeloxColors.Cyan else VeloxColors.SlateBorder,
+                                brush = if (flashEnabled) GlassCardBorderActiveBrush else GlassCardBorderBrush,
                             ),
                         ) {
                             Box(
@@ -409,8 +414,8 @@ fun QrScannerDialog(
                             .widthIn(min = 48.dp)
                             .semantics { contentDescription = closeScannerDesc },
                         shape = RoundedCornerShape(24.dp),
-                        color = VeloxColors.Obsidian.copy(alpha = 0.86f),
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                        color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
                         Box(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -465,8 +470,8 @@ fun QrScannerDialog(
 
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = VeloxColors.Obsidian.copy(alpha = 0.84f),
-                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                        color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                     ) {
                         Text(
                             text = tr("Punta la fotocamera sul QR Code di Velox"),
@@ -621,9 +626,9 @@ private fun ScannerFallbackCard(
             .padding(24.dp)
             .fillMaxWidth()
             .widthIn(max = 400.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = VeloxColors.SlateSurface,
-        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+        shape = RoundedCornerShape(20.dp),
+        color = VeloxColors.GlassCard,
+        border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
             modifier = Modifier
@@ -665,21 +670,20 @@ private fun ScannerFallbackCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Button(
-                    onClick = onPrimaryClick,
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VeloxColors.Cyan,
-                        contentColor = VeloxColors.CyanDeep,
-                    ),
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(VeloxCtaGradient)
+                        .clickable(role = Role.Button, onClick = onPrimaryClick)
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = primaryLabel,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = VeloxColors.CyanDeep,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

@@ -6,11 +6,13 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
 import androidx.core.content.ContextCompat
@@ -19,7 +21,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -30,6 +34,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +62,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -67,19 +73,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -98,6 +111,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -109,11 +123,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.bridge.ActiveLaserPing
 import com.velox.remote.bridge.ClipboardSync
 import com.velox.remote.bridge.FileSyncStorage
 import com.velox.remote.bridge.VeloxPrefs
-import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
+import com.velox.remote.ffi.FfiCursorShape
 import com.velox.remote.ffi.FfiGamepadRumble
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiPlatform
@@ -128,12 +143,28 @@ import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.TouchControllerState
 import com.velox.remote.input.VideoViewportGeometry
 import com.velox.remote.input.veloxTouchInput
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.video.HardwareDecoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+/**
+ * Signals a non-retryable host refusal (e.g. paused host, auth rejection, cert mismatch)
+ * during transparent roaming auto-reconnect.
+ */
+internal class TerminalReconnectException(message: String) : Exception(message)
 
 /**
  * Full-screen hardware-accelerated remote streaming UI.
@@ -148,6 +179,9 @@ fun StreamScreen(
     onExitStream: () -> Unit,
     modifier: Modifier = Modifier,
     gamepadController: GamepadController? = null,
+    onReconnectAttempt: (suspend () -> Result<ActiveClientSession>)? = null,
+    onReconnectSucceeded: (ActiveClientSession) -> Unit = {},
+    onReconnectExitWithMessage: (String) -> Unit = { onExitStream() },
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -157,6 +191,7 @@ fun StreamScreen(
     val welcome = session.welcome
     val stats by session.stats.collectAsState()
     val disconnectReason by session.disconnectReason.collectAsState()
+    val lastDisconnectWasNetworkDrop by session.lastDisconnectWasNetworkDrop.collectAsState()
     val qualityProfile by session.qualityProfile.collectAsState()
     val videoSize by session.videoSize.collectAsState()
     val activeCodec by session.activeCodec.collectAsState()
@@ -174,6 +209,19 @@ fun StreamScreen(
     val remoteDirListing by session.remoteDirListing.collectAsState()
     val remoteDirLoading by session.remoteDirLoading.collectAsState()
     val transferNotice by session.transferNotice.collectAsState()
+    val cursorShape by session.cursorShape.collectAsState()
+    val laserPings by session.laserPings.collectAsState()
+
+    val cursorBitmapEntry = remember(
+        cursorShape?.shapeHash,
+        cursorShape?.visible,
+        cursorShape?.width,
+        cursorShape?.height,
+        cursorShape?.hotspotX,
+        cursorShape?.hotspotY,
+    ) {
+        decodeCursorShapeBitmap(cursorShape)
+    }
 
     LaunchedEffect(session, context) {
         session.initializeContext(context)
@@ -194,10 +242,22 @@ fun StreamScreen(
     var showFileTransferSheet by remember(session) { mutableStateOf(false) }
     var smartExcludeEnabled by remember { mutableStateOf(true) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
+    var laserModeEnabled by remember(session) { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
     var handleDockedRight by remember(session) { mutableStateOf(true) }
     var handleVerticalFraction by remember(session) { mutableFloatStateOf(0.10f) }
+
+    // Transparent Wi-Fi <-> 5G Roaming Auto-Reconnect state
+    var userInitiatedDisconnect by remember(session) { mutableStateOf(false) }
+    var reconnectCancelled by remember(session) { mutableStateOf(false) }
+    var reconnectExhausted by remember(session) { mutableStateOf(false) }
+    var reconnectAttemptNumber by remember(session) { mutableIntStateOf(1) }
+    var reconnectActive by remember(session) { mutableStateOf(false) }
+
+    val latestOnReconnectAttempt by rememberUpdatedState(onReconnectAttempt)
+    val latestOnReconnectSucceeded by rememberUpdatedState(onReconnectSucceeded)
+    val latestOnReconnectExitWithMessage by rememberUpdatedState(onReconnectExitWithMessage)
 
     val pickFilesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -257,8 +317,91 @@ fun StreamScreen(
     val latestReleaseStickyModifiers by rememberUpdatedState(releaseStickyModifiers)
 
     val exitStreamSafely: () -> Unit = {
+        userInitiatedDisconnect = true
+        reconnectActive = false
         latestReleaseStickyModifiers()
         onExitStream()
+    }
+
+    val cancelReconnectAndExit: () -> Unit = {
+        reconnectCancelled = true
+        reconnectActive = false
+        latestReleaseStickyModifiers()
+        latestOnReconnectExitWithMessage(tr("Riconnessione annullata."))
+    }
+
+    val shouldAutoReconnect = disconnectReason != null &&
+        lastDisconnectWasNetworkDrop &&
+        !userInitiatedDisconnect &&
+        !reconnectCancelled &&
+        !reconnectExhausted &&
+        onReconnectAttempt != null
+
+    // Automatic backoff reconnect (1s -> 2s -> 4s -> 6s) on unexpected Wi-Fi <-> 5G drops ONLY.
+    LaunchedEffect(shouldAutoReconnect, session) {
+        if (!shouldAutoReconnect) {
+            reconnectActive = false
+            return@LaunchedEffect
+        }
+        val factory = latestOnReconnectAttempt
+        if (factory == null) {
+            reconnectActive = false
+            return@LaunchedEffect
+        }
+        reconnectActive = true
+        showControlsPanel = false
+        showImeBar = false
+        showFileTransferSheet = false
+        showDisconnectConfirm = false
+        laserModeEnabled = false
+
+        for (attempt in 1..RECONNECT_BACKOFF_MS.size) {
+            reconnectAttemptNumber = attempt
+            delay(RECONNECT_BACKOFF_MS[attempt - 1])
+            if (!isActive || reconnectCancelled || userInitiatedDisconnect) {
+                return@LaunchedEffect
+            }
+            val result = try {
+                factory.invoke()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+            if (result.isSuccess) {
+                val newSession = result.getOrThrow()
+                if (!isActive || reconnectCancelled || userInitiatedDisconnect) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        newSession.closeSession()
+                    }
+                    return@LaunchedEffect
+                }
+                reconnectActive = false
+                latestReleaseStickyModifiers()
+                latestOnReconnectSucceeded(newSession)
+                return@LaunchedEffect
+            } else {
+                val err = result.exceptionOrNull()
+                if (err is TerminalReconnectException) {
+                    reconnectActive = false
+                    reconnectExhausted = true
+                    latestReleaseStickyModifiers()
+                    latestOnReconnectExitWithMessage(
+                        err.message?.takeIf { it.isNotBlank() } ?: tr("Riconnessione non riuscita."),
+                    )
+                    return@LaunchedEffect
+                }
+            }
+        }
+
+        if (isActive && !reconnectCancelled && !userInitiatedDisconnect) {
+            reconnectActive = false
+            reconnectExhausted = true
+            latestReleaseStickyModifiers()
+            latestOnReconnectExitWithMessage(
+                tr("Connessione persa: impossibile riconnettersi dopo 4 tentativi."),
+            )
+        }
     }
 
     // Ensure sticky modifiers are released whenever StreamScreen leaves composition.
@@ -513,19 +656,22 @@ fun StreamScreen(
         }
     }
 
-    // System back button: exit immediately if disconnected, close panels/sheets/IME first, otherwise confirm disconnect.
+    // System back button: cancel reconnect or exit if disconnected, close panels/sheets/IME/Laser first, otherwise confirm disconnect.
     BackHandler {
         when {
+            reconnectActive || shouldAutoReconnect -> cancelReconnectAndExit()
             disconnectReason != null -> exitStreamSafely()
             showFileTransferSheet -> showFileTransferSheet = false
             showControlsPanel -> showControlsPanel = false
             showImeBar -> showImeBar = false
+            laserModeEnabled -> laserModeEnabled = false
             else -> showDisconnectConfirm = true
         }
     }
 
     val effectiveShowImeBar = showImeBar && disconnectReason == null
     val effectiveShowControlsPanel = showControlsPanel && disconnectReason == null
+    val isReconnectingOverlay = reconnectActive || shouldAutoReconnect
 
     Box(
         modifier = modifier
@@ -550,9 +696,122 @@ fun StreamScreen(
                 )
             }
             val latestGeometry by rememberUpdatedState(geometry)
+            val imeZoomState = remember(session) { ImeAutoZoomState() }
+            val imeZoomScope = rememberCoroutineScope()
+            val imeBottomPx = WindowInsets.ime.getBottom(density)
+            val cutoutBottomPx = WindowInsets.displayCutout.getBottom(density)
+            val imeBarExtraPx = if (effectiveShowImeBar) with(density) { 68.dp.toPx() } else 0f
+
+            DisposableEffect(imeZoomState) {
+                onDispose {
+                    imeZoomState.activeAnimJob?.cancel()
+                }
+            }
 
             LaunchedEffect(geometry) {
-                touchState.clampToGeometry(geometry)
+                imeZoomState.isProgrammaticUpdate = true
+                try {
+                    touchState.clampToGeometry(geometry)
+                    if (imeZoomState.autoZoomActive) {
+                        imeZoomState.lastAppliedScale = touchState.scale
+                        imeZoomState.lastAppliedPanX = touchState.panX
+                        imeZoomState.lastAppliedPanY = touchState.panY
+                    }
+                } finally {
+                    imeZoomState.isProgrammaticUpdate = false
+                }
+            }
+
+            // Detect manual user pinch-to-zoom while IME auto-zoom is active.
+            LaunchedEffect(touchState.scale, touchState.panX, touchState.panY) {
+                if (imeZoomState.autoZoomActive &&
+                    !imeZoomState.isProgrammaticUpdate &&
+                    !imeZoomState.userModifiedManually
+                ) {
+                    val drifted = abs(touchState.scale - imeZoomState.lastAppliedScale) > 0.02f ||
+                        abs(touchState.panX - imeZoomState.lastAppliedPanX) > 4f ||
+                        abs(touchState.panY - imeZoomState.lastAppliedPanY) > 4f
+                    if (drifted) {
+                        imeZoomState.userModifiedManually = true
+                        imeZoomState.activeAnimJob?.cancel()
+                    }
+                }
+            }
+
+            // Smart Auto-Zoom & Pan when soft keyboard opens (> 120px) and gentle restore when it closes (0px).
+            LaunchedEffect(imeBottomPx, effectiveShowImeBar, disconnectReason) {
+                if (disconnectReason != null) {
+                    imeZoomState.activeAnimJob?.cancel()
+                    return@LaunchedEffect
+                }
+                if (imeBottomPx > IME_AUTO_ZOOM_OPEN_THRESHOLD_PX) {
+                    if (!imeZoomState.wasImeOpen) {
+                        imeZoomState.wasImeOpen = true
+                        imeZoomState.autoZoomActive = true
+                        imeZoomState.userModifiedManually = false
+                        imeZoomState.savedScale = touchState.scale
+                        imeZoomState.savedPanX = touchState.panX
+                        imeZoomState.savedPanY = touchState.panY
+                        imeZoomState.lastAppliedScale = touchState.scale
+                        imeZoomState.lastAppliedPanX = touchState.panX
+                        imeZoomState.lastAppliedPanY = touchState.panY
+                    }
+                    if (imeZoomState.autoZoomActive && !imeZoomState.userModifiedManually) {
+                        // Brief settle debounce so Android IME slide-up reaches final keyboard height.
+                        delay(90L)
+                        if (!imeZoomState.autoZoomActive || imeZoomState.userModifiedManually) {
+                            return@LaunchedEffect
+                        }
+                        val geom = latestGeometry
+                        val targetScale = maxOf(imeZoomState.savedScale, IME_AUTO_ZOOM_MIN_SCALE)
+                            .coerceAtMost(TouchControllerState.MAX_SCALE)
+                        val effectiveImePx = (imeBottomPx - cutoutBottomPx).coerceAtLeast(0).toFloat()
+                        val visibleBottomPx = (geom.viewportHeight - effectiveImePx - imeBarExtraPx)
+                            .coerceAtLeast(geom.viewportHeight * 0.22f)
+                        val targetScreenX = geom.centerX
+                        val targetScreenY = visibleBottomPx * 0.5f
+                        val unzoomedX = geom.letterboxLeft +
+                            touchState.cursorXNorm.coerceIn(0f, 1f) * geom.fittedWidth
+                        val unzoomedY = geom.letterboxTop +
+                            touchState.cursorYNorm.coerceIn(0f, 1f) * geom.fittedHeight
+                        val targetPanX = targetScreenX - geom.centerX -
+                            (unzoomedX - geom.centerX) * targetScale
+                        val targetPanY = targetScreenY - geom.centerY -
+                            (unzoomedY - geom.centerY) * targetScale
+
+                        imeZoomState.activeAnimJob?.cancel()
+                        imeZoomState.activeAnimJob = imeZoomScope.launch {
+                            animateTouchTransform(
+                                touchState = touchState,
+                                imeZoomState = imeZoomState,
+                                targetScale = targetScale,
+                                targetPanX = targetPanX,
+                                targetPanY = targetPanY,
+                                geometryProvider = { latestGeometry },
+                            )
+                        }
+                    }
+                } else if (imeBottomPx == 0 && imeZoomState.wasImeOpen) {
+                    imeZoomState.wasImeOpen = false
+                    val shouldRestore = imeZoomState.autoZoomActive && !imeZoomState.userModifiedManually
+                    val restoreScale = imeZoomState.savedScale
+                    val restorePanX = imeZoomState.savedPanX
+                    val restorePanY = imeZoomState.savedPanY
+                    imeZoomState.autoZoomActive = false
+                    imeZoomState.activeAnimJob?.cancel()
+                    if (shouldRestore) {
+                        imeZoomState.activeAnimJob = imeZoomScope.launch {
+                            animateTouchTransform(
+                                touchState = touchState,
+                                imeZoomState = imeZoomState,
+                                targetScale = restoreScale,
+                                targetPanX = restorePanX,
+                                targetPanY = restorePanY,
+                                geometryProvider = { latestGeometry },
+                            )
+                        }
+                    }
+                }
             }
 
             val fittedWidthDp = with(density) { geometry.fittedWidth.toDp() }
@@ -634,8 +893,10 @@ fun StreamScreen(
                     ),
             )
 
-            // Crisp virtual cursor overlay in Trackpad mode
+            // 0ms remote host cursor shape (or crisp fallback arrow) in Trackpad mode
             if (touchState.inputMode == InputMode.TRACKPAD) {
+                val videoPixelScale = (geometry.fittedWidth / videoSize.first.coerceAtLeast(1).toFloat()) *
+                    touchState.scale
                 VirtualCursorOverlay(
                     cursorPos = touchState.videoNormToScreen(
                         xNorm = touchState.cursorXNorm,
@@ -643,6 +904,43 @@ fun StreamScreen(
                         geometry = geometry,
                     ),
                     isDragging = touchState.isDraggingLeftButton,
+                    cursorVisible = cursorShape?.visible ?: true,
+                    cursorBitmap = cursorBitmapEntry,
+                    videoPixelScale = videoPixelScale,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // Co-op Laser Pointer tap interceptor (works even in View-Only mode)
+            if (laserModeEnabled && disconnectReason == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(session, laserModeEnabled) {
+                            detectTapGestures(
+                                onTap = { tapOffset ->
+                                    val norm = touchState.screenToVideoNorm(tapOffset, latestGeometry)
+                                    val xNorm = (norm.x.coerceIn(0f, 1f) * 65_535f)
+                                        .roundToInt()
+                                        .coerceIn(0, 65_535)
+                                    val yNorm = (norm.y.coerceIn(0f, 1f) * 65_535f)
+                                        .roundToInt()
+                                        .coerceIn(0, 65_535)
+                                    if (session.sendLaserPing(xNorm, yNorm, 0)) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                },
+                            )
+                        },
+                )
+            }
+
+            // Co-op Laser Ping expanding ring animations (0% overhead when list is empty)
+            if (laserPings.isNotEmpty()) {
+                LaserPingOverlay(
+                    pings = laserPings,
+                    touchState = touchState,
+                    geometry = geometry,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -677,7 +975,7 @@ fun StreamScreen(
                 dockedRight = handleDockedRight,
                 verticalFraction = handleVerticalFraction,
                 panelOpen = effectiveShowControlsPanel,
-                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled,
+                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled || laserModeEnabled,
                 micActive = micEnabled,
                 isZoomed = touchState.isZoomed,
                 zoomScale = touchState.scale,
@@ -689,6 +987,50 @@ fun StreamScreen(
                 onResetZoom = { touchState.resetZoom() },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+
+        // Discreet 1-tap exit pill while Co-op Laser Pointer mode is active
+        AnimatedVisibility(
+            visible = laserModeEnabled && disconnectReason == null && !effectiveShowControlsPanel && !isReconnectingOverlay,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                )
+                .padding(top = if (showStatsHud) 48.dp else 12.dp, start = 16.dp, end = 16.dp),
+        ) {
+            val disableLaserDesc = tr("Disattiva modalità Laser")
+            Surface(
+                onClick = { laserModeEnabled = false },
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .semantics { contentDescription = disableLaserDesc },
+                shape = RoundedCornerShape(999.dp),
+                color = VeloxColors.GlassCard.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(VeloxColors.Cyan, CircleShape),
+                    )
+                    Text(
+                        text = tr("Laser attivo · Chiudi"),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = VeloxColors.CyanOnContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
 
         // Quick Controls Panel opened by tapping the floating handle (tap outside to dismiss)
@@ -792,6 +1134,8 @@ fun StreamScreen(
                             onOpenUrlOnPc = { url ->
                                 session.sendOpenUrl(url)
                             },
+                            laserModeEnabled = laserModeEnabled,
+                            onToggleLaserMode = { laserModeEnabled = !laserModeEnabled },
                             onDisconnectClick = {
                                 showImeBar = false
                                 showFileTransferSheet = false
@@ -901,6 +1245,66 @@ fun StreamScreen(
             )
         }
 
+        // Transparent Wi-Fi <-> 5G Roaming floating Obsidian Glass reconnect pill
+        AnimatedVisibility(
+            visible = isReconnectingOverlay,
+            enter = fadeIn() + scaleIn(initialScale = 0.95f),
+            exit = fadeOut() + scaleOut(targetScale = 0.95f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                )
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+                shadowElevation = 10.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.2.dp,
+                        color = VeloxColors.Cyan,
+                    )
+                    Text(
+                        text = trf("Riconnessione in corso… (%d/4)", reconnectAttemptNumber),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Surface(
+                        onClick = cancelReconnectAndExit,
+                        modifier = Modifier.heightIn(min = 40.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = VeloxColors.RoseContainer,
+                        border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = tr("Annulla"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.RoseOnContainer,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Confirm disconnect modal overlay
         if (showDisconnectConfirm && disconnectReason == null) {
             StreamModalOverlay(
@@ -917,8 +1321,8 @@ fun StreamScreen(
             )
         }
 
-        // Remote disconnection overlay
-        if (disconnectReason != null) {
+        // Remote disconnection overlay (only for non-network-drop or exhausted/cancelled disconnects)
+        if (disconnectReason != null && !isReconnectingOverlay) {
             StreamModalOverlay(
                 title = tr("Sessione terminata"),
                 body = disconnectReason ?: tr("Disconnesso dall'host."),
@@ -1006,8 +1410,8 @@ private fun FloatingVeloxHandleLayer(
                         contentDescription = resetZoomDesc
                     },
                 shape = RoundedCornerShape(24.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.84f),
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                color = VeloxColors.GlassCard.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Box(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -1123,8 +1527,12 @@ private fun FloatingVeloxHandleLayer(
                     }
                 },
             shape = CircleShape,
-            color = VeloxColors.Obsidian.copy(alpha = bgAlpha),
-            border = BorderStroke(1.25.dp, borderColor),
+            color = VeloxColors.GlassCard.copy(alpha = bgAlpha),
+            border = if (panelOpen || isDragging || hasActiveBadge) {
+                BorderStroke(1.25.dp, GlassCardBorderActiveBrush)
+            } else {
+                BorderStroke(1.25.dp, borderColor)
+            },
             shadowElevation = 6.dp,
         ) {
             Box(
@@ -1194,8 +1602,12 @@ private fun Context.findStreamActivity(): Activity? {
 private fun VirtualCursorOverlay(
     cursorPos: Offset,
     isDragging: Boolean,
+    cursorVisible: Boolean,
+    cursorBitmap: CursorBitmapEntry?,
+    videoPixelScale: Float,
     modifier: Modifier = Modifier,
 ) {
+    if (!cursorVisible) return
     Canvas(modifier = modifier) {
         val x = cursorPos.x
         val y = cursorPos.y
@@ -1213,6 +1625,26 @@ private fun VirtualCursorOverlay(
                 center = Offset(x, y),
                 style = Stroke(width = 2.dp.toPx()),
             )
+        }
+
+        if (cursorBitmap != null) {
+            val safeVideoScale = if (videoPixelScale.isFinite() && videoPixelScale > 0f) {
+                videoPixelScale
+            } else {
+                1f
+            }
+            val drawScale = maxOf(safeVideoScale, density * 0.80f).coerceIn(1f, 3.5f)
+            val dstWidth = (cursorBitmap.width * drawScale).roundToInt().coerceAtLeast(1)
+            val dstHeight = (cursorBitmap.height * drawScale).roundToInt().coerceAtLeast(1)
+            val dstLeft = (x - cursorBitmap.hotspotX * drawScale).roundToInt()
+            val dstTop = (y - cursorBitmap.hotspotY * drawScale).roundToInt()
+            drawImage(
+                image = cursorBitmap.imageBitmap,
+                dstOffset = IntOffset(dstLeft, dstTop),
+                dstSize = IntSize(dstWidth, dstHeight),
+                filterQuality = FilterQuality.Medium,
+            )
+            return@Canvas
         }
 
         val s = 18.dp.toPx()
@@ -1237,6 +1669,242 @@ private fun VirtualCursorOverlay(
             color = if (isDragging) VeloxColors.Cyan else VeloxColors.TextPrimary,
         )
     }
+}
+
+@Composable
+private fun LaserPingOverlay(
+    pings: List<ActiveLaserPing>,
+    touchState: TouchControllerState,
+    geometry: VideoViewportGeometry,
+    modifier: Modifier = Modifier,
+) {
+    val latestPings by rememberUpdatedState(pings)
+    var elapsedNowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var wallNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(pings) {
+        while (isActive) {
+            val curElapsed = SystemClock.elapsedRealtime()
+            val curWall = System.currentTimeMillis()
+            elapsedNowMs = curElapsed
+            wallNowMs = curWall
+            val anyAlive = latestPings.any { ping ->
+                val refNow = if (ping.createdAtMs >= WALL_CLOCK_EPOCH_THRESHOLD_MS) curWall else curElapsed
+                (refNow - ping.createdAtMs) < LASER_PING_DURATION_MS
+            }
+            if (!anyAlive) break
+            withFrameNanos { }
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        val curElapsed = elapsedNowMs
+        val curWall = wallNowMs
+        for (ping in pings) {
+            val refNow = if (ping.createdAtMs >= WALL_CLOCK_EPOCH_THRESHOLD_MS) curWall else curElapsed
+            val ageMs = (refNow - ping.createdAtMs).coerceAtLeast(0L)
+            if (ageMs >= LASER_PING_DURATION_MS) continue
+
+            val progress = (ageMs.toFloat() / LASER_PING_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+            val eased = 1f - (1f - progress) * (1f - progress)
+            val fade = (1f - progress).coerceIn(0f, 1f)
+
+            val normX = (ping.xNorm.toFloat() / 65_535f).coerceIn(0f, 1f)
+            val normY = (ping.yNorm.toFloat() / 65_535f).coerceIn(0f, 1f)
+            val screenPos = touchState.videoNormToScreen(normX, normY, geometry)
+            if (!screenPos.x.isFinite() || !screenPos.y.isFinite()) continue
+
+            val ringColor = LASER_PING_PALETTE[ping.colorIdx.floorMod(LASER_PING_PALETTE.size)]
+
+            // Soft radial center glow
+            val glowRadius = (16.dp + 12.dp * eased).toPx()
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        ringColor.copy(alpha = fade * 0.36f),
+                        Color.Transparent,
+                    ),
+                    center = screenPos,
+                    radius = glowRadius.coerceAtLeast(1f),
+                ),
+                radius = glowRadius,
+                center = screenPos,
+            )
+
+            // Primary expanding luminous ring
+            val outerRadius = (10.dp + 44.dp * eased).toPx()
+            val outerStroke = (3.2.dp - 2.0.dp * progress).coerceAtLeast(1.dp).toPx()
+            drawCircle(
+                color = ringColor.copy(alpha = fade * 0.92f),
+                radius = outerRadius,
+                center = screenPos,
+                style = Stroke(width = outerStroke),
+            )
+
+            // Trailing secondary shockwave ring
+            if (progress > 0.14f) {
+                val p2 = ((progress - 0.14f) / 0.86f).coerceIn(0f, 1f)
+                val eased2 = 1f - (1f - p2) * (1f - p2)
+                val fade2 = (1f - p2).coerceIn(0f, 1f)
+                drawCircle(
+                    color = ringColor.copy(alpha = fade2 * 0.65f),
+                    radius = (8.dp + 34.dp * eased2).toPx(),
+                    center = screenPos,
+                    style = Stroke(width = 1.8.dp.toPx()),
+                )
+            }
+
+            // White-hot core beacon
+            val coreFade = (1f - progress * progress).coerceIn(0f, 1f)
+            drawCircle(
+                color = ringColor.copy(alpha = coreFade),
+                radius = (5.5.dp - 2.dp * progress).coerceAtLeast(2.dp).toPx(),
+                center = screenPos,
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = coreFade * 0.95f),
+                radius = 2.2.dp.toPx(),
+                center = screenPos,
+            )
+        }
+    }
+}
+
+private class CursorBitmapEntry(
+    val imageBitmap: ImageBitmap,
+    val width: Int,
+    val height: Int,
+    val hotspotX: Int,
+    val hotspotY: Int,
+)
+
+private fun decodeCursorShapeBitmap(shape: FfiCursorShape?): CursorBitmapEntry? {
+    if (shape == null || !shape.visible) return null
+    val w = shape.width.toInt()
+    val h = shape.height.toInt()
+    if (w !in 1..64 || h !in 1..64) return null
+    val rgba = shape.rgba
+    val expectedBytes = w * h * 4
+    if (rgba.size != expectedBytes) return null
+    val pixelCount = w * h
+    val pixels = IntArray(pixelCount)
+    var src = 0
+    for (i in 0 until pixelCount) {
+        val r = rgba[src].toInt() and 0xFF
+        val g = rgba[src + 1].toInt() and 0xFF
+        val b = rgba[src + 2].toInt() and 0xFF
+        val a = rgba[src + 3].toInt() and 0xFF
+        pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        src += 4
+    }
+    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+    return CursorBitmapEntry(
+        imageBitmap = bitmap.asImageBitmap(),
+        width = w,
+        height = h,
+        hotspotX = shape.hotspotX.toInt().coerceIn(0, w - 1),
+        hotspotY = shape.hotspotY.toInt().coerceIn(0, h - 1),
+    )
+}
+
+private class ImeAutoZoomState {
+    var wasImeOpen: Boolean = false
+    var autoZoomActive: Boolean = false
+    var userModifiedManually: Boolean = false
+    var isProgrammaticUpdate: Boolean = false
+    var savedScale: Float = TouchControllerState.MIN_SCALE
+    var savedPanX: Float = 0f
+    var savedPanY: Float = 0f
+    var lastAppliedScale: Float = TouchControllerState.MIN_SCALE
+    var lastAppliedPanX: Float = 0f
+    var lastAppliedPanY: Float = 0f
+    var activeAnimJob: Job? = null
+}
+
+private class ManualPinchAbortException : CancellationException("Manual pinch override")
+
+private fun applyTransformToTouchState(
+    touchState: TouchControllerState,
+    targetScale: Float,
+    targetPanX: Float,
+    targetPanY: Float,
+    geometry: VideoViewportGeometry,
+) {
+    val clampedScale = targetScale.coerceIn(
+        TouchControllerState.MIN_SCALE,
+        TouchControllerState.MAX_SCALE,
+    )
+    if (clampedScale <= TouchControllerState.MIN_SCALE + 0.001f) {
+        touchState.resetZoom()
+        return
+    }
+    val currentScale = touchState.scale.coerceAtLeast(TouchControllerState.MIN_SCALE)
+    val zoomFactor = clampedScale / currentScale
+    val prevCentroid = Offset(geometry.centerX, geometry.centerY)
+    val currCentroid = Offset(
+        x = geometry.centerX + targetPanX - touchState.panX * zoomFactor,
+        y = geometry.centerY + targetPanY - touchState.panY * zoomFactor,
+    )
+    touchState.applyPinchAndPan(
+        prevCentroid = prevCentroid,
+        currCentroid = currCentroid,
+        zoomFactor = zoomFactor,
+        geometry = geometry,
+    )
+}
+
+private suspend fun animateTouchTransform(
+    touchState: TouchControllerState,
+    imeZoomState: ImeAutoZoomState,
+    targetScale: Float,
+    targetPanX: Float,
+    targetPanY: Float,
+    geometryProvider: () -> VideoViewportGeometry,
+) {
+    val startScale = touchState.scale
+    val startPanX = touchState.panX
+    val startPanY = touchState.panY
+    val progress = Animatable(0f)
+    imeZoomState.lastAppliedScale = startScale
+    imeZoomState.lastAppliedPanX = startPanX
+    imeZoomState.lastAppliedPanY = startPanY
+    try {
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        ) {
+            val drifted = abs(touchState.scale - imeZoomState.lastAppliedScale) > 0.02f ||
+                abs(touchState.panX - imeZoomState.lastAppliedPanX) > 4f ||
+                abs(touchState.panY - imeZoomState.lastAppliedPanY) > 4f
+            if (drifted) {
+                imeZoomState.userModifiedManually = true
+                throw ManualPinchAbortException()
+            }
+            val t = value
+            val s = startScale + (targetScale - startScale) * t
+            val px = startPanX + (targetPanX - startPanX) * t
+            val py = startPanY + (targetPanY - startPanY) * t
+            imeZoomState.isProgrammaticUpdate = true
+            try {
+                applyTransformToTouchState(touchState, s, px, py, geometryProvider())
+                imeZoomState.lastAppliedScale = touchState.scale
+                imeZoomState.lastAppliedPanX = touchState.panX
+                imeZoomState.lastAppliedPanY = touchState.panY
+            } finally {
+                imeZoomState.isProgrammaticUpdate = false
+            }
+        }
+    } catch (_: ManualPinchAbortException) {
+        // User took over with manual pinch-to-zoom.
+    } finally {
+        imeZoomState.isProgrammaticUpdate = false
+    }
+}
+
+private fun Int.floorMod(modulus: Int): Int {
+    val rem = this % modulus
+    return if (rem < 0) rem + modulus else rem
 }
 
 @Composable
@@ -1543,12 +2211,13 @@ private fun StreamModalOverlay(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 420.dp),
-            shape = RoundedCornerShape(18.dp),
-            color = VeloxColors.SlateSurface,
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (primaryDanger) VeloxColors.RoseBorder else VeloxColors.SlateBorder,
-            ),
+            shape = RoundedCornerShape(20.dp),
+            color = VeloxColors.GlassCard,
+            border = if (primaryDanger) {
+                BorderStroke(1.dp, VeloxColors.RoseBorder)
+            } else {
+                BorderStroke(1.dp, GlassCardBorderBrush)
+            },
         ) {
             Column(
                 modifier = Modifier
@@ -1640,3 +2309,18 @@ private class DecoderRecoveryState {
 
 private const val MAX_DECODER_RECOVERY_ATTEMPTS = 5
 private const val DECODER_RECOVERY_COOLDOWN_MS = 400L
+private const val IME_AUTO_ZOOM_OPEN_THRESHOLD_PX = 120
+private const val IME_AUTO_ZOOM_MIN_SCALE = 1.65f
+private const val LASER_PING_DURATION_MS = 1_800L
+private const val WALL_CLOCK_EPOCH_THRESHOLD_MS = 1_000_000_000_000L
+private val RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 6_000L)
+private val LASER_PING_PALETTE = arrayOf(
+    Color(0xFF00D4FF), // Electric Cyan
+    Color(0xFFF43F5E), // Coral Rose
+    Color(0xFF10B981), // Emerald Glow
+    Color(0xFFF59E0B), // Amber
+    Color(0xFF8B5CF6), // Violet
+    Color(0xFF3B82F6), // Hyper Blue
+    Color(0xFFEC4899), // Magenta
+    Color(0xFFF8FAFC), // White
+)

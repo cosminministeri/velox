@@ -260,6 +260,10 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Dispositivo disconnesso." => "Device disconnected.",
         "Voce già rimossa." => "Entry already removed.",
         "Attivazione permessi Admin + UAC..." => "Enabling Admin + UAC permissions...",
+        "Apertura pagina Virtual Display Driver…" => "Opening Virtual Display Driver release page…",
+        "Impossibile aprire la pagina Virtual Display Driver." => {
+            "Unable to open the Virtual Display Driver page."
+        }
 
         // System tray context menu
         "Apri Velox" => "Open Velox",
@@ -309,6 +313,8 @@ mod tests {
             "Bordo Superiore",
             "Bordo Inferiore",
             "Avvia Velox come Amministratore per usare Directory Globale e Amici.",
+            "Apertura pagina Virtual Display Driver…",
+            "Impossibile aprire la pagina Virtual Display Driver.",
         ];
         for key in probes {
             let en = lookup(key).unwrap_or_else(|| panic!("missing tray_table key: {key}"));

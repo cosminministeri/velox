@@ -14,6 +14,7 @@ use velox_core::file_sync::{FileTransferProgress, ListDirResp};
 use velox_core::protocol::{ChromaMode, CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
+use velox_core::{CursorShapeData, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM};
 
 use crate::clipboard::{
     compute_files_clipboard_hash, LocalClipboardChange, PreparedRemoteClipboard,
@@ -25,9 +26,92 @@ use crate::input_map::{
     quality_profile_to_wparam, HudTelemetry,
 };
 use crate::overlay_d2d::{
-    OverlayClipboardItem, OverlayClipboardList, OverlayResolutionChoice, OverlayTransferStatus,
-    OverlayView, RemoteDirListing, CLIPBOARD_LIST_VISIBLE_ROWS, REMOTE_LIST_VISIBLE_ROWS,
+    LaserPingStore, OverlayClipboardItem, OverlayClipboardList, OverlayResolutionChoice,
+    OverlayTransferStatus, OverlayView, RemoteDirListing, CLIPBOARD_LIST_VISIBLE_ROWS,
+    REMOTE_LIST_VISIBLE_ROWS,
 };
+
+/// Thread-safe holder for the active `QuicClientSession` enabling seamless Wi-Fi <-> 5G
+/// auto-reconnect without closing or recreating the native Win32 viewer window.
+pub struct LiveClientSession {
+    inner: Mutex<Arc<QuicClientSession>>,
+}
+
+impl LiveClientSession {
+    pub fn new(session: Arc<QuicClientSession>) -> Self {
+        Self {
+            inner: Mutex::new(session),
+        }
+    }
+
+    pub fn current(&self) -> Arc<QuicClientSession> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn replace(&self, next: Arc<QuicClientSession>) -> Arc<QuicClientSession> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, next)
+    }
+}
+
+/// Validates that a visible `CursorShapeData` has dimensions in `1..=64` and exact RGBA byte size.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn validate_cursor_shape_rgba(shape: &CursorShapeData) -> bool {
+    if !shape.visible {
+        return false;
+    }
+    if shape.width == 0
+        || shape.height == 0
+        || shape.width > MAX_CURSOR_SHAPE_DIM
+        || shape.height > MAX_CURSOR_SHAPE_DIM
+    {
+        return false;
+    }
+    let expected = usize::from(shape.width)
+        .saturating_mul(usize::from(shape.height))
+        .saturating_mul(4);
+    expected > 0 && expected <= MAX_CURSOR_RGBA_BYTES && shape.rgba.len() == expected
+}
+
+/// Converts packed RGBA8 pixel data into BGRA8 pixel data for a Win32 top-down 32bpp DIB section.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn convert_rgba_to_bgra(rgba: &[u8], dst: &mut [u8]) {
+    let pixel_count = (rgba.len() / 4).min(dst.len() / 4);
+    for i in 0..pixel_count {
+        let base = i * 4;
+        dst[base] = rgba[base + 2];
+        dst[base + 1] = rgba[base + 1];
+        dst[base + 2] = rgba[base];
+        dst[base + 3] = rgba[base + 3];
+    }
+}
+
+/// Builds a WORD-aligned 1bpp monochrome AND-mask bitmap matching a top-down RGBA cursor image
+/// (bit `1` where `alpha == 0`, `0` where opaque/translucent).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn build_cursor_and_mask_1bpp(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let row_bytes = width.div_ceil(16) * 2;
+    let mut mask = vec![0u8; row_bytes.saturating_mul(height)];
+    for y in 0..height {
+        let row_off = y * row_bytes;
+        for x in 0..width {
+            let alpha = rgba
+                .get((y * width + x) * 4 + 3)
+                .copied()
+                .unwrap_or(0);
+            if alpha == 0 {
+                mask[row_off + (x / 8)] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    mask
+}
 
 const MAX_PENDING_REMOTE_CLIPBOARD: usize = 8;
 /// Duration before a collapsed Ag-Sync overlay notification toast auto-dismisses cleanly.
@@ -84,6 +168,11 @@ pub enum FileSyncCommand {
     CancelActiveTransfer,
     SetPrivacyMode(bool),
     SetChromaMode(ChromaMode),
+    SendLaserPing {
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -121,7 +210,7 @@ pub struct ViewerWindowConfig {
     pub mic_enabled_flag: Option<Arc<AtomicBool>>,
     pub mic_wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
     pub window_focus_flag: Arc<AtomicBool>,
-    pub session: Arc<QuicClientSession>,
+    pub session: Arc<LiveClientSession>,
     pub file_sync_tx: UnboundedSender<FileSyncCommand>,
 }
 
@@ -141,11 +230,17 @@ struct D3d11DeviceSlot {
     device: Option<SendD3d11Device>,
 }
 
+type MicControlBinding = (Arc<AtomicBool>, Arc<dyn Fn() + Send + Sync>);
+
 #[cfg_attr(not(windows), allow(dead_code))]
 struct SharedWindowState {
     host_platform: PlatformKind,
     hwnd_raw: AtomicIsize,
     close_requested: AtomicBool,
+    user_requested_close: AtomicBool,
+    reconnect_cancel_requested: AtomicBool,
+    reconnect_cancel_notify: Arc<tokio::sync::Notify>,
+    reconnecting: Mutex<Option<(u8, u8)>>,
     system_key_grab_enabled: AtomicBool,
     show_stats_hud: AtomicBool,
     relative_mouse_active: AtomicBool,
@@ -159,6 +254,7 @@ struct SharedWindowState {
     dx12_active: AtomicBool,
     fec_active: AtomicBool,
     chroma_444: AtomicBool,
+    privacy_mode_active: AtomicBool,
     active_display: AtomicU8,
     display_count: AtomicU8,
     displays: Mutex<Vec<DisplayInfo>>,
@@ -173,6 +269,9 @@ struct SharedWindowState {
     clipboard_history: Mutex<ClipboardHistory>,
     clipboard_scroll_offset: AtomicUsize,
     last_async_sent_clip_hash: AtomicU64,
+    pending_cursor_shape: Mutex<Option<CursorShapeData>>,
+    laser_pings: Mutex<LaserPingStore>,
+    mic_control: Mutex<Option<MicControlBinding>>,
     #[cfg(windows)]
     d3d11_device_slot: Mutex<D3d11DeviceSlot>,
     #[cfg(windows)]
@@ -241,6 +340,31 @@ impl SharedWindowState {
             entries,
             scroll_offset,
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_reconnecting(&self) -> bool {
+        self.reconnecting.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn reconnecting_state(&self) -> Option<(u8, u8)> {
+        self.reconnecting.lock().ok().and_then(|g| *g)
+    }
+
+    fn mark_user_close_requested(&self) {
+        self.user_requested_close.store(true, Ordering::SeqCst);
+        self.reconnect_cancel_requested
+            .store(true, Ordering::SeqCst);
+        self.reconnect_cancel_notify.notify_waiters();
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn request_cancel_reconnect(&self) {
+        self.reconnect_cancel_requested
+            .store(true, Ordering::SeqCst);
+        self.user_requested_close.store(true, Ordering::SeqCst);
+        self.reconnect_cancel_notify.notify_waiters();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -333,6 +457,10 @@ impl WindowHandle {
                 host_platform,
                 hwnd_raw: AtomicIsize::new(0),
                 close_requested: AtomicBool::new(false),
+                user_requested_close: AtomicBool::new(false),
+                reconnect_cancel_requested: AtomicBool::new(false),
+                reconnect_cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                reconnecting: Mutex::new(None),
                 system_key_grab_enabled: AtomicBool::new(initial_immersive),
                 show_stats_hud: AtomicBool::new(show_stats_hud),
                 relative_mouse_active: AtomicBool::new(false),
@@ -346,6 +474,7 @@ impl WindowHandle {
                 dx12_active: AtomicBool::new(false),
                 fec_active: AtomicBool::new(fec_enabled),
                 chroma_444: AtomicBool::new(false),
+                privacy_mode_active: AtomicBool::new(false),
                 active_display: AtomicU8::new(0),
                 display_count: AtomicU8::new(1),
                 displays: Mutex::new(Vec::new()),
@@ -363,6 +492,9 @@ impl WindowHandle {
                 clipboard_history: Mutex::new(ClipboardHistory::new()),
                 clipboard_scroll_offset: AtomicUsize::new(0),
                 last_async_sent_clip_hash: AtomicU64::new(0),
+                pending_cursor_shape: Mutex::new(None),
+                laser_pings: Mutex::new(LaserPingStore::default()),
+                mic_control: Mutex::new(None),
                 #[cfg(windows)]
                 d3d11_device_slot: Mutex::new(D3d11DeviceSlot::default()),
                 #[cfg(windows)]
@@ -547,6 +679,122 @@ impl WindowHandle {
         win_impl::post_to_hwnd(
             self.shared.hwnd_raw.load(Ordering::SeqCst),
             win_impl::WM_APP_SHUTDOWN,
+        );
+    }
+
+    /// Marks that the user explicitly requested closing the viewer (disables auto-reconnect).
+    pub fn mark_user_close_requested(&self) {
+        self.shared.mark_user_close_requested();
+    }
+
+    /// Returns `true` when the user closed the viewer window or pressed `Ctrl+C`/`Esc` to abort.
+    pub fn is_user_close_requested(&self) -> bool {
+        self.shared.user_requested_close.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when the user cancelled an active reconnection attempt (`Esc` or `×`).
+    pub fn is_reconnect_cancelled(&self) -> bool {
+        self.shared
+            .reconnect_cancel_requested
+            .load(Ordering::SeqCst)
+    }
+
+    /// Returns the async notifier woken immediately when the user cancels reconnection or closes.
+    pub fn reconnect_cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shared.reconnect_cancel_notify)
+    }
+
+    /// Updates the floating Obsidian Glass reconnecting banner (`Some((attempt, max))` or `None`).
+    pub fn set_reconnecting(&self, state: Option<(u8, u8)>) {
+        if let Ok(mut slot) = self.shared.reconnecting.lock() {
+            *slot = state;
+        }
+        if state.is_some() {
+            if let Ok(mut pings) = self.shared.laser_pings.lock() {
+                pings.clear();
+            }
+            self.clear_remote_cursor();
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Hot-swaps the microphone control binding after an automatic Wi-Fi <-> 5G reconnection.
+    pub fn swap_mic_binding(
+        &self,
+        enabled_flag: Arc<AtomicBool>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Ok(mut slot) = self.shared.mic_control.lock() {
+            *slot = Some((enabled_flag, wake_fn));
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_SYNC_OVERLAY,
+        );
+    }
+
+    /// Records the live host privacy mode state so auto-reconnect can re-apply it seamlessly.
+    pub fn set_privacy_mode_active(&self, enabled: bool) {
+        self.shared
+            .privacy_mode_active
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Snapshots active user session preferences `(profile, chroma_mode, privacy_mode, display)`
+    /// for seamless restoration after an automatic reconnection.
+    pub fn live_session_prefs(&self) -> (QualityProfile, ChromaMode, bool, u8) {
+        let profile =
+            quality_profile_from_wparam(self.shared.active_profile.load(Ordering::Acquire))
+                .unwrap_or(QualityProfile::Auto);
+        let chroma = if self.shared.chroma_444.load(Ordering::Acquire) {
+            ChromaMode::Sharp444
+        } else {
+            ChromaMode::Standard420
+        };
+        let privacy = self.shared.privacy_mode_active.load(Ordering::Acquire);
+        let display = self.shared.active_display.load(Ordering::Acquire);
+        (profile, chroma, privacy, display)
+    }
+
+    /// Enqueues a remote 0ms hardware cursor bitmap update (`ClientEvent::CursorShape`) for the
+    /// Win32 UI thread to materialize into a native `HCURSOR`.
+    pub fn update_cursor_shape(&self, shape: CursorShapeData) {
+        if let Ok(mut slot) = self.shared.pending_cursor_shape.lock() {
+            *slot = Some(shape);
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_CURSOR_SHAPE,
+        );
+    }
+
+    /// Clears the active remote hardware cursor and restores the standard local Win32 cursor.
+    pub fn clear_remote_cursor(&self) {
+        if let Ok(mut slot) = self.shared.pending_cursor_shape.lock() {
+            *slot = None;
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_CLEAR_CURSOR,
+        );
+    }
+
+    /// Pushes a remote or local co-op laser pointer ping into the Direct2D animation layer.
+    pub fn push_laser_ping(&self, x_norm: u16, y_norm: u16, color_idx: u8) {
+        if let Ok(mut store) = self.shared.laser_pings.lock() {
+            store.push(x_norm, y_norm, color_idx, Instant::now());
+        }
+        #[cfg(windows)]
+        win_impl::post_to_hwnd(
+            self.shared.hwnd_raw.load(Ordering::SeqCst),
+            win_impl::WM_APP_LASER_PING,
         );
     }
 
@@ -762,16 +1010,18 @@ mod win_impl {
         ResolutionRequestMode, SystemCommand, TouchPhase,
     };
     use velox_core::transport::QuicClientSession;
+    use velox_core::CursorShapeData;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
-        InvalidateRect, MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits,
-        UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP,
-        HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, BitBlt, ClientToScreen, CreateBitmap, CreateCompatibleBitmap,
+        CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+        FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject,
+        SetStretchBltMode, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -789,26 +1039,28 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW,
-        DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW,
-        GetWindowLongPtrW, GetWindowPlacement, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowCursor, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-        GWLP_USERDATA, GWL_STYLE, HC_ACTION, HHOOK, HMENU, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT,
-        LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
-        WH_KEYBOARD_LL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR,
-        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-        WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_VISIBLE, XBUTTON1, XBUTTON2,
+        AdjustWindowRectEx, CallNextHookEx, ClipCursor, CreateIconIndirect, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, KillTimer,
+        LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+        SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+        SetWindowsHookExW, ShowCursor, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+        UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
+        HCURSOR, HC_ACTION, HHOOK, HMENU, HTCLIENT, HWND_TOP, ICONINFO, IDC_ARROW, IDC_CROSS,
+        KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+        WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+        WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+        WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1, XBUTTON2,
     };
 
     use super::{
-        default_client_receive_dir, open_folder_in_explorer, FileSyncCommand,
+        build_cursor_and_mask_1bpp, convert_rgba_to_bgra, default_client_receive_dir,
+        open_folder_in_explorer, validate_cursor_shape_rgba, FileSyncCommand, LiveClientSession,
         LocalClipboardChange, OverlayView, PreparedRemoteClipboard, SharedWindowState,
         ViewerWindowConfig, WindowError, WindowHandle, CLIPBOARD_LIST_VISIBLE_ROWS,
         REMOTE_LIST_VISIBLE_ROWS,
@@ -818,17 +1070,17 @@ mod win_impl {
     use crate::file_dialog::{pick_files_to_send, pick_folder_to_send};
     use crate::input_map::{
         codec_hud_label, compute_initial_window_size, compute_letterbox_rect,
-        format_hud_title_with_grab, modifier_bit_for_vk, pack_hook_key_wparam,
-        quality_profile_from_wparam, quality_profile_to_wparam, resolve_hook_scancode,
-        should_intercept_system_key, translate_android_shortcut,
+        format_hud_title_with_grab, map_client_point_to_norm, modifier_bit_for_vk,
+        pack_hook_key_wparam, quality_profile_from_wparam, quality_profile_to_wparam,
+        resolve_hook_scancode, should_intercept_system_key, translate_android_shortcut,
         translate_win32_pointer_for_platform, unpack_hook_key_wparam, PointerEventKind,
         RemoteModifierTracker, SystemKeyDecision, VideoRect, MOD_ALT_MASK, MOD_CTRL_MASK,
         MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT_MASK,
         VK_1_CODE, VK_2_CODE, VK_3_CODE, VK_4_CODE, VK_D_CODE, VK_END_CODE, VK_F_CODE, VK_G_CODE,
-        VK_I_CODE, VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
+        VK_I_CODE, VK_L_CODE, VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
     };
     use crate::overlay_d2d::{
-        decode_overlay_action, NativeOverlay, OverlayAction, OverlayRenderVm,
+        decode_overlay_action, LaserOverlayLayer, NativeOverlay, OverlayAction, OverlayRenderVm,
         OverlayResolutionChoice,
     };
     use crate::render_d3d12::VideoRenderer;
@@ -847,6 +1099,10 @@ mod win_impl {
     pub const WM_APP_SYNC_OVERLAY: u32 = WM_USER + 12;
     const WM_APP_TOGGLE_FILES_OVERLAY: u32 = WM_USER + 13;
     pub const WM_APP_APPLY_CLIPBOARD: u32 = WM_USER + 14;
+    pub const WM_APP_CURSOR_SHAPE: u32 = WM_USER + 15;
+    pub const WM_APP_CLEAR_CURSOR: u32 = WM_USER + 16;
+    pub const WM_APP_LASER_PING: u32 = WM_USER + 17;
+    const WM_APP_TOGGLE_LASER: u32 = WM_USER + 18;
 
     const SHORTCUT_BIT_CAD: u16 = 1 << 0;
     const SHORTCUT_BIT_CLOSE: u16 = 1 << 1;
@@ -860,6 +1116,7 @@ mod win_impl {
     const SHORTCUT_BIT_IMMERSIVE_I: u16 = 1 << 9;
     const SHORTCUT_BIT_FILES_OVERLAY: u16 = 1 << 10;
     const SHORTCUT_BIT_PROFILE_4: u16 = 1 << 11;
+    const SHORTCUT_BIT_LASER: u16 = 1 << 12;
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -868,6 +1125,119 @@ mod win_impl {
     /// Safety-net polling fallback (primary sync is kernel-instant via `WM_CLIPBOARDUPDATE`,
     /// focus-gain, connect, and pre-paste `Ctrl+V` flush).
     const TIMER_CLIPBOARD_MS: u32 = 1_000;
+    const TIMER_LASER_ANIM_ID: usize = 2;
+    /// ~30 fps pulse animation tick enabled ONLY while >= 1 co-op laser ping is active.
+    const TIMER_LASER_ANIM_MS: u32 = 33;
+
+    /// RAII wrapper for a Win32 `HCURSOR` built via `CreateIconIndirect` (ZERO GDI handle leaks).
+    struct OwnedHcursor(HCURSOR);
+
+    impl OwnedHcursor {
+        #[inline]
+        fn raw(&self) -> HCURSOR {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHcursor {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` was created by `CreateIconIndirect` and is uniquely owned here.
+                // Win32 mandates destroying cursors returned by `CreateIconIndirect` via `DestroyIcon`.
+                let _ = unsafe { DestroyIcon(self.0) };
+                self.0 = HCURSOR::default();
+            }
+        }
+    }
+
+    /// RAII guard for temporary GDI `HBITMAP` handles (`hbmColor` / `hbmMask`) guaranteeing
+    /// immediate `DeleteObject` cleanup on both success and error paths.
+    struct OwnedHbitmap(HBITMAP);
+
+    impl Drop for OwnedHbitmap {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned GDI bitmap not selected into any DC.
+                let _ = unsafe { DeleteObject(HGDIOBJ::from(self.0)) };
+                self.0 = HBITMAP::default();
+            }
+        }
+    }
+
+    /// Builds a native Win32 32bpp RGBA->BGRA `HCURSOR` from a validated `CursorShapeData`.
+    /// Always frees temporary `hbmColor` and `hbmMask` via RAII before returning.
+    fn create_hcursor_from_shape(shape: &CursorShapeData) -> Option<OwnedHcursor> {
+        if !validate_cursor_shape_rgba(shape) {
+            return None;
+        }
+        let w = i32::from(shape.width);
+        let h = i32::from(shape.height);
+        let byte_len = shape.rgba.len();
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbm_color = unsafe {
+            CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        }
+        .ok()?;
+        let color_guard = OwnedHbitmap(hbm_color);
+        if color_guard.0.is_invalid() || bits_ptr.is_null() {
+            return None;
+        }
+
+        // SAFETY: `CreateDIBSection` allocated `w * h * 4 == byte_len` contiguous writable bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
+        convert_rgba_to_bgra(&shape.rgba, dst);
+
+        let mask_bits =
+            build_cursor_and_mask_1bpp(&shape.rgba, usize::from(shape.width), usize::from(shape.height));
+        let hbm_mask =
+            unsafe { CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr().cast::<c_void>())) };
+        let mask_guard = OwnedHbitmap(hbm_mask);
+        if mask_guard.0.is_invalid() {
+            return None;
+        }
+
+        let hx = u32::from(shape.hotspot_x.min(shape.width.saturating_sub(1)));
+        let hy = u32::from(shape.hotspot_y.min(shape.height.saturating_sub(1)));
+        let icon_info = ICONINFO {
+            fIcon: BOOL(0),
+            xHotspot: hx,
+            yHotspot: hy,
+            hbmMask: mask_guard.0,
+            hbmColor: color_guard.0,
+        };
+        let hicon = unsafe { CreateIconIndirect(&icon_info) }.ok()?;
+        // Immediately destroy temporary GDI bitmaps (`DeleteObject`) before returning.
+        drop(mask_guard);
+        drop(color_guard);
+        if hicon.is_invalid() {
+            return None;
+        }
+        Some(OwnedHcursor(HCURSOR(hicon.0)))
+    }
+
+    #[inline]
+    fn point_in_video_rect(pt: POINT, rect: VideoRect) -> bool {
+        rect.width > 0
+            && rect.height > 0
+            && pt.x >= rect.x
+            && pt.x < rect.x + rect.width
+            && pt.y >= rect.y
+            && pt.y < rect.y + rect.height
+    }
     /// Short deterministic pacing barrier applied ONLY when a brand-new local clipboard text/image
     /// was just queued during `Ctrl+V` pre-paste flush so QUIC stream `0x03` + Host
     /// `apply_remote_sync` complete before `0x02` `SendInput(Ctrl+V)` runs. When clipboard was
@@ -1108,6 +1478,7 @@ mod win_impl {
                 VK_F_CODE => SHORTCUT_BIT_FILES_OVERLAY,
                 VK_D_CODE => SHORTCUT_BIT_CYCLE_DISPLAY,
                 VK_R_CODE => SHORTCUT_BIT_REL_MOUSE,
+                VK_L_CODE => SHORTCUT_BIT_LASER,
                 _ => 0,
             };
             if shortcut_bit != 0
@@ -1124,6 +1495,19 @@ mod win_impl {
         let right_alt_down = (mods & MOD_RALT) != 0;
         let shift_down = (mods & MOD_SHIFT_MASK) != 0;
         let target_hwnd = HWND(target_raw as *mut c_void);
+
+        // Local viewer hotkey (`Ctrl+Shift+L`): toggle Co-op Laser Pointer mode.
+        if ctrl_down && shift_down && !alt_down && vk == VK_L_CODE {
+            if pressed
+                && (HOOK_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_LASER, Ordering::AcqRel)
+                    & SHORTCUT_BIT_LASER)
+                    == 0
+            {
+                let _ =
+                    unsafe { PostMessageW(target_hwnd, WM_APP_TOGGLE_LASER, WPARAM(0), LPARAM(0)) };
+            }
+            return LRESULT(1);
+        }
 
         match should_intercept_system_key(vk, ctrl_down, alt_down, right_alt_down, shift_down) {
             SystemKeyDecision::PassThrough => unsafe {
@@ -1444,7 +1828,7 @@ mod win_impl {
     struct WindowState {
         host_platform: PlatformKind,
         capabilities: DeviceCapabilities,
-        session: Arc<QuicClientSession>,
+        session: Arc<LiveClientSession>,
         clipboard: Option<ClipboardSync>,
         clipboard_listener_registered: bool,
         file_sync_tx: UnboundedSender<FileSyncCommand>,
@@ -1452,8 +1836,6 @@ mod win_impl {
         dialog_open: Arc<AtomicBool>,
         shared: Arc<SharedWindowState>,
         audio_mute_flag: Option<Arc<AtomicBool>>,
-        mic_enabled_flag: Option<Arc<AtomicBool>>,
-        mic_wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
         window_focus_flag: Arc<AtomicBool>,
         hinstance: HINSTANCE,
         current_frame: Option<Rc<DecodedFrame>>,
@@ -1465,6 +1847,7 @@ mod win_impl {
         screen_h: i32,
         video_rect: VideoRect,
         left_button_down: bool,
+        laser_click_suppressed: bool,
         pending_high_surrogate: Option<u16>,
         is_fullscreen: bool,
         saved_style: WINDOW_STYLE,
@@ -1481,6 +1864,8 @@ mod win_impl {
         audio_muted: bool,
         privacy_mode_enabled: bool,
         chroma_mode: ChromaMode,
+        laser_mode_enabled: bool,
+        laser_timer_active: bool,
         resolution_choice: OverlayResolutionChoice,
         has_focus: bool,
         keyboard_hook: Option<KeyboardHookGuard>,
@@ -1491,7 +1876,11 @@ mod win_impl {
         d3d11_retry_after: Option<std::time::Instant>,
         d3d11_retry_attempts: u8,
         backbuffer: Option<Backbuffer>,
+        laser_overlay: Option<LaserOverlayLayer>,
         overlay: Option<NativeOverlay>,
+        remote_cursor: Option<OwnedHcursor>,
+        remote_cursor_hash: Option<u64>,
+        remote_cursor_hidden: bool,
     }
 
     enum KeyAction {
@@ -1505,6 +1894,8 @@ mod win_impl {
         CloseOverlay,
         CycleDisplay,
         ToggleRelativeMouse,
+        ToggleLaserMode,
+        CancelReconnect,
         SetQualityProfile(QualityProfile),
         PassToDefWindowProc,
     }
@@ -1528,8 +1919,9 @@ mod win_impl {
         let releases = state.held_modifiers.take_release_events();
         let count = releases.len();
         if state.host_platform == PlatformKind::Windows {
+            let sess = state.session.current();
             for ev in releases {
-                let _ = state.session.send_input(ev);
+                let _ = sess.send_input(ev);
             }
         }
         count
@@ -1640,7 +2032,8 @@ mod win_impl {
             let want_capture = state.host_platform == PlatformKind::Windows
                 && state.relative_mouse_requested
                 && state.has_focus
-                && !state.overlay_menu_open;
+                && !state.overlay_menu_open
+                && !state.shared.is_reconnecting();
             (
                 want_capture,
                 state.relative_mouse_captured,
@@ -1794,11 +2187,16 @@ mod win_impl {
             immersive_keys_enabled: state.system_key_grab_enabled,
             audio_muted: state.audio_muted,
             mic_enabled: state
-                .mic_enabled_flag
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire)),
+                .shared
+                .mic_control
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(f, _)| f.load(Ordering::Acquire)))
+                .unwrap_or(false),
             privacy_mode_enabled: state.privacy_mode_enabled,
             chroma_mode: state.chroma_mode,
+            laser_mode_enabled: state.laser_mode_enabled,
+            reconnecting: state.shared.reconnecting_state(),
             is_fullscreen: state.is_fullscreen,
             smart_exclude: state.smart_exclude.load(Ordering::Acquire),
             transfer,
@@ -1936,7 +2334,173 @@ mod win_impl {
             // relative mouse if it was active and viewer has focus.
             sync_relative_mouse(hwnd);
             sync_overlay(hwnd);
+            refresh_client_cursor_now(hwnd, true);
         }
+    }
+
+    enum ClientCursorAction {
+        DefaultArrow,
+        Crosshair,
+        Hide,
+        Custom(HCURSOR),
+    }
+
+    /// Evaluates whether the cursor currently lies over the active video rect inside the client
+    /// area (never on titlebar/borders/letterbox/overlay) and returns the Win32 cursor action.
+    fn compute_client_cursor_action(hwnd: HWND) -> Option<ClientCursorAction> {
+        let mut screen_pt = POINT::default();
+        if unsafe { GetCursorPos(&mut screen_pt) }.is_err() {
+            return None;
+        }
+        let mut client_pt = screen_pt;
+        if !unsafe { ScreenToClient(hwnd, &mut client_pt) }.as_bool() {
+            return None;
+        }
+        with_state(hwnd, |state| {
+            if state.overlay_menu_open
+                || state.relative_mouse_captured
+                || state.shared.is_reconnecting()
+            {
+                return None;
+            }
+            if state
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.contains_screen_point(screen_pt.x, screen_pt.y))
+            {
+                return None;
+            }
+            if !point_in_video_rect(client_pt, state.video_rect) {
+                return None;
+            }
+            if state.laser_mode_enabled {
+                return Some(ClientCursorAction::Crosshair);
+            }
+            if state.remote_cursor_hidden {
+                return Some(ClientCursorAction::Hide);
+            }
+            state
+                .remote_cursor
+                .as_ref()
+                .map(|owned| ClientCursorAction::Custom(owned.raw()))
+        })
+        .flatten()
+    }
+
+    fn apply_client_cursor_action(action: ClientCursorAction) {
+        match action {
+            ClientCursorAction::Hide => {
+                unsafe {
+                    SetCursor(None);
+                }
+            }
+            ClientCursorAction::Custom(hc) => {
+                unsafe {
+                    SetCursor(hc);
+                }
+            }
+            ClientCursorAction::Crosshair => {
+                if let Ok(cur) = unsafe { LoadCursorW(HINSTANCE::default(), IDC_CROSS) } {
+                    unsafe {
+                        SetCursor(cur);
+                    }
+                }
+            }
+            ClientCursorAction::DefaultArrow => {
+                if let Ok(cur) = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) } {
+                    unsafe {
+                        SetCursor(cur);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Immediately updates the active Win32 cursor when the remote shape or laser mode changes
+    /// even if the user's physical mouse is stationary inside the video rect.
+    fn refresh_client_cursor_now(hwnd: HWND, restore_arrow_if_none: bool) {
+        if let Some(action) = compute_client_cursor_action(hwnd) {
+            apply_client_cursor_action(action);
+        } else if restore_arrow_if_none {
+            let mut screen_pt = POINT::default();
+            if unsafe { GetCursorPos(&mut screen_pt) }.is_ok() {
+                let mut client_pt = screen_pt;
+                if unsafe { ScreenToClient(hwnd, &mut client_pt) }.as_bool() {
+                    let in_client = with_state(hwnd, |state| {
+                        client_pt.x >= 0
+                            && client_pt.y >= 0
+                            && client_pt.x < state.client_w
+                            && client_pt.y < state.client_h
+                    })
+                    .unwrap_or(false);
+                    if in_client {
+                        apply_client_cursor_action(ClientCursorAction::DefaultArrow);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders active co-op laser pointer pulse rings in the click-through Direct2D layer and
+    /// manages the 33ms animation timer (0% CPU when no pings are active).
+    fn render_laser_overlay(hwnd: HWND) {
+        let now = std::time::Instant::now();
+        let ctx = with_state_mut(hwnd, |state| {
+            let layer = state.laser_overlay.take()?;
+            let pings = state
+                .shared
+                .laser_pings
+                .lock()
+                .map(|mut store| store.snapshot(now))
+                .unwrap_or_default();
+            Some((layer, state.video_rect, pings, state.laser_timer_active))
+        })
+        .flatten();
+
+        let Some((mut layer, video_rect, pings, was_timer_active)) = ctx else {
+            return;
+        };
+        let has_active = !pings.is_empty();
+        layer.render(video_rect, &pings, now);
+
+        if has_active && !was_timer_active {
+            let _ = unsafe { SetTimer(hwnd, TIMER_LASER_ANIM_ID, TIMER_LASER_ANIM_MS, None) };
+        } else if !has_active && was_timer_active {
+            let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
+        }
+
+        let _ = with_state_mut(hwnd, |state| {
+            state.laser_timer_active = has_active;
+            if state.laser_overlay.is_none() {
+                state.laser_overlay = Some(layer);
+            }
+        });
+    }
+
+    fn toggle_laser_mode(hwnd: HWND) {
+        let toggled = with_state_mut(hwnd, |state| {
+            let _ = release_remote_modifiers_only(state);
+            state.laser_mode_enabled = !state.laser_mode_enabled;
+            let enabled = state.laser_mode_enabled;
+            state.shared.set_toast(if enabled {
+                crate::i18n::tr("Laser attivo · clic o Alt+Clic sul video")
+            } else {
+                crate::i18n::tr("Laser disattivato")
+            });
+            enabled
+        });
+        if let Some(enabled) = toggled {
+            tracing::info!(laser_mode = enabled, "toggled Co-op Laser Pointer mode");
+            sync_overlay(hwnd);
+            refresh_client_cursor_now(hwnd, true);
+        }
+    }
+
+    fn cancel_reconnect_and_close(hwnd: HWND) {
+        let _ = with_state(hwnd, |state| {
+            state.shared.request_cancel_reconnect();
+        });
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 
     fn toggle_overlay_menu(hwnd: HWND) {
@@ -2041,7 +2605,7 @@ mod win_impl {
             Some((
                 clipboard,
                 allow_files,
-                Arc::clone(&state.session),
+                state.session.current(),
                 state.file_sync_tx.clone(),
                 Arc::clone(&state.shared),
             ))
@@ -2073,7 +2637,7 @@ mod win_impl {
             let clipboard = state.clipboard.take()?;
             Some((
                 clipboard,
-                Arc::clone(&state.session),
+                state.session.current(),
                 state.file_sync_tx.clone(),
                 Arc::clone(&state.shared),
             ))
@@ -2287,7 +2851,7 @@ mod win_impl {
     fn switch_to_display(hwnd: HWND, display_index: u8) {
         let switched = with_state_mut(hwnd, |state| {
             let _ = release_remote_modifiers_only(state);
-            match state.session.switch_display(display_index) {
+            match state.session.current().switch_display(display_index) {
                 Ok(()) => {
                     state
                         .shared
@@ -2365,7 +2929,7 @@ mod win_impl {
                     height: 1080,
                 },
             };
-            match state.session.request_resolution_mode(mode) {
+            match state.session.current().request_resolution_mode(mode) {
                 Ok(()) => {
                     state.resolution_choice = choice;
                     Some(mode)
@@ -2410,7 +2974,7 @@ mod win_impl {
             if let Some(ref flag) = state.audio_mute_flag {
                 flag.store(muted, Ordering::Relaxed);
             }
-            if let Err(err) = state.session.set_audio_mute(muted) {
+            if let Err(err) = state.session.current().set_audio_mute(muted) {
                 tracing::warn!(muted, error = %err, "failed to send SetAudioMute to host");
             }
             muted
@@ -2422,8 +2986,9 @@ mod win_impl {
     }
 
     fn toggle_microphone(hwnd: HWND) {
-        let toggled = with_state_mut(hwnd, |state| {
-            let Some(ref flag) = state.mic_enabled_flag else {
+        let toggled = with_state(hwnd, |state| {
+            let binding = state.shared.mic_control.lock().ok().and_then(|g| g.clone());
+            let Some((flag, wake)) = binding else {
                 state
                     .shared
                     .set_toast(crate::i18n::tr("Microfono non disponibile"));
@@ -2431,14 +2996,11 @@ mod win_impl {
             };
             let next = !flag.load(Ordering::Acquire);
             flag.store(next, Ordering::Release);
-            let wake = state.mic_wake_fn.clone();
             Some((next, wake))
         })
         .flatten();
         if let Some((enabled, wake)) = toggled {
-            if let Some(wake_fn) = wake {
-                wake_fn();
-            }
+            wake();
             tracing::info!(mic_enabled = enabled, "toggled client microphone capture");
         }
         sync_overlay(hwnd);
@@ -2451,6 +3013,10 @@ mod win_impl {
             }
             state.privacy_mode_enabled = !state.privacy_mode_enabled;
             let enabled = state.privacy_mode_enabled;
+            state
+                .shared
+                .privacy_mode_active
+                .store(enabled, Ordering::Release);
             let _ = state
                 .file_sync_tx
                 .send(FileSyncCommand::SetPrivacyMode(enabled));
@@ -2497,7 +3063,7 @@ mod win_impl {
     fn apply_quality_profile(hwnd: HWND, profile: QualityProfile) {
         let updated = with_state_mut(hwnd, |state| {
             let _ = release_remote_modifiers_only(state);
-            match state.session.set_quality_profile(profile) {
+            match state.session.current().set_quality_profile(profile) {
                 Ok(target_kbps) => {
                     state
                         .shared
@@ -2546,6 +3112,8 @@ mod win_impl {
             OverlayAction::ToggleAudioMute => toggle_audio_mute(hwnd),
             OverlayAction::ToggleMicrophone => toggle_microphone(hwnd),
             OverlayAction::ToggleChroma444 => toggle_chroma_444(hwnd),
+            OverlayAction::ToggleLaserMode => toggle_laser_mode(hwnd),
+            OverlayAction::CancelReconnect => cancel_reconnect_and_close(hwnd),
             OverlayAction::TogglePrivacyMode => toggle_privacy_mode(hwnd),
             OverlayAction::ToggleFullscreen => toggle_fullscreen(hwnd),
             OverlayAction::SendCtrlAltDel => {
@@ -2760,7 +3328,7 @@ mod win_impl {
                     Some((
                         text,
                         state.capabilities.supports_clipboard,
-                        Arc::clone(&state.session),
+                        state.session.current(),
                         Arc::clone(&state.shared),
                         clipboard,
                     ))
@@ -2834,7 +3402,7 @@ mod win_impl {
                         .lock()
                         .ok()
                         .and_then(|hist| hist.get_by_id(id).map(|e| e.text.clone()))?;
-                    Some((text, Arc::clone(&state.session), Arc::clone(&state.shared)))
+                    Some((text, state.session.current(), Arc::clone(&state.shared)))
                 })
                 .flatten();
 
@@ -2933,7 +3501,10 @@ mod win_impl {
             .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         if dx != 0 || dy != 0 {
             let _ = with_state(hwnd, |state| {
-                let _ = state.session.send_input(InputEvent::MouseMoveRel { dx, dy });
+                let _ = state
+                    .session
+                    .current()
+                    .send_input(InputEvent::MouseMoveRel { dx, dy });
             });
         }
     }
@@ -3296,8 +3867,9 @@ mod win_impl {
         }
 
         fn send_events(&self, events: Vec<InputEvent>) {
+            let sess = self.session.current();
             for ev in events {
-                let _ = self.session.send_input(ev);
+                let _ = sess.send_input(ev);
             }
         }
 
@@ -3316,6 +3888,15 @@ mod win_impl {
             let alt_down = mods.alt;
             let right_alt_down = mods.right_alt;
             let shift_down = mods.shift;
+
+            // Escape during auto-reconnect immediately cancels reconnection and closes cleanly.
+            if self.shared.is_reconnecting() && vk == VK_ESCAPE.0 {
+                return if pressed && !is_repeat {
+                    KeyAction::CancelReconnect
+                } else {
+                    KeyAction::Handled
+                };
+            }
 
             // Escape closes the open Overlay Menu cleanly without leaking to remote desktop.
             if self.overlay_menu_open && vk == VK_ESCAPE.0 {
@@ -3383,6 +3964,13 @@ mod win_impl {
                             KeyAction::Handled
                         };
                     }
+                    VK_L_CODE => {
+                        return if pressed && !is_repeat {
+                            KeyAction::ToggleLaserMode
+                        } else {
+                            KeyAction::Handled
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -3425,14 +4013,14 @@ mod win_impl {
             }
             if pressed && !is_repeat && vk == VK_K.0 && ctrl_down && alt_down {
                 tracing::info!("manual keyframe requested via Ctrl+Alt+K");
-                let _ = self.session.request_keyframe();
+                let _ = self.session.current().request_keyframe();
                 return KeyAction::Handled;
             }
 
             match self.host_platform {
                 PlatformKind::Windows => {
                     self.held_modifiers.record_key(scan_code, extended, pressed);
-                    let _ = self.session.send_input(InputEvent::Key {
+                    let _ = self.session.current().send_input(InputEvent::Key {
                         scan_code,
                         extended,
                         pressed,
@@ -3444,11 +4032,12 @@ mod win_impl {
                         if pressed && !is_repeat {
                             let _ = self
                                 .session
+                                .current()
                                 .send_input(InputEvent::AndroidAction { action });
                         }
                         return KeyAction::Handled;
                     }
-                    let _ = self.session.send_input(InputEvent::Key {
+                    let _ = self.session.current().send_input(InputEvent::Key {
                         scan_code,
                         extended,
                         pressed,
@@ -3486,7 +4075,7 @@ mod win_impl {
             if ch.is_control() {
                 return;
             }
-            let _ = self.session.send_input(InputEvent::TextInput {
+            let _ = self.session.current().send_input(InputEvent::TextInput {
                 text: ch.to_string(),
             });
         }
@@ -3506,8 +4095,21 @@ mod win_impl {
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => {
+                let hit_code = (lparam.0 & 0xFFFF) as u32;
+                if hit_code == HTCLIENT {
+                    if let Some(action) = compute_client_cursor_action(hwnd) {
+                        apply_client_cursor_action(action);
+                        return LRESULT(1);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_MOVE => {
                 reposition_overlay_only(hwnd);
+                if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
+                    render_laser_overlay(hwnd);
+                }
                 sync_relative_mouse(hwnd);
                 LRESULT(0)
             }
@@ -3528,6 +4130,9 @@ mod win_impl {
                     };
                 }
                 sync_overlay(hwnd);
+                if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
+                    render_laser_overlay(hwnd);
+                }
                 sync_relative_mouse(hwnd);
                 LRESULT(0)
             }
@@ -3546,6 +4151,9 @@ mod win_impl {
                     }
                 }
                 reposition_overlay_only(hwnd);
+                if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
+                    render_laser_overlay(hwnd);
+                }
                 sync_relative_mouse(hwnd);
                 LRESULT(0)
             }
@@ -3606,7 +4214,80 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_APP_SYNC_OVERLAY => {
+                let is_reconnecting =
+                    with_state(hwnd, |state| state.shared.is_reconnecting()).unwrap_or(false);
+                if is_reconnecting {
+                    let _ = with_state_mut(hwnd, |state| {
+                        let _ = release_held_modifiers(state);
+                    });
+                    sync_relative_mouse(hwnd);
+                    render_laser_overlay(hwnd);
+                }
                 sync_overlay(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_CURSOR_SHAPE => {
+                let pending = with_state(hwnd, |state| {
+                    state
+                        .shared
+                        .pending_cursor_shape
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                })
+                .flatten();
+                if let Some(shape) = pending {
+                    if !shape.visible {
+                        let old_cursor = with_state_mut(hwnd, |state| {
+                            state.remote_cursor_hidden = true;
+                            state.remote_cursor_hash = Some(shape.shape_hash);
+                            state.remote_cursor.take()
+                        })
+                        .flatten();
+                        refresh_client_cursor_now(hwnd, false);
+                        drop(old_cursor);
+                    } else {
+                        let already_loaded = with_state(hwnd, |state| {
+                            shape.shape_hash != 0
+                                && state.remote_cursor_hash == Some(shape.shape_hash)
+                                && state.remote_cursor.is_some()
+                                && !state.remote_cursor_hidden
+                        })
+                        .unwrap_or(false);
+                        if !already_loaded {
+                            if let Some(new_cursor) = create_hcursor_from_shape(&shape) {
+                                let old_cursor = with_state_mut(hwnd, |state| {
+                                    state.remote_cursor_hidden = false;
+                                    state.remote_cursor_hash = Some(shape.shape_hash);
+                                    state.remote_cursor.replace(new_cursor)
+                                })
+                                .flatten();
+                                refresh_client_cursor_now(hwnd, false);
+                                // Drop previous HCURSOR ONLY after `SetCursor` switched away from it.
+                                drop(old_cursor);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_CLEAR_CURSOR => {
+                let old_cursor = with_state_mut(hwnd, |state| {
+                    state.remote_cursor_hidden = false;
+                    state.remote_cursor_hash = None;
+                    state.remote_cursor.take()
+                })
+                .flatten();
+                refresh_client_cursor_now(hwnd, true);
+                drop(old_cursor);
+                LRESULT(0)
+            }
+            WM_APP_LASER_PING => {
+                render_laser_overlay(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_TOGGLE_LASER => {
+                toggle_laser_mode(hwnd);
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
@@ -3637,7 +4318,7 @@ mod win_impl {
                         return;
                     }
                     state.held_modifiers.record_key(scan_code, extended, pressed);
-                    let _ = state.session.send_input(InputEvent::Key {
+                    let _ = state.session.current().send_input(InputEvent::Key {
                         scan_code,
                         extended,
                         pressed,
@@ -3666,9 +4347,12 @@ mod win_impl {
                     if state.host_platform == PlatformKind::Windows {
                         let _ = release_held_modifiers(state);
                         tracing::info!("sending Ctrl+Alt+Del (SAS) to remote Windows host");
-                        let _ = state.session.send_input(InputEvent::SystemCommand {
-                            command: SystemCommand::SendCtrlAltDel,
-                        });
+                        let _ = state
+                            .session
+                            .current()
+                            .send_input(InputEvent::SystemCommand {
+                                command: SystemCommand::SendCtrlAltDel,
+                            });
                     }
                 });
                 LRESULT(0)
@@ -3765,16 +4449,50 @@ mod win_impl {
             }
             WM_LBUTTONDOWN => {
                 let (px, py) = extract_lparam_point(lparam);
-                let _ = with_state_mut(hwnd, |state| {
+                let alt_only = key_down(VK_MENU.0) && !key_down(VK_CONTROL.0);
+                let laser_ping = with_state_mut(hwnd, |state| {
+                    if !state.relative_mouse_captured
+                        && !state.overlay_menu_open
+                        && !state.shared.is_reconnecting()
+                        && (state.laser_mode_enabled || alt_only)
+                        && point_in_video_rect(POINT { x: px, y: py }, state.video_rect)
+                    {
+                        if let Some((x_norm, y_norm)) =
+                            map_client_point_to_norm(px, py, state.video_rect)
+                        {
+                            let _ = release_remote_modifiers_only(state);
+                            state.laser_click_suppressed = true;
+                            let color_idx = 0u8;
+                            if let Ok(mut store) = state.shared.laser_pings.lock() {
+                                store.push(x_norm, y_norm, color_idx, std::time::Instant::now());
+                            }
+                            let _ = state.file_sync_tx.send(FileSyncCommand::SendLaserPing {
+                                x_norm,
+                                y_norm,
+                                color_idx,
+                            });
+                            return true;
+                        }
+                    }
+                    state.laser_click_suppressed = false;
                     state.left_button_down = true;
-                });
+                    false
+                })
+                .unwrap_or(false);
+                if laser_ping {
+                    render_laser_overlay(hwnd);
+                    return LRESULT(0);
+                }
                 let _ = unsafe { SetCapture(hwnd) };
                 let _ = with_state(hwnd, |state| {
                     if state.relative_mouse_captured {
-                        let _ = state.session.send_input(InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            pressed: true,
-                        });
+                        let _ = state
+                            .session
+                            .current()
+                            .send_input(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: true,
+                            });
                         return;
                     }
                     let events = translate_win32_pointer_for_platform(
@@ -3793,6 +4511,17 @@ mod win_impl {
             }
             WM_LBUTTONUP => {
                 let (px, py) = extract_lparam_point(lparam);
+                let suppressed = with_state_mut(hwnd, |state| {
+                    if state.laser_click_suppressed {
+                        state.laser_click_suppressed = false;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if suppressed {
+                    return LRESULT(0);
+                }
                 let was_down = with_state_mut(hwnd, |state| {
                     let prev = state.left_button_down;
                     state.left_button_down = false;
@@ -3804,10 +4533,13 @@ mod win_impl {
                 }
                 let _ = with_state(hwnd, |state| {
                     if state.relative_mouse_captured {
-                        let _ = state.session.send_input(InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            pressed: false,
-                        });
+                        let _ = state
+                            .session
+                            .current()
+                            .send_input(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            });
                         return;
                     }
                     let events = translate_win32_pointer_for_platform(
@@ -3829,10 +4561,13 @@ mod win_impl {
                 let pressed = msg == WM_RBUTTONDOWN;
                 let _ = with_state(hwnd, |state| {
                     if state.relative_mouse_captured {
-                        let _ = state.session.send_input(InputEvent::MouseButton {
-                            button: MouseButton::Right,
-                            pressed,
-                        });
+                        let _ = state
+                            .session
+                            .current()
+                            .send_input(InputEvent::MouseButton {
+                                button: MouseButton::Right,
+                                pressed,
+                            });
                         return;
                     }
                     let events = translate_win32_pointer_for_platform(
@@ -3854,10 +4589,13 @@ mod win_impl {
                 let pressed = msg == WM_MBUTTONDOWN;
                 let _ = with_state(hwnd, |state| {
                     if state.relative_mouse_captured {
-                        let _ = state.session.send_input(InputEvent::MouseButton {
-                            button: MouseButton::Middle,
-                            pressed,
-                        });
+                        let _ = state
+                            .session
+                            .current()
+                            .send_input(InputEvent::MouseButton {
+                                button: MouseButton::Middle,
+                                pressed,
+                            });
                         return;
                     }
                     let events = translate_win32_pointer_for_platform(
@@ -3890,6 +4628,7 @@ mod win_impl {
                         if state.relative_mouse_captured {
                             let _ = state
                                 .session
+                                .current()
                                 .send_input(InputEvent::MouseButton { button, pressed });
                             return;
                         }
@@ -4041,6 +4780,14 @@ mod win_impl {
                         toggle_relative_mouse(hwnd);
                         LRESULT(0)
                     }
+                    KeyAction::ToggleLaserMode => {
+                        toggle_laser_mode(hwnd);
+                        LRESULT(0)
+                    }
+                    KeyAction::CancelReconnect => {
+                        cancel_reconnect_and_close(hwnd);
+                        LRESULT(0)
+                    }
                     KeyAction::SetQualityProfile(profile) => {
                         let _ = unsafe {
                             PostMessageW(
@@ -4075,6 +4822,9 @@ mod win_impl {
                 sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 reposition_overlay_only(hwnd);
+                if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
+                    render_laser_overlay(hwnd);
+                }
                 if is_active {
                     let _ = flush_local_clipboard_now(hwnd, true);
                 }
@@ -4093,11 +4843,12 @@ mod win_impl {
             WM_KILLFOCUS => {
                 let cancel_ctx = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
+                    state.laser_click_suppressed = false;
                     state.window_focus_flag.store(false, Ordering::Release);
                     let _ = release_held_modifiers(state);
                     if state.left_button_down {
                         state.left_button_down = false;
-                        Some((state.host_platform, Arc::clone(&state.session)))
+                        Some((state.host_platform, state.session.current()))
                     } else {
                         None
                     }
@@ -4130,11 +4881,14 @@ mod win_impl {
                 if wparam.0 == TIMER_CLIPBOARD_ID {
                     let _ = flush_local_clipboard_now(hwnd, false);
                     maybe_expire_overlay_toast(hwnd);
+                } else if wparam.0 == TIMER_LASER_ANIM_ID {
+                    render_laser_overlay(hwnd);
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
                 let released_count = with_state_mut(hwnd, |state| {
+                    state.shared.mark_user_close_requested();
                     state.has_focus = false;
                     state.window_focus_flag.store(false, Ordering::Release);
                     release_held_modifiers(state)
@@ -4151,6 +4905,7 @@ mod win_impl {
             WM_DESTROY => {
                 clear_grab_globals_if_owner(hwnd.0 as isize);
                 let _ = unsafe { ClipCursor(None) };
+                apply_client_cursor_action(ClientCursorAction::DefaultArrow);
                 let owned_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                     as *mut RefCell<WindowState>;
                 if !owned_ptr.is_null() {
@@ -4164,6 +4919,7 @@ mod win_impl {
                     }
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
+                let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
                 unsafe { DragAcceptFiles(hwnd, false) };
                 if !owned_ptr.is_null() {
                     let resources = unsafe { &*owned_ptr }
@@ -4177,19 +4933,32 @@ mod win_impl {
                             let clip_reg = state.clipboard_listener_registered;
                             state.clipboard_listener_registered = false;
                             state.relative_mouse_captured = false;
+                            state.laser_timer_active = false;
                             (
                                 hidden,
                                 raw_reg,
                                 clip_reg,
                                 state.overlay.take(),
+                                state.laser_overlay.take(),
+                                state.remote_cursor.take(),
                                 state.keyboard_hook.take(),
                                 state.current_frame.take(),
                                 state.d3d11.take(),
                                 state.backbuffer.take(),
                             )
                         });
-                    if let Some((hidden, raw_reg, clip_reg, overlay, hook, frame, d3d11, bb)) =
-                        resources
+                    if let Some((
+                        hidden,
+                        raw_reg,
+                        clip_reg,
+                        overlay,
+                        laser_overlay,
+                        remote_cursor,
+                        hook,
+                        frame,
+                        d3d11,
+                        bb,
+                    )) = resources
                     {
                         if clip_reg {
                             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
@@ -4203,6 +4972,8 @@ mod win_impl {
                             let _ = register_raw_mouse_device(hwnd, false);
                         }
                         drop(overlay);
+                        drop(laser_overlay);
+                        drop(remote_cursor);
                         drop(hook);
                         drop(frame);
                         drop(d3d11);
@@ -4402,6 +5173,22 @@ mod win_impl {
 
         let initial_privacy_mode =
             config.initial_privacy_mode && config.host_platform == PlatformKind::Windows;
+        handle
+            .shared
+            .privacy_mode_active
+            .store(initial_privacy_mode, Ordering::Release);
+        if let (Some(flag), Some(wake)) = (config.mic_enabled_flag, config.mic_wake_fn) {
+            if let Ok(mut slot) = handle.shared.mic_control.lock() {
+                *slot = Some((flag, wake));
+            }
+        }
+        let initial_mic_enabled = handle
+            .shared
+            .mic_control
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(f, _)| f.load(Ordering::Acquire)))
+            .unwrap_or(false);
         let initial_overlay_vm = OverlayRenderVm {
             host_platform: config.host_platform,
             show_button: config.show_overlay_button,
@@ -4420,12 +5207,11 @@ mod win_impl {
             relative_mouse_enabled: config.initial_relative_mouse,
             immersive_keys_enabled: config.initial_immersive,
             audio_muted: false,
-            mic_enabled: config
-                .mic_enabled_flag
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire)),
+            mic_enabled: initial_mic_enabled,
             privacy_mode_enabled: initial_privacy_mode,
             chroma_mode: config.initial_chroma_mode,
+            laser_mode_enabled: false,
+            reconnecting: handle.shared.reconnecting_state(),
             is_fullscreen: false,
             smart_exclude: true,
             transfer: handle
@@ -4446,6 +5232,13 @@ mod win_impl {
             clipboard_history: handle.shared.clipboard_overlay_list(),
             stats: None,
             telemetry: handle.shared.telemetry_snapshot(),
+        };
+        let laser_overlay = match LaserOverlayLayer::new(hwnd, hinstance) {
+            Ok(layer) => Some(layer),
+            Err(err) => {
+                tracing::warn!(error = %err, "Direct2D co-op laser pointer layer unavailable");
+                None
+            }
         };
         let overlay = match NativeOverlay::new(
             hwnd,
@@ -4491,8 +5284,6 @@ mod win_impl {
             dialog_open: Arc::new(AtomicBool::new(false)),
             shared: Arc::clone(&handle.shared),
             audio_mute_flag: config.audio_mute_flag,
-            mic_enabled_flag: config.mic_enabled_flag,
-            mic_wake_fn: config.mic_wake_fn,
             window_focus_flag: Arc::clone(&config.window_focus_flag),
             hinstance,
             current_frame: None,
@@ -4504,6 +5295,7 @@ mod win_impl {
             screen_h: config.screen_height,
             video_rect: initial_rect,
             left_button_down: false,
+            laser_click_suppressed: false,
             pending_high_surrogate: None,
             is_fullscreen: false,
             saved_style: style,
@@ -4520,6 +5312,8 @@ mod win_impl {
             audio_muted: false,
             privacy_mode_enabled: initial_privacy_mode,
             chroma_mode: config.initial_chroma_mode,
+            laser_mode_enabled: false,
+            laser_timer_active: false,
             resolution_choice: config.initial_resolution_choice,
             has_focus: false,
             keyboard_hook: None,
@@ -4530,7 +5324,11 @@ mod win_impl {
             d3d11_retry_after: None,
             d3d11_retry_attempts: 0,
             backbuffer: Some(Backbuffer::new()),
+            laser_overlay,
             overlay,
+            remote_cursor: None,
+            remote_cursor_hash: None,
+            remote_cursor_hidden: false,
         })));
 
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
@@ -4595,6 +5393,15 @@ mod win_impl {
             {
                 post_to_hwnd(live_hwnd, WM_APP_UPDATE_TITLE);
             }
+            if handle
+                .shared
+                .pending_cursor_shape
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+            {
+                post_to_hwnd(live_hwnd, WM_APP_CURSOR_SHAPE);
+            }
         }
 
         let mut msg = MSG::default();
@@ -4612,7 +5419,9 @@ mod win_impl {
         if handle.shared.hwnd_raw.swap(0, Ordering::SeqCst) != 0 {
             clear_grab_globals_if_owner(hwnd.0 as isize);
             let _ = unsafe { ClipCursor(None) };
+            apply_client_cursor_action(ClientCursorAction::DefaultArrow);
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
+            let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
             unsafe { DragAcceptFiles(hwnd, false) };
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
@@ -4627,19 +5436,32 @@ mod win_impl {
                         state.raw_mouse_registered = false;
                         let clip_reg = state.clipboard_listener_registered;
                         state.clipboard_listener_registered = false;
+                        state.laser_timer_active = false;
                         (
                             hidden,
                             raw_reg,
                             clip_reg,
                             state.overlay.take(),
+                            state.laser_overlay.take(),
+                            state.remote_cursor.take(),
                             state.keyboard_hook.take(),
                             state.current_frame.take(),
                             state.d3d11.take(),
                             state.backbuffer.take(),
                         )
                     });
-                if let Some((hidden, raw_reg, clip_reg, overlay, hook, frame, d3d11, bb)) =
-                    resources
+                if let Some((
+                    hidden,
+                    raw_reg,
+                    clip_reg,
+                    overlay,
+                    laser_overlay,
+                    remote_cursor,
+                    hook,
+                    frame,
+                    d3d11,
+                    bb,
+                )) = resources
                 {
                     if clip_reg {
                         let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
@@ -4653,6 +5475,8 @@ mod win_impl {
                         let _ = register_raw_mouse_device(hwnd, false);
                     }
                     drop(overlay);
+                    drop(laser_overlay);
+                    drop(remote_cursor);
                     drop(hook);
                     drop(frame);
                     drop(d3d11);
@@ -4817,5 +5641,101 @@ mod tests {
         let empty = wh.shared.clipboard_overlay_list();
         assert!(empty.entries.is_empty());
         assert_eq!(empty.scroll_offset, 0);
+    }
+
+    #[test]
+    fn cursor_shape_validation_bgra_swizzle_and_1bpp_mask_work() {
+        let valid = CursorShapeData {
+            visible: true,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            shape_hash: 42,
+            // RGBA pixels: red opaque, green transparent, blue semi, white opaque
+            rgba: vec![
+                255, 0, 0, 255,
+                0, 255, 0, 0,
+                0, 0, 255, 128,
+                255, 255, 255, 255,
+            ],
+        };
+        assert!(validate_cursor_shape_rgba(&valid));
+
+        let mut bgra = vec![0u8; valid.rgba.len()];
+        convert_rgba_to_bgra(&valid.rgba, &mut bgra);
+        assert_eq!(
+            bgra,
+            vec![
+                0, 0, 255, 255,
+                0, 255, 0, 0,
+                255, 0, 0, 128,
+                255, 255, 255, 255,
+            ]
+        );
+
+        let mask = build_cursor_and_mask_1bpp(&valid.rgba, 2, 2);
+        // 2px wide -> 2 bytes per WORD-aligned row * 2 rows = 4 bytes.
+        assert_eq!(mask.len(), 4);
+        // Row 0: pixel 0 alpha=255 (bit0=0), pixel 1 alpha=0 (bit1=1 -> 0x40).
+        assert_eq!(mask[0], 0x40);
+        // Row 1: both pixels alpha>0 -> 0x00.
+        assert_eq!(mask[2], 0x00);
+
+        // Hidden, 0x0, >64x64, or mismatched RGBA lengths must fail validation cleanly.
+        assert!(!validate_cursor_shape_rgba(&CursorShapeData {
+            visible: false,
+            ..valid.clone()
+        }));
+        assert!(!validate_cursor_shape_rgba(&CursorShapeData {
+            width: 0,
+            height: 2,
+            rgba: Vec::new(),
+            ..valid.clone()
+        }));
+        assert!(!validate_cursor_shape_rgba(&CursorShapeData {
+            width: MAX_CURSOR_SHAPE_DIM + 1,
+            height: 2,
+            rgba: vec![0u8; ((MAX_CURSOR_SHAPE_DIM as usize) + 1) * 2 * 4],
+            ..valid.clone()
+        }));
+        assert!(!validate_cursor_shape_rgba(&CursorShapeData {
+            rgba: vec![0u8; 12],
+            ..valid
+        }));
+    }
+
+    #[test]
+    fn window_handle_tracks_reconnecting_cancel_and_laser_pings() {
+        let wh = test_window_handle();
+        assert!(!wh.is_user_close_requested());
+        assert!(!wh.is_reconnect_cancelled());
+        assert_eq!(wh.shared.reconnecting_state(), None);
+
+        wh.push_laser_ping(32_000, 16_000, 2);
+        assert_eq!(
+            wh.shared.laser_pings.lock().expect("lock").len(),
+            1
+        );
+
+        // Entering reconnecting state clears transient pings and exposes attempt tuple.
+        wh.set_reconnecting(Some((1, 4)));
+        assert_eq!(wh.shared.reconnecting_state(), Some((1, 4)));
+        assert_eq!(
+            wh.shared.laser_pings.lock().expect("lock").len(),
+            0
+        );
+
+        wh.set_privacy_mode_active(true);
+        wh.set_chroma_mode(ChromaMode::Sharp444);
+        let (prof, chroma, priv_on, disp) = wh.live_session_prefs();
+        assert_eq!(prof, QualityProfile::Auto);
+        assert_eq!(chroma, ChromaMode::Sharp444);
+        assert!(priv_on);
+        assert_eq!(disp, 0);
+
+        wh.mark_user_close_requested();
+        assert!(wh.is_user_close_requested());
+        assert!(wh.is_reconnect_cancelled());
     }
 }

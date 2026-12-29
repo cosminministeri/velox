@@ -5427,12 +5427,13 @@ mod win {
         // - LAN rules use `profile=any` + `remoteip=LocalSubnet` so home Wi-Fi/Ethernet networks
         //   classified as "Public" by Windows 10/11 still allow local LAN discovery, mDNS and QUIC.
         // - Tailscale rules stay strictly scoped to the Tailscale CGNAT prefix (`100.64.0.0/10`).
-        // - Dedicated P2P UDP rule (`edge=yes`, Windows Edge Traversal) allows NAT hole-punched
-        //   QUIC packets across routers/NAT devices strictly for `Velox.exe` on `port`.
+        // - Dedicated P2P UDP rule (`edge=yes`, Windows Edge Traversal, `remoteip` omitted = Any)
+        //   allows BOTH IPv4 and native global IPv6 NAT hole-punched/direct QUIC packets strictly
+        //   for `Velox.exe` on `port`.
         //   This is 100% secure because `VeloxMuxUdpSocket` enforces the Pre-QUIC Stealth Blackhole
-        //   (`allow_public_wan = false` silently drops 100% of unsolicited WAN datagrams with 0 bytes
-        //   of response before Quinn/TLS ever parses them, admitting ONLY IPs authenticated via E2E
-        //   Cloud Punch or already connected peers).
+        //   (`allow_public_wan = false` silently drops 100% of unsolicited IPv4/IPv6 WAN datagrams
+        //   with 0 bytes of response before Quinn/TLS ever parses them, admitting ONLY peers
+        //   authenticated via E2E Cloud Punch or already connected peers).
         add_rule(&lan_rule, "UDP", port, "any", Some("LocalSubnet"), false);
         add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"), false);
         add_rule(&p2p_rule, "UDP", port, "any", None, true);

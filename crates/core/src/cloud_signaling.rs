@@ -26,6 +26,9 @@ use crate::security::{decode_pairing_uri, normalize_fingerprint, sha256_hex};
 /// Default hosted zero-knowledge Velox Cloud Signaling endpoint.
 pub const DEFAULT_CLOUD_SIGNALING_URL: &str = "https://velox-signaling.vercel.app";
 
+/// Symmetric HKDF/AES-256-GCM context string for zero-knowledge Cloud Remote WoL relay envelopes.
+pub const WOL_RELAY_ENC_CONTEXT: &str = "velox-wol-relay-v1";
+
 /// Alias for [`QrPairTarget`] used by [`UniversalConnectTarget::QrUri`].
 pub type QrConnectPayload = QrPairTarget;
 
@@ -968,6 +971,8 @@ pub struct CloudFriendResponsePayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudPunchPayload {
     pub pub_addr: Option<String>,
+    #[serde(default)]
+    pub pub_v6: Option<String>,
     pub lan_ip: Option<String>,
     pub tailscale_ip: Option<String>,
     pub port: u16,
@@ -986,8 +991,19 @@ pub struct CloudConnectCodePayload {
     pub lan_ip: Option<String>,
     pub tailscale_ip: Option<String>,
     pub pub_addr: Option<String>,
+    #[serde(default)]
+    pub pub_v6: Option<String>,
     pub port: u16,
     pub pin: String,
+}
+
+/// E2E-encrypted payload inside Cloud Remote Wake-on-LAN relay envelopes instructing an online
+/// LAN bridge peer to send a local Magic Packet to `target_mac` without exposing MAC addresses
+/// to the cloud server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudWolRelayPayload {
+    pub target_mac: String,
+    pub ts_unix: u64,
 }
 
 /// Decrypted incoming cloud friend request persisted locally for the Home Notification Banner.
@@ -1155,9 +1171,10 @@ impl CloudFriendResponsePayload {
 
 impl CloudPunchPayload {
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(192);
+        let mut out = String::with_capacity(224);
         out.push('{');
         push_kv_opt_str(&mut out, "pub_addr", self.pub_addr.as_deref(), true);
+        push_kv_opt_str(&mut out, "pub_v6", self.pub_v6.as_deref(), true);
         push_kv_opt_str(&mut out, "lan_ip", self.lan_ip.as_deref(), true);
         push_kv_opt_str(&mut out, "tailscale_ip", self.tailscale_ip.as_deref(), true);
         push_kv_u64(&mut out, "port", u64::from(self.port), true);
@@ -1170,6 +1187,7 @@ impl CloudPunchPayload {
     pub fn from_json_str(input: &str) -> Result<Self, String> {
         let fields = parse_root_object(input)?;
         let mut pub_addr = None;
+        let mut pub_v6 = None;
         let mut lan_ip = None;
         let mut tailscale_ip = None;
         let mut port = None;
@@ -1180,6 +1198,8 @@ impl CloudPunchPayload {
             match (k.as_str(), v) {
                 ("pub_addr", JsonValue::Str(s)) => pub_addr = non_empty(s),
                 ("pub_addr", JsonValue::Null) => pub_addr = None,
+                ("pub_v6", JsonValue::Str(s)) => pub_v6 = non_empty(s),
+                ("pub_v6", JsonValue::Null) => pub_v6 = None,
                 ("lan_ip", JsonValue::Str(s)) => lan_ip = non_empty(s),
                 ("lan_ip", JsonValue::Null) => lan_ip = None,
                 ("tailscale_ip", JsonValue::Str(s)) => tailscale_ip = non_empty(s),
@@ -1194,6 +1214,7 @@ impl CloudPunchPayload {
 
         Ok(Self {
             pub_addr,
+            pub_v6,
             lan_ip,
             tailscale_ip,
             port: port.ok_or_else(|| "missing or invalid port".to_owned())?,
@@ -1205,7 +1226,7 @@ impl CloudPunchPayload {
 
 impl CloudConnectCodePayload {
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(352);
         out.push('{');
         push_kv_str(&mut out, "velox_id", &self.velox_id, true);
         push_kv_opt_str(&mut out, "user_tag", self.user_tag.as_deref(), true);
@@ -1215,6 +1236,7 @@ impl CloudConnectCodePayload {
         push_kv_opt_str(&mut out, "lan_ip", self.lan_ip.as_deref(), true);
         push_kv_opt_str(&mut out, "tailscale_ip", self.tailscale_ip.as_deref(), true);
         push_kv_opt_str(&mut out, "pub_addr", self.pub_addr.as_deref(), true);
+        push_kv_opt_str(&mut out, "pub_v6", self.pub_v6.as_deref(), true);
         push_kv_u64(&mut out, "port", u64::from(self.port), true);
         push_kv_str(&mut out, "pin", &self.pin, false);
         out.push('}');
@@ -1231,6 +1253,7 @@ impl CloudConnectCodePayload {
         let mut lan_ip = None;
         let mut tailscale_ip = None;
         let mut pub_addr = None;
+        let mut pub_v6 = None;
         let mut port = None;
         let mut pin = None;
 
@@ -1248,6 +1271,8 @@ impl CloudConnectCodePayload {
                 ("tailscale_ip", JsonValue::Null) => tailscale_ip = None,
                 ("pub_addr", JsonValue::Str(s)) => pub_addr = non_empty(s),
                 ("pub_addr", JsonValue::Null) => pub_addr = None,
+                ("pub_v6", JsonValue::Str(s)) => pub_v6 = non_empty(s),
+                ("pub_v6", JsonValue::Null) => pub_v6 = None,
                 ("port", JsonValue::Int(n)) => port = u16::try_from(n).ok(),
                 ("pin", JsonValue::Str(s)) => pin = Some(s),
                 _ => {}
@@ -1263,10 +1288,110 @@ impl CloudConnectCodePayload {
             lan_ip,
             tailscale_ip,
             pub_addr,
+            pub_v6,
             port: port.ok_or_else(|| "missing or invalid port".to_owned())?,
             pin: pin.ok_or_else(|| "missing pin".to_owned())?,
         })
     }
+}
+
+impl CloudWolRelayPayload {
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(96);
+        out.push('{');
+        push_kv_str(&mut out, "target_mac", &self.target_mac, true);
+        push_kv_u64(&mut out, "ts_unix", self.ts_unix, false);
+        out.push('}');
+        out
+    }
+
+    pub fn from_json_str(input: &str) -> Result<Self, String> {
+        let fields = parse_root_object(input)?;
+        let mut target_mac: Option<String> = None;
+        let mut ts_unix: Option<u64> = None;
+
+        for (k, v) in fields {
+            match (k.as_str(), v) {
+                ("target_mac", JsonValue::Str(s)) => target_mac = Some(s),
+                ("ts_unix", JsonValue::Int(n)) => ts_unix = u64::try_from(n).ok(),
+                _ => {}
+            }
+        }
+
+        let raw_mac = target_mac.ok_or_else(|| "missing target_mac".to_owned())?;
+        let canonical_mac = crate::wol::normalize_mac_address(&raw_mac)
+            .ok_or_else(|| "invalid unicast target_mac".to_owned())?;
+
+        Ok(Self {
+            target_mac: canonical_mac,
+            ts_unix: ts_unix.ok_or_else(|| "missing or invalid ts_unix".to_owned())?,
+        })
+    }
+}
+
+fn build_wol_relay_aad(from_id: &str, bridge_id: &str, wol_id: &str) -> Result<String, String> {
+    for (label, raw) in [
+        ("from_id", from_id),
+        ("bridge_id", bridge_id),
+        ("wol_id", wol_id),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.contains(':')
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(format!("invalid {label} for WoL relay AAD"));
+        }
+    }
+    Ok(format!(
+        "{}:{}:{}",
+        from_id.trim(),
+        bridge_id.trim(),
+        wol_id.trim()
+    ))
+}
+
+/// Encrypts a [`CloudWolRelayPayload`] using `shared_secret` (HKDF-SHA256 + AES-256-GCM) under
+/// [`WOL_RELAY_ENC_CONTEXT`] and authenticated associated data `"{from_id}:{bridge_id}:{wol_id}"`.
+/// Validates and normalizes `payload.target_mac` before sealing.
+pub fn encrypt_wol_relay_payload(
+    shared_secret: &str,
+    from_id: &str,
+    bridge_id: &str,
+    wol_id: &str,
+    payload: &CloudWolRelayPayload,
+) -> Result<String, String> {
+    let canonical_mac = crate::wol::normalize_mac_address(&payload.target_mac)
+        .ok_or_else(|| "invalid unicast target_mac for WoL relay".to_owned())?;
+    let aad = build_wol_relay_aad(from_id, bridge_id, wol_id)?;
+    let normalized = CloudWolRelayPayload {
+        target_mac: canonical_mac,
+        ts_unix: payload.ts_unix,
+    };
+    let json = normalized.to_json_string();
+    encrypt_with_shared_secret(shared_secret, WOL_RELAY_ENC_CONTEXT, &aad, json.as_bytes())
+}
+
+/// Decrypts and authenticates a Cloud Remote WoL relay envelope bound to AAD
+/// `"{from_id}:{bridge_id}:{wol_id}"`, verifying JSON structure and unicast MAC format.
+pub fn decrypt_wol_relay_payload(
+    shared_secret: &str,
+    from_id: &str,
+    bridge_id: &str,
+    wol_id: &str,
+    encrypted_b64: &str,
+) -> Result<CloudWolRelayPayload, String> {
+    let aad = build_wol_relay_aad(from_id, bridge_id, wol_id)?;
+    let plaintext = decrypt_with_shared_secret(
+        shared_secret,
+        WOL_RELAY_ENC_CONTEXT,
+        &aad,
+        encrypted_b64,
+    )?;
+    let text = std::str::from_utf8(&plaintext)
+        .map_err(|_| "decrypted WoL relay payload is not valid UTF-8".to_owned())?;
+    CloudWolRelayPayload::from_json_str(text)
 }
 
 impl PendingCloudFriendRequest {
@@ -2086,6 +2211,7 @@ mod tests {
 
         let punch = CloudPunchPayload {
             pub_addr: Some("198.51.100.44:47984".to_owned()),
+            pub_v6: Some("[2001:db8::44]:47984".to_owned()),
             lan_ip: Some("192.168.1.12".to_owned()),
             tailscale_ip: None,
             port: 47984,
@@ -2095,6 +2221,16 @@ mod tests {
         assert_eq!(
             CloudPunchPayload::from_json_str(&punch.to_json_string()).expect("punch json"),
             punch
+        );
+        // Backwards compatibility with v0.21 JSON omitting `pub_v6`.
+        let v021_punch_json =
+            r#"{"pub_addr":"198.51.100.44:47984","lan_ip":"192.168.1.12","tailscale_ip":null,"port":47984,"ts_unix":1760000000,"pin":"ABCD-1234"}"#;
+        let parsed_v021_punch =
+            CloudPunchPayload::from_json_str(v021_punch_json).expect("v0.21 punch json");
+        assert_eq!(parsed_v021_punch.pub_v6, None);
+        assert_eq!(
+            parsed_v021_punch.pub_addr.as_deref(),
+            Some("198.51.100.44:47984")
         );
 
         let ccode = CloudConnectCodePayload {
@@ -2106,6 +2242,7 @@ mod tests {
             lan_ip: Some("192.168.1.50".to_owned()),
             tailscale_ip: None,
             pub_addr: Some("203.0.113.10:47984".to_owned()),
+            pub_v6: Some("[2001:db8::10]:47984".to_owned()),
             port: 47984,
             pin: "WXYZ-6789".to_owned(),
         };
@@ -2113,6 +2250,15 @@ mod tests {
             CloudConnectCodePayload::from_json_str(&ccode.to_json_string()).expect("ccode json"),
             ccode
         );
+        // Backwards compatibility with v0.21 JSON omitting `pub_v6`.
+        let v021_ccode_json = format!(
+            r#"{{"velox_id":"{}","user_tag":"Alice#12345","host_name":"PC Casa","host_os":"windows","cert_sha256":"{}","lan_ip":"192.168.1.50","tailscale_ip":null,"pub_addr":"203.0.113.10:47984","port":47984,"pin":"WXYZ-6789"}}"#,
+            derive_velox_id(&fp),
+            fp
+        );
+        let parsed_v021_ccode =
+            CloudConnectCodePayload::from_json_str(&v021_ccode_json).expect("v0.21 ccode json");
+        assert_eq!(parsed_v021_ccode.pub_v6, None);
 
         let pending = vec![PendingCloudFriendRequest {
             request_id: "0123456789abcdef01234567".to_owned(),
@@ -2347,5 +2493,98 @@ mod tests {
         assert!(kp.private_key_b64.is_empty());
         assert_eq!(kp.public_key_b64, pub_before);
         drop(kp);
+    }
+
+    #[test]
+    fn wol_relay_payload_json_and_aead_roundtrip_and_aad_binding() {
+        assert_eq!(WOL_RELAY_ENC_CONTEXT, "velox-wol-relay-v1");
+
+        let payload = CloudWolRelayPayload {
+            target_mac: "aa-bb-cc-dd-ee-ff".to_owned(),
+            ts_unix: 1_765_000_123,
+        };
+        let ct = encrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX-FROM-01",
+            "VLX-BRIDGE-02",
+            "wol-req-999",
+            &payload,
+        )
+        .expect("encrypt wol relay");
+
+        let dec = decrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX-FROM-01",
+            "VLX-BRIDGE-02",
+            "wol-req-999",
+            &ct,
+        )
+        .expect("decrypt wol relay");
+        assert_eq!(dec.target_mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(dec.ts_unix, 1_765_000_123);
+
+        // Wrong secret, wrong from_id, wrong bridge_id, or wrong wol_id MUST fail AEAD auth.
+        assert!(decrypt_wol_relay_payload(
+            "WRONG-SECRET",
+            "VLX-FROM-01",
+            "VLX-BRIDGE-02",
+            "wol-req-999",
+            &ct,
+        )
+        .is_err());
+        assert!(decrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX-OTHER-01",
+            "VLX-BRIDGE-02",
+            "wol-req-999",
+            &ct,
+        )
+        .is_err());
+        assert!(decrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX-FROM-01",
+            "VLX-OTHER-02",
+            "wol-req-999",
+            &ct,
+        )
+        .is_err());
+        assert!(decrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX-FROM-01",
+            "VLX-BRIDGE-02",
+            "wol-req-000",
+            &ct,
+        )
+        .is_err());
+
+        // Invalid/broadcast/multicast MACs and AAD delimiters MUST be rejected.
+        for bad_mac in [
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+            "01:00:5E:00:00:01",
+            "not-a-mac",
+        ] {
+            let bad = CloudWolRelayPayload {
+                target_mac: bad_mac.to_owned(),
+                ts_unix: 1_765_000_123,
+            };
+            assert!(encrypt_wol_relay_payload(
+                "FRIEND-SECRET-80BIT",
+                "VLX-FROM-01",
+                "VLX-BRIDGE-02",
+                "wol-req-999",
+                &bad,
+            )
+            .is_err());
+            assert!(CloudWolRelayPayload::from_json_str(&bad.to_json_string()).is_err());
+        }
+        assert!(encrypt_wol_relay_payload(
+            "FRIEND-SECRET-80BIT",
+            "VLX:BAD",
+            "VLX-BRIDGE-02",
+            "wol-req-999",
+            &payload,
+        )
+        .is_err());
     }
 }

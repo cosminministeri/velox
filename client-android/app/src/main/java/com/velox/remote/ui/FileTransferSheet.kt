@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -66,11 +67,14 @@ import com.velox.remote.ffi.FfiRemoteDirEntry
 import com.velox.remote.ffi.FfiRemoteDirListing
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
+import com.velox.remote.ui.theme.VeloxCtaGradient
 import java.util.Locale
 
-private val SheetBg = Color(0xFF0D1526)
-private val SheetCardBg = Color(0xFF131E33)
+private val SheetBg = VeloxColors.GlassCard
+private val SheetCardBg = VeloxColors.ElevatedSurface
 
 /**
  * Midnight Obsidian + Electric Cyan modal sheet for bidirectional Ag-Sync file & project transfers
@@ -145,7 +149,8 @@ fun FileTransferSheet(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -187,7 +192,7 @@ fun FileTransferSheet(
                             .semantics { contentDescription = closePanelDesc },
                         shape = CircleShape,
                         color = SheetCardBg,
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
@@ -202,28 +207,33 @@ fun FileTransferSheet(
 
             // 2-Tab Segmented Switcher
             item(key = "tabs") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(VeloxColors.Obsidian)
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = VeloxColors.Obsidian,
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
-                    SheetSegmentTab(
-                        label = tr("Invia al PC"),
-                        selected = selectedTab == 0,
-                        compact = isCompactHeight,
-                        onClick = { selectedTab = 0 },
-                        modifier = Modifier.weight(1f),
-                    )
-                    SheetSegmentTab(
-                        label = tr("Sfoglia PC"),
-                        selected = selectedTab == 1,
-                        compact = isCompactHeight,
-                        onClick = { selectedTab = 1 },
-                        modifier = Modifier.weight(1f),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SheetSegmentTab(
+                            label = tr("Invia al PC"),
+                            selected = selectedTab == 0,
+                            compact = isCompactHeight,
+                            onClick = { selectedTab = 0 },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SheetSegmentTab(
+                            label = tr("Sfoglia PC"),
+                            selected = selectedTab == 1,
+                            compact = isCompactHeight,
+                            onClick = { selectedTab = 1 },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
 
@@ -373,7 +383,7 @@ private fun SheetSegmentTab(
         modifier = modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(11.dp),
         color = if (selected) VeloxColors.CyanContainer else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, VeloxColors.CyanBorder) else null,
+        border = if (selected) BorderStroke(1.dp, GlassCardBorderActiveBrush) else null,
     ) {
         Box(
             modifier = Modifier.padding(
@@ -715,7 +725,7 @@ private fun SendToPcContent(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             color = SheetCardBg,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
             Row(
                 modifier = Modifier
@@ -756,7 +766,7 @@ private fun SendToPcContent(
         val primaryBrush = if (transferBusy) {
             Brush.horizontalGradient(listOf(VeloxColors.SlateElevated, VeloxColors.SlateElevated))
         } else {
-            Brush.horizontalGradient(listOf(VeloxColors.Cyan, VeloxColors.Sky))
+            VeloxCtaGradient
         }
         Box(
             modifier = Modifier
@@ -846,7 +856,7 @@ private fun BrowsePcHeader(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
             color = SheetCardBg,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+            border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
             Row(
                 modifier = Modifier
@@ -958,7 +968,7 @@ private fun RemoteEntryRow(
             .clickable(enabled = entry.isDir, onClick = onOpenDir),
         shape = RoundedCornerShape(12.dp),
         color = SheetCardBg,
-        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+        border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Row(
             modifier = Modifier

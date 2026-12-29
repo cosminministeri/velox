@@ -188,13 +188,15 @@ mod platform {
     use windows::Foundation::Numerics::Matrix3x2;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+        D2D_POINT_2F, D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+        D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
+        ID2D1LinearGradientBrush, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+        D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -235,30 +237,119 @@ mod platform {
 
     const MA_NOACTIVATE: isize = 3;
 
-    const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
+    const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: (r as f32) / 255.0,
             g: (g as f32) / 255.0,
             b: (b as f32) / 255.0,
-            a: 1.0,
+            a,
         }
     }
 
-    const C_BG: D2D1_COLOR_F = rgb(0x0B, 0x11, 0x1E);
-    const C_BG_HOVER: D2D1_COLOR_F = rgb(0x12, 0x1D, 0x33);
-    const C_DIVIDER: D2D1_COLOR_F = rgb(0x1E, 0x2D, 0x47);
-    const C_CYAN: D2D1_COLOR_F = rgb(0x22, 0xD3, 0xEE);
+    const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
+        rgba(r, g, b, 1.0)
+    }
+
+    // Obsidian Glass Studio palette (`#0B1324` frosted surface + specular top-rim + WCAG AA+ text)
+    const C_BG: D2D1_COLOR_F = rgb(0x0B, 0x13, 0x24);
+    const C_BG_TOP: D2D1_COLOR_F = rgb(0x10, 0x1B, 0x33);
+    const C_BG_BOT: D2D1_COLOR_F = rgb(0x08, 0x0E, 0x1C);
+    const C_BG_HOVER_TOP: D2D1_COLOR_F = rgb(0x15, 0x24, 0x42);
+    const C_BG_HOVER_BOT: D2D1_COLOR_F = rgb(0x0C, 0x16, 0x2B);
+    const C_PANEL_INSET: D2D1_COLOR_F = rgb(0x07, 0x0D, 0x19);
+    const C_BORDER: D2D1_COLOR_F = rgb(0x1E, 0x2E, 0x4A);
+    const C_BORDER_HOVER: D2D1_COLOR_F = rgb(0x28, 0x45, 0x6E);
+    const C_DIVIDER: D2D1_COLOR_F = rgba(0x1E, 0x2E, 0x4A, 0.72);
+    const C_CLOSE_HOVER: D2D1_COLOR_F = rgb(0x1A, 0x28, 0x44);
+
+    const C_CYAN: D2D1_COLOR_F = rgb(0x00, 0xD4, 0xFF);
+    const C_CYAN_BRIGHT: D2D1_COLOR_F = rgb(0x67, 0xE8, 0xF9);
     const C_EMERALD: D2D1_COLOR_F = rgb(0x34, 0xD3, 0x99);
     const C_AMBER: D2D1_COLOR_F = rgb(0xFB, 0xBF, 0x24);
-    const C_ROSE: D2D1_COLOR_F = rgb(0xF8, 0x71, 0x71);
-    const C_ROSE_BG: D2D1_COLOR_F = rgb(0x2E, 0x13, 0x1A);
-    const C_ROSE_BG_HOV: D2D1_COLOR_F = rgb(0x45, 0x1A, 0x24);
-    const C_ROSE_BORDER: D2D1_COLOR_F = rgb(0x7A, 0x29, 0x37);
-    const C_CRIMSON_BG: D2D1_COLOR_F = rgb(0x7F, 0x1D, 0x1D);
-    const C_CRIMSON_BG_HOV: D2D1_COLOR_F = rgb(0x99, 0x1B, 0x1B);
-    const C_CRIMSON_BORDER: D2D1_COLOR_F = rgb(0xEF, 0x44, 0x44);
-    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF1, 0xF5, 0xF9);
+
+    const C_ROSE: D2D1_COLOR_F = rgb(0xFD, 0xA4, 0xAF);
+    const C_ROSE_BG: D2D1_COLOR_F = rgb(0x2C, 0x11, 0x1C);
+    const C_ROSE_BG_HOV: D2D1_COLOR_F = rgb(0x45, 0x17, 0x27);
+    const C_ROSE_BORDER: D2D1_COLOR_F = rgb(0x88, 0x29, 0x3E);
+    const C_ROSE_BORDER_HOV: D2D1_COLOR_F = rgb(0xFB, 0x71, 0x85);
+
+    const C_CRIMSON_TOP: D2D1_COLOR_F = rgb(0xB9, 0x1C, 0x1C);
+    const C_CRIMSON_BOT: D2D1_COLOR_F = rgb(0x99, 0x1B, 0x1B);
+    const C_CRIMSON_HOV_TOP: D2D1_COLOR_F = rgb(0xDC, 0x26, 0x26);
+    const C_CRIMSON_HOV_BOT: D2D1_COLOR_F = rgb(0xB9, 0x1C, 0x1C);
+    const C_CRIMSON_BORDER: D2D1_COLOR_F = rgb(0xF8, 0x71, 0x71);
+
+    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF8, 0xFA, 0xFC);
     const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x94, 0xA3, 0xB8);
+
+    unsafe fn vertical_gradient(
+        rt: &ID2D1DCRenderTarget,
+        rc: D2D_RECT_F,
+        top: D2D1_COLOR_F,
+        bot: D2D1_COLOR_F,
+    ) -> Option<ID2D1Brush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: top,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: bot,
+            },
+        ];
+        let col = rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F {
+                x: rc.left,
+                y: rc.top,
+            },
+            endPoint: D2D_POINT_2F {
+                x: rc.left,
+                y: rc.bottom,
+            },
+        };
+        let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col).ok()?;
+        Some(b.into())
+    }
+
+    unsafe fn top_rim_gradient(
+        rt: &ID2D1DCRenderTarget,
+        x0: f32,
+        x1: f32,
+        y: f32,
+        peak_alpha: f32,
+    ) -> Option<ID2D1Brush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(0xFF, 0xFF, 0xFF, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.16,
+                color: rgba(0xFF, 0xFF, 0xFF, peak_alpha),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.84,
+                color: rgba(0xFF, 0xFF, 0xFF, peak_alpha),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(0xFF, 0xFF, 0xFF, 0.0),
+            },
+        ];
+        let col = rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: x0, y },
+            endPoint: D2D_POINT_2F { x: x1, y },
+        };
+        let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col).ok()?;
+        Some(b.into())
+    }
 
     struct BadgeGfx {
         rt: ID2D1DCRenderTarget,
@@ -456,6 +547,51 @@ mod platform {
             );
         }
 
+        unsafe fn draw_top_rim(&self, x0: f32, x1: f32, y: f32, peak_alpha: f32) {
+            if x1 <= x0 + 4.0 {
+                return;
+            }
+            if let Some(rim) = top_rim_gradient(&self.rt, x0, x1, y, peak_alpha) {
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: x0, y },
+                    D2D_POINT_2F { x: x1, y },
+                    &rim,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        unsafe fn draw_live_dot(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+            self.brush.SetColor(&D2D1_COLOR_F { a: 0.18, ..color });
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 7.5,
+                    radiusY: 7.5,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&D2D1_COLOR_F { a: 0.34, ..color });
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&color);
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 3.8,
+                    radiusY: 3.8,
+                },
+                &self.brush,
+            );
+        }
+
         unsafe fn paint(&mut self, args: &BadgePaintArgs<'_>) {
             let screen_dc = args.screen_dc;
             let px_w = args.px_w;
@@ -466,6 +602,7 @@ mod platform {
             let hovered = args.hovered;
             let hover_kick = args.hover_kick;
             let hover_kick_block = args.hover_kick_block;
+            let hover_close = args.hover_close;
             let Some(mem_dc) = self.ensure_dib(screen_dc, px_w, px_h) else {
                 return;
             };
@@ -495,65 +632,92 @@ mod platform {
             let dot_color = if info.view_only { C_AMBER } else { C_EMERALD };
 
             if !expanded {
-                let bg = if hovered { C_BG_HOVER } else { C_BG };
-                self.brush.SetColor(&bg);
+                let outer_rc = D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: BADGE_PILL_W - 1.0,
+                    bottom: BADGE_PILL_H - 1.0,
+                };
                 let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 1.0,
-                        top: 1.0,
-                        right: BADGE_PILL_W - 1.0,
-                        bottom: BADGE_PILL_H - 1.0,
-                    },
+                    rect: outer_rc,
                     radiusX: 16.0,
                     radiusY: 16.0,
                 };
-                self.rt.FillRoundedRectangle(&rr, &self.brush);
-                self.brush.SetColor(&accent);
-                self.rt.DrawRoundedRectangle(&rr, &self.brush, 1.5, None);
+                let (top_c, bot_c) = if hovered {
+                    (C_BG_HOVER_TOP, C_BG_HOVER_BOT)
+                } else {
+                    (C_BG_TOP, C_BG_BOT)
+                };
+                if let Some(grad) = vertical_gradient(&self.rt, outer_rc, top_c, bot_c) {
+                    self.rt.FillRoundedRectangle(&rr, &grad);
+                } else {
+                    self.brush.SetColor(&C_BG);
+                    self.rt.FillRoundedRectangle(&rr, &self.brush);
+                }
+                // Specular 1px glass top-rim highlight
+                self.draw_top_rim(16.0, BADGE_PILL_W - 16.0, 2.0, if hovered { 0.22 } else { 0.16 });
 
-                self.brush.SetColor(&dot_color);
-                self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: 16.0, y: 17.0 },
-                        radiusX: 4.5,
-                        radiusY: 4.5,
-                    },
-                    &self.brush,
-                );
+                let pill_border = if hovered {
+                    D2D1_COLOR_F { a: 0.85, ..accent }
+                } else {
+                    D2D1_COLOR_F { a: 0.55, ..accent }
+                };
+                self.brush.SetColor(&pill_border);
+                self.rt.DrawRoundedRectangle(&rr, &self.brush, 1.25, None);
+
+                self.draw_live_dot(17.0, 17.0, dot_color);
 
                 self.draw_text(
                     &info.pill_text(),
                     &self.fmt_pill,
-                    BadgeRect::new(28.0, 2.0, 206.0, 30.0),
+                    BadgeRect::new(29.0, 2.0, 205.0, 30.0),
                     C_TEXT_PRIMARY,
                 );
                 self.draw_text(
                     "▾",
                     &self.fmt_btn,
                     BadgeRect::new(234.0, 2.0, 18.0, 30.0),
-                    accent,
+                    if hovered { C_CYAN_BRIGHT } else { accent },
                 );
 
                 // Inline 1-click `Kick` pill button right on the collapsed floating badge.
+                let kick_rc = D2D_RECT_F {
+                    left: RECT_PILL_KICK.x,
+                    top: RECT_PILL_KICK.y,
+                    right: RECT_PILL_KICK.x + RECT_PILL_KICK.w,
+                    bottom: RECT_PILL_KICK.y + RECT_PILL_KICK.h,
+                };
                 let pill_kick_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: RECT_PILL_KICK.x,
-                        top: RECT_PILL_KICK.y,
-                        right: RECT_PILL_KICK.x + RECT_PILL_KICK.w,
-                        bottom: RECT_PILL_KICK.y + RECT_PILL_KICK.h,
-                    },
+                    rect: kick_rc,
                     radiusX: 11.0,
                     radiusY: 11.0,
                 };
-                self.brush
-                    .SetColor(if hover_kick { &C_CRIMSON_BG_HOV } else { &C_ROSE_BG });
-                self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
+                if hover_kick {
+                    if let Some(grad) =
+                        vertical_gradient(&self.rt, kick_rc, C_CRIMSON_HOV_TOP, C_CRIMSON_HOV_BOT)
+                    {
+                        self.rt.FillRoundedRectangle(&pill_kick_rr, &grad);
+                    } else {
+                        self.brush.SetColor(&C_CRIMSON_HOV_TOP);
+                        self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
+                    }
+                } else {
+                    self.brush.SetColor(&C_ROSE_BG);
+                    self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
+                }
+                self.draw_top_rim(
+                    RECT_PILL_KICK.x + 8.0,
+                    RECT_PILL_KICK.x + RECT_PILL_KICK.w - 8.0,
+                    RECT_PILL_KICK.y + 1.0,
+                    if hover_kick { 0.24 } else { 0.12 },
+                );
                 self.brush.SetColor(if hover_kick {
                     &C_CRIMSON_BORDER
                 } else {
                     &C_ROSE_BORDER
                 });
-                self.rt.DrawRoundedRectangle(&pill_kick_rr, &self.brush, 1.0, None);
+                self.rt
+                    .DrawRoundedRectangle(&pill_kick_rr, &self.brush, 1.0, None);
                 self.draw_text(
                     "Kick",
                     &self.fmt_btn,
@@ -561,31 +725,49 @@ mod platform {
                     if hover_kick { C_TEXT_PRIMARY } else { C_ROSE },
                 );
             } else {
-                self.brush.SetColor(&C_BG);
+                let outer_rc = D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: BADGE_CARD_W - 1.0,
+                    bottom: BADGE_CARD_H - 1.0,
+                };
                 let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 1.0,
-                        top: 1.0,
-                        right: BADGE_CARD_W - 1.0,
-                        bottom: BADGE_CARD_H - 1.0,
-                    },
+                    rect: outer_rc,
                     radiusX: 14.0,
                     radiusY: 14.0,
                 };
-                self.rt.FillRoundedRectangle(&rr, &self.brush);
-                self.brush.SetColor(&accent);
-                self.rt.DrawRoundedRectangle(&rr, &self.brush, 1.5, None);
+                if let Some(grad) = vertical_gradient(&self.rt, outer_rc, C_BG_TOP, C_BG_BOT) {
+                    self.rt.FillRoundedRectangle(&rr, &grad);
+                } else {
+                    self.brush.SetColor(&C_BG);
+                    self.rt.FillRoundedRectangle(&rr, &self.brush);
+                }
+
+                // Soft tinted glass header sheen
+                let hdr_sheen = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 2.0,
+                        top: 2.0,
+                        right: BADGE_CARD_W - 2.0,
+                        bottom: 40.0,
+                    },
+                    radiusX: 13.0,
+                    radiusY: 13.0,
+                };
+                self.brush.SetColor(&D2D1_COLOR_F { a: 0.06, ..accent });
+                self.rt.FillRoundedRectangle(&hdr_sheen, &self.brush);
+
+                // Specular 1px top-rim highlight
+                self.draw_top_rim(16.0, BADGE_CARD_W - 16.0, 2.0, 0.20);
+
+                // Crisp Obsidian Glass outer border with subtle accent tint
+                self.brush.SetColor(&C_BORDER_HOVER);
+                self.rt.DrawRoundedRectangle(&rr, &self.brush, 1.25, None);
+                self.brush.SetColor(&D2D1_COLOR_F { a: 0.50, ..accent });
+                self.rt.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
 
                 // Header
-                self.brush.SetColor(&dot_color);
-                self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: 18.0, y: 22.0 },
-                        radiusX: 4.5,
-                        radiusY: 4.5,
-                    },
-                    &self.brush,
-                );
+                self.draw_live_dot(19.0, 22.0, dot_color);
                 let header_title = if info.view_only {
                     tr("OSSERVAZIONE REMOTA ATTIVA")
                 } else {
@@ -594,12 +776,37 @@ mod platform {
                 self.draw_text(
                     header_title,
                     &self.fmt_header,
-                    BadgeRect::new(30.0, 11.0, 260.0, 22.0),
-                    accent,
+                    BadgeRect::new(32.0, 11.0, 260.0, 22.0),
+                    if info.view_only { C_AMBER } else { C_CYAN_BRIGHT },
                 );
-                self.draw_text("×", &self.fmt_btn, RECT_CARD_CLOSE, C_TEXT_MUTED);
+                if hover_close {
+                    let close_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: RECT_CARD_CLOSE.x,
+                            top: RECT_CARD_CLOSE.y,
+                            right: RECT_CARD_CLOSE.x + RECT_CARD_CLOSE.w,
+                            bottom: RECT_CARD_CLOSE.y + RECT_CARD_CLOSE.h,
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.brush.SetColor(&C_CLOSE_HOVER);
+                    self.rt.FillRoundedRectangle(&close_rr, &self.brush);
+                    self.brush.SetColor(&C_BORDER_HOVER);
+                    self.rt.DrawRoundedRectangle(&close_rr, &self.brush, 1.0, None);
+                }
+                self.draw_text(
+                    "×",
+                    &self.fmt_btn,
+                    RECT_CARD_CLOSE,
+                    if hover_close {
+                        C_TEXT_PRIMARY
+                    } else {
+                        C_TEXT_MUTED
+                    },
+                );
 
-                // Divider
+                // Header divider
                 self.brush.SetColor(&C_DIVIDER);
                 self.rt.DrawLine(
                     D2D_POINT_2F { x: 14.0, y: 40.0 },
@@ -612,7 +819,22 @@ mod platform {
                     None,
                 );
 
-                // Details rows: Nome PC, IP, Posizione, Modalità
+                // Recessed Obsidian details well (`Nome PC`, `Indirizzo IP`, `Posizione`, `Modalità`)
+                let well_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 14.0,
+                        top: 46.0,
+                        right: BADGE_CARD_W - 14.0,
+                        bottom: 148.0,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                self.brush.SetColor(&C_PANEL_INSET);
+                self.rt.FillRoundedRectangle(&well_rr, &self.brush);
+                self.brush.SetColor(&C_BORDER);
+                self.rt.DrawRoundedRectangle(&well_rr, &self.brush, 1.0, None);
+
                 let rows = [
                     (tr("Nome PC"), info.device_display(), false),
                     (tr("Indirizzo IP"), info.client_ip.clone(), true),
@@ -628,56 +850,97 @@ mod platform {
                     ),
                 ];
                 for (idx, (label, value, mono)) in rows.iter().enumerate() {
-                    let y = 48.0 + (idx as f32) * 25.0;
+                    let y = 49.0 + (idx as f32) * 24.5;
+                    if idx > 0 {
+                        self.brush.SetColor(&rgba(0x1E, 0x2E, 0x4A, 0.50));
+                        self.rt.DrawLine(
+                            D2D_POINT_2F { x: 22.0, y: y - 1.0 },
+                            D2D_POINT_2F {
+                                x: BADGE_CARD_W - 22.0,
+                                y: y - 1.0,
+                            },
+                            &self.brush,
+                            1.0,
+                            None,
+                        );
+                    }
                     self.draw_text(
                         label,
                         &self.fmt_label,
-                        BadgeRect::new(14.0, y, 86.0, 22.0),
+                        BadgeRect::new(22.0, y, 82.0, 22.0),
                         C_TEXT_MUTED,
                     );
                     self.draw_text(
                         value,
                         if *mono { &self.fmt_mono } else { &self.fmt_value },
-                        BadgeRect::new(102.0, y, 220.0, 22.0),
-                        if *mono { C_CYAN } else { C_TEXT_PRIMARY },
+                        BadgeRect::new(106.0, y, 208.0, 22.0),
+                        if *mono { C_CYAN_BRIGHT } else { C_TEXT_PRIMARY },
                     );
                 }
 
                 // Action 1: Kick ospite (immediate disconnect)
+                let kick_rc = D2D_RECT_F {
+                    left: RECT_CARD_KICK.x,
+                    top: RECT_CARD_KICK.y,
+                    right: RECT_CARD_KICK.x + RECT_CARD_KICK.w,
+                    bottom: RECT_CARD_KICK.y + RECT_CARD_KICK.h,
+                };
                 let kick_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: RECT_CARD_KICK.x,
-                        top: RECT_CARD_KICK.y,
-                        right: RECT_CARD_KICK.x + RECT_CARD_KICK.w,
-                        bottom: RECT_CARD_KICK.y + RECT_CARD_KICK.h,
-                    },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    rect: kick_rc,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
                 };
                 self.brush
                     .SetColor(if hover_kick { &C_ROSE_BG_HOV } else { &C_ROSE_BG });
                 self.rt.FillRoundedRectangle(&kick_rr, &self.brush);
-                self.brush.SetColor(&C_ROSE_BORDER);
-                self.rt.DrawRoundedRectangle(&kick_rr, &self.brush, 1.0, None);
-                self.draw_text(tr("Kick ospite"), &self.fmt_btn, RECT_CARD_KICK, C_ROSE);
-
-                // Action 2: Kick & Blocca 5m (disconnect + 5-minute IP block)
-                let block_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: RECT_CARD_KICK_BLOCK.x,
-                        top: RECT_CARD_KICK_BLOCK.y,
-                        right: RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w,
-                        bottom: RECT_CARD_KICK_BLOCK.y + RECT_CARD_KICK_BLOCK.h,
-                    },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                };
-                self.brush.SetColor(if hover_kick_block {
-                    &C_CRIMSON_BG_HOV
+                self.draw_top_rim(
+                    RECT_CARD_KICK.x + 8.0,
+                    RECT_CARD_KICK.x + RECT_CARD_KICK.w - 8.0,
+                    RECT_CARD_KICK.y + 1.0,
+                    if hover_kick { 0.18 } else { 0.11 },
+                );
+                self.brush.SetColor(if hover_kick {
+                    &C_ROSE_BORDER_HOV
                 } else {
-                    &C_CRIMSON_BG
+                    &C_ROSE_BORDER
                 });
-                self.rt.FillRoundedRectangle(&block_rr, &self.brush);
+                self.rt.DrawRoundedRectangle(&kick_rr, &self.brush, 1.05, None);
+                self.draw_text(
+                    tr("Kick ospite"),
+                    &self.fmt_btn,
+                    RECT_CARD_KICK,
+                    if hover_kick { C_TEXT_PRIMARY } else { C_ROSE },
+                );
+
+                // Action 2: Kick & Blocca (5m) (disconnect + 5-minute IP block)
+                let block_rc = D2D_RECT_F {
+                    left: RECT_CARD_KICK_BLOCK.x,
+                    top: RECT_CARD_KICK_BLOCK.y,
+                    right: RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w,
+                    bottom: RECT_CARD_KICK_BLOCK.y + RECT_CARD_KICK_BLOCK.h,
+                };
+                let block_rr = D2D1_ROUNDED_RECT {
+                    rect: block_rc,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                };
+                let (b_top, b_bot) = if hover_kick_block {
+                    (C_CRIMSON_HOV_TOP, C_CRIMSON_HOV_BOT)
+                } else {
+                    (C_CRIMSON_TOP, C_CRIMSON_BOT)
+                };
+                if let Some(grad) = vertical_gradient(&self.rt, block_rc, b_top, b_bot) {
+                    self.rt.FillRoundedRectangle(&block_rr, &grad);
+                } else {
+                    self.brush.SetColor(&b_top);
+                    self.rt.FillRoundedRectangle(&block_rr, &self.brush);
+                }
+                self.draw_top_rim(
+                    RECT_CARD_KICK_BLOCK.x + 8.0,
+                    RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w - 8.0,
+                    RECT_CARD_KICK_BLOCK.y + 1.0,
+                    if hover_kick_block { 0.28 } else { 0.20 },
+                );
                 self.brush.SetColor(&C_CRIMSON_BORDER);
                 self.rt.DrawRoundedRectangle(&block_rr, &self.brush, 1.1, None);
                 self.draw_text(
@@ -709,6 +972,7 @@ mod platform {
         hovered: bool,
         hover_kick: bool,
         hover_kick_block: bool,
+        hover_close: bool,
     }
 
     struct BadgeState {
@@ -717,6 +981,7 @@ mod platform {
         hovered: bool,
         hover_kick: bool,
         hover_kick_block: bool,
+        hover_close: bool,
         mouse_tracked: bool,
         gfx: Option<BadgeGfx>,
         on_disconnect: BadgeDisconnectCallback,
@@ -752,6 +1017,7 @@ mod platform {
                 hovered: false,
                 hover_kick: false,
                 hover_kick_block: false,
+                hover_close: false,
                 mouse_tracked: false,
                 gfx: BadgeGfx::new(),
                 on_disconnect,
@@ -808,6 +1074,7 @@ mod platform {
                     st.hovered = false;
                     st.hover_kick = false;
                     st.hover_kick_block = false;
+                    st.hover_close = false;
                 }
                 (true, is_some, st.expanded)
             };
@@ -922,13 +1189,16 @@ mod platform {
                         RECT_PILL_KICK.contains(lx, ly)
                     };
                     let new_hov_block = st.expanded && RECT_CARD_KICK_BLOCK.contains(lx, ly);
+                    let new_hov_close = st.expanded && RECT_CARD_CLOSE.contains(lx, ly);
                     if !st.hovered
                         || st.hover_kick != new_hov_kick
                         || st.hover_kick_block != new_hov_block
+                        || st.hover_close != new_hov_close
                     {
                         st.hovered = true;
                         st.hover_kick = new_hov_kick;
                         st.hover_kick_block = new_hov_block;
+                        st.hover_close = new_hov_close;
                         need_repaint = true;
                     }
                 }
@@ -945,6 +1215,7 @@ mod platform {
                     st.hovered = false;
                     st.hover_kick = false;
                     st.hover_kick_block = false;
+                    st.hover_close = false;
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
@@ -963,18 +1234,21 @@ mod platform {
                             st.expanded = true;
                             st.hover_kick = false;
                             st.hover_kick_block = false;
+                            st.hover_close = false;
                             (act, None)
                         }
                         BadgeClickAction::Collapse => {
                             st.expanded = false;
                             st.hover_kick = false;
                             st.hover_kick_block = false;
+                            st.hover_close = false;
                             (act, None)
                         }
                         BadgeClickAction::Kick(_) => {
                             st.expanded = false;
                             st.hover_kick = false;
                             st.hover_kick_block = false;
+                            st.hover_close = false;
                             (act, Some(std::sync::Arc::clone(&st.on_disconnect)))
                         }
                     }
@@ -1012,6 +1286,7 @@ mod platform {
                     let hovered = st.hovered;
                     let hover_kick = st.hover_kick;
                     let hover_kick_block = st.hover_kick_block;
+                    let hover_close = st.hover_close;
                     if let (Some(info), Some(gfx)) = (info_opt.as_ref(), st.gfx.as_mut()) {
                         gfx.paint(&BadgePaintArgs {
                             screen_dc: hdc,
@@ -1023,6 +1298,7 @@ mod platform {
                             hovered,
                             hover_kick,
                             hover_kick_block,
+                            hover_close,
                         });
                     }
                 }

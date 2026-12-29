@@ -16,10 +16,13 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.21.0";
+pub const APP_VERSION: &str = "0.22.0";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.21.0` -> `30`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 30;
+/// Tagged release version string corresponding to `APP_VERSION`.
+pub const APP_VERSION_TAG: &str = "v0.22.0";
+
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.22.0` -> `31`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 31;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -36,7 +39,7 @@ const ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX: &str =
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.21.0";
+const USER_AGENT: &str = "Velox-Updater/0.22.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -4058,9 +4061,9 @@ mod tests {
         let valid_json = format!(
             r#"{{
                 "ok": true,
-                "version": "0.21.0",
-                "tag": "v0.21.0",
-                "windows_url": "https://github.com/cosminministeri/velox/releases/download/v0.21.0/Velox-Setup.exe",
+                "version": "0.22.0",
+                "tag": "v0.22.0",
+                "windows_url": "https://github.com/cosminministeri/velox/releases/download/v0.22.0/Velox-Setup.exe",
                 "windows_sha256": "{valid_sha}",
                 "windows_size": 5242880,
                 "windows_is_installer": true
@@ -4069,7 +4072,7 @@ mod tests {
         let parsed = parse_cloud_latest_release_update(&valid_json)
             .expect("valid cloud release must parse")
             .expect("windows update present");
-        assert_eq!(parsed.version, "0.21.0");
+        assert_eq!(parsed.version, "0.22.0");
         assert_eq!(parsed.sha256.as_deref(), Some(valid_sha));
         assert_eq!(parsed.size, Some(5_242_880));
         assert!(parsed.is_installer);
@@ -4084,7 +4087,7 @@ mod tests {
         assert!(parse_cloud_latest_release_update(&evil_host).is_err());
 
         // Reject path traversal inside allowed prefix.
-        let traversal = valid_json.replace("v0.21.0/Velox-Setup.exe", "../evil/Velox-Setup.exe");
+        let traversal = valid_json.replace("v0.22.0/Velox-Setup.exe", "../evil/Velox-Setup.exe");
         assert!(parse_cloud_latest_release_update(&traversal).is_err());
 
         // Reject non-64-hex SHA-256.
@@ -4098,10 +4101,10 @@ mod tests {
         // Android-only release (empty/whitespace windows_url) must return Ok(None), not Err.
         let android_only_empty = r#"{
             "ok": true,
-            "version": "0.21.0",
-            "tag": "v0.21.0",
+            "version": "0.22.0",
+            "tag": "v0.22.0",
             "windows_url": "",
-            "android_url": "https://github.com/cosminministeri/velox/releases/download/v0.21.0/Velox-Android.apk"
+            "android_url": "https://github.com/cosminministeri/velox/releases/download/v0.22.0/Velox-Android.apk"
         }"#;
         assert!(parse_cloud_latest_release_update(android_only_empty)
             .expect("empty windows_url must return Ok(None)")

@@ -382,10 +382,11 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use velox_core::cloud_signaling::{
-        derive_mutual_security_code, hash_connect_code, normalize_access_code,
-        parse_home_search_connect_input, parse_universal_connect_input, validate_inbox_pubkey_b64,
-        CloudFriendRequestPayload, CloudFriendResponsePayload, CloudPeerSummary,
-        PendingCloudFriendRequest, UniversalConnectTarget, DEFAULT_CLOUD_SIGNALING_URL,
+        derive_mutual_security_code, encrypt_wol_relay_payload, hash_connect_code,
+        normalize_access_code, parse_home_search_connect_input, parse_universal_connect_input,
+        validate_inbox_pubkey_b64, CloudFriendRequestPayload, CloudFriendResponsePayload,
+        CloudPeerSummary, CloudWolRelayPayload, PendingCloudFriendRequest, UniversalConnectTarget,
+        DEFAULT_CLOUD_SIGNALING_URL,
     };
     use velox_core::friends::{
         decode_friend_code, derive_security_check_code, encode_friend_code, format_user_tag,
@@ -426,8 +427,8 @@ mod platform {
         VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
@@ -442,7 +443,8 @@ mod platform {
         HICON, HMENU, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL,
         IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
         SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+        TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
         WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
         WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -456,10 +458,10 @@ mod platform {
     use crate::i18n::{pick, tr};
     use crate::cloud_signaling::{
         cloud_lookup_connect_code, cloud_presence, cloud_register, cloud_search,
-        cloud_send_friend_request, cloud_send_friend_response, decrypt_connect_code_payload,
-        encrypt_friend_request_payload, encrypt_friend_response_payload, generate_cloud_id,
-        load_or_create_cloud_owner_token, load_or_create_inbox_keypair,
-        percent_encode_query_component,
+        cloud_send_friend_request, cloud_send_friend_response, cloud_send_wol_relay,
+        decrypt_connect_code_payload, encrypt_friend_request_payload,
+        encrypt_friend_response_payload, generate_cloud_id, load_or_create_cloud_owner_token,
+        load_or_create_inbox_keypair, percent_encode_query_component,
     };
     use crate::discovery::{
         discover_lan_and_mdns_peers, discover_primary_lan_mac, matches_device_search_query,
@@ -491,8 +493,10 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.21.0";
-    const WINDOW_TITLE: &str = "Velox v0.21.0";
+    const APP_VERSION_TAG: &str = "v0.22.0";
+    const WINDOW_TITLE: &str = "Velox v0.22.0";
+    const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -9385,22 +9389,90 @@ mod platform {
                                 .mac_address
                                 .as_deref()
                                 .and_then(velox_core::wol::normalize_mac_address)
-                                .map(|mac| (entry.name.clone(), mac, entry.lan_ip.clone())),
+                                .map(|mac| {
+                                    (
+                                        entry.name.clone(),
+                                        entry.velox_id.clone(),
+                                        mac,
+                                        entry.lan_ip.clone(),
+                                    )
+                                }),
                             _ => None,
                         };
-                        if found.is_some() {
+                        if let Some((name, target_vid, mac, lan_ip)) = found {
                             st.last_wol_sent = Some(now);
+                            let cloud_url = st
+                                .settings
+                                .effective_cloud_signaling_url()
+                                .map(str::to_owned);
+                            let own_vid = st.live.velox_id.trim().to_ascii_uppercase();
+                            let mut bridges: Vec<(u8, String, String, String)> = Vec::new();
+                            if cloud_url.is_some() && !own_vid.is_empty() {
+                                for item in &st.combo_items {
+                                    if let ComboEntry::RemoteFriend {
+                                        entry: cand,
+                                        online,
+                                    } = item
+                                    {
+                                        let cand_vid = cand.velox_id.trim().to_ascii_uppercase();
+                                        if !cand_vid.is_empty()
+                                            && !cand_vid.starts_with("INV-")
+                                            && !cand_vid.eq_ignore_ascii_case(&target_vid)
+                                            && !cand_vid.eq_ignore_ascii_case(&own_vid)
+                                            && !cand.friend_secret.trim().is_empty()
+                                        {
+                                            let is_win = cand.os.eq_ignore_ascii_case("windows");
+                                            let prio = match (*online, is_win) {
+                                                (true, true) => 3u8,
+                                                (true, false) => 2u8,
+                                                (false, true) => 1u8,
+                                                (false, false) => 0u8,
+                                            };
+                                            bridges.push((
+                                                prio,
+                                                cand.name.clone(),
+                                                cand_vid,
+                                                cand.friend_secret.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                bridges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                                // Prefer online bridges; if at least one is online, keep only online
+                                // peers (up to 3); otherwise probe up to 2 saved friends best-effort.
+                                let has_online = bridges.first().is_some_and(|b| b.0 >= 2);
+                                if has_online {
+                                    bridges.retain(|b| b.0 >= 2);
+                                    bridges.truncate(3);
+                                } else {
+                                    bridges.truncate(2);
+                                }
+                            }
+                            let bridge_targets: Vec<(String, String, String)> = bridges
+                                .into_iter()
+                                .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
+                                .collect();
+                            Some((name, mac, lan_ip, cloud_url, own_vid, bridge_targets))
+                        } else {
+                            None
                         }
-                        found
                     }
                 };
-                if let Some((name, mac, lan_ip)) = target {
+                if let Some((name, mac, lan_ip, cloud_url_opt, own_vid, bridge_targets)) = target {
+                    let has_bridge = cloud_url_opt.is_some() && !bridge_targets.is_empty();
                     set_home_feedback(
                         ctx,
-                        pick(
-                            format!("Segnale di accensione inviato a {name}..."),
-                            format!("Wake signal sent to {name}..."),
-                        ),
+                        if has_bridge {
+                            pick(
+                                format!("Segnale di accensione inviato a {name} (LAN + bridge remoto)..."),
+                                format!("Wake signal sent to {name} (LAN + remote bridge)..."),
+                            )
+                        } else {
+                            pick(
+                                format!("Segnale di accensione inviato a {name}..."),
+                                format!("Wake signal sent to {name}..."),
+                            )
+                        },
                         false,
                     );
                     let _ = InvalidateRect(hwnd, None, false);
@@ -9409,42 +9481,110 @@ mod platform {
                     let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
                     let hwnd_raw = hwnd.0 as isize;
                     let shutdown = Arc::clone(&ctx.config.shutdown);
+                    let config_dir = ctx.config.config_dir.clone();
                     let _ = std::thread::Builder::new()
                         .name("velox-wol".to_owned())
                         .spawn(move || {
-                            match velox_core::wol::send_wake_on_lan(&mac, lan_ip.as_deref()) {
-                                Ok(()) => {
-                                    // Wait 4s (responsive to shutdown) then auto-refresh device online state.
-                                    for _ in 0..20 {
-                                        if shutdown.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        std::thread::sleep(Duration::from_millis(200));
+                            let local_res = velox_core::wol::send_wake_on_lan(&mac, lan_ip.as_deref());
+
+                            let mut relayed_bridge: Option<String> = None;
+                            let cloud_auth = cloud_url_opt
+                                .as_deref()
+                                .filter(|_| !bridge_targets.is_empty() && !own_vid.is_empty())
+                                .and_then(|url| {
+                                    load_or_create_cloud_owner_token(&config_dir)
+                                        .ok()
+                                        .map(|tok| (url, tok))
+                                });
+                            if let Some((cloud_url, owner_token)) = cloud_auth {
+                                let now_unix = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                let payload = CloudWolRelayPayload {
+                                    target_mac: mac.clone(),
+                                    ts_unix: now_unix,
+                                };
+                                for (bridge_name, bridge_vid, bridge_secret) in &bridge_targets {
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        return;
                                     }
-                                    let _ = post_message_if_alive(
-                                        &hwnd_slot,
-                                        hwnd_raw,
-                                        WM_VELOX_WOL_REFRESH,
-                                    );
-                                }
-                                Err(err) => {
-                                    if let Ok(mut fb) = fb_arc.lock() {
-                                        fb.message = pick(
-                                            format!(
-                                                "Impossibile inviare Wake-on-LAN a {name}: {err}"
-                                            ),
-                                            format!(
-                                                "Unable to send Wake-on-LAN to {name}: {err}"
-                                            ),
-                                        );
-                                        fb.is_err = true;
+                                    let Ok(wol_id) = generate_cloud_id() else {
+                                        continue;
+                                    };
+                                    let Ok(ct) = encrypt_wol_relay_payload(
+                                        bridge_secret,
+                                        &own_vid,
+                                        bridge_vid,
+                                        &wol_id,
+                                        &payload,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if cloud_send_wol_relay(
+                                        cloud_url,
+                                        &own_vid,
+                                        &owner_token,
+                                        &wol_id,
+                                        bridge_vid,
+                                        &ct,
+                                    )
+                                    .is_ok()
+                                        && relayed_bridge.is_none()
+                                    {
+                                        relayed_bridge = Some(bridge_name.clone());
                                     }
-                                    let _ = post_message_if_alive(
-                                        &hwnd_slot,
-                                        hwnd_raw,
-                                        WM_VELOX_REFRESH_STATUS,
-                                    );
                                 }
+                            }
+
+                            if let Some(ref bridge_name) = relayed_bridge {
+                                if let Ok(mut fb) = fb_arc.lock() {
+                                    fb.message = pick(
+                                        format!(
+                                            "Wake-on-LAN inviato a {name} tramite bridge {bridge_name}."
+                                        ),
+                                        format!(
+                                            "Wake-on-LAN sent to {name} via bridge {bridge_name}."
+                                        ),
+                                    );
+                                    fb.is_err = false;
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_REFRESH_STATUS,
+                                );
+                            }
+
+                            if local_res.is_ok() || relayed_bridge.is_some() {
+                                // Wait 4s (responsive to shutdown) then auto-refresh device online state.
+                                for _ in 0..20 {
+                                    if shutdown.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_WOL_REFRESH,
+                                );
+                            } else if let Err(err) = local_res {
+                                if let Ok(mut fb) = fb_arc.lock() {
+                                    fb.message = pick(
+                                        format!(
+                                            "Impossibile inviare Wake-on-LAN a {name}: {err}"
+                                        ),
+                                        format!(
+                                            "Unable to send Wake-on-LAN to {name}: {err}"
+                                        ),
+                                    );
+                                    fb.is_err = true;
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_REFRESH_STATUS,
+                                );
                             }
                         });
                 }
@@ -10291,6 +10431,26 @@ mod platform {
                             "Copia prima un indirizzo host:porta (es. relay.esempio.com:47988) negli appunti.",
                         )
                         .to_owned(),
+                        true,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::InstallVirtualDisplay => {
+                // Hardcoded official HTTPS release URL; ALWAYS de-elevated to Medium Integrity via
+                // Explorer's desktop token (never launches a browser as Administrator or SYSTEM).
+                let opened = VIRTUAL_DISPLAY_DRIVER_RELEASE_URL.starts_with("https://")
+                    && crate::execute_remote_open_url(VIRTUAL_DISPLAY_DRIVER_RELEASE_URL).is_ok();
+                if opened {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Apertura pagina Virtual Display Driver…").to_owned(),
+                        false,
+                    );
+                } else {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Impossibile aprire la pagina Virtual Display Driver.").to_owned(),
                         true,
                     );
                 }
@@ -11719,10 +11879,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 21, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 22, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.20.1")
+                    > parse_velox_window_version("Velox v0.21.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.

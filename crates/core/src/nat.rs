@@ -440,6 +440,53 @@ pub fn discover_public_endpoint_stun(
     discover_public_endpoint_on_socket(&socket, DEFAULT_STUN_SERVERS, timeout)
 }
 
+fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let is_ula = (s[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+    let is_v4_mapped = ip.to_ipv4_mapped().is_some();
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !is_ula
+        && !is_link_local
+        && !is_site_local
+        && !is_v4_mapped
+        && (s[0] & 0xe000) == 0x2000
+}
+
+/// Discovers a globally routable IPv6 endpoint (`SocketAddr::V6`) by binding `[::]:0` and
+/// querying `stun_servers` via RFC 5389 STUN, returning both the external IPv6 endpoint and the
+/// bound `[::]:P` socket so callers can reuse the exact punched port through RFC 6092 stateful
+/// IPv6 firewalls.
+pub fn discover_public_ipv6_endpoint_stun_with_socket(
+    stun_servers: &[&str],
+    timeout: Duration,
+) -> Result<(SocketAddr, UdpSocket), String> {
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+        .map_err(|e| format!("failed to bind IPv6 STUN UDP socket [::]:0: {e}"))?;
+    let mapped = discover_public_endpoint_on_socket(&socket, stun_servers, timeout)?;
+    match mapped {
+        SocketAddr::V6(v6) if is_global_unicast_ipv6(*v6.ip()) && v6.port() != 0 => {
+            Ok((SocketAddr::V6(v6), socket))
+        }
+        other => Err(format!(
+            "STUN IPv6 returned non-global endpoint {other} (requires global unicast IPv6)"
+        )),
+    }
+}
+
+/// Discovers a globally routable IPv6 endpoint (`SocketAddr::V6`) by binding `[::]:0` and
+/// querying `stun_servers` via RFC 5389 STUN. Rejects IPv4, loopback (`::1`), link-local
+/// (`fe80::/10`), ULA (`fc00::/7`), IPv4-mapped (`::ffff:0:0/96`), and multicast endpoints.
+pub fn discover_public_ipv6_endpoint_stun(
+    stun_servers: &[&str],
+    timeout: Duration,
+) -> Result<SocketAddr, String> {
+    discover_public_ipv6_endpoint_stun_with_socket(stun_servers, timeout).map(|(addr, _)| addr)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpnpMapping {
     pub control_url: String,
@@ -1502,5 +1549,84 @@ mod tests {
         assert_eq!(behavior2, NatBehavior::Symmetric);
         let _ = h3.join();
         let _ = h4.join();
+    }
+
+    #[test]
+    fn discover_public_ipv6_endpoint_stun_accepts_global_and_rejects_local_ula() {
+        let encode_xor_mapped_v6 = |ip: Ipv6Addr, port: u16, txid: &[u8; 12]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(20);
+            out.push(0x00);
+            out.push(STUN_FAMILY_IPV6);
+            let xport = port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            out.extend_from_slice(&xport.to_be_bytes());
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+            mask[4..16].copy_from_slice(txid);
+            for (&b, &m) in ip.octets().iter().zip(mask.iter()) {
+                out.push(b ^ m);
+            }
+            out
+        };
+
+        let spawn_mock_v6_stun = |reported_ip: Ipv6Addr, reported_port: u16| -> Option<(String, std::thread::JoinHandle<()>)> {
+            let srv = UdpSocket::bind("[::1]:0").ok()?;
+            srv.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            let addr = srv.local_addr().ok()?.to_string();
+            let handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 128];
+                if let Ok((n, src)) = srv.recv_from(&mut buf) {
+                    if n >= STUN_HEADER_LEN && is_stun_binding_request(&buf[..n]) {
+                        let mut txid = [0u8; 12];
+                        txid.copy_from_slice(&buf[8..20]);
+                        let resp = build_stun_response_with_attrs(
+                            &txid,
+                            &[(
+                                STUN_ATTR_XOR_MAPPED_ADDRESS,
+                                encode_xor_mapped_v6(reported_ip, reported_port, &txid),
+                            )],
+                        );
+                        let _ = srv.send_to(&resp, src);
+                    }
+                }
+            });
+            Some((addr, handle))
+        };
+
+        // Pure unit verification of global unicast classification.
+        assert!(is_global_unicast_ipv6("2001:db8:cafe::42".parse().expect("v6")));
+        assert!(is_global_unicast_ipv6("2a01:4f8:c012::1".parse().expect("v6")));
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::UNSPECIFIED));
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::LOCALHOST));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().expect("ll")));
+        assert!(!is_global_unicast_ipv6("fd7a:115c:a1e0::1".parse().expect("ula")));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().expect("ula fc")));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().expect("mcast")));
+        assert!(!is_global_unicast_ipv6("::ffff:203.0.113.10".parse().expect("v4map")));
+
+        // Live loopback IPv6 STUN check if OS has IPv6 loopback enabled.
+        let global_ip: Ipv6Addr = "2001:db8:cafe::42".parse().expect("global v6");
+        if let Some((srv_addr, h)) = spawn_mock_v6_stun(global_ip, 51234) {
+            let discovered =
+                discover_public_ipv6_endpoint_stun(&[srv_addr.as_str()], Duration::from_secs(2))
+                    .expect("global IPv6 STUN succeeds");
+            assert_eq!(discovered, SocketAddr::new(IpAddr::V6(global_ip), 51234));
+            let _ = h.join();
+
+            for rejected_ip in [
+                "fe80::1234".parse::<Ipv6Addr>().expect("ll"),
+                "fd7a:115c:a1e0::77".parse::<Ipv6Addr>().expect("ula"),
+                "::1".parse::<Ipv6Addr>().expect("lo"),
+                "::ffff:203.0.113.10".parse::<Ipv6Addr>().expect("v4map"),
+            ] {
+                let (bad_srv, bh) =
+                    spawn_mock_v6_stun(rejected_ip, 51234).expect("bind mock bad v6 stun");
+                assert!(
+                    discover_public_ipv6_endpoint_stun(&[bad_srv.as_str()], Duration::from_secs(2))
+                        .is_err(),
+                    "non-global IPv6 {rejected_ip} must be rejected"
+                );
+                let _ = bh.join();
+            }
+        }
     }
 }

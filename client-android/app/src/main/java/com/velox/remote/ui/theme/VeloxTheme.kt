@@ -4,50 +4,131 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
+/**
+ * Obsidian Glass Studio design tokens for Velox v0.22.0+.
+ */
 object VeloxColors {
-    val Obsidian = Color(0xFF070B12)
-    val SlateSurface = Color(0xFF0E1524)
-    val SlateContainer = Color(0xFF131C2E)
-    val SlateElevated = Color(0xFF1A263D)
-    val SlateBorder = Color(0xFF23334F)
-    val SlateBorderSubtle = Color(0xFF192439)
+    // Obsidian Glass Studio canvas & layered surfaces
+    val Obsidian = Color(0xFF060A13)
+    val GlassCard = Color(0xFF0D1526)
+    val SlateSurface = GlassCard
+    val SlateContainer = Color(0xFF101A2F)
+    val ElevatedSurface = Color(0xFF131F36)
+    val SlateElevated = ElevatedSurface
 
-    val Cyan = Color(0xFF22D3EE)
+    // Borders & luminous top-rim highlights
+    val SlateBorder = Color(0xFF1E2E4A)
+    val SlateBorderSubtle = Color(0xFF17243B)
+    val LuminousTopRim = Color(0xFF2A4066)
+    val GlassHighlight = Color(0x1FFFFFFF)
+
+    // Electric Cyan & Hyper Blue flagship accents
+    val Cyan = Color(0xFF00D4FF)
+    val HyperBlue = Color(0xFF2563EB)
     val Sky = Color(0xFF0EA5E9)
-    val CyanDeep = Color(0xFF04151E)
-    val CyanContainer = Color(0xFF0B2C38)
-    val CyanBorder = Color(0xFF164E63)
-    val CyanOnContainer = Color(0xFFA5F3FC)
-    val CyanGlow = Color(0x2622D3EE)
+    val CyanDeep = Color(0xFF03121C)
+    val CyanContainer = Color(0xFF0A2438)
+    val CyanBorder = Color(0xFF165275)
+    val CyanOnContainer = Color(0xFFB8F2FF)
+    val CyanGlow = Color(0x2E00D4FF)
+
+    // Violet Mobile & Indigo accents
+    val Violet = Color(0xFF8B5CF6)
+    val VioletContainer = Color(0xFF1B153A)
+    val VioletBorder = Color(0xFF3E307D)
+    val VioletOnContainer = Color(0xFFDDD6FE)
 
     val Indigo = Color(0xFF818CF8)
-    val IndigoContainer = Color(0xFF171C3A)
-    val IndigoBorder = Color(0xFF323B73)
+    val IndigoContainer = Color(0xFF161C3B)
+    val IndigoBorder = Color(0xFF313B75)
 
-    val TextPrimary = Color(0xFFF1F5F9)
-    val TextSecondary = Color(0xFF94A3B8)
+    // Typography hierarchy (WCAG AA+ on Obsidian & GlassCard)
+    val TextPrimary = Color(0xFFF3F7FC)
+    val TextSecondary = Color(0xFF94A6C2)
     val TextMuted = Color(0xFF8FA3BC)
 
-    val Emerald = Color(0xFF34D399)
-    val EmeraldContainer = Color(0xFF0A2922)
-    val EmeraldBorder = Color(0xFF145343)
+    // Semantic status colors
+    val Emerald = Color(0xFF10B981)
+    val EmeraldGlow = Color(0x4D10B981)
+    val EmeraldContainer = Color(0xFF08261E)
+    val EmeraldBorder = Color(0xFF135443)
     val EmeraldOnContainer = Color(0xFFD1FAE5)
 
-    val Amber = Color(0xFFFBBF24)
-    val AmberContainer = Color(0xFF2B2009)
-    val AmberBorder = Color(0xFF5A3E0C)
+    val Amber = Color(0xFFF59E0B)
+    val AmberContainer = Color(0xFF291D07)
+    val AmberBorder = Color(0xFF5C400B)
 
-    val Rose = Color(0xFFF87171)
-    val RoseContainer = Color(0xFF2E1217)
-    val RoseBorder = Color(0xFF5E1F27)
-    val RoseOnContainer = Color(0xFFFECACA)
+    val Rose = Color(0xFFF43F5E)
+    val RoseContainer = Color(0xFF2D1019)
+    val RoseBorder = Color(0xFF631E31)
+    val RoseOnContainer = Color(0xFFFFD1DA)
 }
+
+/** Deep vertical obsidian canvas gradient for root surfaces. */
+val ObsidianCanvasBrush: Brush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xFF060A13),
+        Color(0xFF080E1B),
+        Color(0xFF060A13),
+    ),
+)
+
+/** Flagship Electric Cyan -> Hyper Blue gradient for primary thumb CTAs. */
+val VeloxCtaGradient: Brush = Brush.horizontalGradient(
+    colors = listOf(
+        VeloxColors.Cyan,
+        VeloxColors.HyperBlue,
+    ),
+)
+
+/** Disabled state gradient matching CTA geometry without visual jump. */
+val VeloxCtaDisabledGradient: Brush = Brush.horizontalGradient(
+    colors = listOf(
+        VeloxColors.Cyan.copy(alpha = 0.42f),
+        VeloxColors.HyperBlue.copy(alpha = 0.42f),
+    ),
+)
+
+/** Subtle luminous top-rim glass card border brush. */
+val GlassCardBorderBrush: Brush = Brush.verticalGradient(
+    colors = listOf(
+        VeloxColors.LuminousTopRim,
+        VeloxColors.SlateBorder,
+        VeloxColors.SlateBorderSubtle,
+    ),
+)
+
+/** Active / online glass card border with soft cyan top-rim sheen. */
+val GlassCardBorderActiveBrush: Brush = Brush.verticalGradient(
+    colors = listOf(
+        VeloxColors.Cyan.copy(alpha = 0.56f),
+        VeloxColors.CyanBorder,
+        VeloxColors.SlateBorder,
+    ),
+)
+
+/** Luminous glass medallion gradient for Desktop / PC devices. */
+val DesktopIconGradient: Brush = Brush.linearGradient(
+    colors = listOf(
+        VeloxColors.Cyan.copy(alpha = 0.24f),
+        VeloxColors.HyperBlue.copy(alpha = 0.22f),
+    ),
+)
+
+/** Luminous glass medallion gradient for Mobile / Android devices. */
+val MobileIconGradient: Brush = Brush.linearGradient(
+    colors = listOf(
+        VeloxColors.Violet.copy(alpha = 0.28f),
+        VeloxColors.HyperBlue.copy(alpha = 0.18f),
+    ),
+)
 
 private val VeloxDarkColorScheme = darkColorScheme(
     primary = VeloxColors.Cyan,
@@ -56,7 +137,7 @@ private val VeloxDarkColorScheme = darkColorScheme(
     onPrimaryContainer = VeloxColors.CyanOnContainer,
     secondary = VeloxColors.TextSecondary,
     onSecondary = VeloxColors.Obsidian,
-    secondaryContainer = VeloxColors.SlateElevated,
+    secondaryContainer = VeloxColors.ElevatedSurface,
     onSecondaryContainer = VeloxColors.TextPrimary,
     tertiary = VeloxColors.Emerald,
     onTertiary = VeloxColors.Obsidian,
@@ -64,13 +145,13 @@ private val VeloxDarkColorScheme = darkColorScheme(
     onTertiaryContainer = VeloxColors.EmeraldOnContainer,
     background = VeloxColors.Obsidian,
     onBackground = VeloxColors.TextPrimary,
-    surface = VeloxColors.SlateSurface,
+    surface = VeloxColors.GlassCard,
     onSurface = VeloxColors.TextPrimary,
-    surfaceVariant = VeloxColors.SlateElevated,
+    surfaceVariant = VeloxColors.ElevatedSurface,
     onSurfaceVariant = VeloxColors.TextSecondary,
-    surfaceContainerLow = VeloxColors.SlateSurface,
+    surfaceContainerLow = VeloxColors.GlassCard,
     surfaceContainer = VeloxColors.SlateContainer,
-    surfaceContainerHigh = VeloxColors.SlateElevated,
+    surfaceContainerHigh = VeloxColors.ElevatedSurface,
     outline = VeloxColors.SlateBorder,
     outlineVariant = VeloxColors.SlateBorderSubtle,
     error = VeloxColors.Rose,

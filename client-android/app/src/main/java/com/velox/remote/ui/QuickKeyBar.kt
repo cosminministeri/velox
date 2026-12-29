@@ -90,6 +90,8 @@ import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.PcKey
 import com.velox.remote.input.TouchControllerState
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import java.text.BreakIterator
 import java.util.Locale
@@ -153,6 +155,8 @@ fun QuickControlsPanel(
     onSendMediaAction: (FfiRemoteMediaAction) -> Unit = {},
     onSendHistoryClip: (String) -> Unit = {},
     onOpenUrlOnPc: (String) -> Unit = {},
+    laserModeEnabled: Boolean = false,
+    onToggleLaserMode: () -> Unit = {},
 ) {
     var keysExpanded by remember(hostPlatform) { mutableStateOf(ctrlSticky || altSticky) }
     var pcActionsExpanded by remember(hostPlatform) { mutableStateOf(false) }
@@ -186,9 +190,9 @@ fun QuickControlsPanel(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 396.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.Obsidian.copy(alpha = 0.94f),
-        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
             modifier = Modifier
@@ -226,6 +230,7 @@ fun QuickControlsPanel(
                         if (altSticky) append(" · Alt")
                         if (audioMuted) append(" · $mutedLabel")
                         if (micEnabled) append(" · Mic")
+                        if (laserModeEnabled) append(" · Laser")
                         if (privacyModeEnabled && hostPlatform != FfiPlatform.ANDROID) {
                             append(" · $blackScreenLabel")
                         }
@@ -254,8 +259,8 @@ fun QuickControlsPanel(
                         .size(48.dp)
                         .semantics { contentDescription = closeQuickControlsDesc },
                     shape = CircleShape,
-                    color = VeloxColors.SlateContainer,
-                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                    color = VeloxColors.ElevatedSurface,
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
@@ -404,25 +409,45 @@ fun QuickControlsPanel(
                 }
             }
 
-            if (hostPlatform != FfiPlatform.ANDROID && displays.size > 1) {
-                val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
-                val displayNumber = if (currentPos >= 0) {
-                    currentPos + 1
-                } else {
-                    (activeDisplayIndex + 1).coerceIn(1, displays.size)
-                }
-                val nextDisplay = if (currentPos >= 0) {
-                    displays[(currentPos + 1) % displays.size]
-                } else {
-                    displays.first()
-                }
+            // Co-op Laser Pointer (+ Multi-Monitor tile when PC has >1 displays)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 QuickActionTile(
-                    title = trf("Monitor %d/%d", displayNumber, displays.size),
-                    subtitle = tr("Cambia schermo attivo"),
-                    active = true,
-                    onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
-                    modifier = Modifier.fillMaxWidth(),
+                    title = tr("Laser"),
+                    subtitle = if (laserModeEnabled) tr("Tocca per puntare") else tr("Puntatore co-op"),
+                    active = laserModeEnabled,
+                    showIndicatorDot = laserModeEnabled,
+                    trailingBadgeText = if (laserModeEnabled) "ON" else null,
+                    onClick = {
+                        val turningOn = !laserModeEnabled
+                        onToggleLaserMode()
+                        if (turningOn) onDismiss()
+                    },
+                    modifier = Modifier.weight(1f),
                 )
+
+                if (hostPlatform != FfiPlatform.ANDROID && displays.size > 1) {
+                    val currentPos = displays.indexOfFirst { it.index.toInt() == activeDisplayIndex }
+                    val displayNumber = if (currentPos >= 0) {
+                        currentPos + 1
+                    } else {
+                        (activeDisplayIndex + 1).coerceIn(1, displays.size)
+                    }
+                    val nextDisplay = if (currentPos >= 0) {
+                        displays[(currentPos + 1) % displays.size]
+                    } else {
+                        displays.first()
+                    }
+                    QuickActionTile(
+                        title = trf("Monitor %d/%d", displayNumber, displays.size),
+                        subtitle = tr("Cambia schermo attivo"),
+                        active = true,
+                        onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
 
             // Collapsible PC / Android quick keys section
@@ -1330,9 +1355,9 @@ fun CompactImeInputBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = VeloxColors.Obsidian.copy(alpha = 0.94f),
-        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
             modifier = Modifier
@@ -2303,7 +2328,13 @@ private fun QuickActionTile(
         modifier = modifier.heightIn(min = 54.dp),
         shape = RoundedCornerShape(14.dp),
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor),
+        border = if (!isLiveDanger && !isWarning && !active) {
+            BorderStroke(1.dp, GlassCardBorderBrush)
+        } else if (active && !isLiveDanger && !isWarning) {
+            BorderStroke(1.dp, GlassCardBorderActiveBrush)
+        } else {
+            BorderStroke(1.dp, borderColor)
+        },
     ) {
         Column(
             modifier = Modifier
@@ -2370,10 +2401,10 @@ private fun PanelSectionToggleRow(
             .fillMaxWidth()
             .heightIn(min = 48.dp),
         shape = RoundedCornerShape(12.dp),
-        color = VeloxColors.SlateSurface,
+        color = VeloxColors.ElevatedSurface.copy(alpha = 0.72f),
         border = BorderStroke(
             width = 1.dp,
-            color = if (expanded) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+            brush = if (expanded) GlassCardBorderActiveBrush else GlassCardBorderBrush,
         ),
     ) {
         Row(
@@ -2450,7 +2481,11 @@ private fun QuickKeyChip(
             .widthIn(min = 48.dp),
         shape = RoundedCornerShape(10.dp),
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor),
+        border = if (!isDanger && !active) {
+            BorderStroke(1.dp, GlassCardBorderBrush)
+        } else {
+            BorderStroke(1.dp, borderColor)
+        },
     ) {
         Box(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),

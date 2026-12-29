@@ -27,11 +27,11 @@ use crate::protocol::{
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
     validate_safe_http_url, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
-    DeviceCapabilities, DisplayInfo, GamepadState, InputEvent, MediaKind, PairingPayload,
-    PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
-    GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN, INPUT_DATAGRAM_MAGIC,
-    MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_DISCONNECT_REASON_BYTES,
-    MIC_DATAGRAM_MAGIC,
+    CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent, MediaKind,
+    PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
+    ResolutionRequestMode, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN,
+    INPUT_DATAGRAM_MAGIC, MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_DISCONNECT_REASON_BYTES, MIC_DATAGRAM_MAGIC,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -80,6 +80,7 @@ const FRIEND_REQUEST_LIMIT_MAX_PER_WINDOW: usize = 3;
 const FRIEND_REQUEST_LIMIT_WINDOW: Duration = Duration::from_secs(600);
 const MAX_FRIEND_REQUEST_LIMITER_IPS: usize = 256;
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(750);
+const LASER_PING_MIN_INTERVAL: Duration = Duration::from_millis(300);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
@@ -240,6 +241,323 @@ fn apply_low_latency_dscp(socket: &std::net::UdpSocket) {
     }
 }
 
+#[cfg(windows)]
+fn try_bind_dual_stack_v6(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use std::os::windows::io::{FromRawSocket as _, RawSocket};
+    use std::sync::Once;
+
+    const AF_INET6: i32 = 23;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_UDP: i32 = 17;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    const INVALID_SOCKET: usize = !0usize;
+
+    #[repr(C, align(8))]
+    struct WsaData([u8; 512]);
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
+        fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: usize, name: *const u8, namelen: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    struct RawWinSocket(usize);
+    impl Drop for RawWinSocket {
+        fn drop(&mut self) {
+            if self.0 != INVALID_SOCKET {
+                unsafe {
+                    let _ = closesocket(self.0);
+                }
+            }
+        }
+    }
+    impl RawWinSocket {
+        fn into_raw(mut self) -> usize {
+            let raw = self.0;
+            self.0 = INVALID_SOCKET;
+            raw
+        }
+    }
+
+    static WSA_INIT: Once = Once::new();
+    WSA_INIT.call_once(|| {
+        let mut wsa = WsaData([0u8; 512]);
+        unsafe {
+            let _ = WSAStartup(0x0202, &mut wsa);
+        }
+    });
+
+    let raw = unsafe { socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP) };
+    if raw == INVALID_SOCKET {
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    let guard = RawWinSocket(raw);
+
+    let v6_only: i32 = 0;
+    let opt_rc = unsafe {
+        setsockopt(
+            guard.0,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&v6_only as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if opt_rc != 0 {
+        let err = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        return Err(err);
+    }
+
+    let addr = SockAddrIn6 {
+        sin6_family: AF_INET6 as u16,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: [0u8; 16],
+        sin6_scope_id: 0,
+    };
+    let bind_rc = unsafe {
+        bind(
+            guard.0,
+            (&addr as *const SockAddrIn6).cast::<u8>(),
+            std::mem::size_of::<SockAddrIn6>() as i32,
+        )
+    };
+    if bind_rc != 0 {
+        let err = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        return Err(err);
+    }
+
+    let owned_raw = guard.into_raw();
+    // SAFETY: `owned_raw` is a newly created, valid, bound Winsock UDP socket whose
+    // ownership is transferred exclusively to `std::net::UdpSocket`.
+    Ok(unsafe { std::net::UdpSocket::from_raw_socket(owned_raw as RawSocket) })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn try_bind_dual_stack_v6(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use std::os::unix::io::FromRawFd as _;
+
+    const AF_INET6: i32 = 10;
+    const SOCK_DGRAM: i32 = 2;
+    const SOCK_CLOEXEC: i32 = 0x80000;
+    const IPPROTO_UDP: i32 = 17;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 26;
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn setsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+        fn bind(sockfd: i32, addr: *const std::ffi::c_void, addrlen: u32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    struct RawFdGuard(i32);
+    impl Drop for RawFdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    let _ = close(self.0);
+                }
+            }
+        }
+    }
+    impl RawFdGuard {
+        fn into_raw(mut self) -> i32 {
+            let fd = self.0;
+            self.0 = -1;
+            fd
+        }
+    }
+
+    let fd = unsafe { socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let guard = RawFdGuard(fd);
+
+    let v6_only: i32 = 0;
+    let opt_rc = unsafe {
+        setsockopt(
+            guard.0,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&v6_only as *const i32).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if opt_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err);
+    }
+
+    let addr = SockAddrIn6 {
+        sin6_family: AF_INET6 as u16,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: [0u8; 16],
+        sin6_scope_id: 0,
+    };
+    let bind_rc = unsafe {
+        bind(
+            guard.0,
+            (&addr as *const SockAddrIn6).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<SockAddrIn6>() as u32,
+        )
+    };
+    if bind_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err);
+    }
+
+    let owned_fd = guard.into_raw();
+    // SAFETY: `owned_fd` is a valid, newly opened, bound UDP file descriptor transferred
+    // exclusively to `std::net::UdpSocket`.
+    Ok(unsafe { std::net::UdpSocket::from_raw_fd(owned_fd) })
+}
+
+fn bind_dual_stack_or_v4(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(sock) = try_bind_dual_stack_v6(port) {
+            return Ok(sock);
+        }
+    }
+    std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+}
+
+/// Binds a dual-stack IPv6 UDP socket on `[::]:port` (`IPV6_V6ONLY = 0`) so both IPv4
+/// (via IPv4-mapped IPv6 `::ffff:a.b.c.d`) and native IPv6 peers share a single port,
+/// cleanly falling back to IPv4 `0.0.0.0:port` when IPv6 is unavailable.
+pub fn bind_dual_stack_udp(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    bind_dual_stack_or_v4(port)
+}
+
+fn is_ipv6_dual_stack_socket(socket: &std::net::UdpSocket) -> bool {
+    if !matches!(socket.local_addr(), Ok(SocketAddr::V6(_))) {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_V6ONLY: i32 = 27;
+
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut u8,
+                optlen: *mut i32,
+            ) -> i32;
+        }
+
+        let raw = socket.as_raw_socket() as usize;
+        let mut v6_only: i32 = 1;
+        let mut opt_len: i32 = std::mem::size_of::<i32>() as i32;
+        let rc = unsafe {
+            getsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&mut v6_only as *mut i32).cast::<u8>(),
+                &mut opt_len,
+            )
+        };
+        rc == 0 && v6_only == 0
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_V6ONLY: i32 = 26;
+
+        extern "C" {
+            fn getsockopt(
+                sockfd: i32,
+                level: i32,
+                optname: i32,
+                optval: *mut std::ffi::c_void,
+                optlen: *mut u32,
+            ) -> i32;
+        }
+
+        let fd = socket.as_raw_fd();
+        let mut v6_only: i32 = 1;
+        let mut opt_len: u32 = std::mem::size_of::<i32>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                fd,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&mut v6_only as *mut i32).cast::<std::ffi::c_void>(),
+                &mut opt_len,
+            )
+        };
+        rc == 0 && v6_only == 0
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    {
+        false
+    }
+}
+
+fn map_target_for_v6_socket(is_v6_socket: bool, target: SocketAddr) -> SocketAddr {
+    if is_v6_socket {
+        match target {
+            SocketAddr::V4(v4) => {
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            }
+            SocketAddr::V6(_) => target,
+        }
+    } else {
+        target
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingMouseDatagram {
     seq: u64,
@@ -322,6 +640,7 @@ impl Drop for SocketDropSignal {
 struct VeloxMuxUdpSocket {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     raw_send_socket: std::net::UdpSocket,
+    is_dual_stack: bool,
     signaling_peer: Arc<Mutex<Option<SocketAddr>>>,
     allow_public_wan: Arc<AtomicBool>,
     punched_wan_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
@@ -424,6 +743,21 @@ impl quinn::AsyncUdpSocket for VeloxMuxUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        if self.is_dual_stack {
+            if let SocketAddr::V4(v4) = transmit.destination {
+                let mapped = quinn::udp::Transmit {
+                    destination: SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+                    ecn: transmit.ecn,
+                    contents: transmit.contents,
+                    segment_size: transmit.segment_size,
+                    src_ip: transmit.src_ip.map(|ip| match ip {
+                        IpAddr::V4(src_v4) => IpAddr::V6(src_v4.to_ipv6_mapped()),
+                        IpAddr::V6(src_v6) => IpAddr::V6(src_v6),
+                    }),
+                };
+                return self.inner.try_send(&mapped);
+            }
+        }
         self.inner.try_send(transmit)
     }
 
@@ -1768,6 +2102,7 @@ struct HostSharedState {
     host_av1_encode_supported: Arc<AtomicBool>,
     host_hevc_encode_supported: Arc<AtomicBool>,
     live_video_codec: Arc<AtomicU8>,
+    last_cursor_shape: Arc<Mutex<Option<CursorShapeData>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     friend_request_limiter: Arc<Mutex<FriendRequestLimiter>>,
     friend_request_prompt_busy: Arc<AtomicBool>,
@@ -1819,6 +2154,12 @@ pub enum HostEvent {
     ChromaModeChanged { mode: ChromaMode },
     GamepadState(GamepadState),
     MicAudioPacket { seq: u16, opus_data: Vec<u8> },
+    LaserPing {
+        client_name: String,
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
+    },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -1852,6 +2193,7 @@ pub struct QuicHostServer {
     host_av1_encode_supported: Arc<AtomicBool>,
     host_hevc_encode_supported: Arc<AtomicBool>,
     live_video_codec: Arc<AtomicU8>,
+    last_cursor_shape: Arc<Mutex<Option<CursorShapeData>>>,
     pairing_limiter: Arc<Mutex<PairingRateLimiter>>,
     event_tx: mpsc::Sender<HostEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -1926,6 +2268,7 @@ impl QuicHostServer {
         let server_cfg = build_server_config(&identity)?;
         let _ = socket.set_read_timeout(None);
         apply_low_latency_dscp(&socket);
+        let is_dual_stack = is_ipv6_dual_stack_socket(&socket);
         socket.set_nonblocking(true)?;
         let raw_send_socket = socket.try_clone()?;
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
@@ -1944,6 +2287,7 @@ impl QuicHostServer {
         let mux_socket = Arc::new(VeloxMuxUdpSocket {
             inner,
             raw_send_socket,
+            is_dual_stack,
             signaling_peer: Arc::clone(&signaling_peer),
             allow_public_wan,
             punched_wan_peers,
@@ -1998,6 +2342,7 @@ impl QuicHostServer {
         let host_av1_encode_supported = Arc::new(AtomicBool::new(false));
         let host_hevc_encode_supported = Arc::new(AtomicBool::new(true));
         let live_video_codec = Arc::new(AtomicU8::new(0));
+        let last_cursor_shape: Arc<Mutex<Option<CursorShapeData>>> = Arc::new(Mutex::new(None));
         let max_clients = Arc::new(AtomicUsize::new(DEFAULT_MAX_CLIENTS));
         let next_client_id = Arc::new(AtomicU64::new(1));
         let persistent_access_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2045,6 +2390,7 @@ impl QuicHostServer {
             host_av1_encode_supported: Arc::clone(&host_av1_encode_supported),
             host_hevc_encode_supported: Arc::clone(&host_hevc_encode_supported),
             live_video_codec: Arc::clone(&live_video_codec),
+            last_cursor_shape: Arc::clone(&last_cursor_shape),
             pairing_limiter,
             friend_request_limiter,
             friend_request_prompt_busy,
@@ -2188,6 +2534,7 @@ impl QuicHostServer {
                 host_av1_encode_supported,
                 host_hevc_encode_supported,
                 live_video_codec,
+                last_cursor_shape,
                 pairing_limiter: pairing_limiter_for_server,
                 event_tx: event_tx_for_server,
                 shutdown_tx,
@@ -2407,8 +2754,9 @@ impl QuicHostServer {
             self.mux_socket
                 .register_stun_server(target.ip(), Instant::now());
         }
+        let send_target = map_target_for_v6_socket(self.local_addr.is_ipv6(), target);
         for attempt in 0..4 {
-            match self.mux_socket.raw_send_socket.send_to(data, target) {
+            match self.mux_socket.raw_send_socket.send_to(data, send_target) {
                 Ok(_) => return Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 3 => {
@@ -2450,6 +2798,7 @@ impl QuicHostServer {
         }
 
         let local_is_v6 = self.local_addr.is_ipv6();
+        let is_dual_stack = self.mux_socket.is_dual_stack;
         let servers_owned: Vec<String> = stun_servers
             .iter()
             .map(|s| s.trim().to_owned())
@@ -2457,29 +2806,43 @@ impl QuicHostServer {
             .collect();
 
         let resolved: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
+            let mut v4_out = Vec::new();
+            let mut v6_out = Vec::new();
             let mut seen = HashSet::new();
             for server in servers_owned {
                 if let Ok(addrs) = server.to_socket_addrs() {
-                    let mut per_server = 0usize;
+                    let mut per_server_v4 = 0usize;
+                    let mut per_server_v6 = 0usize;
                     for addr in addrs {
-                        if addr.is_ipv6() != local_is_v6 || addr.port() == 0 {
+                        if addr.port() == 0 || !seen.insert(addr) {
                             continue;
                         }
-                        if seen.insert(addr) {
-                            out.push(addr);
-                            per_server += 1;
-                            if per_server >= 2 || out.len() >= 4 {
-                                break;
+                        if addr.is_ipv4() {
+                            if (!local_is_v6 || is_dual_stack)
+                                && per_server_v4 < 2
+                                && v4_out.len() < 4
+                            {
+                                v4_out.push(addr);
+                                per_server_v4 += 1;
                             }
+                        } else if local_is_v6 && per_server_v6 < 2 && v6_out.len() < 4 {
+                            v6_out.push(addr);
+                            per_server_v6 += 1;
                         }
                     }
                 }
-                if out.len() >= 4 {
-                    break;
-                }
             }
-            out
+            if is_dual_stack {
+                if !v4_out.is_empty() {
+                    v4_out
+                } else {
+                    v6_out
+                }
+            } else if local_is_v6 {
+                v6_out
+            } else {
+                v4_out
+            }
         })
         .await
         .map_err(|e| format!("STUN DNS resolution task failed: {e}"))?;
@@ -2703,6 +3066,31 @@ impl QuicHostServer {
         if txs.is_empty() {
             return Err(TransportError::NotConnected);
         }
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Validates, caches, and fans out a host cursor shape (`ControlMessage::CursorShape`)
+    /// non-blockingly to all connected clients. Newly joining clients immediately receive the
+    /// latest cached cursor shape upon completing the handshake.
+    pub async fn send_cursor_shape(
+        &self,
+        shape: CursorShapeData,
+    ) -> Result<usize, TransportError> {
+        shape.validate()?;
+        if let Ok(mut guard) = self.last_cursor_shape.lock() {
+            *guard = Some(shape.clone());
+        }
+        let msg = ControlMessage::CursorShape(shape);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard.iter().map(|c| c.control_tx.clone()).collect()
+        };
         let mut sent = 0usize;
         for tx in txs {
             if tx.try_send(msg.clone()).is_ok() {
@@ -4338,6 +4726,15 @@ async fn handle_host_connection(
         });
         was_all_muted
     };
+    let client_name_ctrl = peer_info.client_name.clone();
+    if let Some(cached_shape) = shared
+        .last_cursor_shape
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        let _ = host_ctrl_tx.try_send(ControlMessage::CursorShape(cached_shape));
+    }
     let _ = shared
         .event_tx
         .send(HostEvent::ClientConnected(peer_info))
@@ -4521,6 +4918,7 @@ async fn handle_host_connection(
     let allow_host_control = input_allowed;
     let mut sd_ctrl = shutdown_rx.clone();
     let ctrl_task = tokio::spawn(async move {
+        let mut last_laser_ping_at: Option<Instant> = None;
         loop {
             let frame = tokio::select! {
                 _ = wait_for_shutdown(&mut sd_ctrl) => break,
@@ -4620,6 +5018,41 @@ async fn handle_host_connection(
                 ControlMessage::SetChromaMode(mode) => {
                     if allow_host_control {
                         let _ = evt_ctrl.try_send(HostEvent::ChromaModeChanged { mode });
+                    }
+                }
+                ControlMessage::LaserPing {
+                    x_norm,
+                    y_norm,
+                    color_idx,
+                } => {
+                    let now = Instant::now();
+                    let allowed = last_laser_ping_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= LASER_PING_MIN_INTERVAL
+                    });
+                    if allowed {
+                        last_laser_ping_at = Some(now);
+                        let _ = evt_ctrl.try_send(HostEvent::LaserPing {
+                            client_name: client_name_ctrl.clone(),
+                            x_norm,
+                            y_norm,
+                            color_idx,
+                        });
+                        let other_txs: Vec<mpsc::Sender<ControlMessage>> = {
+                            let guard = active_clients_ctrl.read().await;
+                            guard
+                                .iter()
+                                .filter(|c| c.client_id != client_id)
+                                .map(|c| c.control_tx.clone())
+                                .collect()
+                        };
+                        let fwd = ControlMessage::LaserPing {
+                            x_norm,
+                            y_norm,
+                            color_idx,
+                        };
+                        for tx in other_txs {
+                            let _ = tx.try_send(fwd.clone());
+                        }
                     }
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -4922,6 +5355,12 @@ pub enum ClientEvent {
         controller_idx: u8,
         large_motor: u8,
         small_motor: u8,
+    },
+    CursorShape(CursorShapeData),
+    LaserPing {
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
     },
 }
 
@@ -5585,6 +6024,30 @@ impl QuicClientSession {
                             controller_idx,
                             large_motor,
                             small_motor,
+                        });
+                    }
+                    ControlMessage::CursorShape(shape) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::CursorShape(shape)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::LaserPing {
+                        x_norm,
+                        y_norm,
+                        color_idx,
+                    } => {
+                        let _ = evt_ctrl.try_send(ClientEvent::LaserPing {
+                            x_norm,
+                            y_norm,
+                            color_idx,
                         });
                     }
                     ControlMessage::Disconnect { reason } => {
@@ -6570,6 +7033,29 @@ impl QuicClientSession {
             return Err(TransportError::ChannelClosed);
         }
         let msg = ControlMessage::SetChromaMode(mode);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a co-op screen pointer pulse (`ControlMessage::LaserPing`) to the host, which
+    /// emits `HostEvent::LaserPing` and fans it out to all other connected peers (rate-limited).
+    pub async fn send_laser_ping(
+        &self,
+        x_norm: u16,
+        y_norm: u16,
+        color_idx: u8,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::LaserPing {
+            x_norm,
+            y_norm,
+            color_idx,
+        };
         msg.validate()?;
         self.control_tx
             .send(msg)
@@ -9795,6 +10281,7 @@ mod tests {
         let mux = VeloxMuxUdpSocket {
             inner: mock,
             raw_send_socket: dummy_send,
+            is_dual_stack: false,
             signaling_peer: Arc::new(Mutex::new(None)),
             allow_public_wan: Arc::new(AtomicBool::new(false)),
             punched_wan_peers: Arc::new(Mutex::new(HashMap::new())),
@@ -11004,6 +11491,362 @@ mod tests {
         assert!(saw_evict_disconnect);
 
         drop(client);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v022_cursor_shape_cache_and_laser_ping_coop_rate_limit_fanout() {
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = QuicHostServer::bind(
+            "127.0.0.1:0".parse().expect("bind"),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let addr = server.local_addr();
+
+        // 1. Cache initial CursorShape BEFORE any client connects; invalid shape MUST fail.
+        assert!(server
+            .send_cursor_shape(CursorShapeData {
+                visible: true,
+                width: 65,
+                height: 16,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                shape_hash: 1,
+                rgba: vec![0u8; 65 * 16 * 4],
+            })
+            .await
+            .is_err());
+
+        let initial_cursor = CursorShapeData {
+            visible: true,
+            width: 4,
+            height: 4,
+            hotspot_x: 1,
+            hotspot_y: 2,
+            shape_hash: 0x1122_3344_5566_7788,
+            rgba: vec![0xFF; 4 * 4 * 4],
+        };
+        assert_eq!(
+            server
+                .send_cursor_shape(initial_cursor.clone())
+                .await
+                .expect("cache cursor with 0 clients"),
+            0
+        );
+
+        // 2. Connect Client 1 (ViewOnly) and Client 2 (FullControl): BOTH immediately receive initial_cursor!
+        let (c_view, mut ev_view) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "CoopViewer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("VIEW-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("view-only connects");
+
+        let (c_full, mut ev_full) = QuicClientSession::connect(
+            addr,
+            Some(&valid_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "CoopHostGuest".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pairing_code: Some("FULL-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("full-control connects");
+
+        async fn wait_cursor(
+            rx: &mut mpsc::Receiver<ClientEvent>,
+            expected: CursorShapeData,
+        ) -> bool {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = rx.recv().await {
+                    if let ClientEvent::CursorShape(s) = ev {
+                        if s == expected {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .expect("cursor receive timeout")
+        }
+
+        assert!(wait_cursor(&mut ev_view, initial_cursor.clone()).await);
+        assert!(wait_cursor(&mut ev_full, initial_cursor).await);
+
+        // Live cursor update fans out to both connected clients.
+        let updated_cursor = CursorShapeData {
+            visible: false,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            shape_hash: 0,
+            rgba: Vec::new(),
+        };
+        assert_eq!(
+            server
+                .send_cursor_shape(updated_cursor.clone())
+                .await
+                .expect("fanout cursor"),
+            2
+        );
+        assert!(wait_cursor(&mut ev_view, updated_cursor.clone()).await);
+        assert!(wait_cursor(&mut ev_full, updated_cursor).await);
+
+        // 3. ViewOnly client sends 3 LaserPings back-to-back:
+        //    - Ping #1 passes -> Host receives HostEvent::LaserPing + c_full receives ClientEvent::LaserPing
+        //    - Ping #2 (immediate, <300ms) is rate-limited!
+        //    - Invalid color_idx >= 8 rejected locally.
+        assert!(c_view.send_laser_ping(100, 200, 8).await.is_err());
+        c_view
+            .send_laser_ping(11_111, 22_222, 3)
+            .await
+            .expect("laser ping 1");
+        c_view
+            .send_laser_ping(33_333, 44_444, 4)
+            .await
+            .expect("laser ping 2 (should be rate limited by host)");
+
+        // Verify c_full receives ping #1 and NOT ping #2, and c_view does NOT echo its own ping.
+        let got_ping1_peer = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = ev_full.recv().await {
+                if matches!(
+                    ev,
+                    ClientEvent::LaserPing {
+                        x_norm: 11_111,
+                        y_norm: 22_222,
+                        color_idx: 3
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("peer laser ping 1 timeout");
+        assert!(got_ping1_peer);
+
+        // Wait briefly and ensure ping #2 was dropped by rate-limiter and sender got no echo.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while let Ok(ev) = ev_full.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    ClientEvent::LaserPing {
+                        x_norm: 33_333,
+                        ..
+                    }
+                ),
+                "second rapid LaserPing (<300ms) must be rate-limited"
+            );
+        }
+        while let Ok(ev) = ev_view.try_recv() {
+            assert!(
+                !matches!(ev, ClientEvent::LaserPing { .. }),
+                "sender must not receive its own LaserPing echo"
+            );
+        }
+
+        // Wait >= 320ms so rate limit window expires, then send ping #3 -> MUST succeed!
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        c_view
+            .send_laser_ping(55_555, 60_000, 7)
+            .await
+            .expect("laser ping 3 after cooldown");
+
+        let got_ping3_peer = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = ev_full.recv().await {
+                if matches!(
+                    ev,
+                    ClientEvent::LaserPing {
+                        x_norm: 55_555,
+                        y_norm: 60_000,
+                        color_idx: 7
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("peer laser ping 3 timeout");
+        assert!(got_ping3_peer);
+
+        // Verify host saw exactly ping #1 and ping #3 (never ping #2) with ViewOnly client's name.
+        let mut host_pings = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host_pings.len() < 2 && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, host_events.recv()).await {
+                Ok(Some(HostEvent::LaserPing {
+                    client_name,
+                    x_norm,
+                    y_norm,
+                    color_idx,
+                })) => host_pings.push((client_name, x_norm, y_norm, color_idx)),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(
+            host_pings,
+            vec![
+                ("CoopViewer".to_owned(), 11_111, 22_222, 3),
+                ("CoopViewer".to_owned(), 55_555, 60_000, 7),
+            ]
+        );
+
+        drop(c_view);
+        drop(c_full);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v022_dual_stack_udp_serves_ipv4_and_ipv6_clients_and_maps_raw_udp() {
+        let ipv6_available = std::net::UdpSocket::bind("[::1]:0").is_ok();
+        let sock = bind_dual_stack_udp(0).expect("bind_dual_stack_udp");
+        let bound_addr = sock.local_addr().expect("local_addr");
+        let port = bound_addr.port();
+        assert_ne!(port, 0);
+        if ipv6_available {
+            assert!(
+                bound_addr.is_ipv6(),
+                "bind_dual_stack_udp must bind [::]:port when OS supports IPv6, got {bound_addr}"
+            );
+            assert!(
+                is_ipv6_dual_stack_socket(&sock),
+                "bind_dual_stack_udp must set IPV6_V6ONLY = 0"
+            );
+        }
+
+        let identity = HostIdentity::generate(&["velox.local", "127.0.0.1", "::1"]).expect("id");
+        let valid_fp = identity.cert_sha256.clone();
+        let (server, _host_events) = QuicHostServer::bind_with_socket(
+            sock,
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: false,
+            },
+        )
+        .await
+        .expect("bind_with_socket dual-stack");
+        server.set_max_clients(4);
+        if ipv6_available {
+            assert!(server.mux_socket.is_dual_stack);
+        }
+
+        // 1. Raw UDP send to an IPv4 listener MUST succeed even when server socket is dual-stack IPv6!
+        let v4_sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind v4 sink");
+        v4_sink
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let v4_sink_addr = v4_sink.local_addr().expect("sink addr");
+        server
+            .send_raw_udp(v4_sink_addr, MUX_PUNCH_MAGIC)
+            .expect("send_raw_udp to IPv4 on dual-stack socket");
+        let mut rx_buf = [0u8; 64];
+        let (n, _from) = v4_sink.recv_from(&mut rx_buf).expect("recv raw udp on v4");
+        assert_eq!(&rx_buf[..n], MUX_PUNCH_MAGIC);
+
+        // 2. IPv4 QUIC client connects to 127.0.0.1:<port>.
+        let (c_v4, _ev_v4) = QuicClientSession::connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Some(&valid_fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "IPv4Peer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: None,
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("IPv4 client connects to dual-stack host");
+
+        // 3. When dual-stack IPv6 bound, an IPv6 QUIC client ALSO connects to [::1]:<port> simultaneously!
+        if bound_addr.is_ipv6() {
+            let (c_v6, _ev_v6) = QuicClientSession::connect(
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+                Some(&valid_fp),
+                ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_platform: PlatformKind::Android,
+                    client_name: "IPv6Peer".to_owned(),
+                    preferred_codec: CodecId::H264,
+                    max_width: 1280,
+                    max_height: 720,
+                    max_fps: 60,
+                    pairing_code: None,
+                },
+                QualityProfile::Balanced,
+            )
+            .await
+            .expect("IPv6 client connects to dual-stack host");
+            assert_eq!(server.connected_client_count().await, 2);
+            drop(c_v6);
+        }
+
+        drop(c_v4);
         server.shutdown().await;
     }
 }
