@@ -1140,8 +1140,8 @@ pub(crate) fn discover_tailscale_ipv4() -> Option<String> {
         .map(|v4| v4.to_string())
 }
 
-fn is_excluded_virtual_or_vpn_adapter(friendly: &str, desc: &str) -> bool {
-    const EXCLUDED_TOKENS: &[&str] = &[
+fn is_excluded_vpn_adapter(friendly: &str, desc: &str) -> bool {
+    const VPN_TOKENS: &[&str] = &[
         "tailscale",
         "wireguard",
         "wintun",
@@ -1149,17 +1149,30 @@ fn is_excluded_virtual_or_vpn_adapter(friendly: &str, desc: &str) -> bool {
         "openvpn",
         "nordlynx",
         "zerotier",
-        "hyper-v",
-        "vethernet",
-        "wsl",
-        "vmware",
-        "virtualbox",
         "radmin",
         "hamachi",
     ];
     let friendly_lower = friendly.to_ascii_lowercase();
     let desc_lower = desc.to_ascii_lowercase();
-    EXCLUDED_TOKENS
+    VPN_TOKENS
+        .iter()
+        .any(|tok| friendly_lower.contains(tok) || desc_lower.contains(tok))
+}
+
+fn is_excluded_virtual_or_vpn_adapter(friendly: &str, desc: &str) -> bool {
+    if is_excluded_vpn_adapter(friendly, desc) {
+        return true;
+    }
+    const VIRTUAL_TOKENS: &[&str] = &[
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "vmware",
+        "virtualbox",
+    ];
+    let friendly_lower = friendly.to_ascii_lowercase();
+    let desc_lower = desc.to_ascii_lowercase();
+    VIRTUAL_TOKENS
         .iter()
         .any(|tok| friendly_lower.contains(tok) || desc_lower.contains(tok))
 }
@@ -1261,6 +1274,7 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
         }
 
         let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
+        let mut vm_fallback: Vec<(Ipv4Addr, u8)> = Vec::new();
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut buf_bytes: u32 = 16_384;
         let mut buf: Vec<u64> = vec![0u64; (buf_bytes as usize).div_ceil(8)];
@@ -1315,12 +1329,20 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                     // SAFETY: Windows initializes `friendly_name` and `description` as NUL-terminated UTF-16 or NULL.
                     let friendly = unsafe { wide_ptr_to_string(adapter.friendly_name) };
                     let desc = unsafe { wide_ptr_to_string(adapter.description) };
-                    if !is_excluded_virtual_or_vpn_adapter(&friendly, &desc) {
+                    let is_physical_lan = !is_excluded_virtual_or_vpn_adapter(&friendly, &desc);
+                    let is_non_vpn_vm_nic =
+                        !is_physical_lan && !is_excluded_vpn_adapter(&friendly, &desc);
+                    if is_physical_lan || is_non_vpn_vm_nic {
+                        let (target_list, cap) = if is_physical_lan {
+                            (&mut out, MAX_LAN_IFACES)
+                        } else {
+                            (&mut vm_fallback, 32)
+                        };
                         let mut ucur = adapter.first_unicast_address;
                         let mut unicast_walked = 0usize;
                         while !ucur.is_null()
                             && unicast_walked < MAX_UNICAST_WALK
-                            && out.len() < MAX_LAN_IFACES
+                            && target_list.len() < cap
                         {
                             unicast_walked += 1;
                             // SAFETY: `ucur` points to a valid `IP_ADAPTER_UNICAST_ADDRESS` node.
@@ -1338,7 +1360,7 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                                         && !ip.is_loopback()
                                         && !ip.is_link_local()
                                         && !is_tailscale_cgnat(ip)
-                                        && !out.iter().any(|(existing, _)| *existing == ip)
+                                        && !target_list.iter().any(|(existing, _)| *existing == ip)
                                     {
                                         let prefix = if (uni.length as usize)
                                             >= min_unicast_prefix_len
@@ -1348,7 +1370,7 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                                         } else {
                                             24
                                         };
-                                        out.push((ip, prefix));
+                                        target_list.push((ip, prefix));
                                     }
                                 }
                             }
@@ -1357,6 +1379,18 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                     }
                 }
                 cur = next_adapter;
+            }
+        }
+        // Inside Windows VMs (Hyper-V/Azure, VMware, VirtualBox guests) where no physical NIC
+        // exists, allow the active default-route guest NIC so LAN discovery still works without
+        // ever promoting VPN tunnels or host-only virtual switches on bare-metal PCs.
+        if out.is_empty() && !vm_fallback.is_empty() {
+            if let Some(primary_v4) = probe_outbound_ipv4("192.0.2.1:80")
+                .or_else(|| probe_outbound_ipv4("8.8.8.8:80"))
+            {
+                if let Some(&entry) = vm_fallback.iter().find(|(ip, _)| *ip == primary_v4) {
+                    out.push(entry);
+                }
             }
         }
         out
@@ -11207,6 +11241,16 @@ mod tests {
 
     #[test]
     fn lan_adapter_filter_excludes_vpn_and_virtual_nics_and_allows_physical() {
+        assert!(is_excluded_vpn_adapter("Tailscale", "Tailscale Tunnel"));
+        assert!(is_excluded_vpn_adapter("wg0", "WireGuard Tunnel"));
+        assert!(!is_excluded_vpn_adapter(
+            "Ethernet",
+            "Microsoft Hyper-V Network Adapter"
+        ));
+        assert!(is_excluded_virtual_or_vpn_adapter(
+            "Ethernet",
+            "Microsoft Hyper-V Network Adapter"
+        ));
         assert!(is_excluded_virtual_or_vpn_adapter("Tailscale", "Tailscale Tunnel"));
         assert!(is_excluded_virtual_or_vpn_adapter("wg0", "WireGuard Tunnel"));
         assert!(is_excluded_virtual_or_vpn_adapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"));
