@@ -409,19 +409,25 @@ mod platform {
         CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
         WAIT_OBJECT_0, WPARAM,
     };
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
+        DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject,
-        DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
-        SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-        FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        TRANSPARENT,
+        DrawTextW, EndPaint, FillRect, InvalidateRect, ScreenToClient, SelectObject, SetBkColor,
+        SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-    use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
-    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, MARGINS, WM_MOUSELEAVE};
+    use windows::Win32::UI::HiDpi::{
+        AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
         VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
@@ -435,22 +441,26 @@ mod platform {
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
         FindWindowW, FlashWindowEx, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-        LoadIconW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-        ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, EN_CHANGE, EN_KILLFOCUS,
-        EN_SETFOCUS, ES_AUTOHSCROLL, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, GWLP_USERDATA,
-        HICON, HMENU, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL,
-        IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-        SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SHOWWINDOW,
-        WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+        LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
+        TranslateMessage, UnregisterClassW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
+        FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, GWLP_USERDATA, GWL_EXSTYLE, HICON, HMENU,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL,
+        IDC_ARROW, IDC_HAND, IDI_APPLICATION, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+        MSGFLT_ALLOW, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+        SM_CXPADDEDBORDER, SM_CXSCREEN, SM_CXSIZEFRAME, SM_CYSCREEN, SM_CYSIZEFRAME,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     use super::{TailscalePeer, TrayConfig};
@@ -472,15 +482,17 @@ mod platform {
         PENDING_FRIEND_REQUESTS_FILENAME,
     };
     use crate::ui_d2d::{
-        compute_home_max_scroll, compute_settings_max_scroll, hit_test, search_box_rect,
-        search_edit_box_dip, CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm,
-        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, HomeScrollMetrics,
-        ModalHit, ModalRenderVm, ModalVmKind, NavView, PendingApprovalVm, PendingCloudFriendVm,
-        UniversalConnectCtaVm, DASHBOARD_H, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
+        compute_home_max_scroll, compute_settings_max_scroll, compute_sidebar_max_scroll, hit_test,
+        search_box_rect, search_edit_box_dip, window_controls_rect, CloudSearchResultVm,
+        D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
+        GuestInviteVm, HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
+        PendingApprovalVm, PendingCloudFriendVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H,
+        DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
         MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
         MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
         RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
-        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT,
+        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, SIDEBAR_W,
+        TITLEBAR_H,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -517,8 +529,10 @@ mod platform {
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
     const TIMER_CLOUD_SEARCH_ID: usize = 2;
+    const TIMER_UI_ANIM_ID: usize = 3;
     const LIVE_STATUS_POLL_MS: u32 = 500;
     const CLOUD_SEARCH_DEBOUNCE_MS: u32 = 400;
+    const UI_ANIM_FRAME_MS: u32 = 16;
     const AUTO_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
     const HIDDEN_BADGE_SYNC_STRIDE: u32 = 4;
 
@@ -537,13 +551,13 @@ mod platform {
     const ID_MODAL_EDIT_PRIMARY: usize = 3001;
     const ID_MODAL_EDIT_SECONDARY: usize = 3003;
 
-    // Dark EDIT matching colors (`ui_d2d::C_INPUT_BG = #0D1524`, `C_TEXT_PRIMARY = #F1F5F9`)
+    // Dark EDIT matching colors (`ui_d2d::C_INPUT_BG = #232327`, `C_TEXT_PRIMARY = #F5F5F7`)
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
     }
 
-    const COL_INPUT_BG: COLORREF = rgb(0x0D, 0x15, 0x24);
-    const COL_TEXT_PRIMARY: COLORREF = rgb(0xF1, 0xF5, 0xF9);
+    const COL_INPUT_BG: COLORREF = rgb(0x23, 0x23, 0x27);
+    const COL_TEXT_PRIMARY: COLORREF = rgb(0xF5, 0xF5, 0xF7);
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum ComboEntry {
@@ -1103,11 +1117,11 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: entry.name.clone(),
-                        user_tag: entry.user_tag.clone(),
                         icon,
                         online: *online,
                         saved: true,
                         can_wake,
+                        latency_ms: None,
                     });
                 }
                 ComboEntry::LocalInvite { entry } => {
@@ -1141,11 +1155,11 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
-                        user_tag: peer.user_tag.clone(),
                         icon,
                         online: peer.online,
                         saved: false,
                         can_wake: false,
+                        latency_ms: None,
                     });
                 }
                 ComboEntry::TailscalePeer(peer) => {
@@ -1162,11 +1176,11 @@ mod platform {
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
-                        user_tag: None,
                         icon,
                         online: peer.online,
                         saved: false,
                         can_wake: false,
+                        latency_ms: None,
                     });
                 }
             }
@@ -1175,6 +1189,22 @@ mod platform {
         // Surface Online devices first, then Saved ("I miei dispositivi") before discovered network peers.
         cards.sort_by_key(|c| (!c.online, !c.saved, c.index));
         (cards, guests)
+    }
+
+    fn resolve_selected_card_index(
+        current: Option<usize>,
+        cards: &[DeviceCardVm],
+    ) -> Option<usize> {
+        if let Some(idx) = current {
+            if cards.iter().any(|c| c.index == idx) {
+                return Some(idx);
+            }
+        }
+        cards
+            .iter()
+            .find(|c| c.online)
+            .or_else(|| cards.first())
+            .map(|c| c.index)
     }
 
     /// Returns `Some(UniversalConnectCtaVm)` when the Home search query is a valid Velox URI
@@ -2540,7 +2570,7 @@ mod platform {
         manual_trigger: bool,
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, PartialEq, Eq)]
     struct LiveDisplayInfo {
         velox_id: String,
         user_tag: Option<String>,
@@ -2626,7 +2656,11 @@ mod platform {
     }
 
     struct DashboardState {
+        canvas_w: f32,
+        canvas_h: f32,
+        is_maximized: bool,
         combo_items: Vec<ComboEntry>,
+        selected_card_index: Option<usize>,
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
         online_friend_ids: HashSet<String>,
@@ -2639,18 +2673,18 @@ mod platform {
         search_query: String,
         search_focused: bool,
         suppress_search_change: bool,
-        last_search_layout: Option<(bool, bool)>,
+        last_search_layout: Option<(i32, i32, bool)>,
         last_search_visible: Option<bool>,
-        show_qr_modal: bool,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
         qr_feedback: String,
         qr_feedback_is_err: bool,
         pending_approval: Option<PendingApprovalRequest>,
         last_decided_approval_id: Option<String>,
-        selected_quality: usize, // 0 = 4G 720p, 1 = Auto 1080p, 2 = Ultra 1440p
+        selected_quality: usize, // 0 = Fluido, 1 = Bilanciato, 2 = Nitido
         selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
         optional_drivers_status: String,
+        sidebar_scroll_y: f32,
         grid_scroll_y: f32,
         settings_scroll_y: f32,
         show_advanced_settings: bool,
@@ -2674,6 +2708,11 @@ mod platform {
         last_auto_peer_refresh: Instant,
         hidden_timer_ticks: u32,
         last_non_off_kvm_edge: KvmEdge,
+        anim: UiAnimState,
+        anim_timer_active: bool,
+        last_synced_active_client: Option<String>,
+        last_synced_feedback: (String, bool),
+        last_synced_kvm_status: String,
     }
 
     type CloudSearchSlot = Arc<Mutex<Option<(u64, Vec<CloudPeerSummary>)>>>;
@@ -2681,6 +2720,7 @@ mod platform {
     struct DashboardContext {
         config: TrayConfig,
         dpi: Cell<u32>,
+        dwm_backdrop_active: bool,
         hinstance: HINSTANCE,
         edit_search: HWND,
         hwnd_slot: Arc<AtomicIsize>,
@@ -2887,7 +2927,18 @@ mod platform {
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let has_active_client = current_active_client_name(ctx).is_some();
+        let has_update_badge = ctx
+            .update_ui
+            .lock()
+            .ok()
+            .is_some_and(|u| {
+                format_header_update_pill(
+                    u.busy,
+                    u.available_update.as_ref().map(|a| a.version.as_str()),
+                )
+                .0
+                .is_some()
+            });
         let mut st = ctx.state.borrow_mut();
         let items = build_unified_combo_entries(
             &friends_entries,
@@ -2896,6 +2947,7 @@ mod platform {
             &st.tailscale_peers,
         );
         let (cards, guests) = build_home_cards_and_guests_vm(&items, &st.search_query);
+        st.selected_card_index = resolve_selected_card_index(st.selected_card_index, &cards);
         let own_tag = st
             .live
             .user_tag
@@ -2910,8 +2962,8 @@ mod platform {
                         .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
                 });
         let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
-            card_count: cards.len(),
-            has_active_client,
+            canvas_w: st.canvas_w,
+            canvas_h: st.canvas_h,
             has_universal_cta: has_universal,
             pending_friend_count: st.pending_cloud_requests.len(),
             cloud_search_count: if has_universal {
@@ -2923,14 +2975,25 @@ mod platform {
             has_tag_cta,
         });
         st.grid_scroll_y = st.grid_scroll_y.clamp(0.0, max_scroll);
-        let max_set_scroll = compute_settings_max_scroll(st.show_advanced_settings, guests.len());
+        let max_sidebar = compute_sidebar_max_scroll(cards.len(), st.canvas_h, has_update_badge);
+        st.sidebar_scroll_y = st.sidebar_scroll_y.clamp(0.0, max_sidebar);
+        let max_set_scroll = compute_settings_max_scroll(
+            st.show_advanced_settings,
+            guests.len(),
+            st.canvas_w,
+            st.canvas_h,
+        );
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set_scroll);
         st.combo_items = items;
     }
 
-    fn sync_live_status_from_sources(ctx: &DashboardContext) {
-        let mut live = ctx.state.borrow().live.clone();
+    /// Synchronizes live status, settings, friends, and external mutexes.
+    /// Returns `true` if any visible Dashboard state changed since the previous sync.
+    fn sync_live_status_from_sources(ctx: &DashboardContext) -> bool {
+        let prev_live = ctx.state.borrow().live.clone();
+        let mut live = prev_live.clone();
         let prev_accepting = live.host_accepting_connections;
+        let mut visible_changed = false;
 
         let main_settings_path = ctx.config.config_dir.join(SETTINGS_FILENAME);
         let fallback_path = user_fallback_settings_path(&ctx.config.config_dir);
@@ -2942,6 +3005,7 @@ mod platform {
         };
         let mut lang_changed = false;
         if new_settings_stamp != prev_settings_stamp || new_fallback_stamp != prev_fallback_stamp {
+            visible_changed = true;
             let reloaded = load_effective_settings(&ctx.config.config_dir, fallback_path.as_deref());
             lang_changed = crate::i18n::ui_language() != reloaded.ui_language;
             if lang_changed {
@@ -3144,6 +3208,9 @@ mod platform {
                 .effective_device_name(&ctx.config.host_name);
         }
 
+        if live != prev_live {
+            visible_changed = true;
+        }
         ctx.state.borrow_mut().live = live.clone();
 
         if lang_changed || live.host_accepting_connections != prev_accepting {
@@ -3152,10 +3219,29 @@ mod platform {
                 let hwnd = HWND(raw as *mut core::ffi::c_void);
                 unsafe {
                     update_tray_tooltip(hwnd, live.host_accepting_connections);
+                    if live.host_accepting_connections != prev_accepting {
+                        if is_window_visible_and_active(hwnd) {
+                            ctx.state
+                                .borrow_mut()
+                                .anim
+                                .set_toggle_ready(live.host_accepting_connections, Instant::now());
+                            ensure_ui_anim_timer(hwnd, ctx);
+                        } else {
+                            ctx.state
+                                .borrow_mut()
+                                .anim
+                                .snap_toggle_ready(live.host_accepting_connections);
+                        }
+                    }
                     if lang_changed {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else if live.host_accepting_connections != prev_accepting {
+                ctx.state
+                    .borrow_mut()
+                    .anim
+                    .snap_toggle_ready(live.host_accepting_connections);
             }
         }
 
@@ -3163,12 +3249,40 @@ mod platform {
         let new_stamp = file_mtime_stamp(&friends_path);
         let prev_stamp = ctx.state.borrow().last_friends_stamp;
         if new_stamp != prev_stamp {
+            visible_changed = true;
             ctx.state.borrow_mut().last_friends_stamp = new_stamp;
             let reloaded = FriendsStore::load(&friends_path);
             if let Ok(mut guard) = ctx.config.friends_store.write() {
                 *guard = reloaded;
             }
             rebuild_combo_from_store(ctx);
+        }
+
+        let cur_active_client = current_active_client_name(ctx);
+        let cur_feedback = ctx
+            .client_feedback
+            .lock()
+            .map(|g| (g.message.clone(), g.is_err))
+            .unwrap_or_else(|_| (String::new(), false));
+        let cur_kvm_status = ctx
+            .kvm_status_text
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        {
+            let mut st = ctx.state.borrow_mut();
+            if st.last_synced_active_client != cur_active_client {
+                st.last_synced_active_client = cur_active_client;
+                visible_changed = true;
+            }
+            if st.last_synced_feedback != cur_feedback {
+                st.last_synced_feedback = cur_feedback;
+                visible_changed = true;
+            }
+            if st.last_synced_kvm_status != cur_kvm_status {
+                st.last_synced_kvm_status = cur_kvm_status;
+                visible_changed = true;
+            }
         }
 
         let effective_badge = if ctx.config.companion_service_mode {
@@ -3179,6 +3293,8 @@ mod platform {
         if let Some(ref mut badge) = *ctx.session_badge.borrow_mut() {
             badge.update(effective_badge);
         }
+
+        visible_changed
     }
 
     fn resolve_viewer_command(args: Vec<String>) -> Option<(PathBuf, Vec<String>)> {
@@ -3274,9 +3390,33 @@ mod platform {
     }
 
     fn set_home_feedback(ctx: &DashboardContext, message: String, is_err: bool) {
-        if let Ok(mut fb) = ctx.client_feedback.lock() {
+        let should_animate = if let Ok(mut fb) = ctx.client_feedback.lock() {
+            let changed = !message.is_empty() && (fb.message != message || fb.is_err != is_err);
             fb.message = message;
             fb.is_err = is_err;
+            changed
+        } else {
+            false
+        };
+        if should_animate {
+            let raw = ctx.hwnd_slot.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                if unsafe { is_window_visible_and_active(hwnd) } {
+                    if let Ok(mut st) = ctx.state.try_borrow_mut() {
+                        st.anim.trigger_toast_enter(Instant::now());
+                        if !st.anim_timer_active {
+                            if unsafe { SetTimer(hwnd, TIMER_UI_ANIM_ID, UI_ANIM_FRAME_MS, None) }
+                                != 0
+                            {
+                                st.anim_timer_active = true;
+                            } else {
+                                st.anim.settle_all();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3284,6 +3424,11 @@ mod platform {
         let active_view = ctx.state.borrow().active_view;
         match active_view {
             NavView::Home => set_home_feedback(ctx, msg, is_err),
+            NavView::Share => {
+                let mut st = ctx.state.borrow_mut();
+                st.qr_feedback = msg;
+                st.qr_feedback_is_err = is_err;
+            }
             NavView::Settings => {
                 let mut st = ctx.state.borrow_mut();
                 st.settings_feedback = msg;
@@ -3512,7 +3657,7 @@ mod platform {
             return;
         }
         if manual {
-            set_home_feedback(ctx, tr("Ricerca dispositivi in corso...").to_owned(), false);
+            set_home_feedback(ctx, tr("Sto cercando i dispositivi...").to_owned(), false);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3926,7 +4071,7 @@ mod platform {
         set_home_feedback(
             ctx,
             pick(
-                format!("Connessione a {target_label}..."),
+                format!("Connessione in corso a {target_label}..."),
                 format!("Connecting to {target_label}..."),
             ),
             false,
@@ -4082,7 +4227,7 @@ mod platform {
             set_home_feedback(
                 ctx,
                 pick(
-                    format!("Connessione a {target_label}..."),
+                    format!("Connessione in corso a {target_label}..."),
                     format!("Connecting to {target_label}..."),
                 ),
                 false,
@@ -4197,7 +4342,7 @@ mod platform {
                 set_home_feedback(
                     ctx,
                     pick(
-                        format!("Connessione a {target_label}..."),
+                        format!("Connessione in corso a {target_label}..."),
                         format!("Connecting to {target_label}..."),
                     ),
                     false,
@@ -4960,7 +5105,7 @@ mod platform {
         hwnd
     }
 
-    fn apply_edit_padding_and_limit(edit: HWND, limit: usize, dpi: u32) {
+    fn apply_edit_padding(edit: HWND, dpi: u32) {
         if edit.0.is_null() {
             return;
         }
@@ -4969,13 +5114,81 @@ mod platform {
         let pad_x = (scale_px(6, dpi) as u32) & 0xFFFF;
         let margin_lparam = LPARAM(((pad_x << 16) | pad_x) as isize);
         unsafe {
-            SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
             SendMessageW(
                 edit,
                 EM_SETMARGINS_MSG,
                 WPARAM(EC_MARGINS_BOTH),
                 margin_lparam,
             );
+        }
+    }
+
+    fn apply_edit_padding_and_limit(edit: HWND, limit: usize, dpi: u32) {
+        if edit.0.is_null() {
+            return;
+        }
+        unsafe {
+            SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(limit), LPARAM(0));
+        }
+        apply_edit_padding(edit, dpi);
+    }
+
+    /// Applies native Windows 11 Fluent Glass DWM attributes (dark mode, rounded corners,
+    /// Desktop Acrylic with Mica Alt / Mica fallback) and extends the glass frame into the
+    /// client area ONLY when `DWMWA_SYSTEMBACKDROP_TYPE` succeeds (Windows 11 22H2+).
+    /// Returns `false` on Windows 10 / unsupported RDP so the renderer uses its clean opaque fallback.
+    unsafe fn apply_fluent_glass_backdrop(hwnd: HWND) -> bool {
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let backdrop_ok = [
+            DWMSBT_TRANSIENTWINDOW.0,
+            DWMSBT_TABBEDWINDOW.0,
+            DWMSBT_MAINWINDOW.0,
+        ]
+        .iter()
+        .any(|backdrop| {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (backdrop as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+            .is_ok()
+        });
+        if !backdrop_ok {
+            return false;
+        }
+
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok()
+    }
+
+    fn apply_layered_opaque_edit_if_needed(edit: HWND, dwm_backdrop_active: bool) {
+        if !dwm_backdrop_active || edit.0.is_null() {
+            return;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(edit, GWL_EXSTYLE);
+            SetWindowLongPtrW(edit, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+            let _ = SetLayeredWindowAttributes(edit, COLORREF(0), 255, LWA_ALPHA);
         }
     }
 
@@ -4991,6 +5204,7 @@ mod platform {
         parent: HWND,
         hinstance: HINSTANCE,
         dpi: u32,
+        dwm_backdrop_active: bool,
         spec: DarkEditSpec<'_>,
     ) -> HWND {
         let s = |dip: i32| scale_px(dip, dpi);
@@ -5009,6 +5223,7 @@ mod platform {
             },
         );
         apply_edit_padding_and_limit(edit, spec.limit, dpi);
+        apply_layered_opaque_edit_if_needed(edit, dwm_backdrop_active);
         edit
     }
 
@@ -5124,10 +5339,14 @@ mod platform {
 
     struct ModalContext<'a> {
         kind: ModalKind,
-        dpi: u32,
+        dpi: Cell<u32>,
+        dwm_backdrop_active: bool,
         gdi: &'a DashboardGdi,
+        owned_fonts: RefCell<(HFONT, HFONT)>,
         edit_primary: HWND,
+        edit_primary_spec: Option<((i32, i32, i32, i32), bool)>,
         edit_secondary: HWND,
+        edit_secondary_spec: Option<((i32, i32, i32, i32), bool)>,
         own_tag: Option<String>,
         pairing_pin: String,
         primary_link: String,
@@ -5136,6 +5355,20 @@ mod platform {
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<ModalHit>>>,
         state: RefCell<ModalUiState>,
+    }
+
+    impl Drop for ModalContext<'_> {
+        fn drop(&mut self) {
+            let (f_ui, f_mono) = *self.owned_fonts.borrow();
+            unsafe {
+                if !f_ui.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(f_ui.0));
+                }
+                if !f_mono.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(f_mono.0));
+                }
+            }
+        }
     }
 
     unsafe fn paint_modal(hwnd: HWND, mctx: &ModalContext<'_>) {
@@ -5255,7 +5488,7 @@ mod platform {
                     tr("Direct2D non disponibile"),
                     tr("[ Chiudi ]"),
                     close_rc,
-                    mctx.dpi,
+                    mctx.dpi.get(),
                 );
                 Some(vec![HitRegion {
                     rect: close_rc,
@@ -5558,7 +5791,7 @@ mod platform {
             WM_MOUSEMOVE => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
-                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi.get());
                     let hit = hit_test(&mctx.hits.borrow(), dx, dy);
                     let (changed, need_track) = {
                         let mut st = mctx.state.borrow_mut();
@@ -5611,7 +5844,7 @@ mod platform {
             WM_LBUTTONDOWN => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
-                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi.get());
                     let focus_target = match mctx.kind {
                         ModalKind::RenameDevice
                             if dip_box_contains(RECT_MODAL_RENAME_INPUT, dx, dy) =>
@@ -5669,7 +5902,7 @@ mod platform {
             WM_LBUTTONUP => {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
-                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi);
+                    let (dx, dy) = lparam_to_dip(lparam, mctx.dpi.get());
                     let hit = hit_test(&mctx.hits.borrow(), dx, dy);
                     let pressed = mctx.state.borrow_mut().pressed.take();
                     let _ = InvalidateRect(hwnd, None, false);
@@ -5699,6 +5932,68 @@ mod platform {
                         mctx.state.borrow_mut().focused_edit = focus_slot;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if !ptr.is_null() {
+                    let mctx = &*ptr;
+                    let new_dpi = ((wparam.0 & 0xFFFF) as u32).clamp(96, 384);
+                    mctx.dpi.set(new_dpi);
+                    if lparam.0 != 0 {
+                        let suggested = &*(lparam.0 as *const RECT);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    if let Ok(mut d2d_opt) = mctx.d2d.try_borrow_mut() {
+                        if let Some(ref mut renderer) = *d2d_opt {
+                            renderer.update_dpi(new_dpi);
+                        } else if let Ok(renderer) =
+                            D2dUiRenderer::new_with_backdrop(new_dpi, mctx.dwm_backdrop_active)
+                        {
+                            *d2d_opt = Some(renderer);
+                        }
+                    }
+                    let new_ui = DashboardGdi::make_font("Segoe UI", 14, new_dpi);
+                    let new_mono = DashboardGdi::make_font("Consolas", 13, new_dpi);
+                    let reposition = |edit: HWND, spec: Option<((i32, i32, i32, i32), bool)>| {
+                        if edit.0.is_null() {
+                            return;
+                        }
+                        if let Some(((x, y, w, h), is_mono)) = spec {
+                            let font = if is_mono { new_mono } else { new_ui };
+                            SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+                            apply_edit_padding(edit, new_dpi);
+                            let _ = MoveWindow(
+                                edit,
+                                scale_px(x + 6, new_dpi),
+                                scale_px(y + (h - 18) / 2, new_dpi),
+                                scale_px(w - 12, new_dpi),
+                                scale_px(19, new_dpi),
+                                true,
+                            );
+                        }
+                    };
+                    reposition(mctx.edit_primary, mctx.edit_primary_spec);
+                    reposition(mctx.edit_secondary, mctx.edit_secondary_spec);
+                    let (old_ui, old_mono) = {
+                        let mut fonts = mctx.owned_fonts.borrow_mut();
+                        std::mem::replace(&mut *fonts, (new_ui, new_mono))
+                    };
+                    if !old_ui.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(old_ui.0));
+                    }
+                    if !old_mono.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(old_mono.0));
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
@@ -5806,13 +6101,7 @@ mod platform {
             return None;
         };
 
-        let dark_mode: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_mode as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
+        let dwm_backdrop_active = apply_fluent_glass_backdrop(dlg);
 
         let (edit_primary, edit_secondary) = match params.kind {
             ModalKind::RenameDevice => (
@@ -5820,6 +6109,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_RENAME_INPUT,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5835,6 +6125,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_MANUAL_TARGET,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5847,6 +6138,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_MANUAL_PIN,
                         id: ID_MODAL_EDIT_SECONDARY,
@@ -5861,6 +6153,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_KEY_INPUT,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5876,6 +6169,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_INVITE_NAME,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5891,6 +6185,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_ADD_CODE,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5903,6 +6198,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_ADD_SIG,
                         id: ID_MODAL_EDIT_SECONDARY,
@@ -5917,6 +6213,7 @@ mod platform {
                     dlg,
                     params.hinstance,
                     params.dpi,
+                    dwm_backdrop_active,
                     DarkEditSpec {
                         box_dip: RECT_MODAL_USERNAME_INPUT,
                         id: ID_MODAL_EDIT_PRIMARY,
@@ -5940,13 +6237,32 @@ mod platform {
             1
         };
 
-        let d2d = D2dUiRenderer::new(params.dpi).ok();
+        let (edit_primary_spec, edit_secondary_spec) = match params.kind {
+            ModalKind::RenameDevice => (Some((RECT_MODAL_RENAME_INPUT, false)), None),
+            ModalKind::ManualConnect => (
+                Some((RECT_MODAL_MANUAL_TARGET, true)),
+                Some((RECT_MODAL_MANUAL_PIN, true)),
+            ),
+            ModalKind::PersonalKey => (Some((RECT_MODAL_KEY_INPUT, true)), None),
+            ModalKind::InviteFriend => (Some((RECT_MODAL_INVITE_NAME, false)), None),
+            ModalKind::AddFriend => (
+                Some((RECT_MODAL_ADD_CODE, true)),
+                Some((RECT_MODAL_ADD_SIG, true)),
+            ),
+            ModalKind::EditUsername => (Some((RECT_MODAL_USERNAME_INPUT, true)), None),
+        };
+
+        let d2d = D2dUiRenderer::new_with_backdrop(params.dpi, dwm_backdrop_active).ok();
         let mctx = Box::new(ModalContext {
             kind: params.kind,
-            dpi: params.dpi,
+            dpi: Cell::new(params.dpi),
+            dwm_backdrop_active,
             gdi: params.gdi,
+            owned_fonts: RefCell::new((HFONT::default(), HFONT::default())),
             edit_primary,
+            edit_primary_spec,
             edit_secondary,
+            edit_secondary_spec,
             own_tag: params.own_tag,
             pairing_pin: params.pairing_pin,
             primary_link: params.primary_link,
@@ -6056,7 +6372,7 @@ mod platform {
             return;
         }
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
 
@@ -6085,20 +6401,26 @@ mod platform {
             }
         };
 
-        let dark_mode: i32 = 1;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark_mode as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-            );
+        let dwm_backdrop_active = unsafe {
+            let active = apply_fluent_glass_backdrop(hwnd);
+            if !active {
+                // Frameless fallback on Windows 10: 1px top DWM glass margin preserves native
+                // window drop shadow while keeping opaque Direct2D `#151518` + ClearType crisp.
+                let shadow_margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 1,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
+            }
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_VELOX_SHOW_DASHBOARD, MSGFLT_ALLOW, None);
-        }
+            active
+        };
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let gdi = DashboardGdi::new(dpi);
-        let d2d = match D2dUiRenderer::new(dpi) {
+        let d2d = match D2dUiRenderer::new_with_backdrop(dpi, dwm_backdrop_active) {
             Ok(r) => Some(r),
             Err(err) => {
                 tracing::error!(error = %err, "Direct2D UI renderer init failed");
@@ -6128,28 +6450,31 @@ mod platform {
             }
         }
 
-        let (win_w, win_h) =
-            compute_outer_window_size(DASHBOARD_W, DASHBOARD_H, style, WINDOW_EX_STYLE(0), dpi);
+        // Frameless (`WM_NCCALCSIZE = 0`): client rect equals outer window rect.
+        let win_w = scale_px(DASHBOARD_W, dpi);
+        let win_h = scale_px(DASHBOARD_H, dpi);
         unsafe {
-            let _ = MoveWindow(
+            let _ = SetWindowPos(
                 hwnd,
+                HWND::default(),
                 ((screen_w - win_w) / 2).max(8),
                 ((screen_h - win_h) / 2).max(8),
                 win_w,
                 win_h,
-                false,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
 
-        // ONLY ONE native Win32 child EDIT lives on the main window (the Home search input).
+        // ONLY ONE native Win32 child EDIT lives on the main window (the Home search pill).
         // Hidden while empty & unfocused so DirectWrite renders a crisp dark placeholder,
-        // and unconditionally hidden whenever QR modal, Settings, or a sub-dialog is open.
+        // and unconditionally hidden whenever Share, Settings, Approval, or a modal is open.
         let edit_search = create_dark_edit(
             hwnd,
             hinstance,
             dpi,
+            dwm_backdrop_active,
             DarkEditSpec {
-                box_dip: search_edit_box_dip(false, false),
+                box_dip: search_edit_box_dip(DASHBOARD_W as f32, 0.0, false),
                 id: ID_EDIT_SEARCH,
                 text: "",
                 font: gdi.font_ui,
@@ -6191,6 +6516,8 @@ mod platform {
             .unwrap_or_default();
         let initial_combo_items =
             build_unified_combo_entries(&initial_friends, &HashSet::new(), &[], &[]);
+        let (initial_cards, _) = build_home_cards_and_guests_vm(&initial_combo_items, "");
+        let initial_selected_card = resolve_selected_card_index(None, &initial_cards);
 
         let show_on_start = config.show_on_start;
         let saved_access_key = config.initial_access_key.clone();
@@ -6243,9 +6570,11 @@ mod platform {
             KvmEdge::Right
         };
 
+        let initial_anim = UiAnimState::new(live.host_accepting_connections);
         let ctx_box = Box::new(DashboardContext {
             config,
             dpi: Cell::new(dpi),
+            dwm_backdrop_active,
             hinstance,
             edit_search,
             hwnd_slot: Arc::clone(&hwnd_slot),
@@ -6274,7 +6603,11 @@ mod platform {
             modal_open: Cell::new(false),
             modal_open_atomic: Arc::clone(&modal_open_atomic),
             state: RefCell::new(DashboardState {
+                canvas_w: DASHBOARD_W as f32,
+                canvas_h: DASHBOARD_H as f32,
+                is_maximized: false,
                 combo_items: initial_combo_items,
+                selected_card_index: initial_selected_card,
                 tailscale_peers: Vec::new(),
                 discovered_velox_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
@@ -6287,21 +6620,21 @@ mod platform {
                 search_query: String::new(),
                 search_focused: false,
                 suppress_search_change: false,
-                last_search_layout: Some((false, false)),
+                last_search_layout: Some((DASHBOARD_W, 0, false)),
                 last_search_visible: Some(false),
-                show_qr_modal: false,
                 qr_code: None,
                 qr_error: None,
                 qr_feedback: String::new(),
                 qr_feedback_is_err: false,
                 pending_approval: None,
                 last_decided_approval_id: None,
-                selected_quality: 1, // Auto 1080p default
+                selected_quality: 1, // Bilanciato default
                 selected_codec: 0,   // H.264 default
                 optional_drivers_status: tr(
                     "Virtual Display: Verifica... · ViGEm Gamepad: Verifica...",
                 )
                 .to_owned(),
+                sidebar_scroll_y: 0.0,
                 grid_scroll_y: 0.0,
                 settings_scroll_y: 0.0,
                 show_advanced_settings: false,
@@ -6325,6 +6658,11 @@ mod platform {
                 last_auto_peer_refresh: Instant::now(),
                 hidden_timer_ticks: 0,
                 last_non_off_kvm_edge: initial_non_off_edge,
+                anim: initial_anim,
+                anim_timer_active: false,
+                last_synced_active_client: None,
+                last_synced_feedback: (String::new(), false),
+                last_synced_kvm_status: String::new(),
             }),
         });
         let ctx_ptr = std::ptr::from_ref(ctx_box.as_ref()) as isize;
@@ -6479,11 +6817,10 @@ mod platform {
                         unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
                     let alt_down =
                         unsafe { (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
-                    let (active_view, show_qr, has_pending_approval, search_focused, has_query) = {
+                    let (active_view, has_pending_approval, search_focused, has_query) = {
                         let st = ctx_box.state.borrow();
                         (
                             st.active_view,
-                            st.show_qr_modal,
                             st.pending_approval.is_some(),
                             st.search_focused,
                             !st.search_query.is_empty(),
@@ -6498,13 +6835,9 @@ mod platform {
                         continue;
                     }
                     if vk == b'K' as u16 && ctrl_down && !alt_down {
-                        // `Ctrl+K` from ANY view (Home / Settings / QR): jump to Home and focus search!
+                        // `Ctrl+K` from ANY view (Home / Share / Settings): jump to Home and focus search!
                         if active_view != NavView::Home {
                             unsafe { set_active_view(hwnd, &ctx_box, NavView::Home) };
-                        } else if show_qr {
-                            unsafe {
-                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::CloseQrModal);
-                            }
                         }
                         unsafe {
                             focus_search_edit(hwnd, &ctx_box);
@@ -6519,19 +6852,13 @@ mod platform {
                     } else if vk == VK_RETURN.0
                         && msg.hwnd == ctx_box.edit_search
                         && active_view == NavView::Home
-                        && !show_qr
                         && !ctrl_down
                         && !alt_down
                     {
                         unsafe { execute_search_enter_action(hwnd, &ctx_box) };
                         continue;
                     } else if vk == VK_ESCAPE.0 {
-                        if show_qr {
-                            unsafe {
-                                handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::CloseQrModal);
-                            }
-                            continue;
-                        } else if active_view == NavView::Settings {
+                        if active_view != NavView::Home {
                             unsafe { set_active_view(hwnd, &ctx_box, NavView::Home) };
                             continue;
                         } else if has_query {
@@ -6540,17 +6867,21 @@ mod platform {
                             }
                             continue;
                         } else if search_focused {
-                            ctx_box.state.borrow_mut().search_focused = false;
+                            {
+                                let mut st = ctx_box.state.borrow_mut();
+                                st.search_focused = false;
+                                st.anim.set_search_expanded(false, Instant::now());
+                            }
                             unsafe {
                                 let _ = SetFocus(hwnd);
                                 sync_dashboard_edit_visibility(hwnd, &ctx_box);
+                                ensure_ui_anim_timer(hwnd, &ctx_box);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                             continue;
                         }
                     } else if vk == b'F' as u16
                         && active_view == NavView::Home
-                        && !show_qr
                         && ctrl_down
                         && !alt_down
                     {
@@ -6590,27 +6921,29 @@ mod platform {
     }
 
     unsafe fn sync_dashboard_edit_visibility(hwnd: HWND, ctx: &DashboardContext) {
-        let has_active_client = current_active_client_name(ctx).is_some();
-        let (active_view, show_qr, has_pending_approval, search_focused, has_query, layout_changed) = {
+        let (active_view, has_pending_approval, search_focused, has_query, canvas_w, expand_t, layout_changed) = {
             let mut st = ctx.state.borrow_mut();
             let hq = !st.search_query.is_empty();
-            let key = (has_active_client, hq);
+            let cw = st.canvas_w.max(DASHBOARD_MIN_W as f32);
+            let exp_t = st.anim.search_expand_t.clamp(0.0, 1.0);
+            let key = (cw.round() as i32, (exp_t * 100.0).round() as i32, hq);
             let changed = st.last_search_layout != Some(key);
             if changed {
                 st.last_search_layout = Some(key);
             }
             (
                 st.active_view,
-                st.show_qr_modal,
                 st.pending_approval.is_some(),
                 st.search_focused,
                 hq,
+                cw,
+                exp_t,
                 changed,
             )
         };
 
         if layout_changed {
-            let (x, y, w, h) = search_edit_box_dip(has_active_client, has_query);
+            let (x, y, w, h) = search_edit_box_dip(canvas_w, expand_t, has_query);
             let dpi = ctx.dpi.get();
             let s = |dip: i32| scale_px(dip, dpi);
             let _ = MoveWindow(
@@ -6624,7 +6957,6 @@ mod platform {
         }
 
         let show_search = active_view == NavView::Home
-            && !show_qr
             && !has_pending_approval
             && !ctx.modal_open.get()
             && (search_focused || has_query);
@@ -6648,6 +6980,51 @@ mod platform {
 
     unsafe fn is_window_visible_and_active(hwnd: HWND) -> bool {
         IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    }
+
+    unsafe fn stop_ui_anim_timer(hwnd: HWND, ctx: &DashboardContext) {
+        let mut st = ctx.state.borrow_mut();
+        st.anim.settle_all();
+        if st.anim_timer_active {
+            st.anim_timer_active = false;
+            let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
+        }
+    }
+
+    fn card_hit_index(hit: Option<DashboardHit>) -> Option<usize> {
+        match hit {
+            Some(DashboardHit::SelectDevice(i))
+            | Some(DashboardHit::CardConnect(i))
+            | Some(DashboardHit::CardWake(i))
+            | Some(DashboardHit::CardRemove(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    unsafe fn ensure_ui_anim_timer(hwnd: HWND, ctx: &DashboardContext) {
+        if !is_window_visible_and_active(hwnd) {
+            stop_ui_anim_timer(hwnd, ctx);
+            return;
+        }
+        let has_active_client = current_active_client_name(ctx).is_some();
+        let mut st = ctx.state.borrow_mut();
+        let pulse_visible = has_active_client
+            && st.active_view == NavView::Home
+            && st.pending_approval.is_none()
+            && !ctx.modal_open.get();
+        let _ = st.anim.set_pulse_active(pulse_visible, Instant::now());
+        if st.anim.is_animating() {
+            if !st.anim_timer_active {
+                if SetTimer(hwnd, TIMER_UI_ANIM_ID, UI_ANIM_FRAME_MS, None) != 0 {
+                    st.anim_timer_active = true;
+                } else {
+                    st.anim.settle_all();
+                }
+            }
+        } else if st.anim_timer_active {
+            st.anim_timer_active = false;
+            let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
+        }
     }
 
     unsafe fn trigger_refresh_if_window_restored(hwnd: HWND, ctx: &DashboardContext) {
@@ -6909,10 +7286,45 @@ mod platform {
     }
 
     unsafe fn focus_search_edit(hwnd: HWND, ctx: &DashboardContext) {
-        ctx.state.borrow_mut().search_focused = true;
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.search_focused = true;
+            st.anim.set_search_expanded(true, Instant::now());
+        }
+        ensure_ui_anim_timer(hwnd, ctx);
         sync_dashboard_edit_visibility(hwnd, ctx);
         let _ = SetFocus(ctx.edit_search);
         let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
+        sync_live_status_from_sources(ctx);
+        let qr_result: Result<QrCode, String> = {
+            let st = ctx.state.borrow();
+            let live = &st.live;
+            let own_tag = live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag());
+            build_qr_connect_uri(live, own_tag.as_deref()).and_then(|uri| {
+                QrCode::encode(uri.as_bytes()).map_err(|_| {
+                    tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned()
+                })
+            })
+        };
+        let mut st = ctx.state.borrow_mut();
+        match qr_result {
+            Ok(qr) => {
+                st.qr_code = Some(qr);
+                st.qr_error = None;
+            }
+            Err(err_msg) => {
+                st.qr_code = None;
+                st.qr_error = Some(err_msg);
+            }
+        }
+        st.qr_feedback.clear();
+        st.qr_feedback_is_err = false;
     }
 
     unsafe fn set_active_view(hwnd: HWND, ctx: &DashboardContext, view: NavView) {
@@ -6934,14 +7346,20 @@ mod platform {
             if lang_changed {
                 update_tray_tooltip(hwnd, accepting);
             }
+        } else if view == NavView::Share {
+            refresh_share_qr_state(ctx);
         }
         {
             let mut st = ctx.state.borrow_mut();
+            let view_changed = st.active_view != view;
             st.active_view = view;
-            st.show_qr_modal = false;
             st.hovered = None;
             st.pressed = None;
+            if view_changed {
+                st.anim.trigger_modal_enter(Instant::now());
+            }
         }
+        ensure_ui_anim_timer(hwnd, ctx);
         sync_dashboard_edit_visibility(hwnd, ctx);
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -6951,6 +7369,22 @@ mod platform {
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut client_rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rect);
+        let client_w_px = client_rect.right - client_rect.left;
+        let client_h_px = client_rect.bottom - client_rect.top;
+        if client_w_px <= 0 || client_h_px <= 0 {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        let dpi = ctx.dpi.get().max(96);
+        let dip_scale = 96.0 / (dpi as f32);
+        let canvas_w = ((client_w_px as f32) * dip_scale).max(DASHBOARD_MIN_W as f32);
+        let canvas_h = ((client_h_px as f32) * dip_scale).max(DASHBOARD_MIN_H as f32);
+        let is_maximized = IsZoomed(hwnd).as_bool();
+        if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            st.canvas_w = canvas_w;
+            st.canvas_h = canvas_h;
+            st.is_maximized = is_maximized;
+        }
 
         let (home_fb, home_fb_err) = ctx
             .client_feedback
@@ -7015,6 +7449,7 @@ mod platform {
 
             let (cards, guest_invites) =
                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            let selected_card_index = resolve_selected_card_index(st.selected_card_index, &cards);
 
             let user_tag_display = live
                 .user_tag
@@ -7068,8 +7503,7 @@ mod platform {
                 .or_else(|| st.settings.current_user_tag());
             let universal_connect_cta = resolve_universal_connect_cta(&st.search_query);
             let has_universal_cta = universal_connect_cta.is_some();
-            let cloud_search_results: Vec<CloudSearchResultVm> = if has_universal_cta
-            {
+            let cloud_search_results: Vec<CloudSearchResultVm> = if has_universal_cta {
                 Vec::new()
             } else {
                 st.cloud_search_results
@@ -7091,12 +7525,16 @@ mod platform {
             let search_tag_cta = if universal_connect_cta.is_some() {
                 None
             } else {
-                resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag_opt.as_deref())
-                    .filter(|cand| {
-                        !st.cloud_search_results
-                            .iter()
-                            .any(|p| p.user_tag.eq_ignore_ascii_case(cand))
-                    })
+                resolve_direct_tag_search_cta(
+                    &st.search_query,
+                    &st.combo_items,
+                    own_tag_opt.as_deref(),
+                )
+                .filter(|cand| {
+                    !st.cloud_search_results
+                        .iter()
+                        .any(|p| p.user_tag.eq_ignore_ascii_case(cand))
+                })
             };
             let pending_cloud_friends: Vec<PendingCloudFriendVm> = st
                 .pending_cloud_requests
@@ -7127,11 +7565,16 @@ mod platform {
                 .unwrap_or_else(|| live.pairing_code.clone());
 
             DashboardRenderVm {
+                canvas_w,
+                canvas_h,
+                is_maximized,
                 active_view: st.active_view,
                 version_tag: APP_VERSION_TAG.to_owned(),
                 device_name: live.device_name.clone(),
                 accepting_connections: live.host_accepting_connections,
                 active_client_name,
+                active_session_rtt_ms: None,
+                selected_card_index,
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
                 universal_connect_cta,
@@ -7139,7 +7582,6 @@ mod platform {
                 pending_cloud_friends,
                 cloud_search_results,
                 cloud_search_loading: st.cloud_search_loading && !has_universal_cta,
-                show_qr_modal: st.show_qr_modal,
                 qr_code: st.qr_code.clone(),
                 qr_error: st.qr_error.clone(),
                 qr_access_code,
@@ -7156,6 +7598,7 @@ mod platform {
                 admin_uac_action_label,
                 cards,
                 guest_invites,
+                sidebar_scroll_y: st.sidebar_scroll_y,
                 grid_scroll_y: st.grid_scroll_y,
                 home_feedback: home_fb,
                 home_feedback_is_err: home_fb_err,
@@ -7176,11 +7619,14 @@ mod platform {
                     .settings
                     .relay_server
                     .clone()
-                    .unwrap_or_else(|| tr("Non configurato (opzionale · copia host:porta)").to_owned()),
+                    .unwrap_or_else(|| {
+                        tr("Non configurato (opzionale · copia host:porta)").to_owned()
+                    }),
                 has_relay_server: st.settings.relay_server.is_some(),
                 optional_drivers_status: st.optional_drivers_status.clone(),
                 hovered: st.hovered,
                 pressed: st.pressed,
+                anim: st.anim.snapshot(),
             }
         };
 
@@ -7188,7 +7634,7 @@ mod platform {
             if let Some(ref mut d2d) = *d2d_opt {
                 d2d.paint_dashboard(hdc, client_rect, &vm)
             } else {
-                let exit_rc = DipRect::new((DASHBOARD_W as f32 - 120.0) * 0.5, 494.0, 120.0, 34.0);
+                let exit_rc = DipRect::new((canvas_w - 120.0) * 0.5, canvas_h - 66.0, 120.0, 34.0);
                 if let Ok(gdi) = ctx.gdi.try_borrow() {
                     paint_gdi_fallback(
                         hdc,
@@ -7197,7 +7643,7 @@ mod platform {
                         tr("Velox: Direct2D non disponibile"),
                         tr("[ Esci ]"),
                         exit_rc,
-                        ctx.dpi.get(),
+                        dpi,
                     );
                 }
                 Some(vec![HitRegion {
@@ -7361,12 +7807,8 @@ mod platform {
         set_home_feedback(
             ctx,
             pick(
-                format!(
-                    "Richiesta inviata a {target_name} — premi Consenti su {target_name} verificando il codice {sec_code}"
-                ),
-                format!(
-                    "Request sent to {target_name} — press Allow on {target_name} verifying code {sec_code}"
-                ),
+                format!("In attesa che {target_name} accetti... (codice {sec_code})"),
+                format!("Waiting for {target_name} to accept... (code {sec_code})"),
             ),
             false,
         );
@@ -8747,9 +9189,11 @@ mod platform {
     ) -> Option<ModalOutcome> {
         let _guard = ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)?;
         sync_dashboard_edit_visibility(hwnd, ctx);
+        ensure_ui_anim_timer(hwnd, ctx);
         let outcome = run_modal_dialog(params);
         drop(_guard);
         sync_dashboard_edit_visibility(hwnd, ctx);
+        ensure_ui_anim_timer(hwnd, ctx);
         outcome
     }
 
@@ -8841,6 +9285,7 @@ mod platform {
                     };
                     if cleared_stale {
                         sync_dashboard_edit_visibility(hwnd, ctx);
+                        ensure_ui_anim_timer(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     return;
@@ -8854,10 +9299,10 @@ mod platform {
                         != Some(req.request_id.as_str());
                     st.pending_approval = Some(req);
                     if changed {
-                        st.show_qr_modal = false;
                         st.hovered = None;
                         st.pressed = None;
                         st.window_was_visible_active = true;
+                        st.anim.trigger_modal_enter(Instant::now());
                     }
                     changed
                 };
@@ -8868,6 +9313,7 @@ mod platform {
                     } else {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                    ensure_ui_anim_timer(hwnd, ctx);
                     // Signal ACK on the UI thread EXCLUSIVELY once per request_id, AFTER state
                     // is populated and the Dashboard has been brought to front.
                     crate::service::signal_approval_ack();
@@ -8877,6 +9323,7 @@ mod platform {
                 let was_showing = ctx.state.borrow_mut().pending_approval.take().is_some();
                 if was_showing {
                     sync_dashboard_edit_visibility(hwnd, ctx);
+                    ensure_ui_anim_timer(hwnd, ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -8987,6 +9434,52 @@ mod platform {
     unsafe fn handle_dashboard_hit(hwnd: HWND, ctx: &DashboardContext, hit: DashboardHit) {
         match hit {
             DashboardHit::ModalBackdropConsume => {}
+            DashboardHit::WindowMinimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            DashboardHit::WindowMaximizeRestore => {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            DashboardHit::WindowClose => {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            DashboardHit::SelectDevice(idx) => {
+                let need_switch_home = {
+                    let mut st = ctx.state.borrow_mut();
+                    st.selected_card_index = Some(idx);
+                    st.active_view != NavView::Home
+                };
+                if need_switch_home {
+                    set_active_view(hwnd, ctx, NavView::Home);
+                } else {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::CopyMyTag => {
+                let tag = {
+                    let st = ctx.state.borrow();
+                    st.live
+                        .user_tag
+                        .clone()
+                        .or_else(|| st.settings.current_user_tag())
+                        .unwrap_or_else(|| st.live.velox_id.clone())
+                };
+                let ok = write_clipboard_text(&tag);
+                set_home_feedback(
+                    ctx,
+                    if ok {
+                        pick(format!("Tag {tag} copiato!"), format!("Tag {tag} copied!"))
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    },
+                    !ok,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::ApprovalAcceptAlways => {
                 submit_pending_approval_decision(hwnd, ctx, ApprovalDecisionKind::Yes);
             }
@@ -9019,31 +9512,6 @@ mod platform {
                         spawn_background_friend_request(hwnd, ctx, canonical);
                     }
                 }
-            }
-            DashboardHit::CopyMyTag => {
-                sync_live_status_from_sources(ctx);
-                let tag = {
-                    let st = ctx.state.borrow();
-                    st.live
-                        .user_tag
-                        .clone()
-                        .or_else(|| st.settings.current_user_tag())
-                        .unwrap_or_else(|| st.live.velox_id.clone())
-                };
-                let ok = write_clipboard_text(&tag);
-                set_home_feedback(
-                    ctx,
-                    if ok {
-                        pick(
-                            format!("Tag {tag} copiato negli appunti!"),
-                            format!("Tag {tag} copied to clipboard!"),
-                        )
-                    } else {
-                        tr("Errore copia negli appunti.").to_owned()
-                    },
-                    !ok,
-                );
-                let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::QrCopyTag => {
                 let tag = {
@@ -9179,6 +9647,12 @@ mod platform {
             DashboardHit::FocusSearch => {
                 focus_search_edit(hwnd, ctx);
             }
+            DashboardHit::EmptyFindFriend => {
+                if ctx.state.borrow().active_view != NavView::Home {
+                    set_active_view(hwnd, ctx, NavView::Home);
+                }
+                focus_search_edit(hwnd, ctx);
+            }
             DashboardHit::ClearSearch => {
                 let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
                 {
@@ -9188,10 +9662,14 @@ mod platform {
                     st.cloud_search_results.clear();
                     st.cloud_search_loading = false;
                     st.grid_scroll_y = 0.0;
+                    if !st.search_focused {
+                        st.anim.set_search_expanded(false, Instant::now());
+                    }
                 }
                 set_window_text(ctx.edit_search, "");
                 ctx.state.borrow_mut().suppress_search_change = false;
                 rebuild_combo_from_store(ctx);
+                ensure_ui_anim_timer(hwnd, ctx);
                 sync_dashboard_edit_visibility(hwnd, ctx);
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -9267,14 +9745,16 @@ mod platform {
                         st.live.host_accepting_connections = next_val;
                         st.edited_accepting_guard =
                             Some((next_val, Instant::now() + Duration::from_secs(3)));
+                        st.anim.set_toggle_ready(next_val, Instant::now());
                     }
+                    ensure_ui_anim_timer(hwnd, ctx);
                     update_tray_tooltip(hwnd, next_val);
                     set_home_feedback(
                         ctx,
                         if next_val {
-                            tr("Questo PC è pronto per ricevere connessioni.").to_owned()
+                            tr("Dispositivo pronto e visibile").to_owned()
                         } else {
-                            tr("Connessioni in entrata messe in pausa.").to_owned()
+                            tr("Condivisione in pausa").to_owned()
                         },
                         false,
                     );
@@ -9284,52 +9764,8 @@ mod platform {
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            DashboardHit::OpenQrModal => {
-                sync_live_status_from_sources(ctx);
-                let qr_result: Result<QrCode, String> = {
-                    let st = ctx.state.borrow();
-                    let live = &st.live;
-                    let own_tag = live
-                        .user_tag
-                        .clone()
-                        .or_else(|| st.settings.current_user_tag());
-                    build_qr_connect_uri(live, own_tag.as_deref()).and_then(|uri| {
-                        QrCode::encode(uri.as_bytes()).map_err(|_| {
-                            tr("Identità di rete non ancora pronta: riprova tra 2 secondi.")
-                                .to_owned()
-                        })
-                    })
-                };
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    match qr_result {
-                        Ok(qr) => {
-                            st.qr_code = Some(qr);
-                            st.qr_error = None;
-                        }
-                        Err(err_msg) => {
-                            st.qr_code = None;
-                            st.qr_error = Some(err_msg);
-                        }
-                    }
-                    st.show_qr_modal = true;
-                    st.qr_feedback.clear();
-                    st.qr_feedback_is_err = false;
-                    st.hovered = None;
-                    st.pressed = None;
-                }
-                sync_dashboard_edit_visibility(hwnd, ctx);
-                let _ = InvalidateRect(hwnd, None, false);
-            }
-            DashboardHit::CloseQrModal => {
-                {
-                    let mut st = ctx.state.borrow_mut();
-                    st.show_qr_modal = false;
-                    st.hovered = None;
-                    st.pressed = None;
-                }
-                sync_dashboard_edit_visibility(hwnd, ctx);
-                let _ = InvalidateRect(hwnd, None, false);
+            DashboardHit::OpenQrModal | DashboardHit::EmptyAddQr => {
+                set_active_view(hwnd, ctx, NavView::Share);
             }
             DashboardHit::KickActiveClient => {
                 if let Some(ref cb) = ctx.config.on_disconnect_client {
@@ -10586,6 +11022,99 @@ mod platform {
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_GETMINMAXINFO => {
+                if lparam.0 != 0 {
+                    let dpi = if !ptr.is_null() {
+                        (&*ptr).dpi.get().max(96)
+                    } else {
+                        GetDpiForWindow(hwnd).max(96)
+                    };
+                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = scale_px(DASHBOARD_MIN_W, dpi);
+                    mmi.ptMinTrackSize.y = scale_px(DASHBOARD_MIN_H, dpi);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 && lparam.0 != 0 {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    if IsZoomed(hwnd).as_bool() {
+                        let dpi = if !ptr.is_null() {
+                            (&*ptr).dpi.get().max(96)
+                        } else {
+                            GetDpiForWindow(hwnd).max(96)
+                        };
+                        let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                        let frame_x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+                        let frame_y = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+                        params.rgrc[0].left += frame_x;
+                        params.rgrc[0].top += frame_y;
+                        params.rgrc[0].right -= frame_x;
+                        params.rgrc[0].bottom -= frame_y;
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCHITTEST => {
+                let sx = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                if !ScreenToClient(hwnd, &mut pt).as_bool() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let w_px = rc.right - rc.left;
+                let h_px = rc.bottom - rc.top;
+                let dpi = if !ptr.is_null() {
+                    (&*ptr).dpi.get().max(96)
+                } else {
+                    GetDpiForWindow(hwnd).max(96)
+                };
+
+                if !IsZoomed(hwnd).as_bool() {
+                    let border = scale_px(6, dpi).max(4);
+                    let on_left = pt.x < border;
+                    let on_right = pt.x >= w_px - border;
+                    let on_top = pt.y < border;
+                    let on_bottom = pt.y >= h_px - border;
+                    let edge_hit = match (on_top, on_bottom, on_left, on_right) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (true, _, _, true) => Some(HTTOPRIGHT),
+                        (_, true, true, _) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTTOP),
+                        (_, true, _, _) => Some(HTBOTTOM),
+                        (_, _, true, _) => Some(HTLEFT),
+                        (_, _, _, true) => Some(HTRIGHT),
+                        _ => None,
+                    };
+                    if let Some(ht) = edge_hit {
+                        return LRESULT(ht as isize);
+                    }
+                }
+
+                let scale = 96.0 / (dpi as f32);
+                let dx = (pt.x as f32) * scale;
+                let dy = (pt.y as f32) * scale;
+                let canvas_w = ((w_px as f32) * scale).max(DASHBOARD_MIN_W as f32);
+                if dy < TITLEBAR_H {
+                    let on_ctrl = window_controls_rect(canvas_w).contains(dx, dy);
+                    let on_hit = !ptr.is_null()
+                        && (&*ptr)
+                            .hits
+                            .try_borrow()
+                            .ok()
+                            .is_some_and(|h| hit_test(&h, dx, dy).is_some());
+                    if on_ctrl || on_hit {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    return LRESULT(HTCAPTION as isize);
+                }
+                LRESULT(HTCLIENT as isize)
+            }
             WM_TRAY_ICON => {
                 if !ptr.is_null() && (&*ptr).modal_open.get() {
                     return LRESULT(0);
@@ -10616,6 +11145,7 @@ mod platform {
                     let ctx = &*ptr;
                     if wparam.0 == 0 {
                         ctx.state.borrow_mut().window_was_visible_active = false;
+                        stop_ui_anim_timer(hwnd, ctx);
                     } else {
                         trigger_refresh_if_window_restored(hwnd, ctx);
                     }
@@ -10626,10 +11156,30 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let kind = wparam.0 as u32;
+                    let new_w_px = (lparam.0 & 0xFFFF) as u16 as i32;
+                    let new_h_px = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
+                    let is_max = IsZoomed(hwnd).as_bool();
+                    if new_w_px > 0 && new_h_px > 0 {
+                        let dpi = ctx.dpi.get().max(96);
+                        let scale = 96.0 / (dpi as f32);
+                        let mut st = ctx.state.borrow_mut();
+                        st.canvas_w = ((new_w_px as f32) * scale).max(DASHBOARD_MIN_W as f32);
+                        st.canvas_h = ((new_h_px as f32) * scale).max(DASHBOARD_MIN_H as f32);
+                        st.is_maximized = is_max;
+                        st.last_search_layout = None;
+                    } else {
+                        ctx.state.borrow_mut().is_maximized = is_max;
+                    }
                     if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
                         trigger_refresh_if_window_restored(hwnd, ctx);
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                        ensure_ui_anim_timer(hwnd, ctx);
+                        let _ = InvalidateRect(hwnd, None, false);
                     } else {
                         ctx.state.borrow_mut().window_was_visible_active = false;
+                        if kind == SIZE_MINIMIZED || !is_window_visible_and_active(hwnd) {
+                            stop_ui_anim_timer(hwnd, ctx);
+                        }
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -10642,6 +11192,7 @@ mod platform {
                     sync_pending_cloud_requests_and_toasts(hwnd, ctx, true);
                     if is_window_visible_and_active(hwnd) {
                         sync_dashboard_edit_visibility(hwnd, ctx);
+                        ensure_ui_anim_timer(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -10723,6 +11274,38 @@ mod platform {
                 LRESULT(0)
             }
             WM_TIMER => {
+                if wparam.0 == TIMER_UI_ANIM_ID && !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if !is_window_visible_and_active(hwnd) {
+                        stop_ui_anim_timer(hwnd, ctx);
+                        return LRESULT(0);
+                    }
+                    let has_active_client = current_active_client_name(ctx).is_some();
+                    let (still_running, sync_edit) = {
+                        let now = Instant::now();
+                        let mut st = ctx.state.borrow_mut();
+                        let pulse_visible = has_active_client
+                            && st.active_view == NavView::Home
+                            && st.pending_approval.is_none()
+                            && !ctx.modal_open.get();
+                        let _ = st.anim.set_pulse_active(pulse_visible, now);
+                        let prev_exp = st.anim.search_expand_t;
+                        let running = st.anim.step(now);
+                        if !running {
+                            st.anim_timer_active = false;
+                        }
+                        let exp_moved = (st.anim.search_expand_t - prev_exp).abs() > 0.001;
+                        (running, exp_moved)
+                    };
+                    if sync_edit {
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                    }
+                    if !still_running {
+                        let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
                 if wparam.0 == TIMER_CLOUD_SEARCH_ID && !ptr.is_null() {
                     let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
                     let ctx = &*ptr;
@@ -10775,9 +11358,13 @@ mod platform {
                                 (false, false)
                             }
                         };
-                        sync_live_status_from_sources(ctx);
+                        let live_dirty = sync_live_status_from_sources(ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
-                        let _ = InvalidateRect(hwnd, None, false);
+                        ensure_ui_anim_timer(hwnd, ctx);
+                        let has_approval_countdown = ctx.state.borrow().pending_approval.is_some();
+                        if just_restored || live_dirty || has_approval_countdown {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                         if just_restored || due_periodic {
                             spawn_background_peer_refresh(hwnd, ctx, false);
                         }
@@ -10828,6 +11415,9 @@ mod platform {
                                 st.suppress_search_change = true;
                                 st.search_query.clear();
                                 st.grid_scroll_y = 0.0;
+                                if !st.search_focused {
+                                    st.anim.set_search_expanded(false, Instant::now());
+                                }
                             }
                             set_window_text(ctx.edit_search, "");
                             ctx.state.borrow_mut().suppress_search_change = false;
@@ -10935,14 +11525,19 @@ mod platform {
                         );
                     }
                     if let Ok(mut d2d_opt) = ctx.d2d.try_borrow_mut() {
-                        match D2dUiRenderer::new(new_dpi) {
-                            Ok(renderer) => *d2d_opt = Some(renderer),
-                            Err(err) => {
-                                tracing::warn!(
-                                    dpi = new_dpi,
-                                    error = %err,
-                                    "failed to recreate Direct2D renderer on WM_DPICHANGED"
-                                );
+                        if let Some(ref mut renderer) = *d2d_opt {
+                            renderer.update_dpi(new_dpi);
+                        } else {
+                            match D2dUiRenderer::new_with_backdrop(new_dpi, ctx.dwm_backdrop_active)
+                            {
+                                Ok(renderer) => *d2d_opt = Some(renderer),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        dpi = new_dpi,
+                                        error = %err,
+                                        "failed to recreate Direct2D renderer on WM_DPICHANGED"
+                                    );
+                                }
                             }
                         }
                     }
@@ -10954,6 +11549,7 @@ mod platform {
                             WPARAM(gdi.font_ui.0 as usize),
                             LPARAM(1),
                         );
+                        apply_edit_padding(ctx.edit_search, new_dpi);
                         if !old_ui.0.is_null() {
                             let _ = DeleteObject(HGDIOBJ(old_ui.0));
                         }
@@ -10961,7 +11557,20 @@ mod platform {
                             let _ = DeleteObject(HGDIOBJ(old_mono.0));
                         }
                     }
-                    ctx.state.borrow_mut().last_search_layout = None;
+                    let mut cr = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut cr);
+                    let w_px = cr.right - cr.left;
+                    let h_px = cr.bottom - cr.top;
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        if w_px > 0 && h_px > 0 {
+                            let sc = 96.0 / (new_dpi as f32);
+                            st.canvas_w = ((w_px as f32) * sc).max(DASHBOARD_MIN_W as f32);
+                            st.canvas_h = ((h_px as f32) * sc).max(DASHBOARD_MIN_H as f32);
+                        }
+                        st.is_maximized = IsZoomed(hwnd).as_bool();
+                        st.last_search_layout = None;
+                    }
                     sync_dashboard_edit_visibility(hwnd, ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -10993,8 +11602,15 @@ mod platform {
                     let hit = hit_test(&ctx.hits.borrow(), dx, dy);
                     let (changed, need_track) = {
                         let mut st = ctx.state.borrow_mut();
-                        let ch = st.hovered != hit;
+                        let prev = st.hovered;
+                        let ch = prev != hit;
                         st.hovered = hit;
+                        if ch {
+                            let same_card = card_hit_index(prev).is_some()
+                                && card_hit_index(prev) == card_hit_index(hit);
+                            st.anim
+                                .trigger_hover(hit.is_some(), !same_card, Instant::now());
+                        }
                         let nt = !st.mouse_tracked;
                         if nt {
                             st.mouse_tracked = true;
@@ -11005,6 +11621,7 @@ mod platform {
                         request_mouse_leave_tracking(hwnd);
                     }
                     if changed {
+                        ensure_ui_anim_timer(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -11019,9 +11636,15 @@ mod platform {
                         st.hovered = None;
                         st.pressed = None;
                         st.mouse_tracked = false;
+                        if ch {
+                            let now = Instant::now();
+                            st.anim.trigger_hover(false, false, now);
+                            st.anim.trigger_press(false, now);
+                        }
                         ch
                     };
                     if changed {
+                        ensure_ui_anim_timer(hwnd, ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -11031,10 +11654,15 @@ mod platform {
                 if !ptr.is_null() && ((lparam.0 & 0xFFFF) as u32) == HTCLIENT {
                     let ctx = &*ptr;
                     let hovered = ctx.state.borrow().hovered;
-                    if hovered.is_some()
-                        && hovered != Some(DashboardHit::ModalBackdropConsume)
-                        && hovered != Some(DashboardHit::FocusSearch)
-                    {
+                    if !matches!(
+                        hovered,
+                        None
+                            | Some(DashboardHit::ModalBackdropConsume)
+                            | Some(DashboardHit::FocusSearch)
+                            | Some(DashboardHit::WindowMinimize)
+                            | Some(DashboardHit::WindowMaximizeRestore)
+                            | Some(DashboardHit::WindowClose)
+                    ) {
                         if let Ok(hand) = LoadCursorW(HINSTANCE::default(), IDC_HAND) {
                             let _ = SetCursor(hand);
                             return LRESULT(1);
@@ -11048,27 +11676,36 @@ mod platform {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi.get());
                     let hit = hit_test(&ctx.hits.borrow(), dx, dy);
-                    let has_active_client = current_active_client_name(ctx).is_some();
                     let clicked_search_box = {
                         let st = ctx.state.borrow();
                         st.active_view == NavView::Home
-                            && !st.show_qr_modal
                             && st.pending_approval.is_none()
                             && hit == Some(DashboardHit::FocusSearch)
-                            && search_box_rect(has_active_client).contains(dx, dy)
+                            && search_box_rect(st.canvas_w, st.anim.search_expand_t)
+                                .contains(dx, dy)
                     };
                     let had_search_focus = {
                         let mut st = ctx.state.borrow_mut();
                         st.pressed = hit;
+                        if hit.is_some() {
+                            st.anim.trigger_press(true, Instant::now());
+                        }
                         st.search_focused
                     };
                     if clicked_search_box {
                         focus_search_edit(hwnd, ctx);
                     } else if had_search_focus {
-                        ctx.state.borrow_mut().search_focused = false;
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.search_focused = false;
+                            if st.search_query.is_empty() {
+                                st.anim.set_search_expanded(false, Instant::now());
+                            }
+                        }
                         let _ = SetFocus(hwnd);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                     }
+                    ensure_ui_anim_timer(hwnd, ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
@@ -11078,7 +11715,15 @@ mod platform {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi.get());
                     let hit = hit_test(&ctx.hits.borrow(), dx, dy);
-                    let pressed = ctx.state.borrow_mut().pressed.take();
+                    let pressed = {
+                        let mut st = ctx.state.borrow_mut();
+                        let p = st.pressed.take();
+                        if p.is_some() {
+                            st.anim.trigger_press(false, Instant::now());
+                        }
+                        p
+                    };
+                    ensure_ui_anim_timer(hwnd, ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                     if let Some(target) = hit {
                         if pressed == Some(target) {
@@ -11092,14 +11737,48 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    let has_active_client = current_active_client_name(ctx).is_some();
+                    let mut cur = POINT::default();
+                    let cursor_dx = if GetCursorPos(&mut cur).is_ok()
+                        && ScreenToClient(hwnd, &mut cur).as_bool()
+                    {
+                        (cur.x as f32) * (96.0 / (ctx.dpi.get().max(96) as f32))
+                    } else {
+                        SIDEBAR_W + 40.0
+                    };
+                    let has_update_badge = ctx
+                        .update_ui
+                        .lock()
+                        .ok()
+                        .is_some_and(|u| {
+                            format_header_update_pill(
+                                u.busy,
+                                u.available_update.as_ref().map(|a| a.version.as_str()),
+                            )
+                            .0
+                            .is_some()
+                        });
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
-                        if st.show_qr_modal || st.pending_approval.is_some() {
+                        if st.pending_approval.is_some() {
                             false
-                        } else if st.active_view == NavView::Home {
+                        } else if cursor_dx < SIDEBAR_W {
                             let (cards, _) =
                                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                            let max_scroll = compute_sidebar_max_scroll(
+                                cards.len(),
+                                st.canvas_h,
+                                has_update_badge,
+                            );
+                            if max_scroll > 0.0 {
+                                let next = (st.sidebar_scroll_y - (delta as f32 / 120.0) * 40.0)
+                                    .clamp(0.0, max_scroll);
+                                let ch = (next - st.sidebar_scroll_y).abs() > 0.5;
+                                st.sidebar_scroll_y = next;
+                                ch
+                            } else {
+                                false
+                            }
+                        } else if st.active_view == NavView::Home {
                             let own_tag = st
                                 .live
                                 .user_tag
@@ -11119,8 +11798,8 @@ mod platform {
                                         .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
                                 });
                             let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
-                                card_count: cards.len(),
-                                has_active_client,
+                                canvas_w: st.canvas_w,
+                                canvas_h: st.canvas_h,
                                 has_universal_cta: has_universal,
                                 pending_friend_count: st.pending_cloud_requests.len(),
                                 cloud_search_count: if has_universal {
@@ -11140,12 +11819,14 @@ mod platform {
                             } else {
                                 false
                             }
-                        } else {
+                        } else if st.active_view == NavView::Settings {
                             let (_, guests) =
                                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
                             let max_scroll = compute_settings_max_scroll(
                                 st.show_advanced_settings,
                                 guests.len(),
+                                st.canvas_w,
+                                st.canvas_h,
                             );
                             if max_scroll > 0.0 {
                                 let next = (st.settings_scroll_y - (delta as f32 / 120.0) * 48.0)
@@ -11156,6 +11837,8 @@ mod platform {
                             } else {
                                 false
                             }
+                        } else {
+                            false
                         }
                     };
                     if changed {
@@ -11171,13 +11854,25 @@ mod platform {
                     let ctx = &*ptr;
                     if cmd == ID_EDIT_SEARCH {
                         if notif == EN_SETFOCUS {
-                            ctx.state.borrow_mut().search_focused = true;
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.search_focused = true;
+                                st.anim.set_search_expanded(true, Instant::now());
+                            }
+                            ensure_ui_anim_timer(hwnd, ctx);
                             sync_dashboard_edit_visibility(hwnd, ctx);
                             let _ = InvalidateRect(hwnd, None, false);
                             return LRESULT(0);
                         }
                         if notif == EN_KILLFOCUS {
-                            ctx.state.borrow_mut().search_focused = false;
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                st.search_focused = false;
+                                if st.search_query.is_empty() {
+                                    st.anim.set_search_expanded(false, Instant::now());
+                                }
+                            }
+                            ensure_ui_anim_timer(hwnd, ctx);
                             sync_dashboard_edit_visibility(hwnd, ctx);
                             let _ = InvalidateRect(hwnd, None, false);
                             return LRESULT(0);
@@ -11192,6 +11887,18 @@ mod platform {
                                     let mut st = ctx.state.borrow_mut();
                                     st.search_query = new_q;
                                     st.grid_scroll_y = 0.0;
+                                    st.sidebar_scroll_y = 0.0;
+                                    let (filtered_cards, _) = build_home_cards_and_guests_vm(
+                                        &st.combo_items,
+                                        &st.search_query,
+                                    );
+                                    st.selected_card_index = resolve_selected_card_index(
+                                        st.selected_card_index,
+                                        &filtered_cards,
+                                    );
+                                    let expanded =
+                                        st.search_focused || !st.search_query.is_empty();
+                                    st.anim.set_search_expanded(expanded, Instant::now());
                                     let eligible = trimmed.len() >= 3
                                         && !trimmed.starts_with('/')
                                         && parse_home_search_connect_input(&trimmed).is_none()
@@ -11211,6 +11918,7 @@ mod platform {
                                         None,
                                     );
                                 }
+                                ensure_ui_anim_timer(hwnd, ctx);
                                 sync_dashboard_edit_visibility(hwnd, ctx);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -11293,7 +12001,9 @@ mod platform {
                 };
                 if close_to_tray {
                     if !ptr.is_null() {
-                        (&*ptr).state.borrow_mut().window_was_visible_active = false;
+                        let ctx = &*ptr;
+                        ctx.state.borrow_mut().window_was_visible_active = false;
+                        stop_ui_anim_timer(hwnd, ctx);
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else if !ptr.is_null() {
@@ -11306,6 +12016,7 @@ mod platform {
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
+                let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     cancel_pending_approval_if_open(ctx);
@@ -12593,25 +13304,30 @@ mod platform {
                 super::DeviceCardVm {
                     index: 0,
                     title: "Offline-PC".to_owned(),
-                    user_tag: None,
                     icon: super::DeviceIconKind::WindowsPc,
                     online: false,
                     saved: true,
                     can_wake: false,
+                    latency_ms: None,
                 },
                 super::DeviceCardVm {
                     index: 3,
                     title: "Online-PC".to_owned(),
-                    user_tag: None,
                     icon: super::DeviceIconKind::WindowsPc,
                     online: true,
                     saved: true,
                     can_wake: false,
+                    latency_ms: Some(4),
                 },
             ];
             assert_eq!(super::select_top_search_card_index(&cards), Some(3));
             assert_eq!(super::select_top_search_card_index(&cards[..1]), Some(0));
             assert_eq!(super::select_top_search_card_index(&[]), None);
+            assert_eq!(super::resolve_selected_card_index(None, &cards), Some(3));
+            assert_eq!(super::resolve_selected_card_index(Some(0), &cards), Some(0));
+            assert_eq!(super::resolve_selected_card_index(Some(99), &cards), Some(3));
+            assert_eq!(super::resolve_selected_card_index(None, &cards[..1]), Some(0));
+            assert_eq!(super::resolve_selected_card_index(Some(0), &[]), None);
 
             // KVM edge cycle follows: Off -> Right -> Left -> Top -> Bottom -> Off.
             assert_eq!(super::next_kvm_edge(KvmEdge::Off), KvmEdge::Right);

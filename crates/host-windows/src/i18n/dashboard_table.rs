@@ -2,15 +2,52 @@
 
 pub(super) fn lookup(italian: &str) -> Option<&'static str> {
     Some(match italian {
-        // ── Home Header, "Questo PC", Active Banner, Search & Empty States ───────────────────
+        // ── Home Header, Navigation Rail, Share Stage, Active Dock, Search & Empty States ────
+        "Panoramica" => "Overview",
+        "Pronto · Visibile" => "Ready · Visible",
+        "+ Aggiungi dispositivo" => "+ Add device",
+        "Questo PC" => "This PC",
+        "P2P · Attivo" => "P2P · Active",
+        "Nessun dispositivo selezionato" => "No device selected",
+        "Nessun dispositivo" => "No devices",
+        "Aggiungi con QR o cerca un amico" => "Add with QR or search for a friend",
+        "+ Aggiungi con QR" => "+ Add with QR",
+        "Accendi (WoL)" => "Wake (WoL)",
+        "Rimuovi" => "Remove",
+        "Visibilità PC" => "PC Visibility",
+        "Permetti ai tuoi dispositivi di trovarti" => "Allow your devices to find you",
+        "Qualità streaming" => "Streaming quality",
+        "Fluido" => "Smooth",
+        "Bilanciato" => "Balanced",
+        "Nitido" => "Sharp",
+        "Il tuo Tag" => "Your Tag",
+        "Mostra QR" => "Show QR",
+        "Condividi il QR Code, il Tag o il codice di accesso" => {
+            "Share the QR Code, Tag, or access code"
+        }
+        "Preferenze e opzioni avanzate" => "Preferences and advanced options",
+        "I tuoi dispositivi" => "Your devices",
+        "Condividi questo PC" => "Share this PC",
         "Impostazioni" => "Settings",
         "QUESTO PC" => "THIS PC",
+        "IL TUO TAG AMICO" => "YOUR FRIEND TAG",
         "Rinomina" => "Rename",
         "Copia Tag" => "Copy Tag",
         "Pronto per la connessione" => "Ready to connect",
         "Visibile ai tuoi dispositivi" => "Visible to your devices",
+        "Visibile · Pronto" => "Visible · Ready",
+        "Pronto" => "Ready",
+        "Condividi / QR" => "Share / QR",
         "In pausa" => "Paused",
         "Disconnetti" => "Disconnect",
+        "Cerca o Nome#12345..." => "Search or Name#12345...",
+        "Clicca per connetterti" => "Click to connect",
+        "Chiunque abbia questo codice o inquadri il QR può richiedere l'accesso." => {
+            "Anyone with this code or QR can request access to this PC."
+        }
+        "Cerca un dispositivo o scrivi Nome#12345..." => {
+            "Search a device or type Name#12345..."
+        }
         "Cerca amici (Nome#12345 o nome) ovunque, o incolla link / codice..." => {
             "Search friends (Name#12345 or name) anywhere, or paste link / code..."
         }
@@ -29,6 +66,12 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Controlla il nome digitato oppure premi Aggiorna per ripetere la scansione" => {
             "Check the name you typed or click Refresh to scan again"
         }
+        "Nessun dispositivo ancora collegato" => "No devices connected yet",
+        "Aggiungi un telefono o PC con il QR Code, oppure cerca un amico con Nome#12345." => {
+            "Add a phone or PC with a QR Code, or search for a friend with Name#12345."
+        }
+        "Aggiungi con QR" => "Add with QR",
+        "Cerca amico (Nome#12345)" => "Find friend (Name#12345)",
         "Nessun dispositivo trovato al momento" => "No devices found yet",
         "Apri Velox sull'altro PC o telefono, oppure premi QR Code in alto per abbinare il telefono" => {
             "Open Velox on your other PC or phone, or click QR Code above to pair your phone"
@@ -290,9 +333,63 @@ mod tests {
     #[test]
     fn dashboard_table_translates_core_ui_and_badge_keys() {
         let samples = [
+            ("Panoramica", "Overview"),
+            ("Pronto · Visibile", "Ready · Visible"),
+            ("+ Aggiungi dispositivo", "+ Add device"),
+            ("Questo PC", "This PC"),
+            ("P2P · Attivo", "P2P · Active"),
+            ("Nessun dispositivo selezionato", "No device selected"),
+            ("+ Aggiungi con QR", "+ Add with QR"),
+            ("Accendi (WoL)", "Wake (WoL)"),
+            ("Rimuovi", "Remove"),
+            ("Visibilità PC", "PC Visibility"),
+            (
+                "Permetti ai tuoi dispositivi di trovarti",
+                "Allow your devices to find you",
+            ),
+            ("Qualità streaming", "Streaming quality"),
+            ("Fluido", "Smooth"),
+            ("Bilanciato", "Balanced"),
+            ("Nitido", "Sharp"),
+            ("Il tuo Tag", "Your Tag"),
+            ("Mostra QR", "Show QR"),
+            (
+                "Condividi il QR Code, il Tag o il codice di accesso",
+                "Share the QR Code, Tag, or access code",
+            ),
+            (
+                "Preferenze e opzioni avanzate",
+                "Preferences and advanced options",
+            ),
+            ("I tuoi dispositivi", "Your devices"),
+            ("Condividi questo PC", "Share this PC"),
             ("Impostazioni", "Settings"),
             ("Lingua", "Language"),
             ("Lingua dell'interfaccia", "Interface language"),
+            ("Visibile · Pronto", "Visible · Ready"),
+            ("Pronto", "Ready"),
+            ("Condividi / QR", "Share / QR"),
+            ("Cerca o Nome#12345...", "Search or Name#12345..."),
+            ("Clicca per connetterti", "Click to connect"),
+            ("IL TUO TAG AMICO", "YOUR FRIEND TAG"),
+            (
+                "Chiunque abbia questo codice o inquadri il QR può richiedere l'accesso.",
+                "Anyone with this code or QR can request access to this PC.",
+            ),
+            (
+                "Cerca un dispositivo o scrivi Nome#12345...",
+                "Search a device or type Name#12345...",
+            ),
+            (
+                "Nessun dispositivo ancora collegato",
+                "No devices connected yet",
+            ),
+            (
+                "Aggiungi un telefono o PC con il QR Code, oppure cerca un amico con Nome#12345.",
+                "Add a phone or PC with a QR Code, or search for a friend with Name#12345.",
+            ),
+            ("Aggiungi con QR", "Add with QR"),
+            ("Cerca amico (Nome#12345)", "Find friend (Name#12345)"),
             ("QUESTO PC", "THIS PC"),
             ("Accendi", "Wake"),
             ("Connetti", "Connect"),

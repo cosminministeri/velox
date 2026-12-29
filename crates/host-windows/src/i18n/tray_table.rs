@@ -113,6 +113,11 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Controllo..." => "Checking...",
         "Download aggiornamento in corso..." => "Downloading update...",
         "Controlla aggiornamenti" => "Check for updates",
+        "Sto cercando i dispositivi..." => "Looking for devices...",
+        "Connessione in corso..." => "Connecting...",
+        "In attesa che l'altro dispositivo accetti..." => {
+            "Waiting for the other device to accept..."
+        }
         "Ricerca dispositivi in corso..." => "Searching for devices...",
         "Errore avvio scansione dispositivi." => "Failed to start device scan.",
         "Controllo aggiornamenti..." => "Checking for updates...",
@@ -253,11 +258,14 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Elaborazione richiesta già in corso..." => "Request is already being processed...",
         "Identità host non pronta." => "Host identity not ready.",
         "Impossibile rispondere alla richiesta." => "Unable to respond to request.",
+        "Dispositivo pronto e visibile" => "Device ready and visible",
+        "Condivisione in pausa" => "Sharing paused",
         "Questo PC è pronto per ricevere connessioni." => {
             "This PC is ready to accept connections."
         }
         "Connessioni in entrata messe in pausa." => "Incoming connections paused.",
         "Dispositivo disconnesso." => "Device disconnected.",
+        "Qualità streaming aggiornata." => "Streaming quality updated.",
         "Voce già rimossa." => "Entry already removed.",
         "Attivazione permessi Admin + UAC..." => "Enabling Admin + UAC permissions...",
         "Apertura pagina Virtual Display Driver…" => "Opening Virtual Display Driver release page…",
@@ -307,6 +315,12 @@ mod tests {
             "Aggiungi per Tag o Codice",
             "Modifica Username Velox",
             "Controlla aggiornamenti",
+            "Sto cercando i dispositivi...",
+            "Connessione in corso...",
+            "In attesa che l'altro dispositivo accetti...",
+            "Dispositivo pronto e visibile",
+            "Condivisione in pausa",
+            "Qualità streaming aggiornata.",
             "Disattivo",
             "Bordo Destro",
             "Bordo Sinistro",

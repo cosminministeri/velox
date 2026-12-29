@@ -1,8 +1,19 @@
 package com.velox.remote.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,14 +78,16 @@ import com.velox.remote.ffi.FfiRemoteDirEntry
 import com.velox.remote.ffi.FfiRemoteDirListing
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
 import java.util.Locale
 
-private val SheetBg = VeloxColors.GlassCard
-private val SheetCardBg = VeloxColors.ElevatedSurface
+private val SheetBg = VeloxColors.GlassBase.copy(alpha = 0.96f)
+private val SheetCardBg = VeloxColors.GlassBase.copy(alpha = 0.80f)
 
 /**
  * Midnight Obsidian + Electric Cyan modal sheet for bidirectional Ag-Sync file & project transfers
@@ -119,7 +132,7 @@ fun FileTransferSheet(
         containerColor = SheetBg,
         contentColor = VeloxColors.TextPrimary,
         scrimColor = Color.Black.copy(alpha = 0.65f),
-        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         dragHandle = if (isCompactHeight) {
             {
                 Box(
@@ -127,7 +140,7 @@ fun FileTransferSheet(
                         .padding(top = 8.dp, bottom = 4.dp)
                         .size(width = 36.dp, height = 4.dp)
                         .clip(CircleShape)
-                        .background(VeloxColors.SlateBorder),
+                        .background(VeloxColors.GlassBorderTop),
                 )
             }
         } else {
@@ -137,7 +150,7 @@ fun FileTransferSheet(
                         .padding(top = 12.dp, bottom = 8.dp)
                         .size(width = 40.dp, height = 4.dp)
                         .clip(CircleShape)
-                        .background(VeloxColors.SlateBorder),
+                        .background(VeloxColors.GlassBorderTop),
                 )
             }
         },
@@ -194,7 +207,10 @@ fun FileTransferSheet(
                         color = SheetCardBg,
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
                                 text = "✕",
                                 style = MaterialTheme.typography.labelLarge,
@@ -205,48 +221,56 @@ fun FileTransferSheet(
                 }
             }
 
-            // 2-Tab Segmented Switcher
+            // 2-Tab Segmented Switcher + animated Transfer Progress Card (zero phantom gap when idle)
             item(key = "tabs") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = VeloxColors.Obsidian,
-                    border = BorderStroke(1.dp, GlassCardBorderBrush),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = VeloxColors.Obsidian,
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
-                        SheetSegmentTab(
-                            label = tr("Invia al PC"),
-                            selected = selectedTab == 0,
-                            compact = isCompactHeight,
-                            onClick = { selectedTab = 0 },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SheetSegmentTab(
-                            label = tr("Sfoglia PC"),
-                            selected = selectedTab == 1,
-                            compact = isCompactHeight,
-                            onClick = { selectedTab = 1 },
-                            modifier = Modifier.weight(1f),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SheetSegmentTab(
+                                label = tr("Invia al PC"),
+                                selected = selectedTab == 0,
+                                compact = isCompactHeight,
+                                onClick = { selectedTab = 0 },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SheetSegmentTab(
+                                label = tr("Sfoglia PC"),
+                                selected = selectedTab == 1,
+                                compact = isCompactHeight,
+                                onClick = { selectedTab = 1 },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
-                }
-            }
 
-            // Active or Completed Transfer Progress Card
-            if (transferStatus.active || transferStatus.finished) {
-                item(key = "progress") {
-                    TransferProgressCard(
-                        status = transferStatus,
-                        compact = isCompactHeight,
-                        onCancel = onCancelTransfer,
-                        onDismissFinished = onDismissTransferStatus,
-                        onOpenFolder = { onOpenReceivedFolder(transferStatus.savedPath) },
-                    )
+                    AnimatedVisibility(
+                        visible = transferStatus.active || transferStatus.finished,
+                        enter = fadeIn(tween(160)) + expandVertically(tween(160)) +
+                            scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + shrinkVertically(tween(130)) +
+                            scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Spacer(modifier = Modifier.height(verticalGap))
+                            TransferProgressCard(
+                                status = transferStatus,
+                                compact = isCompactHeight,
+                                onCancel = onCancelTransfer,
+                                onDismissFinished = onDismissTransferStatus,
+                                onOpenFolder = { onOpenReceivedFolder(transferStatus.savedPath) },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -378,24 +402,42 @@ private fun SheetSegmentTab(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.86f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 160),
+        label = "sheet_tab_bg",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (selected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
+        animationSpec = tween(durationMillis = 160),
+        label = "sheet_tab_text",
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (selected) 1.25.dp else 0.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "sheet_tab_border_w",
+    )
+
     Surface(
         onClick = onClick,
         modifier = modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(11.dp),
-        color = if (selected) VeloxColors.CyanContainer else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, GlassCardBorderActiveBrush) else null,
+        color = containerColor,
+        border = if (selected) BorderStroke(borderWidth, GlassCardBorderActiveBrush) else null,
     ) {
         Box(
-            modifier = Modifier.padding(
-                horizontal = 12.dp,
-                vertical = if (compact) 8.dp else 10.dp,
-            ),
+            modifier = Modifier
+                .then(if (selected) Modifier.background(FluentGlassElevatedFillBrush) else Modifier)
+                .padding(
+                    horizontal = 12.dp,
+                    vertical = if (compact) 8.dp else 10.dp,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
-                color = if (selected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
+                color = labelColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -412,16 +454,24 @@ private fun TransferProgressCard(
     onOpenFolder: () -> Unit,
 ) {
     val directionLabel = if (status.isUpload) tr("↑ Invio") else "↓ Download"
-    val accentColor = when {
-        status.active -> VeloxColors.Cyan
-        status.success -> VeloxColors.Emerald
-        else -> VeloxColors.Rose
-    }
-    val borderColor = when {
-        status.active -> VeloxColors.CyanBorder
-        status.success -> VeloxColors.EmeraldBorder
-        else -> VeloxColors.RoseBorder
-    }
+    val accentColor by animateColorAsState(
+        targetValue = when {
+            status.active -> VeloxColors.Cyan
+            status.success -> VeloxColors.Emerald
+            else -> VeloxColors.Rose
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "transfer_accent",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            status.active -> VeloxColors.CyanBorder
+            status.success -> VeloxColors.EmeraldBorder
+            else -> VeloxColors.RoseBorder
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "transfer_border",
+    )
 
     val progressFraction = when {
         status.finished && status.success -> 1f
@@ -450,13 +500,14 @@ private fun TransferProgressCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = SheetCardBg,
         border = BorderStroke(1.dp, borderColor),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         ) {
@@ -723,13 +774,14 @@ private fun SendToPcContent(
         // Smart Exclude Toggle Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             color = SheetCardBg,
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(FluentGlassFillBrush)
                     .padding(horizontal = 14.dp, vertical = if (compact) 8.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -774,6 +826,7 @@ private fun SendToPcContent(
                 .heightIn(min = if (compact) 48.dp else 52.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(primaryBrush)
+                .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(14.dp))
                 .clickable(enabled = !transferBusy, onClick = onPickFiles)
                 .padding(horizontal = 16.dp, vertical = if (compact) 10.dp else 14.dp),
             contentAlignment = Alignment.Center,
@@ -854,13 +907,14 @@ private fun BrowsePcHeader(
         // Breadcrumb + Up + Refresh bar
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(14.dp),
             color = SheetCardBg,
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(FluentGlassFillBrush)
                     .padding(horizontal = 8.dp, vertical = if (compact) 4.dp else 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -964,15 +1018,16 @@ private fun RemoteEntryRow(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = entry.isDir, onClick = onOpenDir),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = SheetCardBg,
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .padding(
                     start = 12.dp,
                     end = 6.dp,

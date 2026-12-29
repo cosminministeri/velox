@@ -5055,6 +5055,22 @@ async fn handle_host_connection(
                         }
                     }
                 }
+                ControlMessage::ClipboardV2(_)
+                | ControlMessage::FileTransferV2(_)
+                | ControlMessage::MediaControlV2(_)
+                | ControlMessage::TelemetryV2(_)
+                | ControlMessage::RemoteInputV2(_)
+                | ControlMessage::KvmV2(_)
+                | ControlMessage::RezumeV2(_)
+                | ControlMessage::NotificationV2(_) => {
+                    // Validated post-handshake; no privileged action executed until Sprints 2-4
+                    // wire dedicated per-feature ACL/ViewOnly handlers.
+                    tracing::debug!(
+                        client_id,
+                        allow_host_control,
+                        "deferred Aether v2 control message received (wired in Sprints 2-4)"
+                    );
+                }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
                     break;
@@ -6049,6 +6065,18 @@ impl QuicClientSession {
                             y_norm,
                             color_idx,
                         });
+                    }
+                    ControlMessage::ClipboardV2(_)
+                    | ControlMessage::FileTransferV2(_)
+                    | ControlMessage::MediaControlV2(_)
+                    | ControlMessage::TelemetryV2(_)
+                    | ControlMessage::RemoteInputV2(_)
+                    | ControlMessage::KvmV2(_)
+                    | ControlMessage::RezumeV2(_)
+                    | ControlMessage::NotificationV2(_) => {
+                        tracing::debug!(
+                            "deferred Aether v2 control message received (wired in Sprints 2-4)"
+                        );
                     }
                     ControlMessage::Disconnect { reason } => {
                         if !closed_ctrl.swap(true, Ordering::SeqCst) {

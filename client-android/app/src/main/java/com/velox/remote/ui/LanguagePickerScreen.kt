@@ -1,8 +1,17 @@
 package com.velox.remote.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +60,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.velox.remote.i18n.I18n
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.ObsidianCanvasBrush
@@ -58,8 +69,8 @@ import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
 
 /**
- * Full-screen first-launch language picker matching Velox's Midnight Obsidian + Electric Cyan
- * design system. Pre-selects [I18n.suggestedLanguage] and persists the user's choice on confirm.
+ * Full-screen first-launch language picker styled in Fluent Glass.
+ * Pre-selects [I18n.suggestedLanguage] and persists the user's choice on confirm.
  */
 @Composable
 fun LanguagePickerScreen(
@@ -79,23 +90,23 @@ fun LanguagePickerScreen(
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            VeloxColors.Cyan.copy(alpha = 0.12f),
-                            VeloxColors.Cyan.copy(alpha = 0.03f),
+                            VeloxColors.Cyan.copy(alpha = 0.11f),
+                            VeloxColors.Cyan.copy(alpha = 0.025f),
                             Color.Transparent,
                         ),
                         center = Offset(size.width * 0.16f, size.height * 0.08f),
-                        radius = maxOf(size.width, size.height) * 0.62f,
+                        radius = maxOf(size.width, size.height) * 0.64f,
                     ),
                 )
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            VeloxColors.Violet.copy(alpha = 0.09f),
-                            VeloxColors.HyperBlue.copy(alpha = 0.03f),
+                            VeloxColors.HyperBlue.copy(alpha = 0.10f),
+                            VeloxColors.Violet.copy(alpha = 0.03f),
                             Color.Transparent,
                         ),
                         center = Offset(size.width * 0.88f, size.height * 0.14f),
-                        radius = maxOf(size.width, size.height) * 0.54f,
+                        radius = maxOf(size.width, size.height) * 0.56f,
                     ),
                 )
             },
@@ -106,7 +117,7 @@ fun LanguagePickerScreen(
                 .safeDrawingPadding()
                 .widthIn(max = 460.dp)
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                .padding(horizontal = 24.dp, vertical = 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(
@@ -117,14 +128,16 @@ fun LanguagePickerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                // Brand badge + Velox title
+                // Fluent Glass brand badge + Velox title
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = VeloxColors.GlassCard.copy(alpha = 0.90f),
+                    shape = RoundedCornerShape(18.dp),
+                    color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                     border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .background(FluentGlassElevatedFillBrush)
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -156,13 +169,13 @@ fun LanguagePickerScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
                 Text(
                     text = "Scegli la lingua / Choose your language",
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontSize = 24.sp,
-                        lineHeight = 30.sp,
+                        lineHeight = 31.sp,
                     ),
                     color = VeloxColors.TextPrimary,
                     textAlign = TextAlign.Center,
@@ -177,11 +190,11 @@ fun LanguagePickerScreen(
                     textAlign = TextAlign.Center,
                 )
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(30.dp))
 
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     LanguageOptionCard(
                         codeBadge = "IT",
@@ -200,10 +213,10 @@ fun LanguagePickerScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(18.dp))
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Primary bottom CTA synced with currently selected language card
             val ctaLabel = if (selectedLang == I18n.Lang.IT) "Continua" else "Continue"
@@ -213,6 +226,7 @@ fun LanguagePickerScreen(
                     .heightIn(min = 56.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(VeloxCtaGradient)
+                    .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(16.dp))
                     .clickable(role = Role.Button) {
                         onLanguageSelected(selectedLang)
                     }
@@ -242,44 +256,85 @@ private fun LanguageOptionCard(
     isSelected: Boolean,
     onClick: () -> Unit,
 ) {
+    val cardBaseColor by animateColorAsState(
+        targetValue = if (isSelected) {
+            VeloxColors.CyanContainer.copy(alpha = 0.74f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_card_bg",
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (isSelected) 1.4.dp else 1.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_card_border_w",
+    )
+    val badgeBg by animateColorAsState(
+        targetValue = if (isSelected) {
+            VeloxColors.Cyan.copy(alpha = 0.20f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.88f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_badge_bg",
+    )
+    val badgeBorder by animateColorAsState(
+        targetValue = if (isSelected) VeloxColors.Cyan else VeloxColors.GlassBorderTop,
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_badge_border",
+    )
+    val badgeTextColor by animateColorAsState(
+        targetValue = if (isSelected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_badge_text",
+    )
+    val titleColor by animateColorAsState(
+        targetValue = if (isSelected) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_title_color",
+    )
+    val radioBg by animateColorAsState(
+        targetValue = if (isSelected) VeloxColors.Cyan else Color.Transparent,
+        animationSpec = tween(durationMillis = 160),
+        label = "lang_radio_bg",
+    )
+
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 78.dp)
+            .heightIn(min = 82.dp)
             .semantics {
                 selected = isSelected
                 role = Role.RadioButton
             },
-        shape = RoundedCornerShape(18.dp),
-        color = if (isSelected) VeloxColors.CyanContainer.copy(alpha = 0.85f) else VeloxColors.GlassCard,
-        border = if (isSelected) {
-            BorderStroke(1.4.dp, GlassCardBorderActiveBrush)
-        } else {
-            BorderStroke(1.dp, GlassCardBorderBrush)
-        },
+        shape = RoundedCornerShape(20.dp),
+        color = cardBaseColor,
+        border = BorderStroke(
+            width = borderWidth,
+            brush = if (isSelected) GlassCardBorderActiveBrush else GlassCardBorderBrush,
+        ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .background(if (isSelected) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Surface(
-                modifier = Modifier.size(44.dp),
-                shape = RoundedCornerShape(12.dp),
-                color = if (isSelected) VeloxColors.Cyan.copy(alpha = 0.18f) else VeloxColors.SlateContainer,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isSelected) VeloxColors.Cyan else VeloxColors.SlateBorder,
-                ),
+                modifier = Modifier.size(46.dp),
+                shape = RoundedCornerShape(13.dp),
+                color = badgeBg,
+                border = BorderStroke(width = 1.dp, color = badgeBorder),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Text(
                         text = codeBadge,
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        color = if (isSelected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+                        color = badgeTextColor,
                         maxLines = 1,
                     )
                 }
@@ -287,7 +342,7 @@ private fun LanguageOptionCard(
 
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
                     text = title,
@@ -295,7 +350,7 @@ private fun LanguageOptionCard(
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp,
                     ),
-                    color = if (isSelected) VeloxColors.CyanOnContainer else VeloxColors.TextPrimary,
+                    color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -303,7 +358,7 @@ private fun LanguageOptionCard(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isSelected) {
-                        VeloxColors.CyanOnContainer.copy(alpha = 0.80f)
+                        VeloxColors.CyanOnContainer.copy(alpha = 0.82f)
                     } else {
                         VeloxColors.TextSecondary
                     },
@@ -317,10 +372,22 @@ private fun LanguageOptionCard(
                 modifier = Modifier
                     .size(24.dp)
                     .clip(CircleShape)
-                    .background(if (isSelected) VeloxColors.Cyan else Color.Transparent),
+                    .background(radioBg),
                 contentAlignment = Alignment.Center,
             ) {
-                if (isSelected) {
+                if (!isSelected) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = VeloxColors.GlassBorderTop,
+                            style = Stroke(width = 1.5.dp.toPx()),
+                        )
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isSelected,
+                    enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                    exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                ) {
                     Canvas(modifier = Modifier.size(14.dp)) {
                         val checkPath = Path().apply {
                             moveTo(size.width * 0.16f, size.height * 0.52f)
@@ -335,13 +402,6 @@ private fun LanguageOptionCard(
                                 cap = StrokeCap.Round,
                                 join = StrokeJoin.Round,
                             ),
-                        )
-                    }
-                } else {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        drawCircle(
-                            color = VeloxColors.SlateBorder,
-                            style = Stroke(width = 1.5.dp.toPx()),
                         )
                     }
                 }

@@ -17,9 +17,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -38,6 +43,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -53,8 +60,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -64,6 +73,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +90,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -89,12 +102,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -109,6 +125,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import com.velox.remote.PendingDeepLinkBridge
 import com.velox.remote.PendingShareBridge
 import com.velox.remote.bridge.ActiveClientSession
@@ -156,6 +175,8 @@ import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
 import com.velox.remote.ui.theme.DesktopIconGradient
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.MobileIconGradient
@@ -324,6 +345,7 @@ fun ConnectScreen(
     // Home UI state
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showShareSheet by rememberSaveable { mutableStateOf(false) }
     var showConnectCodeDialog by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(initialModeIndex == 1) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -332,6 +354,8 @@ fun ConnectScreen(
     var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
     var prefilledFriendInput by remember { mutableStateOf("") }
     var pendingDeleteFriend by remember { mutableStateOf<SavedFriend?>(null) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     // Global Cloud Signaling state
     var cloudSignalingEnabled by rememberSaveable { mutableStateOf(true) }
@@ -3379,11 +3403,11 @@ fun ConnectScreen(
         }
     }
 
-    // Share Phone state (managed inside Impostazioni -> Generale)
+    // Share Phone state (managed in Condividi / QR sheet and Impostazioni -> Generale)
     var localIps by remember(initialLocalIps) { mutableStateOf(initialLocalIps.orEmpty()) }
     var ipProbed by remember(initialLocalIps) { mutableStateOf(initialLocalIps != null) }
-    LaunchedEffect(showSettings, hostActive) {
-        if ((showSettings || hostActive) && !ipProbed) {
+    LaunchedEffect(showSettings, showShareSheet, hostActive) {
+        if ((showSettings || showShareSheet || hostActive) && !ipProbed) {
             localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
             ipProbed = true
         }
@@ -3873,6 +3897,42 @@ fun ConnectScreen(
         addingCloudPeerId == null
     val parsedManualEndpoint = remember(hostInput, portText) { extractHostAndPort(hostInput, portText) }
     val homeScrollState = rememberScrollState()
+    val activeShareUri = remember(hostActive, localIps, phoneHostState.pairingCode, phoneHostState.localPort) {
+        if (!hostActive) null else localIps.firstOrNull()?.let { VeloxScreenHostService.buildPairingUri(it) }
+    }
+
+    // Remembered last non-null payloads so AnimatedVisibility exit transitions never flash empty
+    var lastFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    val activeConnectError = connectError
+    val activeHomeNotice = homeNotice
+    val currentFeedback: Pair<String, Boolean>? = when {
+        activeConnectError != null -> activeConnectError to true
+        activeHomeNotice != null -> activeHomeNotice to false
+        else -> null
+    }
+    if (currentFeedback != null) lastFeedback = currentFeedback
+
+    var lastUpdateFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    val activeUpdateError = updateErrorText
+    val activeUpdateStatus = updateStatusText
+    val currentUpdateFeedback: Pair<String, Boolean>? = when {
+        activeUpdateError != null -> activeUpdateError to true
+        activeUpdateStatus != null -> activeUpdateStatus to false
+        else -> null
+    }
+    if (currentUpdateFeedback != null) lastUpdateFeedback = currentUpdateFeedback
+
+    var lastPendingCloudRequests by remember { mutableStateOf<List<PendingCloudFriendRequest>>(emptyList()) }
+    if (pendingCloudRequests.isNotEmpty()) lastPendingCloudRequests = pendingCloudRequests
+
+    var lastUniversalInput by remember { mutableStateOf<DetectedUniversalInput?>(null) }
+    if (detectedUniversalInput != null) lastUniversalInput = detectedUniversalInput
+
+    var lastQuickAddTag by remember { mutableStateOf<String?>(null) }
+    if (quickAddUserTag != null) lastQuickAddTag = quickAddUserTag
+
+    var lastCloudPeers by remember { mutableStateOf<List<CloudPeerSummary>>(emptyList()) }
+    if (visibleCloudPeers.isNotEmpty()) lastCloudPeers = visibleCloudPeers
 
     BackHandler(enabled = showSettings) {
         showSettings = false
@@ -3895,40 +3955,35 @@ fun ConnectScreen(
                         .padding(innerPadding)
                         .consumeWindowInsets(innerPadding)
                         .verticalScroll(homeScrollState)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
                     contentAlignment = Alignment.TopCenter,
                 ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    // 1. Flagship Obsidian Glass header: Velox + version pill + optional update pill + Settings gear
+                    // ZONA 1 — Header Minimale: Emblema + nome telefono + stato umano + Condividi / QR + Impostazioni
                     ZeroFrictionHeader(
-                        installedVersion = installedVersion,
+                        deviceName = deviceName,
+                        hostActive = hostActive,
                         diagState = diagState,
                         availableUpdateVersion = availableUpdate?.versionName,
                         updateDownloading = updateDownloading,
                         updateDownloadProgress = updateDownloadProgress,
                         onRetryCore = { retryCounter += 1 },
+                        onOpenShareSheet = { showShareSheet = true },
                         onUpdateClick = { triggerUpdateInstall() },
                         onOpenSettings = { showSettings = true },
                     )
 
-                    // 1b. Always-visible personal Tag #XXXXX pill (1-tap copy + pencil rename)
-                    MyUserTagHomePill(
-                        userTag = localUserTag,
-                        onCopyTag = copyLocalUserTag,
-                        onEditTag = { showEditUsernameDialog = true },
-                    )
-
-                    // 2. Worldwide Search bar + Codice + QR buttons on the same row
+                    // ZONA 2 — Barra Unica "Cerca o Aggiungi" + QR 1-tap
                     SearchAndQrRow(
                         query = searchQuery,
+                        focusRequester = searchFocusRequester,
                         onQueryChange = { searchQuery = it },
                         onClearQuery = { searchQuery = "" },
-                        onCodeClick = { showConnectCodeDialog = true },
                         onQrClick = { showQrScanner = true },
                         onSearchAction = when {
                             detectedUniversalInput != null && canInitiateAction -> {
@@ -3941,42 +3996,62 @@ fun ConnectScreen(
                         },
                     )
 
-                    // Discreet transient feedback (never a permanent red config banner)
-                    val activeError = connectError
-                    val activeNotice = homeNotice
-                    if (activeError != null) {
-                        FeedbackBanner(
-                            message = activeError,
-                            isError = true,
-                            onDismiss = { connectError = null },
-                        )
-                    } else if (activeNotice != null) {
-                        FeedbackBanner(
-                            message = activeNotice,
-                            isError = false,
-                            onDismiss = { homeNotice = null },
-                        )
+                    // Immediate friendly human progress status during active connection or tag search
+                    AnimatedVisibility(
+                        visible = (isConnecting || searchingTagInFlight != null) && pendingPairing == null,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val liveStatusMessage = if (searchingTagInFlight != null) {
+                            tr("Sto cercando il PC...")
+                        } else {
+                            tr("Connessione in corso...")
+                        }
+                        ActiveStatusStrip(message = liveStatusMessage)
+                    }
+
+                    // Discreet transient feedback toast (fade + scale)
+                    AnimatedVisibility(
+                        visible = currentFeedback != null,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shown = currentFeedback ?: lastFeedback
+                        if (shown != null) {
+                            FeedbackBanner(
+                                message = shown.first,
+                                isError = shown.second,
+                                onDismiss = {
+                                    if (shown.second) connectError = null else homeNotice = null
+                                },
+                            )
+                        }
                     }
 
                     // Surface real updater errors / install status on Home so failures never disappear silently
-                    val activeUpdateError = updateErrorText
-                    val activeUpdateStatus = updateStatusText
-                    if (activeUpdateError != null) {
-                        FeedbackBanner(
-                            message = activeUpdateError,
-                            isError = true,
-                            onDismiss = { updateErrorText = null },
-                        )
-                    } else if (activeUpdateStatus != null) {
-                        FeedbackBanner(
-                            message = activeUpdateStatus,
-                            isError = false,
-                            onDismiss = { updateStatusText = null },
-                        )
+                    AnimatedVisibility(
+                        visible = currentUpdateFeedback != null,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shown = currentUpdateFeedback ?: lastUpdateFeedback
+                        if (shown != null) {
+                            FeedbackBanner(
+                                message = shown.first,
+                                isError = shown.second,
+                                onDismiss = {
+                                    if (shown.second) updateErrorText = null else updateStatusText = null
+                                },
+                            )
+                        }
                     }
 
                     // Android Share Sheet pending payload banner
-                    if (pendingShareUris.isNotEmpty() || !pendingShareText.isNullOrBlank()) {
+                    AnimatedVisibility(
+                        visible = pendingShareUris.isNotEmpty() || !pendingShareText.isNullOrBlank(),
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
                         PendingShareBanner(
                             pendingFileCount = pendingShareUris.size,
                             isUrl = pendingShareUris.isEmpty() && pendingShareHasValidUrl,
@@ -3985,44 +4060,65 @@ fun ConnectScreen(
                     }
 
                     // Persistent incoming Cloud Friend Requests banner at top of Home
-                    if (pendingCloudRequests.isNotEmpty()) {
-                        PendingCloudFriendRequestsCard(
-                            requests = pendingCloudRequests,
-                            respondingRequestId = respondingCloudRequestId,
-                            onAcceptUnattended = { req ->
-                                respondToCloudFriendRequest(req, accepted = true, access = "unattended")
-                            },
-                            onAcceptAskApproval = { req ->
-                                respondToCloudFriendRequest(req, accepted = true, access = "ask_approval")
-                            },
-                            onReject = { req ->
-                                respondToCloudFriendRequest(req, accepted = false)
-                            },
-                        )
+                    AnimatedVisibility(
+                        visible = pendingCloudRequests.isNotEmpty(),
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shownRequests = pendingCloudRequests.ifEmpty { lastPendingCloudRequests }
+                        if (shownRequests.isNotEmpty()) {
+                            PendingCloudFriendRequestsCard(
+                                requests = shownRequests,
+                                respondingRequestId = respondingCloudRequestId,
+                                onAcceptUnattended = { req ->
+                                    respondToCloudFriendRequest(req, accepted = true, access = "unattended")
+                                },
+                                onAcceptAskApproval = { req ->
+                                    respondToCloudFriendRequest(req, accepted = true, access = "ask_approval")
+                                },
+                                onReject = { req ->
+                                    respondToCloudFriendRequest(req, accepted = false)
+                                },
+                            )
+                        }
                     }
 
                     // 1-tap Connect from pasted Access Code (XXXX-XXXX) or velox:// link
                     val universalInput = detectedUniversalInput
-                    if (universalInput != null) {
-                        UniversalConnectCard(
-                            input = universalInput,
-                            isConnectingThis = isConnecting && connectingDeviceKey?.startsWith("code:") == true,
-                            enabled = canInitiateAction,
-                            onConnectClick = { handleUniversalConnectInput(universalInput.normalizedValue) },
-                        )
+                    AnimatedVisibility(
+                        visible = universalInput != null,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shownUniversal = universalInput ?: lastUniversalInput
+                        if (shownUniversal != null) {
+                            UniversalConnectCard(
+                                input = shownUniversal,
+                                isConnectingThis = isConnecting && connectingDeviceKey?.startsWith("code:") == true,
+                                enabled = canInitiateAction,
+                                onConnectClick = { handleUniversalConnectInput(shownUniversal.normalizedValue) },
+                            )
+                        }
                     }
 
                     // Worldwide search results ("Trovati nel mondo")
-                    if (cloudSearching || visibleCloudPeers.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AnimatedVisibility(
+                        visible = cloudSearching || visibleCloudPeers.isNotEmpty(),
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shownCloudPeers = visibleCloudPeers.ifEmpty {
+                            if (cloudSearching) emptyList() else lastCloudPeers
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             SectionHeaderRow(
                                 title = tr("Trovati nel mondo"),
                                 showRefresh = cloudSearching,
                                 isRefreshing = cloudSearching,
                                 onRefreshClick = {},
                             )
-                            if (visibleCloudPeers.isNotEmpty()) {
-                                for (cloudPeer in visibleCloudPeers) {
+                            if (shownCloudPeers.isNotEmpty()) {
+                                for (cloudPeer in shownCloudPeers) {
                                     key("cloud_${cloudPeer.veloxId}") {
                                         CloudPeerSearchCard(
                                             peer = cloudPeer,
@@ -4035,22 +4131,24 @@ fun ConnectScreen(
                             } else if (cloudSearching) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = VeloxColors.SlateSurface.copy(alpha = 0.65f),
-                                    border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = VeloxColors.GlassBase.copy(alpha = 0.68f),
+                                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                                 ) {
                                     Text(
-                                        text = tr("Ricerca globale in corso..."),
+                                        text = tr("Sto cercando il PC..."),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = VeloxColors.TextMuted,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                        color = VeloxColors.TextSecondary,
+                                        modifier = Modifier
+                                            .background(FluentGlassFillBrush)
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
                                     )
                                 }
                             }
                         }
                     }
 
-                    // 3. Clean device lists OR friendly empty state
+                    // ZONA 3 — Lista Dispositivi Ariosa (4 elementi) oppure Empty State Guidato
                     val hasAnySaved = savedDevices.isNotEmpty()
                     val hasAnyFilteredSaved = filteredSavedDevices.isNotEmpty()
                     val hasAnyNetwork = visibleNetworkPeers.isNotEmpty()
@@ -4060,7 +4158,10 @@ fun ConnectScreen(
                         EmptyDevicesState(
                             isScanning = peersLoading,
                             onScanQrClick = { showQrScanner = true },
-                            onRefreshClick = { refreshPeers() },
+                            onFindFriendClick = {
+                                runCatching { searchFocusRequester.requestFocus() }
+                                keyboardController?.show()
+                            },
                         )
                     } else if (searchQuery.isNotBlank() &&
                         !hasAnyFilteredSaved &&
@@ -4074,17 +4175,24 @@ fun ConnectScreen(
                             onClearSearch = { searchQuery = "" },
                         )
                     } else {
-                        if (quickAddUserTag != null) {
-                            SearchTagRequestCard(
-                                tag = quickAddUserTag,
-                                isSearching = searchingTagInFlight?.equals(quickAddUserTag, ignoreCase = true) == true,
-                                enabled = canInitiateAction,
-                                onSendRequest = { startTagFriendRequestFromHome(quickAddUserTag) },
-                            )
+                        AnimatedVisibility(
+                            visible = quickAddUserTag != null,
+                            enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                            exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                        ) {
+                            val shownTag = quickAddUserTag ?: lastQuickAddTag
+                            if (shownTag != null) {
+                                SearchTagRequestCard(
+                                    tag = shownTag,
+                                    isSearching = searchingTagInFlight?.equals(shownTag, ignoreCase = true) == true,
+                                    enabled = canInitiateAction,
+                                    onSendRequest = { startTagFriendRequestFromHome(shownTag) },
+                                )
+                            }
                         }
 
                         if (hasAnyFilteredSaved) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionHeaderRow(title = tr("I miei dispositivi"))
                                 for (item in filteredSavedDevices) {
                                     key("saved_${item.friend.veloxId}") {
@@ -4093,7 +4201,6 @@ fun ConnectScreen(
                                             VeloxPrefs.normalizeMacAddress(item.friend.macAddress) != null
                                         DeviceHomeCard(
                                             name = item.displayName,
-                                            userTag = item.friend.userTag,
                                             isMobile = isMobileOs(item.friend.os),
                                             isOnline = item.isOnline,
                                             isConnectingThis = isConnecting && connectingDeviceKey == itemKey,
@@ -4122,7 +4229,7 @@ fun ConnectScreen(
                         }
 
                         if (hasAnyNetwork || searchQuery.isBlank()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionHeaderRow(
                                     title = tr("Trovati in rete"),
                                     showRefresh = true,
@@ -4147,19 +4254,21 @@ fun ConnectScreen(
                                 } else {
                                     Surface(
                                         modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = VeloxColors.SlateSurface.copy(alpha = 0.65f),
-                                        border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                        shape = RoundedCornerShape(18.dp),
+                                        color = VeloxColors.GlassBase.copy(alpha = 0.66f),
+                                        border = BorderStroke(1.dp, GlassCardBorderBrush),
                                     ) {
                                         Text(
                                             text = if (peersLoading) {
-                                                tr("Ricerca di PC Velox sulla rete...")
+                                                tr("Sto cercando il PC...")
                                             } else {
                                                 tr("Nessun altro PC attivo trovato. Apri Velox sul PC o inquadra il QR.")
                                             },
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = VeloxColors.TextMuted,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                            color = VeloxColors.TextSecondary,
+                                            modifier = Modifier
+                                                .background(FluentGlassFillBrush)
+                                                .padding(horizontal = 16.dp, vertical = 14.dp),
                                         )
                                     }
                                 }
@@ -4167,7 +4276,7 @@ fun ConnectScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                 }
             }
         }
@@ -4358,6 +4467,44 @@ fun ConnectScreen(
         }
     }
 
+    // Condividi / QR Sheet (Tag #XXXXX + Share Phone + QR + Code Entry)
+    if (showShareSheet) {
+        ShareAndQrSheet(
+            deviceName = deviceName,
+            userTag = localUserTag,
+            hostActive = hostActive,
+            shareUri = activeShareUri,
+            pairingCode = phoneHostState.pairingCode,
+            isA11yEnabled = isA11yEnabled,
+            shareNotice = shareNotice,
+            shareError = shareError,
+            copyingFriendInvite = copyingFriendInvite,
+            onCopyTag = copyLocalUserTag,
+            onEditTag = {
+                showShareSheet = false
+                showEditUsernameDialog = true
+            },
+            onStartShare = startShareFlow,
+            onStopShare = {
+                shareNotice = null
+                shareError = null
+                VeloxScreenHostService.stopHost(context)
+            },
+            onCopyShareUri = copyShareUri,
+            onCopyFriendInvite = copyFriendInvite,
+            onOpenAccessibility = openAccessibility,
+            onOpenQrScanner = {
+                showShareSheet = false
+                showQrScanner = true
+            },
+            onOpenConnectCode = {
+                showShareSheet = false
+                showConnectCodeDialog = true
+            },
+            onDismiss = { showShareSheet = false },
+        )
+    }
+
     // QR Code Scanner Modal
     if (showQrScanner) {
         QrScannerDialog(
@@ -4521,131 +4668,681 @@ fun ConnectScreen(
 
 @Composable
 private fun ZeroFrictionHeader(
-    installedVersion: String,
+    deviceName: String,
+    hostActive: Boolean,
     diagState: DiagnosticsState,
     availableUpdateVersion: String?,
     updateDownloading: Boolean,
     updateDownloadProgress: Int,
     onRetryCore: () -> Unit,
+    onOpenShareSheet: () -> Unit,
     onUpdateClick: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    Row(
+    val sharePillBg by animateColorAsState(
+        targetValue = if (hostActive) {
+            VeloxColors.EmeraldContainer.copy(alpha = 0.86f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "header_share_bg",
+    )
+    val sharePillTextColor by animateColorAsState(
+        targetValue = if (hostActive) VeloxColors.EmeraldOnContainer else VeloxColors.TextPrimary,
+        animationSpec = tween(durationMillis = 160),
+        label = "header_share_text",
+    )
+    val sharePillBorderWidth by animateDpAsState(
+        targetValue = if (hostActive) 1.25.dp else 1.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "header_share_border_w",
+    )
+    val sharePillDesc = tr("Condividi o mostra QR e Tag")
+    val isCompactHeader = LocalConfiguration.current.screenWidthDp < 380
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(if (isCompactHeader) 8.dp else 10.dp),
         ) {
-            VeloxBrandMark(modifier = Modifier.size(36.dp))
-            Text(
-                text = "Velox",
-                style = MaterialTheme.typography.headlineMedium.copy(
-                    fontSize = 24.sp,
-                    lineHeight = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.4).sp,
-                ),
-                color = VeloxColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (installedVersion.isNotBlank() && diagState !is DiagnosticsState.Error) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = VeloxColors.GlassCard.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, GlassCardBorderBrush),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactHeader) 9.dp else 11.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                VeloxBrandMark(modifier = Modifier.size(if (isCompactHeader) 34.dp else 38.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = "v$installedVersion",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VeloxColors.TextSecondary,
+                        text = deviceName.ifBlank { "Velox" },
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 18.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.2).sp,
+                        ),
+                        color = VeloxColors.TextPrimary,
                         maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        overflow = TextOverflow.Ellipsis,
                     )
-                }
-            }
-            if (diagState is DiagnosticsState.Error) {
-                Surface(
-                    onClick = onRetryCore,
-                    shape = RoundedCornerShape(999.dp),
-                    color = VeloxColors.AmberContainer,
-                    border = BorderStroke(1.dp, VeloxColors.AmberBorder),
-                ) {
-                    Text(
-                        text = tr("Riprova"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VeloxColors.Amber,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-            }
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // Update pill ONLY when an update is available or actively downloading
-            if (updateDownloading || availableUpdateVersion != null) {
-                Surface(
-                    onClick = onUpdateClick,
-                    enabled = !updateDownloading,
-                    modifier = Modifier.heightIn(min = 40.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    color = VeloxColors.CyanContainer.copy(alpha = 0.90f),
-                    border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (updateDownloading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = VeloxColors.Cyan,
-                            )
+                    if (diagState is DiagnosticsState.Error) {
+                        Surface(
+                            onClick = onRetryCore,
+                            shape = RoundedCornerShape(999.dp),
+                            color = VeloxColors.AmberContainer,
+                            border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                        ) {
                             Text(
-                                text = "$updateDownloadProgress%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VeloxColors.Cyan,
-                                maxLines = 1,
-                                softWrap = false,
+                                text = tr("Riprova"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.Amber,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                             )
-                        } else {
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (hostActive) {
+                                StatusDot(isOnline = true)
+                            }
                             Text(
-                                text = "⬆ v$availableUpdateVersion",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = VeloxColors.Cyan,
+                                text = if (hostActive) {
+                                    tr("Condivisione attiva")
+                                } else {
+                                    tr("Pronto per connetterti")
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = if (hostActive) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (hostActive) VeloxColors.Emerald else VeloxColors.TextSecondary,
                                 maxLines = 1,
-                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            // 48x48dp Obsidian Glass Gear button
+            // Compact Share / QR Fluent Glass pill (opens ShareAndQrSheet with Tag + Share + QR)
+            Surface(
+                onClick = onOpenShareSheet,
+                modifier = Modifier
+                    .heightIn(min = 46.dp)
+                    .semantics { contentDescription = sharePillDesc },
+                shape = RoundedCornerShape(15.dp),
+                color = sharePillBg,
+                border = if (hostActive) {
+                    BorderStroke(sharePillBorderWidth, VeloxColors.EmeraldBorder)
+                } else {
+                    BorderStroke(sharePillBorderWidth, GlassCardBorderBrush)
+                },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .background(if (hostActive) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                        .padding(
+                            horizontal = if (isCompactHeader) 10.dp else 12.dp,
+                            vertical = 10.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (hostActive) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(VeloxColors.Emerald, CircleShape),
+                        )
+                    }
+                    Text(
+                        text = if (isCompactHeader) tr("QR") else tr("Condividi / QR"),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.SansSerif,
+                        ),
+                        color = sharePillTextColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // 48x48dp Fluent Glass Gear button
             val settingsContentDesc = tr("Impostazioni")
             Surface(
                 onClick = onOpenSettings,
                 modifier = Modifier
                     .size(48.dp)
                     .semantics { contentDescription = settingsContentDesc },
-                shape = RoundedCornerShape(14.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(15.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                 border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
-                Box(contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                    contentAlignment = Alignment.Center,
+                ) {
                     GearGlyphIcon(
                         tint = VeloxColors.TextPrimary,
                         modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+
+        // Update pill ONLY when an update is truly available or actively downloading
+        var lastKnownUpdateVersion by remember { mutableStateOf<String?>(null) }
+        if (availableUpdateVersion != null) lastKnownUpdateVersion = availableUpdateVersion
+        AnimatedVisibility(
+            visible = updateDownloading || availableUpdateVersion != null,
+            enter = fadeIn(tween(160)) + expandVertically(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+            exit = fadeOut(tween(130)) + shrinkVertically(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+        ) {
+            val displayVersion = availableUpdateVersion ?: lastKnownUpdateVersion.orEmpty()
+            Surface(
+                onClick = onUpdateClick,
+                enabled = !updateDownloading,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = VeloxColors.CyanContainer.copy(alpha = 0.82f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (updateDownloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = VeloxColors.Cyan,
+                            )
+                            Text(
+                                text = trf("Download aggiornamento %d%%", updateDownloadProgress),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = VeloxColors.CyanOnContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Text(
+                                text = trf("Aggiorna · v%s", displayVersion),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.CyanOnContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (!updateDownloading) {
+                        Text(
+                            text = "⬆",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.Cyan,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveStatusStrip(message: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.CyanContainer.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(FluentGlassFillBrush)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = VeloxColors.Cyan,
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                color = VeloxColors.CyanOnContainer,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareAndQrSheet(
+    deviceName: String,
+    userTag: String?,
+    hostActive: Boolean,
+    shareUri: String?,
+    pairingCode: String,
+    isA11yEnabled: Boolean,
+    shareNotice: String?,
+    shareError: String?,
+    copyingFriendInvite: Boolean,
+    onCopyTag: () -> Unit,
+    onEditTag: () -> Unit,
+    onStartShare: () -> Unit,
+    onStopShare: () -> Unit,
+    onCopyShareUri: () -> Unit,
+    onCopyFriendInvite: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onOpenConnectCode: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val closeSheetDesc = tr("Chiudi pannello condivisione")
+    val copyTagDesc = tr("Copia il tuo Tag Velox")
+    val editTagDesc = tr("Modifica il tuo Tag")
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = VeloxColors.GlassBase.copy(alpha = 0.96f),
+        contentColor = VeloxColors.TextPrimary,
+        scrimColor = Color.Black.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 40.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(VeloxColors.GlassBorderTop),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Sheet Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr("Condividi / QR"),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = deviceName.ifBlank { "Velox" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Surface(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = closeSheetDesc },
+                    shape = CircleShape,
+                    color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
+                ) {
+                    Box(
+                        modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "✕",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.TextSecondary,
+                        )
+                    }
+                }
+            }
+
+            // 1. Personal Tag Card (moved cleanly from Home into this sheet)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FluentGlassFillBrush)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = tr("Il tuo Tag"),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = VeloxColors.TextSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            onClick = onCopyTag,
+                            enabled = !userTag.isNullOrBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .semantics { contentDescription = copyTagDesc },
+                            shape = RoundedCornerShape(13.dp),
+                            color = VeloxColors.Obsidian.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = userTag ?: tr("Generazione..."),
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = VeloxColors.Cyan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = tr("Copia"),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = VeloxColors.CyanOnContainer,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onEditTag,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .semantics { contentDescription = editTagDesc },
+                            shape = RoundedCornerShape(13.dp),
+                            color = VeloxColors.GlassBase.copy(alpha = 0.84f),
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
+                        ) {
+                            Box(
+                                modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                EditPencilIcon(
+                                    tint = VeloxColors.Cyan,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = tr("Condividi questo Tag con un amico per farti aggiungere da qualsiasi rete."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                    )
+                }
+            }
+
+            // 2. Share This Phone + Live QR Code when active
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                border = if (hostActive) {
+                    BorderStroke(1.dp, VeloxColors.EmeraldBorder)
+                } else {
+                    BorderStroke(1.dp, GlassCardBorderBrush)
+                },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FluentGlassFillBrush)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = tr("Condividi questo telefono"),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.TextPrimary,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                StatusDot(isOnline = hostActive)
+                                Text(
+                                    text = if (hostActive) tr("Condivisione attiva") else tr("Disattiva"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hostActive) VeloxColors.Emerald else VeloxColors.TextMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = { if (hostActive) onStopShare() else onStartShare() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = if (hostActive) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.Rose,
+                                contentColor = Color(0xFF2A090D),
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.Cyan,
+                                contentColor = VeloxColors.CyanDeep,
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = if (hostActive) tr("Ferma condivisione") else tr("Avvia condivisione"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = hostActive,
+                        enter = fadeIn(tween(160)) + expandVertically(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + shrinkVertically(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (!shareUri.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color.White,
+                                ) {
+                                    QrCodeMatrixCanvas(
+                                        payload = shareUri,
+                                        modifier = Modifier
+                                            .padding(10.dp)
+                                            .size(164.dp),
+                                    )
+                                }
+                            }
+                            if (pairingCode.isNotBlank()) {
+                                Text(
+                                    text = trf("PIN sessione: %s", pairingCode),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.Cyan,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCopyShareUri,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                ) {
+                                    Text(tr("Copia link"), style = MaterialTheme.typography.labelMedium, color = VeloxColors.Cyan)
+                                }
+                                OutlinedButton(
+                                    onClick = onCopyFriendInvite,
+                                    enabled = !copyingFriendInvite,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
+                                ) {
+                                    Text(
+                                        text = if (copyingFriendInvite) "..." else tr("Invito amico"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = VeloxColors.TextPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isA11yEnabled) {
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr("Controllo touch da PC"),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Text(
+                                    text = tr("Necessaria per toccare il telefono dal PC"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextMuted,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenAccessibility,
+                                modifier = Modifier.heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                            ) {
+                                Text(tr("Abilita"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.Amber)
+                            }
+                        }
+                    }
+
+                    if (shareNotice != null) {
+                        Text(text = shareNotice, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Emerald)
+                    }
+                    if (shareError != null) {
+                        Text(text = shareError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                    }
+                }
+            }
+
+            // 3. Quick connect shortcuts (Scan PC QR or Enter 8-char code)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenQrScanner,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                ) {
+                    Text(
+                        text = tr("Scansiona QR"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.Cyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenConnectCode,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
+                ) {
+                    Text(
+                        text = tr("Inserisci codice"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -4654,78 +5351,39 @@ private fun ZeroFrictionHeader(
 }
 
 @Composable
-private fun MyUserTagHomePill(
-    userTag: String?,
-    onCopyTag: () -> Unit,
-    onEditTag: () -> Unit,
+private fun QrCodeMatrixCanvas(
+    payload: String,
+    modifier: Modifier = Modifier,
 ) {
-    val copyTagDesc = tr("Copia il tuo Tag Velox")
-    val editTagDesc = tr("Modifica il tuo Tag")
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.GlassCard.copy(alpha = 0.90f),
-        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Surface(
-                onClick = onCopyTag,
-                enabled = !userTag.isNullOrBlank(),
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .semantics { contentDescription = copyTagDesc },
-                shape = RoundedCornerShape(12.dp),
-                color = Color.Transparent,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = tr("Il tuo Tag:"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextSecondary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Text(
-                        text = userTag ?: tr("Generazione..."),
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.2.sp,
-                        ),
-                        color = VeloxColors.Cyan,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                }
-            }
-
-            Surface(
-                onClick = onEditTag,
-                modifier = Modifier
-                    .size(44.dp)
-                    .semantics { contentDescription = editTagDesc },
-                shape = RoundedCornerShape(11.dp),
-                color = VeloxColors.ElevatedSurface.copy(alpha = 0.90f),
-                border = BorderStroke(1.dp, GlassCardBorderBrush),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    EditPencilIcon(
-                        tint = VeloxColors.Cyan,
-                        modifier = Modifier.size(18.dp),
-                    )
+    val matrix = remember(payload) {
+        try {
+            QRCodeWriter().encode(
+                payload,
+                BarcodeFormat.QR_CODE,
+                1,
+                1,
+                mapOf(EncodeHintType.MARGIN to 1),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+    if (matrix != null) {
+        Canvas(modifier = modifier) {
+            val cols = matrix.width
+            val rows = matrix.height
+            if (cols <= 0 || rows <= 0 || size.width <= 0f || size.height <= 0f) return@Canvas
+            val cellW = size.width / cols.toFloat()
+            val cellH = size.height / rows.toFloat()
+            for (y in 0 until rows) {
+                for (x in 0 until cols) {
+                    if (matrix.get(x, y)) {
+                        drawRect(
+                            color = Color(0xFF070B14),
+                            topLeft = Offset(x * cellW, y * cellH),
+                            size = Size(cellW + 0.5f, cellH + 0.5f),
+                        )
+                    }
                 }
             }
         }
@@ -4735,19 +5393,39 @@ private fun MyUserTagHomePill(
 @Composable
 private fun SearchAndQrRow(
     query: String,
+    focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
-    onCodeClick: () -> Unit,
     onQrClick: () -> Unit,
     onSearchAction: (() -> Unit)? = null,
 ) {
     val clearSearchDesc = tr("Cancella ricerca")
-    val connectCodeDesc = tr("Connetti con Codice o Link")
     val scanQrDesc = tr("Scansiona QR Code")
+    var isFocused by remember { mutableStateOf(false) }
+
+    val unfocusedBorderColor by animateColorAsState(
+        targetValue = if (query.isNotBlank()) {
+            VeloxColors.Cyan.copy(alpha = 0.45f)
+        } else {
+            VeloxColors.GlassBorderTop
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "search_border_color",
+    )
+    val searchContainerColor by animateColorAsState(
+        targetValue = if (isFocused) {
+            VeloxColors.GlassBase.copy(alpha = 0.92f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "search_bg_color",
+    )
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         OutlinedTextField(
             value = query,
@@ -4755,14 +5433,14 @@ private fun SearchAndQrRow(
             singleLine = true,
             placeholder = {
                 Text(
-                    text = tr("Cerca amici (Nome#12345 o nome), PC, o incolla link / codice..."),
+                    text = tr("Cerca un dispositivo o scrivi Nome#12345..."),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             },
             leadingIcon = {
                 SearchGlyphIcon(
-                    tint = VeloxColors.TextSecondary,
+                    tint = if (isFocused) VeloxColors.Cyan else VeloxColors.TextSecondary,
                     modifier = Modifier.size(20.dp),
                 )
             },
@@ -4800,13 +5478,15 @@ private fun SearchAndQrRow(
             ),
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 52.dp),
-            shape = RoundedCornerShape(18.dp),
+                .heightIn(min = 56.dp)
+                .focusRequester(focusRequester)
+                .onFocusChanged { isFocused = it.isFocused },
+            shape = RoundedCornerShape(20.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = VeloxColors.Cyan,
-                unfocusedBorderColor = VeloxColors.LuminousTopRim.copy(alpha = 0.72f),
-                focusedContainerColor = VeloxColors.GlassCard.copy(alpha = 0.96f),
-                unfocusedContainerColor = VeloxColors.GlassCard.copy(alpha = 0.90f),
+                unfocusedBorderColor = unfocusedBorderColor,
+                focusedContainerColor = searchContainerColor,
+                unfocusedContainerColor = searchContainerColor,
                 focusedTextColor = VeloxColors.TextPrimary,
                 unfocusedTextColor = VeloxColors.TextPrimary,
                 focusedPlaceholderColor = VeloxColors.TextMuted,
@@ -4814,36 +5494,14 @@ private fun SearchAndQrRow(
             ),
         )
 
-        Surface(
-            onClick = onCodeClick,
-            modifier = Modifier
-                .height(52.dp)
-                .semantics { contentDescription = connectCodeDesc },
-            shape = RoundedCornerShape(16.dp),
-            color = VeloxColors.GlassCard.copy(alpha = 0.92f),
-            border = BorderStroke(1.dp, GlassCardBorderBrush),
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            ) {
-                Text(
-                    text = tr("Codice"),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                    color = VeloxColors.Cyan,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-        }
-
+        // Prominent 1-tap QR Scanner button right alongside the Spotlight bar
         Surface(
             onClick = onQrClick,
             modifier = Modifier
-                .size(52.dp)
+                .size(56.dp)
                 .semantics { contentDescription = scanQrDesc },
-            shape = RoundedCornerShape(16.dp),
-            color = VeloxColors.GlassCard,
+            shape = RoundedCornerShape(18.dp),
+            color = VeloxColors.GlassBase.copy(alpha = 0.84f),
             border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
         ) {
             Box(
@@ -4854,7 +5512,7 @@ private fun SearchAndQrRow(
             ) {
                 QrViewfinderIcon(
                     tint = VeloxColors.Cyan,
-                    modifier = Modifier.size(25.dp),
+                    modifier = Modifier.size(26.dp),
                 )
             }
         }
@@ -4871,14 +5529,15 @@ private fun PendingCloudFriendRequestsCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .background(FluentGlassFillBrush)
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -5057,15 +5716,16 @@ private fun UniversalConnectCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .background(FluentGlassFillBrush)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
@@ -5116,14 +5776,15 @@ private fun CloudPeerSearchCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(20.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, if (peer.online) GlassCardBorderActiveBrush else GlassCardBorderBrush),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .background(FluentGlassFillBrush)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -5436,39 +6097,63 @@ private fun DeviceHomeCard(
     connectEnabled: Boolean,
     onConnectClick: () -> Unit,
     onRemoveClick: (() -> Unit)?,
-    userTag: String? = null,
     isWakingThis: Boolean = false,
     onWakeClick: (() -> Unit)? = null,
 ) {
     val cardBorderBrush = if (isOnline) GlassCardBorderActiveBrush else GlassCardBorderBrush
-    val avatarTint = when {
-        !isOnline -> VeloxColors.TextMuted
-        isMobile -> VeloxColors.Violet
-        else -> VeloxColors.Cyan
-    }
+    val cardBaseColor by animateColorAsState(
+        targetValue = if (isOnline) {
+            VeloxColors.GlassBase.copy(alpha = 0.80f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.68f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "device_card_bg",
+    )
+    val cardBorderWidth by animateDpAsState(
+        targetValue = if (isOnline) 1.25.dp else 1.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "device_card_border_w",
+    )
+    val avatarTint by animateColorAsState(
+        targetValue = when {
+            !isOnline -> VeloxColors.TextMuted
+            isMobile -> VeloxColors.Violet
+            else -> VeloxColors.Cyan
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "device_avatar_tint",
+    )
+    val statusTextColor by animateColorAsState(
+        targetValue = if (isOnline) VeloxColors.Emerald else VeloxColors.TextMuted,
+        animationSpec = tween(durationMillis = 160),
+        label = "device_status_text",
+    )
     val showWakeAction = !isOnline && onWakeClick != null
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
-        border = BorderStroke(1.dp, cardBorderBrush),
+        shape = RoundedCornerShape(22.dp),
+        color = cardBaseColor,
+        border = BorderStroke(cardBorderWidth, cardBorderBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .background(if (isOnline) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                // Element 1: Clear device medallion icon (PC or Phone)
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .size(50.dp)
+                        .clip(RoundedCornerShape(15.dp))
                         .then(
                             if (isOnline) {
                                 Modifier
@@ -5476,15 +6161,15 @@ private fun DeviceHomeCard(
                                     .border(
                                         width = 1.dp,
                                         color = if (isMobile) VeloxColors.VioletBorder else VeloxColors.CyanBorder,
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(15.dp),
                                     )
                             } else {
                                 Modifier
-                                    .background(VeloxColors.ElevatedSurface)
+                                    .background(VeloxColors.GlassBase.copy(alpha = 0.84f))
                                     .border(
                                         width = 1.dp,
                                         brush = GlassCardBorderBrush,
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(15.dp),
                                     )
                             },
                         ),
@@ -5493,13 +6178,14 @@ private fun DeviceHomeCard(
                     DeviceOsIcon(
                         isMobile = isMobile,
                         tint = avatarTint,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(25.dp),
                     )
                 }
 
+                // Elements 2 & 3: Large crisp device name + simple Online/Offline status (zero IP/tag/tech badges)
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         text = name,
@@ -5521,19 +6207,10 @@ private fun DeviceHomeCard(
                         Text(
                             text = if (isOnline) tr("Online") else tr("Offline"),
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (isOnline) VeloxColors.Emerald else VeloxColors.TextMuted,
+                            color = statusTextColor,
                             maxLines = 1,
                             softWrap = false,
                         )
-                        if (!userTag.isNullOrBlank()) {
-                            Text(
-                                text = "· $userTag",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     }
                 }
 
@@ -5554,75 +6231,126 @@ private fun DeviceHomeCard(
                                     fontSize = 20.sp,
                                     fontWeight = FontWeight.Medium,
                                 ),
-                                color = VeloxColors.TextMuted,
+                                color = VeloxColors.TextMuted.copy(alpha = 0.78f),
                             )
                         }
                     }
                 }
             }
 
-            if (showWakeAction) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        onClick = { onWakeClick?.invoke() },
-                        enabled = connectEnabled && !isWakingThis && !isConnectingThis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, VeloxColors.AmberBorder),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VeloxColors.AmberContainer,
-                            contentColor = VeloxColors.Amber,
-                            disabledContainerColor = VeloxColors.AmberContainer.copy(alpha = 0.55f),
-                            disabledContentColor = VeloxColors.Amber.copy(alpha = 0.65f),
-                        ),
+            // Element 4: 1 SINGLE unmistakable CTA button (minHeight >= 48dp)
+            when {
+                isOnline -> {
+                    VeloxGradientCtaButton(
+                        label = if (isConnectingThis) tr("Connessione in corso...") else tr("Connetti"),
+                        loading = isConnectingThis,
+                        enabled = connectEnabled && !isConnectingThis,
+                        onClick = onConnectClick,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                showWakeAction -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (isWakingThis) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = VeloxColors.Amber,
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = tr("Avvio..."),
-                                maxLines = 1,
-                                softWrap = false,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
-                        } else {
-                            Text(
-                                text = tr("Accendi"),
-                                maxLines = 1,
-                                softWrap = false,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
+                        Button(
+                            onClick = { onWakeClick?.invoke() },
+                            enabled = connectEnabled && !isWakingThis && !isConnectingThis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, VeloxColors.AmberBorder),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.AmberContainer.copy(alpha = 0.88f),
+                                contentColor = VeloxColors.Amber,
+                                disabledContainerColor = VeloxColors.AmberContainer.copy(alpha = 0.50f),
+                                disabledContentColor = VeloxColors.Amber.copy(alpha = 0.65f),
+                            ),
+                        ) {
+                            if (isWakingThis) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(17.dp),
+                                    strokeWidth = 2.dp,
+                                    color = VeloxColors.Amber,
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = tr("Avvio..."),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            } else {
+                                Text(
+                                    text = tr("Accendi"),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onConnectClick,
+                            enabled = connectEnabled && !isConnectingThis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                                contentColor = VeloxColors.TextPrimary,
+                            ),
+                        ) {
+                            if (isConnectingThis) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = VeloxColors.Cyan,
+                                )
+                            } else {
+                                Text(
+                                    text = tr("Connetti"),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                            }
                         }
                     }
+                }
 
+                else -> {
                     Button(
                         onClick = onConnectClick,
-                        enabled = connectEnabled && !isConnectingThis && !isWakingThis,
+                        enabled = connectEnabled && !isConnectingThis,
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 52.dp),
+                            .fillMaxWidth()
+                            .heightIn(min = 50.dp),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = VeloxColors.ElevatedSurface,
+                            containerColor = VeloxColors.ElevatedSurface.copy(alpha = 0.86f),
                             contentColor = VeloxColors.TextPrimary,
                             disabledContainerColor = VeloxColors.SlateContainer,
                             disabledContentColor = VeloxColors.TextMuted,
@@ -5630,81 +6358,30 @@ private fun DeviceHomeCard(
                     ) {
                         if (isConnectingThis) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
                                 color = VeloxColors.Cyan,
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = tr("Connessione..."),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
-                        } else {
-                            Text(
-                                text = tr("Connetti"),
-                                maxLines = 1,
-                                softWrap = false,
+                                text = tr("Connessione in corso..."),
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                 ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Text(
+                                text = tr("Connetti"),
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                maxLines = 1,
                             )
                         }
-                    }
-                }
-            } else if (isOnline) {
-                VeloxGradientCtaButton(
-                    label = if (isConnectingThis) tr("Connessione...") else tr("Connetti"),
-                    loading = isConnectingThis,
-                    enabled = connectEnabled && !isConnectingThis,
-                    onClick = onConnectClick,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Button(
-                    onClick = onConnectClick,
-                    enabled = connectEnabled && !isConnectingThis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, GlassCardBorderBrush),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VeloxColors.ElevatedSurface,
-                        contentColor = VeloxColors.TextPrimary,
-                        disabledContainerColor = VeloxColors.SlateContainer,
-                        disabledContentColor = VeloxColors.TextMuted,
-                    ),
-                ) {
-                    if (isConnectingThis) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = VeloxColors.Cyan,
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = tr("Connessione..."),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                        )
-                    } else {
-                        Text(
-                            text = tr("Connetti"),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                        )
                     }
                 }
             }
@@ -5768,7 +6445,17 @@ private fun VeloxGradientCtaButton(
 
 @Composable
 private fun StatusDot(isOnline: Boolean) {
-    Canvas(modifier = Modifier.size(14.dp)) {
+    val dotSize by animateDpAsState(
+        targetValue = if (isOnline) 14.dp else 12.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "status_dot_size",
+    )
+    val dotColor by animateColorAsState(
+        targetValue = if (isOnline) VeloxColors.Emerald else VeloxColors.TextMuted,
+        animationSpec = tween(durationMillis = 160),
+        label = "status_dot_color",
+    )
+    Canvas(modifier = Modifier.size(dotSize)) {
         val outerR = size.minDimension / 2f
         if (isOnline) {
             drawCircle(
@@ -5780,13 +6467,13 @@ private fun StatusDot(isOnline: Boolean) {
                 radius = outerR,
             )
             drawCircle(
-                color = VeloxColors.Emerald,
+                color = dotColor,
                 radius = (outerR * 0.56f).coerceAtLeast(2f),
             )
         } else {
             val stroke = 1.6.dp.toPx()
             drawCircle(
-                color = VeloxColors.TextMuted,
+                color = dotColor,
                 radius = (outerR * 0.62f - stroke / 2f).coerceAtLeast(1.5f),
                 style = Stroke(width = stroke),
             )
@@ -5805,14 +6492,15 @@ private fun SearchTagRequestCard(
         onClick = onSendRequest,
         enabled = enabled && !isSearching,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .background(FluentGlassFillBrush)
+                .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
@@ -5860,7 +6548,7 @@ private fun SearchTagRequestCard(
             }
 
             VeloxGradientCtaButton(
-                label = if (isSearching) tr("Ricerca in corso...") else tr("Invia richiesta"),
+                label = if (isSearching) tr("Sto cercando il PC...") else tr("Invia richiesta"),
                 loading = isSearching,
                 enabled = enabled && !isSearching,
                 onClick = onSendRequest,
@@ -5874,40 +6562,42 @@ private fun SearchTagRequestCard(
 private fun EmptyDevicesState(
     isScanning: Boolean,
     onScanQrClick: () -> Unit,
-    onRefreshClick: () -> Unit,
+    onFindFriendClick: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(24.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 28.dp),
+                .background(FluentGlassFillBrush)
+                .padding(horizontal = 24.dp, vertical = 30.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(58.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .size(62.dp)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(DesktopIconGradient)
-                    .border(1.dp, VeloxColors.CyanBorder, RoundedCornerShape(16.dp)),
+                    .border(1.dp, VeloxColors.CyanBorder, RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 DeviceOsIcon(
                     isMobile = false,
                     tint = VeloxColors.Cyan,
-                    modifier = Modifier.size(30.dp),
+                    modifier = Modifier.size(31.dp),
                 )
             }
 
             Text(
-                text = if (isScanning) tr("Ricerca PC in corso...") else tr("Nessun PC trovato"),
+                text = tr("Nessun dispositivo ancora collegato"),
                 style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 18.sp,
+                    fontSize = 19.sp,
+                    lineHeight = 25.sp,
                     fontWeight = FontWeight.Bold,
                 ),
                 color = VeloxColors.TextPrimary,
@@ -5915,23 +6605,46 @@ private fun EmptyDevicesState(
             )
 
             Text(
-                text = tr("Apri Velox sul tuo PC per trovarlo automaticamente, oppure inquadra il suo QR Code."),
+                text = tr("Aggiungi un PC o telefono con il QR Code, oppure cerca un amico con Nome#12345."),
                 style = MaterialTheme.typography.bodyMedium,
                 color = VeloxColors.TextSecondary,
                 textAlign = TextAlign.Center,
             )
 
+            AnimatedVisibility(
+                visible = isScanning,
+                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = VeloxColors.Cyan,
+                    )
+                    Text(
+                        text = tr("Sto cercando il PC..."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.CyanOnContainer,
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
 
+            // Primary CTA 1: Aggiungi con QR
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(15.dp))
                     .background(VeloxCtaGradient)
-                    .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(14.dp))
+                    .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(15.dp))
                     .clickable(role = Role.Button, onClick = onScanQrClick)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Row(
@@ -5944,7 +6657,7 @@ private fun EmptyDevicesState(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = tr("Scansiona QR Code"),
+                        text = tr("Aggiungi con QR"),
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
@@ -5956,32 +6669,38 @@ private fun EmptyDevicesState(
                 }
             }
 
-            OutlinedButton(
-                onClick = onRefreshClick,
-                enabled = !isScanning,
+            // Secondary Glass CTA 2: Cerca amico (Nome#12345)
+            Surface(
+                onClick = onFindFriendClick,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                    .heightIn(min = 50.dp),
+                shape = RoundedCornerShape(15.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.82f),
+                border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
-                if (isScanning) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = VeloxColors.Cyan,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    SearchGlyphIcon(
+                        tint = VeloxColors.Cyan,
+                        modifier = Modifier.size(18.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = tr("Ricerca in corso..."),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.TextSecondary,
-                    )
-                } else {
-                    Text(
-                        text = tr("Cerca di nuovo"),
-                        style = MaterialTheme.typography.labelLarge,
+                        text = tr("Cerca amico (Nome#12345)"),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                         color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -5996,16 +6715,17 @@ private fun EmptySearchState(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .background(FluentGlassFillBrush)
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = trf("Nessun dispositivo trovato per «%s»", query),
@@ -6015,8 +6735,8 @@ private fun EmptySearchState(
             )
             OutlinedButton(
                 onClick = onClearSearch,
-                modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
+                shape = RoundedCornerShape(13.dp),
                 border = BorderStroke(1.dp, VeloxColors.CyanBorder),
             ) {
                 Text(
@@ -6045,13 +6765,14 @@ private fun PendingShareBanner(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = VeloxColors.CyanContainer,
-        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.CyanContainer.copy(alpha = 0.84f),
+        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -6100,13 +6821,14 @@ private fun FeedbackBanner(
     val closeNoticeDesc = tr("Chiudi avviso")
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = bg,
+        shape = RoundedCornerShape(16.dp),
+        color = bg.copy(alpha = 0.88f),
         border = BorderStroke(1.dp, border),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -6170,6 +6892,11 @@ private fun WaitingForPcApprovalDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                Text(
+                    text = tr("In attesa che l'altro dispositivo accetti..."),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = VeloxColors.CyanOnContainer,
+                )
                 val boldPrimary = SpanStyle(
                     fontWeight = FontWeight.Bold,
                     color = VeloxColors.TextPrimary,
@@ -6317,13 +7044,14 @@ private fun SettingsOverlayScreen(
     onRunSelfTest: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = VeloxColors.Obsidian,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .veloxAuroraBackground(),
     ) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
-            containerColor = VeloxColors.Obsidian,
+            containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets.safeDrawing,
         ) { innerPadding ->
             Box(
@@ -6332,14 +7060,14 @@ private fun SettingsOverlayScreen(
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     // Settings Header
                     val backToHomeDesc = tr("Torna alla Home")
@@ -6353,11 +7081,14 @@ private fun SettingsOverlayScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .semantics { contentDescription = backToHomeDesc },
-                            shape = RoundedCornerShape(14.dp),
-                            color = VeloxColors.SlateSurface,
-                            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            shape = RoundedCornerShape(15.dp),
+                            color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
                                     text = "←",
                                     style = MaterialTheme.typography.titleMedium.copy(
@@ -6695,18 +7426,31 @@ private fun SettingsOverlayScreen(
                     }
 
                     // PART 2: AVANZATE (COLLAPSED BY DEFAULT)
+                    val advToggleBg by animateColorAsState(
+                        targetValue = if (showAdvanced) {
+                            VeloxColors.GlassBase.copy(alpha = 0.86f)
+                        } else {
+                            VeloxColors.GlassBase.copy(alpha = 0.74f)
+                        },
+                        animationSpec = tween(durationMillis = 160),
+                        label = "settings_adv_bg",
+                    )
                     Surface(
                         onClick = onToggleAdvanced,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 52.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        color = VeloxColors.SlateSurface,
-                        border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            .heightIn(min = 54.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        color = advToggleBg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (showAdvanced) GlassCardBorderActiveBrush else GlassCardBorderBrush,
+                        ),
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .background(if (showAdvanced) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -6726,8 +7470,10 @@ private fun SettingsOverlayScreen(
 
                     AnimatedVisibility(
                         visible = showAdvanced,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                        enter = fadeIn(tween(160)) + expandVertically(tween(160)) +
+                            scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + shrinkVertically(tween(130)) +
+                            scaleOut(tween(130), targetScale = 0.96f),
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             // Quality, Codec, Chroma 4:4:4 & Stats HUD (default OFF)
@@ -7198,15 +7944,16 @@ private fun SettingsCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(20.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .background(FluentGlassFillBrush)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             content()
         }
@@ -7433,23 +8180,41 @@ private fun SegmentedOptionPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.88f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 160),
+        label = "seg_pill_bg",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
+        animationSpec = tween(durationMillis = 160),
+        label = "seg_pill_text",
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (selected) 1.dp else 0.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "seg_pill_border_w",
+    )
+
     Surface(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 40.dp),
-        shape = RoundedCornerShape(9.dp),
-        color = if (selected) VeloxColors.CyanContainer else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, VeloxColors.CyanBorder) else null,
+        modifier = modifier.heightIn(min = 42.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = bgColor,
+        border = if (selected) BorderStroke(borderWidth, GlassCardBorderActiveBrush) else null,
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier
+                .then(if (selected) Modifier.background(FluentGlassElevatedFillBrush) else Modifier)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 ),
-                color = if (selected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+                color = textColor,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,

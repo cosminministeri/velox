@@ -12,71 +12,98 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Obsidian Glass Studio design tokens for Velox v0.22.0+.
+ * Fluent Glass design tokens for Velox (coherent with Windows 11 Fluent Glass).
  */
 object VeloxColors {
-    // Obsidian Glass Studio canvas & layered surfaces
-    val Obsidian = Color(0xFF060A13)
-    val GlassCard = Color(0xFF0D1526)
+    // Deep atmospheric canvas & Fluent Glass layered surfaces
+    val Obsidian = Color(0xFF070B14)
+    val GlassBase = Color(0xFF0E1626)
+    val GlassSheen = Color.White.copy(alpha = 0.065f)
+    val GlassElevatedSheen = Color.White.copy(alpha = 0.095f)
+    val GlassCardTranslucent = Color(0xCC0E1626)
+
+    // Opaque-safe Fluent Glass surfaces (composited #0E1626 + 6.5% / 9.5% white sheen)
+    val GlassCard = Color(0xFF1A2232)
     val SlateSurface = GlassCard
-    val SlateContainer = Color(0xFF101A2F)
-    val ElevatedSurface = Color(0xFF131F36)
+    val SlateContainer = Color(0xFF131C2E)
+    val ElevatedSurface = Color(0xFF212B3D)
     val SlateElevated = ElevatedSurface
 
-    // Borders & luminous top-rim highlights
-    val SlateBorder = Color(0xFF1E2E4A)
-    val SlateBorderSubtle = Color(0xFF17243B)
-    val LuminousTopRim = Color(0xFF2A4066)
-    val GlassHighlight = Color(0x1FFFFFFF)
+    // Subtle 1dp borders & luminous top-highlight rim (White 18% -> 6%)
+    val GlassBorderTop = Color.White.copy(alpha = 0.18f)
+    val GlassBorderMid = Color.White.copy(alpha = 0.10f)
+    val GlassBorderBottom = Color.White.copy(alpha = 0.06f)
+    val SlateBorder = Color(0xFF25344E)
+    val SlateBorderSubtle = Color(0xFF1A273E)
+    val LuminousTopRim = Color(0xFF354A6D)
+    val GlassHighlight = Color.White.copy(alpha = 0.18f)
 
     // Electric Cyan & Hyper Blue flagship accents
     val Cyan = Color(0xFF00D4FF)
     val HyperBlue = Color(0xFF2563EB)
     val Sky = Color(0xFF0EA5E9)
     val CyanDeep = Color(0xFF03121C)
-    val CyanContainer = Color(0xFF0A2438)
-    val CyanBorder = Color(0xFF165275)
-    val CyanOnContainer = Color(0xFFB8F2FF)
+    val CyanContainer = Color(0xFF0B253A)
+    val CyanBorder = Color(0xFF1B5B82)
+    val CyanOnContainer = Color(0xFFC2F4FF)
     val CyanGlow = Color(0x2E00D4FF)
 
     // Violet Mobile & Indigo accents
     val Violet = Color(0xFF8B5CF6)
-    val VioletContainer = Color(0xFF1B153A)
-    val VioletBorder = Color(0xFF3E307D)
-    val VioletOnContainer = Color(0xFFDDD6FE)
+    val VioletContainer = Color(0xFF1E173E)
+    val VioletBorder = Color(0xFF47378C)
+    val VioletOnContainer = Color(0xFFE3DCFE)
 
     val Indigo = Color(0xFF818CF8)
-    val IndigoContainer = Color(0xFF161C3B)
-    val IndigoBorder = Color(0xFF313B75)
+    val IndigoContainer = Color(0xFF181F40)
+    val IndigoBorder = Color(0xFF364282)
 
-    // Typography hierarchy (WCAG AA+ on Obsidian & GlassCard)
-    val TextPrimary = Color(0xFFF3F7FC)
-    val TextSecondary = Color(0xFF94A6C2)
-    val TextMuted = Color(0xFF8FA3BC)
+    // Typography hierarchy (WCAG AA+ on #070B14 & Fluent Glass surfaces)
+    val TextPrimary = Color(0xFFF5F8FD)
+    val TextSecondary = Color(0xFFA2B3CD)
+    val TextMuted = Color(0xFF8EA1BD)
 
     // Semantic status colors
     val Emerald = Color(0xFF10B981)
-    val EmeraldGlow = Color(0x4D10B981)
-    val EmeraldContainer = Color(0xFF08261E)
-    val EmeraldBorder = Color(0xFF135443)
-    val EmeraldOnContainer = Color(0xFFD1FAE5)
+    val EmeraldGlow = Color(0x5210B981)
+    val EmeraldContainer = Color(0xFF092A21)
+    val EmeraldBorder = Color(0xFF17614E)
+    val EmeraldOnContainer = Color(0xFFD6FBEB)
 
     val Amber = Color(0xFFF59E0B)
-    val AmberContainer = Color(0xFF291D07)
-    val AmberBorder = Color(0xFF5C400B)
+    val AmberContainer = Color(0xFF2D2009)
+    val AmberBorder = Color(0xFF69490F)
 
     val Rose = Color(0xFFF43F5E)
-    val RoseContainer = Color(0xFF2D1019)
-    val RoseBorder = Color(0xFF631E31)
-    val RoseOnContainer = Color(0xFFFFD1DA)
+    val RoseContainer = Color(0xFF31121D)
+    val RoseBorder = Color(0xFF6E2238)
+    val RoseOnContainer = Color(0xFFFFD6DF)
 }
 
-/** Deep vertical obsidian canvas gradient for root surfaces. */
+/** Deep vertical Fluent Glass canvas gradient for root surfaces (#070B14). */
 val ObsidianCanvasBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF060A13),
-        Color(0xFF080E1B),
-        Color(0xFF060A13),
+        Color(0xFF070B14),
+        Color(0xFF0A1120),
+        Color(0xFF070B14),
+    ),
+)
+
+/** Translucent Fluent Glass surface sheen (~6.5% white top-lit overlay on #0E1626). */
+val FluentGlassFillBrush: Brush = Brush.verticalGradient(
+    colors = listOf(
+        Color.White.copy(alpha = 0.080f),
+        Color.White.copy(alpha = 0.065f),
+        Color.White.copy(alpha = 0.045f),
+    ),
+)
+
+/** Elevated Fluent Glass surface sheen (~9.5% white top-lit overlay on #0E1626). */
+val FluentGlassElevatedFillBrush: Brush = Brush.verticalGradient(
+    colors = listOf(
+        Color.White.copy(alpha = 0.115f),
+        Color.White.copy(alpha = 0.095f),
+        Color.White.copy(alpha = 0.070f),
     ),
 )
 
@@ -96,21 +123,21 @@ val VeloxCtaDisabledGradient: Brush = Brush.horizontalGradient(
     ),
 )
 
-/** Subtle luminous top-rim glass card border brush. */
+/** Subtle 1dp Fluent Glass border with luminous top highlight (White 18% -> 6%). */
 val GlassCardBorderBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        VeloxColors.LuminousTopRim,
-        VeloxColors.SlateBorder,
-        VeloxColors.SlateBorderSubtle,
+        VeloxColors.GlassBorderTop,
+        VeloxColors.GlassBorderMid,
+        VeloxColors.GlassBorderBottom,
     ),
 )
 
-/** Active / online glass card border with soft cyan top-rim sheen. */
+/** Active / online Fluent Glass border with soft cyan-white top-rim sheen. */
 val GlassCardBorderActiveBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        VeloxColors.Cyan.copy(alpha = 0.56f),
-        VeloxColors.CyanBorder,
-        VeloxColors.SlateBorder,
+        VeloxColors.Cyan.copy(alpha = 0.52f),
+        Color.White.copy(alpha = 0.16f),
+        VeloxColors.Cyan.copy(alpha = 0.16f),
     ),
 )
 
@@ -186,13 +213,13 @@ private val VeloxTypography = Typography(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
-        lineHeight = 20.sp,
+        lineHeight = 21.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 17.sp,
+        lineHeight = 18.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,

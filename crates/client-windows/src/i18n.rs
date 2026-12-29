@@ -37,6 +37,8 @@ fn lookup(italian: &str) -> Option<&'static str> {
         "CONTROLLI RAPIDI" => "QUICK CONTROLS",
         "Adatta" => "Match",
         "Muto" => "Muted",
+        "Mouse Relativo (Ctrl+Shift+R)" => "Relative Mouse (Ctrl+Shift+R)",
+        "Tasti Immersivi (Ctrl+Shift+I)" => "Immersive Keys (Ctrl+Shift+I)",
         "Microfono" => "Microphone",
         "Nitidezza 4:4:4" => "Sharpness 4:4:4",
         "Schermo Nero PC (Privacy)" => "Blank Host Screen (Privacy)",
@@ -137,6 +139,7 @@ fn lookup(italian: &str) -> Option<&'static str> {
         "Laser disattivato" => "Laser disabled",
         "✓ Riconnesso automaticamente" => "✓ Reconnected automatically",
         "Riconnessione annullata" => "Reconnection cancelled",
+        "Esc · annulla" => "Esc · cancel",
         "Connessione persa: riconnessione non riuscita" => {
             "Connection lost: reconnection failed"
         }
@@ -198,6 +201,15 @@ mod tests {
             assert_eq!(tr("Disconnetti"), "Disconnect");
             assert_eq!(tr("QUALITÀ"), "QUALITY");
             assert_eq!(tr("Microfono"), "Microphone");
+            assert_eq!(
+                tr("Mouse Relativo (Ctrl+Shift+R)"),
+                "Relative Mouse (Ctrl+Shift+R)"
+            );
+            assert_eq!(
+                tr("Tasti Immersivi (Ctrl+Shift+I)"),
+                "Immersive Keys (Ctrl+Shift+I)"
+            );
+            assert_eq!(tr("Esc · annulla"), "Esc · cancel");
             assert_eq!(tr("Nitidezza 4:4:4"), "Sharpness 4:4:4");
             assert_eq!(tr("Schermo Nero PC (Privacy)"), "Blank Host Screen (Privacy)");
             assert_eq!(

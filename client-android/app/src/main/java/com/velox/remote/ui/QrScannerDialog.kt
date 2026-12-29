@@ -36,11 +36,16 @@ import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -112,6 +117,8 @@ import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import com.velox.remote.i18n.tr
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
@@ -343,8 +350,8 @@ fun QrScannerDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = VeloxColors.GlassCard.copy(alpha = 0.86f),
+                    shape = RoundedCornerShape(22.dp),
+                    color = VeloxColors.GlassBase.copy(alpha = 0.82f),
                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
                     Text(
@@ -353,7 +360,9 @@ fun QrScannerDialog(
                         color = VeloxColors.TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .background(FluentGlassFillBrush)
+                            .padding(horizontal = 16.dp, vertical = 11.dp),
                     )
                 }
 
@@ -367,6 +376,24 @@ fun QrScannerDialog(
                         } else {
                             tr("Attiva torcia")
                         }
+                        val flashBg by animateColorAsState(
+                            targetValue = if (flashEnabled) {
+                                VeloxColors.CyanContainer.copy(alpha = 0.90f)
+                            } else {
+                                VeloxColors.GlassBase.copy(alpha = 0.82f)
+                            },
+                            animationSpec = tween(durationMillis = 160),
+                            label = "qr_flash_bg",
+                        )
+                        val flashTextColor by animateColorAsState(
+                            targetValue = if (flashEnabled) {
+                                VeloxColors.CyanOnContainer
+                            } else {
+                                VeloxColors.TextPrimary
+                            },
+                            animationSpec = tween(durationMillis = 160),
+                            label = "qr_flash_text",
+                        )
                         Surface(
                             onClick = { controller.toggleTorch() },
                             modifier = Modifier
@@ -374,28 +401,22 @@ fun QrScannerDialog(
                                 .widthIn(min = 48.dp)
                                 .semantics { contentDescription = torchDesc },
                             shape = RoundedCornerShape(24.dp),
-                            color = if (flashEnabled) {
-                                VeloxColors.CyanContainer.copy(alpha = 0.94f)
-                            } else {
-                                VeloxColors.GlassCard.copy(alpha = 0.86f)
-                            },
+                            color = flashBg,
                             border = BorderStroke(
                                 width = 1.dp,
                                 brush = if (flashEnabled) GlassCardBorderActiveBrush else GlassCardBorderBrush,
                             ),
                         ) {
                             Box(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                modifier = Modifier
+                                    .background(if (flashEnabled) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = if (flashEnabled) "Flash ON" else "Flash",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = if (flashEnabled) {
-                                        VeloxColors.CyanOnContainer
-                                    } else {
-                                        VeloxColors.TextPrimary
-                                    },
+                                    color = flashTextColor,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -414,11 +435,13 @@ fun QrScannerDialog(
                             .widthIn(min = 48.dp)
                             .semantics { contentDescription = closeScannerDesc },
                         shape = RoundedCornerShape(24.dp),
-                        color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                        color = VeloxColors.GlassBase.copy(alpha = 0.84f),
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .background(FluentGlassFillBrush)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -450,8 +473,8 @@ fun QrScannerDialog(
                 ) {
                     AnimatedVisibility(
                         visible = showInvalidHint,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -469,8 +492,8 @@ fun QrScannerDialog(
                     }
 
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                        shape = RoundedCornerShape(18.dp),
+                        color = VeloxColors.GlassBase.copy(alpha = 0.84f),
                         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                     ) {
                         Text(
@@ -478,14 +501,23 @@ fun QrScannerDialog(
                             style = MaterialTheme.typography.bodyMedium,
                             color = VeloxColors.TextPrimary,
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .background(FluentGlassFillBrush)
+                                .padding(horizontal = 18.dp, vertical = 11.dp),
                         )
                     }
                 }
             }
 
             // Permission denied card
-            if (!hasCameraPermission) {
+            AnimatedVisibility(
+                visible = !hasCameraPermission,
+                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+            ) {
                 ScannerFallbackCard(
                     title = tr("Fotocamera necessaria"),
                     body = tr("Consenti la fotocamera per inquadrare il QR Code del PC, oppure cerca il PC per nome dalla Home."),
@@ -510,15 +542,24 @@ fun QrScannerDialog(
                         controller.stop()
                         latestOnDismiss()
                     },
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .windowInsetsPadding(WindowInsets.safeDrawing),
                 )
-            } else if (cameraError != null) {
-                // Camera hardware / busy fallback card
+            }
+
+            // Camera hardware / busy fallback card
+            var lastCameraError by remember { mutableStateOf("") }
+            val currentCameraError = cameraError
+            if (currentCameraError != null) lastCameraError = currentCameraError
+            AnimatedVisibility(
+                visible = hasCameraPermission && currentCameraError != null,
+                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+            ) {
                 ScannerFallbackCard(
                     title = tr("Fotocamera non disponibile"),
-                    body = cameraError.orEmpty(),
+                    body = currentCameraError ?: lastCameraError,
                     primaryLabel = tr("Riprova"),
                     onPrimaryClick = {
                         cameraError = null
@@ -528,9 +569,6 @@ fun QrScannerDialog(
                         controller.stop()
                         latestOnDismiss()
                     },
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .windowInsetsPadding(WindowInsets.safeDrawing),
                 )
             }
         }
@@ -626,14 +664,15 @@ private fun ScannerFallbackCard(
             .padding(24.dp)
             .fillMaxWidth()
             .widthIn(max = 400.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassCard,
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.90f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .background(FluentGlassElevatedFillBrush)
+                .padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
@@ -655,11 +694,11 @@ private fun ScannerFallbackCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                    shape = RoundedCornerShape(13.dp),
+                    border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = VeloxColors.Obsidian,
+                        containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
                         contentColor = VeloxColors.TextPrimary,
                     ),
                 ) {
@@ -674,8 +713,9 @@ private fun ScannerFallbackCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(13.dp))
                         .background(VeloxCtaGradient)
+                        .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(13.dp))
                         .clickable(role = Role.Button, onClick = onPrimaryClick)
                         .padding(horizontal = 12.dp, vertical = 12.dp),
                     contentAlignment = Alignment.Center,

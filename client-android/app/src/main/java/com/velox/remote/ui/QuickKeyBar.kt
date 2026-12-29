@@ -21,9 +21,14 @@ import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -90,6 +95,8 @@ import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.PcKey
 import com.velox.remote.input.TouchControllerState
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
@@ -162,6 +169,10 @@ fun QuickControlsPanel(
     var pcActionsExpanded by remember(hostPlatform) { mutableStateOf(false) }
     var clipboardHistoryExpanded by remember { mutableStateOf(false) }
     var pendingPowerAction by remember(hostPlatform) { mutableStateOf<FfiRemotePowerAction?>(null) }
+    var lastPendingPowerAction by remember(hostPlatform) { mutableStateOf<FfiRemotePowerAction?>(null) }
+    if (pendingPowerAction != null) {
+        lastPendingPowerAction = pendingPowerAction
+    }
     var advancedExpanded by remember { mutableStateOf(false) }
     val clipboardHistory by ClipboardHistoryStore.items.collectAsState()
 
@@ -191,15 +202,16 @@ fun QuickControlsPanel(
             .fillMaxWidth()
             .widthIn(max = 396.dp),
         shape = RoundedCornerShape(22.dp),
-        color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+        color = VeloxColors.GlassBase.copy(alpha = 0.90f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .verticalScroll(rememberScrollState())
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
             // Panel header: Host name + active mode subtitle + optional Zoom reset + Close button
             Row(
@@ -259,10 +271,13 @@ fun QuickControlsPanel(
                         .size(48.dp)
                         .semantics { contentDescription = closeQuickControlsDesc },
                     shape = CircleShape,
-                    color = VeloxColors.ElevatedSurface,
+                    color = VeloxColors.GlassBase.copy(alpha = 0.84f),
                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier.background(FluentGlassElevatedFillBrush),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
                             text = "✕",
                             style = MaterialTheme.typography.labelLarge,
@@ -472,8 +487,10 @@ fun QuickControlsPanel(
 
             AnimatedVisibility(
                 visible = keysExpanded,
-                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                enter = fadeIn(tween(160)) + expandVertically(tween(160), expandFrom = Alignment.Top) +
+                    scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + shrinkVertically(tween(130), shrinkTowards = Alignment.Top) +
+                    scaleOut(tween(130), targetScale = 0.96f),
             ) {
                 if (hostPlatform == FfiPlatform.ANDROID) {
                     Row(
@@ -614,16 +631,24 @@ fun QuickControlsPanel(
 
                 AnimatedVisibility(
                     visible = pcActionsExpanded,
-                    enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-                    exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                    enter = fadeIn(tween(160)) + expandVertically(tween(160), expandFrom = Alignment.Top) +
+                        scaleIn(tween(160), initialScale = 0.96f),
+                    exit = fadeOut(tween(130)) + shrinkVertically(tween(130), shrinkTowards = Alignment.Top) +
+                        scaleOut(tween(130), targetScale = 0.96f),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FluentGlassFillBrush)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                         Text(
                             text = "Media",
                             style = MaterialTheme.typography.labelLarge,
@@ -892,10 +917,12 @@ fun QuickControlsPanel(
 
                         AnimatedVisibility(
                             visible = pendingPowerAction != null,
-                            enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-                            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                            enter = fadeIn(tween(160)) + expandVertically(tween(160), expandFrom = Alignment.Top) +
+                                scaleIn(tween(160), initialScale = 0.96f),
+                            exit = fadeOut(tween(130)) + shrinkVertically(tween(130), shrinkTowards = Alignment.Top) +
+                                scaleOut(tween(130), targetScale = 0.96f),
                         ) {
-                            val action = pendingPowerAction
+                            val action = pendingPowerAction ?: lastPendingPowerAction
                             if (action != null) {
                                 val isSleep = action == FfiRemotePowerAction.SLEEP
                                 val promptText = if (isSleep) {
@@ -990,6 +1017,7 @@ fun QuickControlsPanel(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
@@ -1012,16 +1040,24 @@ fun QuickControlsPanel(
 
             AnimatedVisibility(
                 visible = clipboardHistoryExpanded,
-                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                enter = fadeIn(tween(160)) + expandVertically(tween(160), expandFrom = Alignment.Top) +
+                    scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + shrinkVertically(tween(130), shrinkTowards = Alignment.Top) +
+                    scaleOut(tween(130), targetScale = 0.96f),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FluentGlassFillBrush)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                     if (visibleClipboardHistory.isEmpty()) {
                         Text(
                             text = tr("Nessun appunto recente"),
@@ -1169,6 +1205,7 @@ fun QuickControlsPanel(
                             }
                         }
                     }
+                    }
                 }
             }
 
@@ -1186,16 +1223,24 @@ fun QuickControlsPanel(
 
             AnimatedVisibility(
                 visible = advancedExpanded,
-                enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
-                exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top),
+                enter = fadeIn(tween(160)) + expandVertically(tween(160), expandFrom = Alignment.Top) +
+                    scaleIn(tween(160), initialScale = 0.96f),
+                exit = fadeOut(tween(130)) + shrinkVertically(tween(130), shrinkTowards = Alignment.Top) +
+                    scaleOut(tween(130), targetScale = 0.96f),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(VeloxColors.SlateSurface, RoundedCornerShape(14.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FluentGlassFillBrush)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                     Text(
                         text = tr("Qualità video"),
                         style = MaterialTheme.typography.labelLarge,
@@ -1269,6 +1314,7 @@ fun QuickControlsPanel(
                                 ),
                             )
                         }
+                    }
                     }
                 }
             }
@@ -1355,13 +1401,14 @@ fun CompactImeInputBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+        shape = RoundedCornerShape(18.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(FluentGlassFillBrush)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2284,61 +2331,88 @@ private fun QuickActionTile(
     showIndicatorDot: Boolean = false,
     trailingBadgeText: String? = null,
 ) {
-    val containerColor: Color
-    val borderColor: Color
-    val titleColor: Color
-    val subtitleColor: Color
+    val targetContainerColor: Color
+    val targetBorderColor: Color
+    val targetTitleColor: Color
+    val targetSubtitleColor: Color
     val dotColor: Color
     when {
         isLiveDanger -> {
-            containerColor = VeloxColors.RoseContainer
-            borderColor = VeloxColors.RoseBorder
-            titleColor = VeloxColors.RoseOnContainer
-            subtitleColor = VeloxColors.Rose.copy(alpha = 0.90f)
+            targetContainerColor = VeloxColors.RoseContainer.copy(alpha = 0.88f)
+            targetBorderColor = VeloxColors.RoseBorder
+            targetTitleColor = VeloxColors.RoseOnContainer
+            targetSubtitleColor = VeloxColors.Rose.copy(alpha = 0.90f)
             dotColor = VeloxColors.Rose
         }
 
         isWarning -> {
-            containerColor = VeloxColors.AmberContainer
-            borderColor = VeloxColors.AmberBorder
-            titleColor = VeloxColors.Amber
-            subtitleColor = VeloxColors.Amber.copy(alpha = 0.82f)
+            targetContainerColor = VeloxColors.AmberContainer.copy(alpha = 0.88f)
+            targetBorderColor = VeloxColors.AmberBorder
+            targetTitleColor = VeloxColors.Amber
+            targetSubtitleColor = VeloxColors.Amber.copy(alpha = 0.82f)
             dotColor = VeloxColors.Amber
         }
 
         active -> {
-            containerColor = VeloxColors.CyanContainer
-            borderColor = VeloxColors.CyanBorder
-            titleColor = VeloxColors.CyanOnContainer
-            subtitleColor = VeloxColors.CyanOnContainer.copy(alpha = 0.78f)
+            targetContainerColor = VeloxColors.CyanContainer.copy(alpha = 0.82f)
+            targetBorderColor = VeloxColors.CyanBorder
+            targetTitleColor = VeloxColors.CyanOnContainer
+            targetSubtitleColor = VeloxColors.CyanOnContainer.copy(alpha = 0.80f)
             dotColor = VeloxColors.Cyan
         }
 
         else -> {
-            containerColor = VeloxColors.SlateContainer
-            borderColor = VeloxColors.SlateBorder
-            titleColor = VeloxColors.TextPrimary
-            subtitleColor = VeloxColors.TextSecondary
+            targetContainerColor = VeloxColors.GlassBase.copy(alpha = 0.78f)
+            targetBorderColor = VeloxColors.SlateBorder
+            targetTitleColor = VeloxColors.TextPrimary
+            targetSubtitleColor = VeloxColors.TextSecondary
             dotColor = VeloxColors.Cyan
         }
     }
 
+    val containerColor by animateColorAsState(
+        targetValue = targetContainerColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_tile_bg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_tile_border",
+    )
+    val titleColor by animateColorAsState(
+        targetValue = targetTitleColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_tile_title",
+    )
+    val subtitleColor by animateColorAsState(
+        targetValue = targetSubtitleColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_tile_subtitle",
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (active || isLiveDanger || isWarning) 1.25.dp else 1.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_tile_border_w",
+    )
+
     Surface(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 54.dp),
-        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.heightIn(min = 56.dp),
+        shape = RoundedCornerShape(15.dp),
         color = containerColor,
         border = if (!isLiveDanger && !isWarning && !active) {
-            BorderStroke(1.dp, GlassCardBorderBrush)
+            BorderStroke(borderWidth, GlassCardBorderBrush)
         } else if (active && !isLiveDanger && !isWarning) {
-            BorderStroke(1.dp, GlassCardBorderActiveBrush)
+            BorderStroke(borderWidth, GlassCardBorderActiveBrush)
         } else {
-            BorderStroke(1.dp, borderColor)
+            BorderStroke(borderWidth, borderColor)
         },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(if (active) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -2395,22 +2469,38 @@ private fun PanelSectionToggleRow(
     expanded: Boolean,
     onClick: () -> Unit,
 ) {
+    val containerColor by animateColorAsState(
+        targetValue = if (expanded) {
+            VeloxColors.GlassBase.copy(alpha = 0.86f)
+        } else {
+            VeloxColors.GlassBase.copy(alpha = 0.68f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "section_toggle_bg",
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (expanded) 1.25.dp else 1.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "section_toggle_border_w",
+    )
+
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = VeloxColors.ElevatedSurface.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
         border = BorderStroke(
-            width = 1.dp,
+            width = borderWidth,
             brush = if (expanded) GlassCardBorderActiveBrush else GlassCardBorderBrush,
         ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .background(if (expanded) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -2451,35 +2541,51 @@ private fun QuickKeyChip(
     isDanger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val containerColor: Color
-    val borderColor: Color
-    val textColor: Color
+    val targetContainerColor: Color
+    val targetBorderColor: Color
+    val targetTextColor: Color
     when {
         isDanger -> {
-            containerColor = VeloxColors.RoseContainer
-            borderColor = VeloxColors.RoseBorder
-            textColor = VeloxColors.RoseOnContainer
+            targetContainerColor = VeloxColors.RoseContainer
+            targetBorderColor = VeloxColors.RoseBorder
+            targetTextColor = VeloxColors.RoseOnContainer
         }
 
         active -> {
-            containerColor = VeloxColors.CyanContainer
-            borderColor = VeloxColors.Cyan
-            textColor = VeloxColors.CyanOnContainer
+            targetContainerColor = VeloxColors.CyanContainer
+            targetBorderColor = VeloxColors.Cyan
+            targetTextColor = VeloxColors.CyanOnContainer
         }
 
         else -> {
-            containerColor = VeloxColors.SlateContainer
-            borderColor = VeloxColors.SlateBorder
-            textColor = VeloxColors.TextPrimary
+            targetContainerColor = VeloxColors.GlassBase.copy(alpha = 0.80f)
+            targetBorderColor = VeloxColors.SlateBorder
+            targetTextColor = VeloxColors.TextPrimary
         }
     }
+
+    val containerColor by animateColorAsState(
+        targetValue = targetContainerColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_chip_bg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_chip_border",
+    )
+    val textColor by animateColorAsState(
+        targetValue = targetTextColor,
+        animationSpec = tween(durationMillis = 160),
+        label = "quick_chip_text",
+    )
 
     Surface(
         onClick = onClick,
         modifier = Modifier
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(11.dp),
         color = containerColor,
         border = if (!isDanger && !active) {
             BorderStroke(1.dp, GlassCardBorderBrush)
@@ -2488,7 +2594,9 @@ private fun QuickKeyChip(
         },
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            modifier = Modifier
+                .background(if (active) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

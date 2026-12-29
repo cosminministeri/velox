@@ -21,9 +21,18 @@ pub use abr::QualityProfile;
 pub use audio::{OpusAudioDecoder, OpusAudioEncoder, OpusMonoDecoder, OpusMonoEncoder};
 pub use protocol::{
     decode_gamepad_datagram, decode_mic_datagram, encode_gamepad_datagram, encode_mic_datagram,
-    ChromaMode, CodecId, CursorShapeData, GamepadState, GAMEPAD_DATAGRAM_LEN,
-    GAMEPAD_DATAGRAM_MAGIC, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM, MAX_GAMEPAD_CONTROLLERS,
-    MAX_MIC_DATAGRAM_LEN, MAX_MIC_OPUS_BYTES, MIC_DATAGRAM_HEADER_LEN, MIC_DATAGRAM_MAGIC,
+    AetherClipboardPayload, AetherDeviceTelemetry, AetherFileTransferAction,
+    AetherFileTransferControl, AetherKvmAction, AetherKvmControl, AetherKvmEdge,
+    AetherMediaControl, AetherMediaPlaybackState, AetherNetworkKind, AetherNotificationAction,
+    AetherNotificationBridge, AetherRemoteInputControl, AetherRemoteInputMode,
+    AetherRezumeHandoff, AetherRezumeKind, ChromaMode, CodecId, CursorShapeData, GamepadState,
+    AETHER_CONTROL_SCHEMA_VERSION, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC,
+    MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_ARTIST_BYTES, MAX_AETHER_CLIPBOARD_UTF8_BYTES,
+    MAX_AETHER_ID_BYTES, MAX_AETHER_KVM_MONITORS, MAX_AETHER_MIME_BYTES,
+    MAX_AETHER_NOTIFICATION_BODY_BYTES, MAX_AETHER_PACKAGE_NAME_BYTES, MAX_AETHER_REPLY_TEXT_BYTES,
+    MAX_AETHER_REZUME_PAYLOAD_BYTES, MAX_AETHER_ROOT_NAME_BYTES, MAX_AETHER_TITLE_BYTES,
+    MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM, MAX_GAMEPAD_CONTROLLERS, MAX_MIC_DATAGRAM_LEN,
+    MAX_MIC_OPUS_BYTES, MIC_DATAGRAM_HEADER_LEN, MIC_DATAGRAM_MAGIC,
 };
 pub use transport::{
     bind_dual_stack_udp, derive_relay_session_token, resolve_canonical_relay_token, AccessLevel,

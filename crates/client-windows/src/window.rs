@@ -1103,6 +1103,7 @@ mod win_impl {
     pub const WM_APP_CLEAR_CURSOR: u32 = WM_USER + 16;
     pub const WM_APP_LASER_PING: u32 = WM_USER + 17;
     const WM_APP_TOGGLE_LASER: u32 = WM_USER + 18;
+    const WM_APP_OVERLAY_ANIM_WAKE: u32 = WM_USER + 19;
 
     const SHORTCUT_BIT_CAD: u16 = 1 << 0;
     const SHORTCUT_BIT_CLOSE: u16 = 1 << 1;
@@ -1128,6 +1129,10 @@ mod win_impl {
     const TIMER_LASER_ANIM_ID: usize = 2;
     /// ~30 fps pulse animation tick enabled ONLY while >= 1 co-op laser ping is active.
     const TIMER_LASER_ANIM_MS: u32 = 33;
+    const TIMER_OVERLAY_ANIM_ID: usize = 3;
+    /// ~60 fps Fluent Glass micro-animation tick enabled ONLY while `overlay.is_animating()` is
+    /// true, and killed immediately on settle/minimize/destroy (0.0% CPU when idle).
+    const TIMER_OVERLAY_ANIM_MS: u32 = 16;
 
     /// RAII wrapper for a Win32 `HCURSOR` built via `CreateIconIndirect` (ZERO GDI handle leaks).
     struct OwnedHcursor(HCURSOR);
@@ -1866,6 +1871,7 @@ mod win_impl {
         chroma_mode: ChromaMode,
         laser_mode_enabled: bool,
         laser_timer_active: bool,
+        overlay_anim_timer_active: bool,
         resolution_choice: OverlayResolutionChoice,
         has_focus: bool,
         keyboard_hook: Option<KeyboardHookGuard>,
@@ -2207,19 +2213,78 @@ mod win_impl {
         }
     }
 
+    #[inline]
+    fn apply_overlay_anim_timer(hwnd: HWND, should_run: bool, was_active: bool) {
+        if should_run && !was_active {
+            let _ = unsafe { SetTimer(hwnd, TIMER_OVERLAY_ANIM_ID, TIMER_OVERLAY_ANIM_MS, None) };
+        } else if !should_run && was_active {
+            let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
+        }
+    }
+
+    /// Arms or kills the on-demand 16ms overlay micro-animation timer (Quiet-When-Idle).
+    fn sync_overlay_anim_timer(hwnd: HWND) {
+        let ctx = with_state(hwnd, |state| {
+            let animating = state
+                .overlay
+                .as_ref()
+                .is_some_and(NativeOverlay::is_animating);
+            (animating, state.overlay_anim_timer_active)
+        });
+        if let Some((animating, was_active)) = ctx {
+            apply_overlay_anim_timer(hwnd, animating, was_active);
+            if animating != was_active {
+                let _ = with_state_mut(hwnd, |state| {
+                    state.overlay_anim_timer_active = animating;
+                });
+            }
+        }
+    }
+
+    /// Advances active 150ms Fluent Glass micro-animations and kills the 16ms timer immediately
+    /// once settled or hidden (0.0% CPU when idle).
+    fn tick_overlay_animation(hwnd: HWND) {
+        let ctx = with_state_mut(hwnd, |state| {
+            let overlay = state.overlay.take()?;
+            Some((overlay, state.overlay_anim_timer_active))
+        })
+        .flatten();
+
+        let Some((mut overlay, was_active)) = ctx else {
+            let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
+            let _ = with_state_mut(hwnd, |state| {
+                state.overlay_anim_timer_active = false;
+            });
+            return;
+        };
+
+        let still_animating = overlay.tick_animation(std::time::Instant::now());
+        apply_overlay_anim_timer(hwnd, still_animating, was_active);
+
+        let _ = with_state_mut(hwnd, |state| {
+            state.overlay_anim_timer_active = still_animating;
+            if state.overlay.is_none() {
+                state.overlay = Some(overlay);
+            }
+        });
+    }
+
     /// Updates and repaints the native Direct2D overlay without holding `RefCell<WindowState>`
     /// across Win32 calls.
     fn sync_overlay(hwnd: HWND) {
         let ctx = with_state_mut(hwnd, |state| {
             let overlay = state.overlay.take()?;
             let vm = build_overlay_vm(state);
-            Some((overlay, vm))
+            Some((overlay, vm, state.overlay_anim_timer_active))
         })
         .flatten();
 
-        if let Some((mut overlay, vm)) = ctx {
+        if let Some((mut overlay, vm, was_timer_active)) = ctx {
             overlay.update(vm);
+            let animating = overlay.is_animating();
+            apply_overlay_anim_timer(hwnd, animating, was_timer_active);
             let _ = with_state_mut(hwnd, |state| {
+                state.overlay_anim_timer_active = animating;
                 if state.overlay.is_none() {
                     state.overlay = Some(overlay);
                 }
@@ -2245,10 +2310,17 @@ mod win_impl {
     }
 
     fn reposition_overlay_only(hwnd: HWND) {
-        let overlay_opt = with_state_mut(hwnd, |state| state.overlay.take()).flatten();
-        if let Some(overlay) = overlay_opt {
+        let ctx = with_state_mut(hwnd, |state| {
+            let overlay = state.overlay.take()?;
+            Some((overlay, state.overlay_anim_timer_active))
+        })
+        .flatten();
+        if let Some((overlay, was_timer_active)) = ctx {
             overlay.reposition();
+            let animating = overlay.is_animating();
+            apply_overlay_anim_timer(hwnd, animating, was_timer_active);
             let _ = with_state_mut(hwnd, |state| {
+                state.overlay_anim_timer_active = animating;
                 if state.overlay.is_none() {
                     state.overlay = Some(overlay);
                 }
@@ -4290,6 +4362,10 @@ mod win_impl {
                 toggle_laser_mode(hwnd);
                 LRESULT(0)
             }
+            WM_APP_OVERLAY_ANIM_WAKE => {
+                sync_overlay_anim_timer(hwnd);
+                LRESULT(0)
+            }
             WM_APP_SHUTDOWN => {
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
@@ -4883,6 +4959,8 @@ mod win_impl {
                     maybe_expire_overlay_toast(hwnd);
                 } else if wparam.0 == TIMER_LASER_ANIM_ID {
                     render_laser_overlay(hwnd);
+                } else if wparam.0 == TIMER_OVERLAY_ANIM_ID {
+                    tick_overlay_animation(hwnd);
                 }
                 LRESULT(0)
             }
@@ -4920,6 +4998,7 @@ mod win_impl {
                 }
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
                 let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
+                let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
                 unsafe { DragAcceptFiles(hwnd, false) };
                 if !owned_ptr.is_null() {
                     let resources = unsafe { &*owned_ptr }
@@ -4934,6 +5013,7 @@ mod win_impl {
                             state.clipboard_listener_registered = false;
                             state.relative_mouse_captured = false;
                             state.laser_timer_active = false;
+                            state.overlay_anim_timer_active = false;
                             (
                                 hidden,
                                 raw_reg,
@@ -5244,6 +5324,7 @@ mod win_impl {
             hwnd,
             hinstance,
             WM_APP_OVERLAY_ACTION,
+            WM_APP_OVERLAY_ANIM_WAKE,
             initial_overlay_vm,
         ) {
             Ok(ov) => Some(ov),
@@ -5314,6 +5395,7 @@ mod win_impl {
             chroma_mode: config.initial_chroma_mode,
             laser_mode_enabled: false,
             laser_timer_active: false,
+            overlay_anim_timer_active: false,
             resolution_choice: config.initial_resolution_choice,
             has_focus: false,
             keyboard_hook: None,
@@ -5422,6 +5504,7 @@ mod win_impl {
             apply_client_cursor_action(ClientCursorAction::DefaultArrow);
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
             let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
+            let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
             unsafe { DragAcceptFiles(hwnd, false) };
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
@@ -5437,6 +5520,7 @@ mod win_impl {
                         let clip_reg = state.clipboard_listener_registered;
                         state.clipboard_listener_registered = false;
                         state.laser_timer_active = false;
+                        state.overlay_anim_timer_active = false;
                         (
                             hidden,
                             raw_reg,

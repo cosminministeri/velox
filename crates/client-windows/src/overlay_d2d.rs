@@ -1,4 +1,4 @@
-//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu ("Obsidian Glass Studio"),
+//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu ("Fluent Glass"),
 //! discreet `V` badge, Reconnecting banner, Co-op Laser Pointer layer, and integrated
 //! `File & Progetti (Ag-Sync)` transfer & remote browser panel.
 //!
@@ -8,8 +8,10 @@
 //! - Zero WebView / Electron overhead and zero interference with DXGI `FLIP_DISCARD` rendering
 //! - Never steals keyboard focus from the viewer window (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`)
 //! - Stays properly anchored on top in both Windowed mode (default) and Borderless Fullscreen (`F11`)
-//! - Obsidian Glass Studio visual identity (`#0B1324` 92% glass, `#1F3150` border, 1px top-rim,
-//!   `#00D4FF -> #2563EB` cyan-to-blue active accents) matching `Velox.exe`.
+//! - Fluent Glass visual identity (`rgba(11, 17, 30, 0.84)` translucent glass, `0.06/0.10` veils,
+//!   `1px` `rgba(255, 255, 255, 0.14)` border, `rgba(255, 255, 255, 0.22)` top-highlight,
+//!   coherent soft drop shadow, `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`, and 150ms Quiet-When-Idle
+//!   ease-out micro-animations) matching the Windows 11 Velox Dashboard.
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,273 @@ pub const CLIPBOARD_LIST_VISIBLE_ROWS: usize = 10;
 pub const LASER_PING_TTL: Duration = Duration::from_millis(1_800);
 /// Maximum concurrent active co-op laser pings retained in the overlay layer.
 pub const MAX_ACTIVE_LASER_PINGS: usize = 16;
+/// Duration of Fluent Glass micro-animations (panel reveal, smooth hover, toast & reconnect).
+pub const OVERLAY_ANIM_DURATION: Duration = Duration::from_millis(150);
+/// Vertical slide-in travel distance in DIPs for panel, banner, and toast entrances.
+pub const OVERLAY_SLIDE_IN_DIP: f32 = 6.0;
+
+/// Cubic ease-out curve (`0.0..=1.0 -> 0.0..=1.0`) for snappy Fluent Glass transitions.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    let inv = 1.0 - clamped;
+    1.0 - inv * inv * inv
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScalarAnim {
+    from: f32,
+    to: f32,
+    value: f32,
+    started_at: Option<Instant>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ScalarAnim {
+    const fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            value,
+            started_at: None,
+        }
+    }
+
+    fn start(&mut self, from: f32, to: f32, now: Instant) {
+        if (from - to).abs() < 1e-4 {
+            self.from = to;
+            self.to = to;
+            self.value = to;
+            self.started_at = None;
+            return;
+        }
+        self.from = from;
+        self.to = to;
+        self.value = from;
+        self.started_at = Some(now);
+    }
+
+    fn settle(&mut self, target: f32) {
+        self.from = target;
+        self.to = target;
+        self.value = target;
+        self.started_at = None;
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let Some(started) = self.started_at else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= OVERLAY_ANIM_DURATION {
+            self.from = self.to;
+            self.value = self.to;
+            self.started_at = None;
+            return true;
+        }
+        let raw = elapsed.as_secs_f32() / OVERLAY_ANIM_DURATION.as_secs_f32();
+        let eased = ease_out_cubic(raw);
+        self.value = self.from + (self.to - self.from) * eased;
+        true
+    }
+}
+
+/// Deterministic 150ms cubic ease-out micro-animation state for the Fluent Glass Overlay.
+///
+/// Tracks:
+/// - Panel / view / reconnecting banner entrance (`alpha: 0.0 -> 1.0`, vertical slide `-6 -> 0 DIP`)
+/// - Toast appearance (`alpha: 0.0 -> 1.0`, vertical slide `-6 -> 0 DIP`)
+/// - Smooth button/row hover (`hover_t: 0.0..=1.0`, including cross-fade out on previous item)
+///
+/// Guaranteed to settle to `is_animating() == false` within [`OVERLAY_ANIM_DURATION`] (`150ms`)
+/// so the Win32 `16ms` timer is killed immediately (0.0% CPU when idle).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayAnimState {
+    panel: ScalarAnim,
+    toast: ScalarAnim,
+    hover_action: Option<OverlayAction>,
+    hover_in: ScalarAnim,
+    prev_hover_action: Option<OverlayAction>,
+    hover_out: ScalarAnim,
+}
+
+impl Default for OverlayAnimState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl OverlayAnimState {
+    /// Creates an idle (settled) animation state (`is_animating() == false`).
+    pub const fn new() -> Self {
+        Self {
+            panel: ScalarAnim::settled(1.0),
+            toast: ScalarAnim::settled(1.0),
+            hover_action: None,
+            hover_in: ScalarAnim::settled(0.0),
+            prev_hover_action: None,
+            hover_out: ScalarAnim::settled(0.0),
+        }
+    }
+
+    /// Returns `true` only while at least one micro-animation track is actively running.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.panel.is_active()
+            || self.toast.is_active()
+            || self.hover_in.is_active()
+            || self.hover_out.is_active()
+    }
+
+    /// Starts a 150ms ease-out entrance (`alpha 0.0 -> 1.0`, `slide -6 -> 0 DIP`) for panel
+    /// open, view transition, or reconnecting banner appearance.
+    pub fn trigger_panel_entrance(&mut self, now: Instant) {
+        self.panel.start(0.0, 1.0, now);
+    }
+
+    /// Immediately settles the panel entrance to full opacity (`1.0`) and `0.0 DIP` offset.
+    pub fn settle_panel(&mut self) {
+        self.panel.settle(1.0);
+    }
+
+    /// Starts a 150ms ease-out entrance (`alpha 0.0 -> 1.0`, `slide -6 -> 0 DIP`) for a toast.
+    pub fn trigger_toast_entrance(&mut self, now: Instant) {
+        self.toast.start(0.0, 1.0, now);
+    }
+
+    /// Updates the hovered hit target and smoothly eases `hover_t` (`0.0..=1.0`), cross-fading
+    /// the previously hovered target back down to `0.0`.
+    pub fn set_hovered(&mut self, next: Option<OverlayAction>, now: Instant) -> bool {
+        let _ = self.hover_in.advance(now);
+        let _ = self.hover_out.advance(now);
+        if !self.hover_out.is_active() && self.hover_out.value <= 0.001 {
+            self.prev_hover_action = None;
+        }
+        if next == self.hover_action {
+            return false;
+        }
+
+        let old_action = self.hover_action;
+        let old_in_val = self.hover_in.value.clamp(0.0, 1.0);
+
+        match next {
+            Some(target) => {
+                let start_val = if self.prev_hover_action == Some(target) {
+                    self.hover_out.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if let Some(prev) = old_action {
+                    if old_in_val > 0.01 {
+                        self.prev_hover_action = Some(prev);
+                        self.hover_out.start(old_in_val, 0.0, now);
+                    } else {
+                        self.prev_hover_action = None;
+                        self.hover_out.settle(0.0);
+                    }
+                } else if self.prev_hover_action == Some(target) {
+                    self.prev_hover_action = None;
+                    self.hover_out.settle(0.0);
+                }
+                self.hover_action = Some(target);
+                self.hover_in.start(start_val, 1.0, now);
+            }
+            None => {
+                if let Some(prev) = old_action {
+                    if old_in_val > 0.01 {
+                        self.prev_hover_action = Some(prev);
+                        self.hover_out.start(old_in_val, 0.0, now);
+                    } else {
+                        self.prev_hover_action = None;
+                        self.hover_out.settle(0.0);
+                    }
+                }
+                self.hover_action = None;
+                self.hover_in.settle(0.0);
+            }
+        }
+        true
+    }
+
+    /// Clears hover highlights immediately (e.g. when switching overlay views or closing menu).
+    pub fn clear_hover(&mut self) {
+        self.hover_action = None;
+        self.hover_in.settle(0.0);
+        self.prev_hover_action = None;
+        self.hover_out.settle(0.0);
+    }
+
+    /// Immediately settles all tracks (called when owner window hides/minimizes to guarantee 0% CPU).
+    pub fn settle_all(&mut self) {
+        self.panel.settle(1.0);
+        self.toast.settle(1.0);
+        self.clear_hover();
+    }
+
+    /// Advances all active tracks to `now`. Returns `true` when at least one track changed and
+    /// requires a repaint (including the final settled frame).
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut dirty = false;
+        dirty |= self.panel.advance(now);
+        dirty |= self.toast.advance(now);
+        dirty |= self.hover_in.advance(now);
+        dirty |= self.hover_out.advance(now);
+        if !self.hover_out.is_active() && self.hover_out.value <= 0.001 {
+            self.prev_hover_action = None;
+        }
+        dirty
+    }
+
+    /// Current panel / banner fade alpha (`0.0..=1.0`, settled at `1.0`).
+    #[inline]
+    pub fn panel_alpha(&self) -> f32 {
+        self.panel.value.clamp(0.0, 1.0)
+    }
+
+    /// Current vertical slide-in offset in DIPs (`-6.0..=0.0`, settled at `0.0`).
+    #[inline]
+    pub fn panel_slide_y_dip(&self) -> f32 {
+        -(1.0 - self.panel_alpha()) * OVERLAY_SLIDE_IN_DIP
+    }
+
+    /// Current toast fade alpha (`0.0..=1.0`, settled at `1.0`).
+    #[inline]
+    pub fn toast_alpha(&self) -> f32 {
+        self.toast.value.clamp(0.0, 1.0)
+    }
+
+    /// Current toast vertical slide-in offset in DIPs (`-6.0..=0.0`, settled at `0.0`).
+    #[inline]
+    pub fn toast_slide_y_dip(&self) -> f32 {
+        -(1.0 - self.toast_alpha()) * OVERLAY_SLIDE_IN_DIP
+    }
+
+    /// Returns the smooth `0.0..=1.0` hover blend factor for `action`.
+    #[inline]
+    pub fn hover_factor(&self, action: OverlayAction) -> f32 {
+        if self.hover_action == Some(action) {
+            self.hover_in.value.clamp(0.0, 1.0)
+        } else if self.prev_hover_action == Some(action) {
+            self.hover_out.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Active hovered element interpolation factor (`0.0..=1.0`).
+    #[cfg(test)]
+    #[inline]
+    pub fn hover_t(&self) -> f32 {
+        self.hover_in.value.clamp(0.0, 1.0)
+    }
+}
 
 /// Single co-op laser pointer ping rendered as glowing concentric pulse rings over the video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1152,6 +1421,7 @@ mod win_impl {
     use velox_core::file_sync::FileTransferDirection;
     use velox_core::protocol::PlatformKind;
     use windows::core::PCWSTR;
+    use windows::Foundation::Numerics::Matrix3x2;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
@@ -1177,8 +1447,8 @@ mod win_impl {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
-        ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+        ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ,
     };
     use windows::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -1186,23 +1456,49 @@ mod win_impl {
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect,
-        IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
-        GWLP_USERDATA, HMENU, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic,
+        IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow, GWLP_USERDATA, HMENU,
+        HTCLIENT, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use super::{
         compute_overlay_layout, encode_overlay_action, format_byte_size, format_transfer_speed,
-        hit_test_overlay, DipRect, LaserPing, OverlayAction, OverlayLayout, OverlayRenderVm,
-        OverlayResolutionChoice, OverlayView, VideoRect, CLIPBOARD_LIST_VISIBLE_ROWS,
-        LASER_PING_TTL, OVERLAY_MARGIN_DIP, REMOTE_LIST_VISIBLE_ROWS,
+        hit_test_overlay, DipRect, LaserPing, OverlayAction, OverlayAnimState, OverlayLayout,
+        OverlayRenderVm, OverlayResolutionChoice, OverlayView, VideoRect,
+        CLIPBOARD_LIST_VISIBLE_ROWS, LASER_PING_TTL, OVERLAY_MARGIN_DIP, REMOTE_LIST_VISIBLE_ROWS,
     };
     use crate::i18n::{pick, tr};
+
+    /// Transparent surface bleed margins around logical DIP layout so the soft Fluent drop shadow
+    /// and 6 DIP vertical slide-in entrance never clip at any standard Windows DPI (100–200%).
+    const SURFACE_PAD_X: f32 = 12.0;
+    const SURFACE_PAD_TOP: f32 = 12.0;
+    const SURFACE_PAD_BOTTOM: f32 = 16.0;
+
+    const IDENTITY_TRANSFORM: Matrix3x2 = Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: 0.0,
+        M32: 0.0,
+    };
+
+    #[inline]
+    fn translation_matrix(tx: f32, ty: f32) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: tx,
+            M32: ty,
+        }
+    }
 
     const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
@@ -1213,45 +1509,82 @@ mod win_impl {
         }
     }
 
-    // Obsidian Glass Studio palette (`#0B1324` 92% glass, `#1F3150` border, 1px top-rim,
-    // `#00D4FF -> #2563EB` cyan-to-blue accents, WCAG AA+ contrast throughout).
+    #[inline]
+    fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+        let k = t.clamp(0.0, 1.0);
+        D2D1_COLOR_F {
+            r: a.r + (b.r - a.r) * k,
+            g: a.g + (b.g - a.g) * k,
+            b: a.b + (b.b - a.b) * k,
+            a: a.a + (b.a - a.a) * k,
+        }
+    }
+
+    #[inline]
+    fn mul_alpha(c: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            a: (c.a * factor.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+            ..c
+        }
+    }
+
+    #[inline]
+    fn effective_hover_t(
+        anim: &OverlayAnimState,
+        action: OverlayAction,
+        pressed: Option<OverlayAction>,
+    ) -> f32 {
+        if pressed == Some(action) {
+            1.0
+        } else {
+            anim.hover_factor(action)
+        }
+    }
+
+    // Windows 11 Fluent Glass palette:
+    // - Clean translucent surface `rgba(11, 17, 30, 0.84)` + luminous overhead sheen
+    // - Card/row veil `rgba(255, 255, 255, 0.06)` (rest) -> `rgba(255, 255, 255, 0.10)` (hover)
+    // - Crisp 1px glass border `rgba(255, 255, 255, 0.14)` + top-highlight `rgba(255, 255, 255, 0.22)`
+    // - High-contrast typography (WCAG AA+ even over pure-white desktop video).
     const C_TRANSPARENT: D2D1_COLOR_F = rgba(0, 0, 0, 0.0);
-    const C_BADGE_BG: D2D1_COLOR_F = rgba(0x0B, 0x13, 0x24, 0.92);
-    const C_BADGE_HOVER: D2D1_COLOR_F = rgba(0x13, 0x22, 0x3D, 0.96);
-    const C_BADGE_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.98);
-    const C_PANEL_TOP: D2D1_COLOR_F = rgba(0x0F, 0x19, 0x2F, 0.93);
-    const C_PANEL_BOT: D2D1_COLOR_F = rgba(0x0B, 0x13, 0x24, 0.92);
-    const C_PANEL_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.98);
-    const C_TOP_RIM: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.14);
-    const C_TOP_RIM_ACCENT: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.24);
-    const C_INSET_BG: D2D1_COLOR_F = rgba(0x08, 0x0F, 0x1E, 0.92);
-    const C_INSET_BORDER: D2D1_COLOR_F = rgba(0x1F, 0x31, 0x50, 0.96);
-    const C_PILL_BG: D2D1_COLOR_F = rgba(0x11, 0x1C, 0x33, 0.90);
-    const C_PILL_HOVER: D2D1_COLOR_F = rgba(0x19, 0x28, 0x46, 0.96);
-    const C_PILL_ACTIVE_BG: D2D1_COLOR_F = rgba(0x0B, 0x26, 0x42, 0.96);
-    const C_PILL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(0x10, 0x34, 0x5A, 0.98);
-    const C_PILL_ACTIVE_BORDER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.88);
+    const C_GLASS_BASE: D2D1_COLOR_F = rgba(11, 17, 30, 0.84);
+    const C_PANEL_TOP: D2D1_COLOR_F = rgba(18, 27, 45, 0.86);
+    const C_PANEL_MID: D2D1_COLOR_F = rgba(13, 20, 35, 0.85);
+    const C_VEIL_REST: D2D1_COLOR_F = rgba(255, 255, 255, 0.06);
+    const C_VEIL_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
+    const C_VEIL_PRESS: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
+    const C_VEIL_ACTIVE_REST: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.11);
+    const C_VEIL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.19);
+    const C_GLASS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
+    const C_GLASS_BORDER_SOFT: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
+    const C_GLASS_BORDER_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.24);
+    const C_TOP_HIGHLIGHT: D2D1_COLOR_F = rgba(255, 255, 255, 0.22);
+    const C_TOP_HIGHLIGHT_ACCENT: D2D1_COLOR_F = rgba(255, 255, 255, 0.30);
+    const C_INSET_BG: D2D1_COLOR_F = rgba(5, 9, 18, 0.44);
+    const C_CYAN_BORDER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.48);
+    const C_CYAN_BORDER_HOVER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.84);
     const C_GRAD_CYAN: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 1.0);
     const C_GRAD_BLUE: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 1.0);
-    const C_ACTIVE_GRAD_START: D2D1_COLOR_F = rgba(0x03, 0x69, 0xA1, 0.96);
-    const C_ACTIVE_GRAD_END: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 0.96);
+    const C_ACTIVE_GRAD_START: D2D1_COLOR_F = rgba(0x03, 0x69, 0xA1, 0.92);
+    const C_ACTIVE_GRAD_END: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 0.92);
     const C_ACTIVE_GRAD_HOVER_START: D2D1_COLOR_F = rgba(0x02, 0x84, 0xC7, 0.98);
     const C_ACTIVE_GRAD_HOVER_END: D2D1_COLOR_F = rgba(0x1D, 0x4E, 0xD8, 0.98);
-    const C_TRACK_BG: D2D1_COLOR_F = rgba(0x17, 0x25, 0x40, 1.0);
-    const C_CYAN: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 1.0);
+    const C_TRACK_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
+    const C_CYAN: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 1.0);
     const C_WHITE: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 1.0);
     const C_EMERALD: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 1.0);
-    const C_TOAST_OK_BG: D2D1_COLOR_F = rgba(0x09, 0x21, 0x22, 0.93);
-    const C_TOAST_OK_HOVER: D2D1_COLOR_F = rgba(0x0E, 0x30, 0x30, 0.97);
-    const C_TOAST_OK_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.84);
+    const C_TOAST_OK_VEIL: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.14);
+    const C_TOAST_OK_HOVER_VEIL: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.22);
+    const C_TOAST_OK_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.56);
     const C_AMBER: D2D1_COLOR_F = rgba(0xFB, 0xBF, 0x24, 1.0);
-    const C_ROSE: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 1.0);
-    const C_ROSE_BG: D2D1_COLOR_F = rgba(0x2D, 0x13, 0x20, 0.92);
-    const C_ROSE_HOVER: D2D1_COLOR_F = rgba(0x43, 0x1B, 0x2D, 0.98);
-    const C_ROSE_BORDER: D2D1_COLOR_F = rgba(0x88, 0x2C, 0x44, 0.95);
+    const C_ROSE: D2D1_COLOR_F = rgba(0xFD, 0xA4, 0xAF, 1.0);
+    const C_ROSE_BG: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.14);
+    const C_ROSE_HOVER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.24);
+    const C_ROSE_BORDER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.42);
+    const C_ROSE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.72);
     const C_TEXT_PRIMARY: D2D1_COLOR_F = rgba(0xF8, 0xFA, 0xFC, 1.0);
-    const C_TEXT_SECONDARY: D2D1_COLOR_F = rgba(0x94, 0xA3, 0xB8, 1.0);
-    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x78, 0x8B, 0xA5, 1.0);
+    const C_TEXT_SECONDARY: D2D1_COLOR_F = rgba(0xB8, 0xC7, 0xDC, 1.0);
+    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x94, 0xA8, 0xC4, 1.0);
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1449,13 +1782,13 @@ mod win_impl {
                 let formats = OverlayTextFormats {
                     title: make_text_format(
                         &dwrite,
-                        12.5,
+                        13.0,
                         DWRITE_FONT_WEIGHT_BOLD,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     )?,
                     title_center: make_text_format(
                         &dwrite,
-                        12.5,
+                        13.0,
                         DWRITE_FONT_WEIGHT_BOLD,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     )?,
@@ -1518,6 +1851,8 @@ mod win_impl {
                 self.dpi = safe;
                 unsafe {
                     self.rt.SetDpi(safe as f32, safe as f32);
+                    self.rt
+                        .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 }
             }
         }
@@ -1574,6 +1909,99 @@ mod win_impl {
             Ok(brush.into())
         }
 
+        unsafe fn make_three_stop_vertical_gradient(
+            &self,
+            rect: DipRect,
+            top: D2D1_COLOR_F,
+            mid: D2D1_COLOR_F,
+            bot: D2D1_COLOR_F,
+        ) -> windows::core::Result<ID2D1Brush> {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.22,
+                    color: mid,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bot,
+                },
+            ];
+            let col = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                endPoint: D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y + rect.h,
+                },
+            };
+            let brush: ID2D1LinearGradientBrush =
+                self.rt.CreateLinearGradientBrush(&props, None, &col)?;
+            Ok(brush.into())
+        }
+
+        unsafe fn draw_soft_shadow(&self, rect: DipRect, radius: f32, alpha_scale: f32) {
+            if alpha_scale <= 0.01 {
+                return;
+            }
+            let layers = [
+                (5.0f32, 4.5f32, 0.10f32),
+                (3.0f32, 2.8f32, 0.16f32),
+                (1.2f32, 1.2f32, 0.22f32),
+            ];
+            for (spread, dy, alpha) in layers {
+                let shadow_r = DipRect::new(
+                    rect.x - spread,
+                    rect.y + dy - spread * 0.45,
+                    rect.w + spread * 2.0,
+                    rect.h + spread * 1.55,
+                );
+                if let Ok(br) = self
+                    .rt
+                    .CreateSolidColorBrush(&rgba(2, 6, 16, alpha * alpha_scale), None)
+                {
+                    self.rt
+                        .FillRoundedRectangle(&to_rounded(shadow_r, radius + spread), &br);
+                }
+            }
+        }
+
+        unsafe fn draw_soft_shadow_pill(&self, rect: DipRect, radius: f32, alpha_scale: f32) {
+            if alpha_scale <= 0.01 {
+                return;
+            }
+            let layers = [
+                (2.8f32, 2.8f32, 0.09f32),
+                (1.6f32, 1.6f32, 0.15f32),
+                (0.7f32, 0.8f32, 0.21f32),
+            ];
+            for (spread, dy, alpha) in layers {
+                let shadow_r = DipRect::new(
+                    rect.x - spread,
+                    rect.y + dy - spread * 0.4,
+                    rect.w + spread * 2.0,
+                    rect.h + spread * 1.45,
+                );
+                if let Ok(br) = self
+                    .rt
+                    .CreateSolidColorBrush(&rgba(2, 6, 16, alpha * alpha_scale), None)
+                {
+                    self.rt
+                        .FillRoundedRectangle(&to_rounded(shadow_r, radius + spread), &br);
+                }
+            }
+        }
+
         unsafe fn draw_top_rim(&self, rect: DipRect, radius: f32, color: D2D1_COLOR_F) {
             let inset = radius.min(rect.w * 0.45);
             if rect.w <= inset * 2.0 + 1.0 {
@@ -1597,26 +2025,54 @@ mod win_impl {
         }
 
         unsafe fn draw_glass_panel_card(&self, rect: DipRect, radius: f32) {
+            self.draw_soft_shadow(rect, radius, 1.0);
             let rr = to_rounded(rect, radius);
-            if let Ok(grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: rect.x,
-                    y: rect.y,
-                },
-                D2D_POINT_2F {
-                    x: rect.x,
-                    y: rect.y + rect.h,
-                },
+            if let Ok(grad) = self.make_three_stop_vertical_gradient(
+                rect,
                 C_PANEL_TOP,
-                C_PANEL_BOT,
+                C_PANEL_MID,
+                C_GLASS_BASE,
             ) {
                 self.rt.FillRoundedRectangle(&rr, &grad);
-            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_PANEL_BOT, None) {
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_GLASS_BASE, None) {
                 self.rt.FillRoundedRectangle(&rr, &fb);
             }
-            self.draw_top_rim(rect, radius, C_TOP_RIM);
-            if let Ok(sb) = self.rt.CreateSolidColorBrush(&C_PANEL_BORDER, None) {
-                self.rt.DrawRoundedRectangle(&rr, &sb, 1.1, None);
+            self.draw_top_rim(rect, radius, C_TOP_HIGHLIGHT);
+            if let Ok(sb) = self.rt.CreateSolidColorBrush(&C_GLASS_BORDER, None) {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.0, None);
+            }
+        }
+
+        unsafe fn draw_glass_pill_surface(
+            &self,
+            rect: DipRect,
+            radius: f32,
+            hover_t: f32,
+            border_hot: D2D1_COLOR_F,
+            alpha_scale: f32,
+        ) {
+            self.draw_soft_shadow_pill(rect, radius, alpha_scale);
+            let rr = to_rounded(rect, radius);
+            if let Ok(base_b) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(C_GLASS_BASE, alpha_scale), None)
+            {
+                self.rt.FillRoundedRectangle(&rr, &base_b);
+            }
+            let veil = lerp_color(C_VEIL_REST, C_VEIL_HOVER, hover_t);
+            if let Ok(veil_b) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(veil, alpha_scale), None)
+            {
+                self.rt.FillRoundedRectangle(&rr, &veil_b);
+            }
+            self.draw_top_rim(rect, radius, mul_alpha(C_TOP_HIGHLIGHT, alpha_scale));
+            let border = lerp_color(C_GLASS_BORDER, border_hot, hover_t);
+            if let Ok(sb) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(border, alpha_scale), None)
+            {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.0, None);
             }
         }
 
@@ -1691,14 +2147,11 @@ mod win_impl {
             &self,
             rect: DipRect,
             radius: f32,
-            hovered: bool,
+            hover_t: f32,
         ) {
             let rr = to_rounded(rect, radius);
-            let (start, end) = if hovered {
-                (C_ACTIVE_GRAD_HOVER_START, C_ACTIVE_GRAD_HOVER_END)
-            } else {
-                (C_ACTIVE_GRAD_START, C_ACTIVE_GRAD_END)
-            };
+            let start = lerp_color(C_ACTIVE_GRAD_START, C_ACTIVE_GRAD_HOVER_START, hover_t);
+            let end = lerp_color(C_ACTIVE_GRAD_END, C_ACTIVE_GRAD_HOVER_END, hover_t);
             if let Ok(grad) = self.make_linear_gradient(
                 D2D_POINT_2F {
                     x: rect.x,
@@ -1712,10 +2165,10 @@ mod win_impl {
                 end,
             ) {
                 self.rt.FillRoundedRectangle(&rr, &grad);
-            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_PILL_ACTIVE_BG, None) {
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_VEIL_ACTIVE_HOVER, None) {
                 self.rt.FillRoundedRectangle(&rr, &fb);
             }
-            self.draw_top_rim(rect, radius, C_TOP_RIM_ACCENT);
+            self.draw_top_rim(rect, radius, C_TOP_HIGHLIGHT_ACCENT);
             if let Ok(border_grad) = self.make_linear_gradient(
                 D2D_POINT_2F {
                     x: rect.x,
@@ -1728,7 +2181,7 @@ mod win_impl {
                 C_GRAD_CYAN,
                 C_GRAD_BLUE,
             ) {
-                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.15, None);
+                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.0, None);
             }
         }
 
@@ -1737,28 +2190,26 @@ mod win_impl {
             attempt: u8,
             max_attempts: u8,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) {
             let pill = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            let rr = to_rounded(pill, 10.0);
-            if let Ok(grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: pill.x,
-                    y: pill.y,
-                },
-                D2D_POINT_2F {
-                    x: pill.x,
-                    y: pill.y + pill.h,
-                },
+            self.draw_soft_shadow(pill, 11.0, 1.0);
+            let rr = to_rounded(pill, 11.0);
+            if let Ok(grad) = self.make_three_stop_vertical_gradient(
+                pill,
                 C_PANEL_TOP,
-                C_BADGE_BG,
+                C_PANEL_MID,
+                C_GLASS_BASE,
             ) {
                 self.rt.FillRoundedRectangle(&rr, &grad);
-            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_BADGE_BG, None) {
+            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_GLASS_BASE, None) {
                 self.rt.FillRoundedRectangle(&rr, &fb);
             }
-            self.draw_top_rim(pill, 10.0, C_TOP_RIM_ACCENT);
+            if let Ok(veil_b) = self.rt.CreateSolidColorBrush(&C_VEIL_REST, None) {
+                self.rt.FillRoundedRectangle(&rr, &veil_b);
+            }
+            self.draw_top_rim(pill, 11.0, C_TOP_HIGHLIGHT);
             if let Ok(border_grad) = self.make_linear_gradient(
                 D2D_POINT_2F {
                     x: pill.x,
@@ -1768,18 +2219,18 @@ mod win_impl {
                     x: pill.x + pill.w,
                     y: pill.y,
                 },
-                C_GRAD_CYAN,
-                C_GRAD_BLUE,
+                rgba(0x00, 0xD4, 0xFF, 0.58),
+                rgba(0x25, 0x63, 0xEB, 0.48),
             ) {
-                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.35, None);
+                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.0, None);
             }
 
-            // Glowing dual-ring status beacon on the left
+            // Glowing Fluent status beacon on the left
             let dot_x = 18.0f32;
             let dot_y = layout.height_dip * 0.5;
             if let Ok(halo_b) = self
                 .rt
-                .CreateSolidColorBrush(&rgba(0x00, 0xD4, 0xFF, 0.24), None)
+                .CreateSolidColorBrush(&rgba(0x00, 0xD4, 0xFF, 0.22), None)
             {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -1794,41 +2245,55 @@ mod win_impl {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: dot_x, y: dot_y },
-                        radiusX: 4.0,
-                        radiusY: 4.0,
+                        radiusX: 3.8,
+                        radiusY: 3.8,
                     },
                     &dot_b,
                 );
             }
+            if let Ok(core_b) = self.rt.CreateSolidColorBrush(&C_WHITE, None) {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dot_x, y: dot_y },
+                        radiusX: 1.4,
+                        radiusY: 1.4,
+                    },
+                    &core_b,
+                );
+            }
 
             let msg = pick(
-                format!(
-                    "Riconnessione in corso… ({attempt}/{max_attempts}) · Esc per annullare"
-                ),
-                format!("Reconnecting… ({attempt}/{max_attempts}) · Esc to cancel"),
+                format!("Riconnessione in corso… ({attempt}/{max_attempts})"),
+                format!("Reconnecting… ({attempt}/{max_attempts})"),
             );
             self.draw_text(
                 &msg,
                 &self.formats.row_label,
-                DipRect::new(32.0, 1.0, layout.width_dip - 68.0, layout.height_dip - 2.0),
+                DipRect::new(32.0, 1.0, 212.0, layout.height_dip - 2.0),
                 C_TEXT_PRIMARY,
+            );
+            self.draw_text(
+                tr("Esc · annulla"),
+                &self.formats.small_right,
+                DipRect::new(244.0, 1.0, 68.0, layout.height_dip - 2.0),
+                C_TEXT_SECONDARY,
             );
 
             for region in &layout.hits {
                 if region.action == OverlayAction::CancelReconnect {
-                    let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                    let ht = effective_hover_t(anim, region.action, pressed);
                     self.fill_and_stroke_rounded(
                         region.rect,
-                        6.0,
-                        if hot { C_ROSE_HOVER } else { C_PILL_BG },
-                        if hot { C_ROSE_BORDER } else { C_INSET_BORDER },
+                        6.5,
+                        lerp_color(C_VEIL_REST, C_ROSE_HOVER, ht),
+                        lerp_color(C_GLASS_BORDER, C_ROSE_BORDER_HOVER, ht),
                         1.0,
                     );
                     self.draw_text(
                         "×",
                         &self.formats.pill,
                         region.rect,
-                        if hot { C_ROSE } else { C_TEXT_PRIMARY },
+                        lerp_color(C_TEXT_PRIMARY, C_ROSE, ht),
                     );
                 }
             }
@@ -1838,21 +2303,13 @@ mod win_impl {
             &self,
             vm: &OverlayRenderVm,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) {
             if vm.transfer.active {
-                let is_hot = hovered == Some(OverlayAction::OpenFilesView)
-                    || pressed == Some(OverlayAction::OpenFilesView);
+                let ht = effective_hover_t(anim, OverlayAction::OpenFilesView, pressed);
                 let badge = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-                self.fill_and_stroke_rounded(
-                    badge,
-                    9.0,
-                    if is_hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                    if is_hot { C_CYAN } else { C_BADGE_BORDER },
-                    1.15,
-                );
-                self.draw_top_rim(badge, 9.0, C_TOP_RIM);
+                self.draw_glass_pill_surface(badge, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
                 self.draw_velox_mark(15.0, layout.height_dip * 0.44, 6.5, true);
                 let label = vm.transfer.compact_badge_text();
                 self.draw_text(
@@ -1887,7 +2344,7 @@ mod win_impl {
             }
 
             for region in &layout.hits {
-                let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                let ht = effective_hover_t(anim, region.action, pressed);
                 let pill = DipRect::new(
                     region.rect.x + 0.5,
                     region.rect.y + 0.5,
@@ -1898,16 +2355,10 @@ mod win_impl {
                     OverlayAction::ToggleMenu => {
                         let laser_glow = vm.laser_mode_enabled;
                         if laser_glow {
-                            self.fill_cyan_blue_gradient_pill(pill, 9.0, hot);
+                            self.draw_soft_shadow_pill(pill, 10.0, 1.0);
+                            self.fill_cyan_blue_gradient_pill(pill, 10.0, ht);
                         } else {
-                            self.fill_and_stroke_rounded(
-                                pill,
-                                9.0,
-                                if hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                                if hot { C_CYAN } else { C_BADGE_BORDER },
-                                1.15,
-                            );
-                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
+                            self.draw_glass_pill_surface(pill, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
                         }
                         self.draw_velox_mark(
                             region.rect.x + region.rect.w * 0.5,
@@ -1918,45 +2369,70 @@ mod win_impl {
                     }
                     OverlayAction::OpenFilesView => {
                         if let Some(toast) = vm.transfer.active_toast() {
+                            let toast_alpha = anim.toast_alpha();
+                            let toast_dy = anim.toast_slide_y_dip();
+                            let anim_pill =
+                                DipRect::new(pill.x, pill.y + toast_dy, pill.w, pill.h);
                             let is_ok = (vm.transfer.finished && vm.transfer.success)
                                 || toast.starts_with('✓')
                                 || toast == tr("Appunto inviato al PC")
                                 || toast == tr("Link aperto sul PC");
-                            let (bg, border, fg) = if is_ok {
+                            self.draw_soft_shadow_pill(anim_pill, 10.0, toast_alpha);
+                            let rr = to_rounded(anim_pill, 10.0);
+                            if let Ok(base_b) = self
+                                .rt
+                                .CreateSolidColorBrush(&mul_alpha(C_GLASS_BASE, toast_alpha), None)
+                            {
+                                self.rt.FillRoundedRectangle(&rr, &base_b);
+                            }
+                            let (veil, border, fg) = if is_ok {
                                 (
-                                    if hot { C_TOAST_OK_HOVER } else { C_TOAST_OK_BG },
-                                    if hot { C_EMERALD } else { C_TOAST_OK_BORDER },
+                                    lerp_color(C_TOAST_OK_VEIL, C_TOAST_OK_HOVER_VEIL, ht),
+                                    lerp_color(C_TOAST_OK_BORDER, C_EMERALD, ht),
                                     C_EMERALD,
                                 )
                             } else {
                                 (
-                                    if hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                                    if hot { C_CYAN } else { C_BADGE_BORDER },
+                                    lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht),
+                                    lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht),
                                     C_TEXT_PRIMARY,
                                 )
                             };
-                            self.fill_and_stroke_rounded(pill, 9.0, bg, border, 1.15);
-                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
+                            if let Ok(veil_b) = self
+                                .rt
+                                .CreateSolidColorBrush(&mul_alpha(veil, toast_alpha), None)
+                            {
+                                self.rt.FillRoundedRectangle(&rr, &veil_b);
+                            }
+                            self.draw_top_rim(
+                                anim_pill,
+                                10.0,
+                                mul_alpha(C_TOP_HIGHLIGHT, toast_alpha),
+                            );
+                            if let Ok(border_b) = self
+                                .rt
+                                .CreateSolidColorBrush(&mul_alpha(border, toast_alpha), None)
+                            {
+                                self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
+                            }
                             self.draw_text(
                                 toast,
                                 &self.formats.small_left,
-                                DipRect::new(pill.x + 9.0, pill.y + 1.0, pill.w - 18.0, pill.h - 2.0),
-                                fg,
+                                DipRect::new(
+                                    anim_pill.x + 10.0,
+                                    anim_pill.y + 1.0,
+                                    anim_pill.w - 20.0,
+                                    anim_pill.h - 2.0,
+                                ),
+                                mul_alpha(fg, toast_alpha),
                             );
                         } else {
-                            self.fill_and_stroke_rounded(
-                                pill,
-                                9.0,
-                                if hot { C_BADGE_HOVER } else { C_BADGE_BG },
-                                if hot { C_CYAN } else { C_BADGE_BORDER },
-                                1.15,
-                            );
-                            self.draw_top_rim(pill, 9.0, C_TOP_RIM);
+                            self.draw_glass_pill_surface(pill, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
                             self.draw_text(
                                 tr("⇄ File"),
                                 &self.formats.pill,
                                 pill,
-                                if hot { C_CYAN } else { C_TEXT_PRIMARY },
+                                lerp_color(C_TEXT_PRIMARY, C_CYAN, ht),
                             );
                         }
                     }
@@ -1969,11 +2445,11 @@ mod win_impl {
             &self,
             vm: &OverlayRenderVm,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) {
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 13.0);
+            self.draw_glass_panel_card(card, 14.0);
 
             // Header: Velox emblem + title + shortcut hint
             self.draw_velox_mark(22.0, 22.0, 6.5, true);
@@ -1990,8 +2466,14 @@ mod win_impl {
                 C_TEXT_MUTED,
             );
 
-            // Live telemetry inset box
-            self.fill_and_stroke_rounded(layout.stats_rect, 7.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+            // Live telemetry recessed glass tray
+            self.fill_and_stroke_rounded(
+                layout.stats_rect,
+                8.0,
+                C_INSET_BG,
+                C_GLASS_BORDER_SOFT,
+                1.0,
+            );
             let stats_line = vm.stats_summary();
             let stats_color = if vm.telemetry.zero_copy {
                 C_CYAN
@@ -2039,19 +2521,19 @@ mod win_impl {
             let display_slots = vm.display_slots();
 
             for region in &layout.hits {
-                let is_hover = hovered == Some(region.action);
                 let is_press = pressed == Some(region.action);
+                let ht = effective_hover_t(anim, region.action, pressed);
                 match region.action {
                     OverlayAction::CloseMenu => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.0,
-                            if is_hover || is_press {
-                                C_PILL_HOVER
+                            6.5,
+                            if is_press {
+                                C_VEIL_PRESS
                             } else {
-                                C_PILL_BG
+                                lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                             },
-                            C_INSET_BORDER,
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, ht),
                             1.0,
                         );
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
@@ -2065,12 +2547,7 @@ mod win_impl {
                             QualityProfile::LanUltra => "Ultra",
                             QualityProfile::Ultra120 => "Ultra 120",
                         };
-                        self.draw_segmented_pill(
-                            region.rect,
-                            label,
-                            active,
-                            is_hover || is_press,
-                        );
+                        self.draw_segmented_pill(region.rect, label, active, ht, is_press);
                     }
                     OverlayAction::SwitchDisplay(idx) => {
                         let active = vm.active_display == idx;
@@ -2079,12 +2556,7 @@ mod win_impl {
                             .find(|(i, _)| *i == idx)
                             .map(|(_, s)| s.as_str())
                             .unwrap_or("Display");
-                        self.draw_segmented_pill(
-                            region.rect,
-                            label,
-                            active,
-                            is_hover || is_press,
-                        );
+                        self.draw_segmented_pill(region.rect, label, active, ht, is_press);
                     }
                     OverlayAction::SetResolution(choice) => {
                         let active = vm.resolution_choice == choice;
@@ -2093,12 +2565,7 @@ mod win_impl {
                             OverlayResolutionChoice::MatchClient => tr("Adatta"),
                             OverlayResolutionChoice::Fixed1080p => "1080p",
                         };
-                        self.draw_segmented_pill(
-                            region.rect,
-                            label,
-                            active,
-                            is_hover || is_press,
-                        );
+                        self.draw_segmented_pill(region.rect, label, active, ht, is_press);
                     }
                     OverlayAction::ToggleVsync => {
                         self.draw_toggle_row(
@@ -2106,25 +2573,28 @@ mod win_impl {
                             "VSync",
                             if vm.vsync_enabled { "ON" } else { "OFF" },
                             vm.vsync_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleRelativeMouse => {
                         self.draw_toggle_row(
                             region.rect,
-                            "Relative Mouse (Ctrl+Shift+R)",
+                            tr("Mouse Relativo (Ctrl+Shift+R)"),
                             if vm.relative_mouse_enabled { "ON" } else { "OFF" },
                             vm.relative_mouse_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleImmersiveKeys => {
                         self.draw_toggle_row(
                             region.rect,
-                            "Immersive Keys (Ctrl+Shift+I)",
+                            tr("Tasti Immersivi (Ctrl+Shift+I)"),
                             if vm.immersive_keys_enabled { "ON" } else { "OFF" },
                             vm.immersive_keys_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleAudioMute => {
@@ -2133,7 +2603,8 @@ mod win_impl {
                             "Audio",
                             if vm.audio_muted { tr("Muto") } else { "ON" },
                             !vm.audio_muted,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleMicrophone => {
@@ -2142,7 +2613,8 @@ mod win_impl {
                             tr("Microfono"),
                             if vm.mic_enabled { "ON" } else { "OFF" },
                             vm.mic_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleChroma444 => {
@@ -2152,7 +2624,8 @@ mod win_impl {
                             tr("Nitidezza 4:4:4"),
                             if is_444 { "4:4:4" } else { "4:2:0" },
                             is_444,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleLaserMode => {
@@ -2161,7 +2634,8 @@ mod win_impl {
                             tr("Puntatore Laser (Ctrl+Shift+L)"),
                             if vm.laser_mode_enabled { "ON" } else { "OFF" },
                             vm.laser_mode_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::TogglePrivacyMode => {
@@ -2170,20 +2644,26 @@ mod win_impl {
                             tr("Schermo Nero PC (Privacy)"),
                             if vm.privacy_mode_enabled { "ON" } else { "OFF" },
                             vm.privacy_mode_enabled,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::ToggleFullscreen => {
                         self.draw_toggle_row(
                             region.rect,
                             tr("Finestra / Fullscreen (F11)"),
-                            if vm.is_fullscreen { "Full" } else { tr("Finestra") },
+                            if vm.is_fullscreen {
+                                "Full"
+                            } else {
+                                tr("Finestra")
+                            },
                             vm.is_fullscreen,
-                            is_hover || is_press,
+                            ht,
+                            is_press,
                         );
                     }
                     OverlayAction::OpenFilesView => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, is_hover || is_press);
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
                         self.draw_text(
                             tr("File & Progetti (Ag-Sync) →"),
                             &self.formats.row_label,
@@ -2213,17 +2693,13 @@ mod win_impl {
                         );
                     }
                     OverlayAction::OpenClipboardView => {
-                        let bg = if is_hover || is_press {
-                            C_PILL_HOVER
+                        let bg = if is_press {
+                            C_VEIL_PRESS
                         } else {
-                            C_PILL_BG
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                         };
-                        let border = if is_hover || is_press {
-                            C_PILL_ACTIVE_BORDER
-                        } else {
-                            C_INSET_BORDER
-                        };
-                        self.fill_and_stroke_rounded(region.rect, 7.0, bg, border, 1.0);
+                        let border = lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(region.rect, 7.5, bg, border, 1.0);
                         self.draw_text(
                             tr("Cronologia Appunti →"),
                             &self.formats.row_label,
@@ -2235,8 +2711,7 @@ mod win_impl {
                             ),
                             C_TEXT_PRIMARY,
                         );
-                        let count_badge =
-                            format!("{}/20", vm.clipboard_history.entries.len());
+                        let count_badge = format!("{}/20", vm.clipboard_history.entries.len());
                         self.draw_text(
                             &count_badge,
                             &self.formats.small_right,
@@ -2256,13 +2731,13 @@ mod win_impl {
                     OverlayAction::SendCtrlAltDel => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            7.0,
-                            if is_hover || is_press {
-                                C_PILL_HOVER
+                            7.5,
+                            if is_press {
+                                C_VEIL_PRESS
                             } else {
-                                C_PILL_BG
+                                lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                             },
-                            C_INSET_BORDER,
+                            lerp_color(C_GLASS_BORDER, C_GLASS_BORDER_HOVER, ht),
                             1.0,
                         );
                         self.draw_text(
@@ -2275,13 +2750,9 @@ mod win_impl {
                     OverlayAction::Disconnect => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            7.0,
-                            if is_hover || is_press {
-                                C_ROSE_HOVER
-                            } else {
-                                C_ROSE_BG
-                            },
-                            C_ROSE_BORDER,
+                            7.5,
+                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
+                            lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
                             1.0,
                         );
                         self.draw_text(tr("Disconnetti"), &self.formats.pill, region.rect, C_ROSE);
@@ -2295,12 +2766,12 @@ mod win_impl {
             &self,
             vm: &OverlayRenderVm,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) {
             let fl = layout.files_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 13.0);
+            self.draw_glass_panel_card(card, 14.0);
 
             // Title centered between Back and Close buttons
             self.draw_text(
@@ -2332,7 +2803,13 @@ mod win_impl {
             );
 
             // Status / Live Progress card
-            self.fill_and_stroke_rounded(fl.status_card_rect, 8.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+            self.fill_and_stroke_rounded(
+                fl.status_card_rect,
+                8.5,
+                C_INSET_BG,
+                C_GLASS_BORDER_SOFT,
+                1.0,
+            );
             let t = &vm.transfer;
             let top_left_r = DipRect::new(
                 fl.status_card_rect.x + 10.0,
@@ -2520,7 +2997,13 @@ mod win_impl {
             );
 
             // Current remote path pill
-            self.fill_and_stroke_rounded(fl.path_pill_rect, 5.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+            self.fill_and_stroke_rounded(
+                fl.path_pill_rect,
+                5.5,
+                C_INSET_BG,
+                C_GLASS_BORDER_SOFT,
+                1.0,
+            );
             let path_display = if vm.remote_dir.current_path.is_empty() {
                 tr("Radici Host")
             } else {
@@ -2539,7 +3022,13 @@ mod win_impl {
             );
 
             // Remote directory list container
-            self.fill_and_stroke_rounded(fl.list_box_rect, 8.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+            self.fill_and_stroke_rounded(
+                fl.list_box_rect,
+                8.5,
+                C_INSET_BG,
+                C_GLASS_BORDER_SOFT,
+                1.0,
+            );
 
             if vm.remote_dir.loading {
                 self.draw_text(
@@ -2570,7 +3059,7 @@ mod win_impl {
             } else {
                 // Paint remote directory rows:
                 // - Directories: left main area opens folder (`BrowseOpenEntry`), right `↓` pulls folder (`PullRemoteEntry`).
-                // - Files: entire row is a single 1-click download button (`PullRemoteEntry`) with cyan hover highlight.
+                // - Files: entire row is a single 1-click download button (`PullRemoteEntry`) with smooth Fluent hover.
                 let (start_idx, visible) = vm.remote_dir.visible_slice();
                 let box_pad = 4.0f32;
                 let row_inner_x = fl.list_box_rect.x + box_pad;
@@ -2586,20 +3075,17 @@ mod win_impl {
 
                     if entry.is_dir {
                         let row_rect = DipRect::new(row_inner_x, ry, main_w, fl.row_height);
-                        let is_dir_hot = abs_u16.is_some_and(|i| {
-                            hovered == Some(OverlayAction::BrowseOpenEntry(i))
-                                || pressed == Some(OverlayAction::BrowseOpenEntry(i))
-                        });
+                        let dir_ht = abs_u16
+                            .map(|i| {
+                                effective_hover_t(anim, OverlayAction::BrowseOpenEntry(i), pressed)
+                            })
+                            .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             row_rect,
-                            5.0,
-                            if is_dir_hot { C_PILL_HOVER } else { C_PILL_BG },
-                            if is_dir_hot {
-                                C_PILL_ACTIVE_BORDER
-                            } else {
-                                C_TRANSPARENT
-                            },
-                            if is_dir_hot { 1.0 } else { 0.0 },
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, dir_ht),
+                            lerp_color(C_TRANSPARENT, C_CYAN_BORDER_HOVER, dir_ht),
+                            if dir_ht > 0.01 { 1.0 } else { 0.0 },
                         );
                         self.draw_text(
                             "DIR",
@@ -2631,46 +3117,32 @@ mod win_impl {
                         );
 
                         let pull_rect = DipRect::new(pull_x, ry, pull_btn_w, fl.row_height);
-                        let is_pull_hot = abs_u16.is_some_and(|i| {
-                            hovered == Some(OverlayAction::PullRemoteEntry(i))
-                                || pressed == Some(OverlayAction::PullRemoteEntry(i))
-                        });
+                        let pull_ht = abs_u16
+                            .map(|i| {
+                                effective_hover_t(anim, OverlayAction::PullRemoteEntry(i), pressed)
+                            })
+                            .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             pull_rect,
-                            5.0,
-                            if is_pull_hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            if is_pull_hot {
-                                C_PILL_ACTIVE_BORDER
-                            } else {
-                                C_INSET_BORDER
-                            },
+                            5.5,
+                            lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, pull_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_CYAN_BORDER_HOVER, pull_ht),
                             1.0,
                         );
                         self.draw_text("↓", &self.formats.pill, pull_rect, C_CYAN);
                     } else {
                         let full_row_rect = DipRect::new(row_inner_x, ry, row_inner_w, fl.row_height);
-                        let is_file_hot = abs_u16.is_some_and(|i| {
-                            hovered == Some(OverlayAction::PullRemoteEntry(i))
-                                || pressed == Some(OverlayAction::PullRemoteEntry(i))
-                        });
+                        let file_ht = abs_u16
+                            .map(|i| {
+                                effective_hover_t(anim, OverlayAction::PullRemoteEntry(i), pressed)
+                            })
+                            .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             full_row_rect,
-                            5.0,
-                            if is_file_hot {
-                                C_PILL_ACTIVE_BG
-                            } else {
-                                C_PILL_BG
-                            },
-                            if is_file_hot {
-                                C_PILL_ACTIVE_BORDER
-                            } else {
-                                C_TRANSPARENT
-                            },
-                            if is_file_hot { 1.0 } else { 0.0 },
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_ACTIVE_REST, file_ht),
+                            lerp_color(C_TRANSPARENT, C_CYAN_BORDER_HOVER, file_ht),
+                            if file_ht > 0.01 { 1.0 } else { 0.0 },
                         );
                         self.draw_text(
                             &entry.name,
@@ -2693,18 +3165,15 @@ mod win_impl {
                                 50.0,
                                 fl.row_height,
                             ),
-                            if is_file_hot { C_CYAN } else { C_TEXT_MUTED },
+                            lerp_color(C_TEXT_MUTED, C_CYAN, file_ht),
                         );
-                        let pull_badge = DipRect::new(pull_x, ry + 1.0, pull_btn_w - 1.0, fl.row_height - 2.0);
+                        let pull_badge =
+                            DipRect::new(pull_x, ry + 1.0, pull_btn_w - 1.0, fl.row_height - 2.0);
                         self.fill_and_stroke_rounded(
                             pull_badge,
                             4.5,
-                            if is_file_hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            if is_file_hot { C_CYAN } else { C_INSET_BORDER },
+                            lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, file_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_CYAN, file_ht),
                             1.0,
                         );
                         self.draw_text("↓", &self.formats.pill, pull_badge, C_CYAN);
@@ -2714,18 +3183,17 @@ mod win_impl {
 
             // Paint all interactive buttons from `layout.hits`
             for region in &layout.hits {
-                let is_hover = hovered == Some(region.action);
                 let is_press = pressed == Some(region.action);
-                let hot = is_hover || is_press;
+                let ht = effective_hover_t(anim, region.action, pressed);
+                let veil_bg = if is_press {
+                    C_VEIL_PRESS
+                } else {
+                    lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                };
+                let veil_border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, ht);
                 match region.action {
                     OverlayAction::BackToMainView => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            6.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("← Indietro"),
                             &self.formats.pill,
@@ -2734,21 +3202,15 @@ mod win_impl {
                         );
                     }
                     OverlayAction::CloseMenu => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            6.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::SendFiles => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, hot);
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
                         self.draw_text(tr("Invia File →"), &self.formats.pill, region.rect, C_WHITE);
                     }
                     OverlayAction::SendFolder => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.0, hot);
+                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
                         self.draw_text(
                             tr("Invia Progetto →"),
                             &self.formats.pill,
@@ -2757,8 +3219,7 @@ mod win_impl {
                         );
                     }
                     OverlayAction::ToggleSmartExclude => {
-                        let bg = if hot { C_PILL_HOVER } else { C_PILL_BG };
-                        self.fill_and_stroke_rounded(region.rect, 6.0, bg, C_INSET_BORDER, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             "Smart Exclude Ag-Sync",
                             &self.formats.row_label,
@@ -2794,21 +3255,15 @@ mod win_impl {
                     OverlayAction::CancelTransfer => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.0,
-                            if hot { C_ROSE_HOVER } else { C_ROSE_BG },
-                            C_ROSE_BORDER,
+                            6.5,
+                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
+                            lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
                             1.0,
                         );
                         self.draw_text(tr("Annulla"), &self.formats.pill, region.rect, C_ROSE);
                     }
                     OverlayAction::OpenReceivedFolder => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            6.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         let lbl = if vm.transfer.active {
                             tr("Apri Ricevuti")
                         } else {
@@ -2817,13 +3272,7 @@ mod win_impl {
                         self.draw_text(lbl, &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::BrowseRemoteRoot => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            5.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 5.5, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("Radici / Aggiorna"),
                             &self.formats.pill,
@@ -2834,15 +3283,12 @@ mod win_impl {
                     OverlayAction::BrowseRemoteParent => {
                         let enabled = vm.remote_dir.parent_path.is_some()
                             || !vm.remote_dir.current_path.is_empty();
+                        let eff_ht = if enabled { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.0,
-                            if hot && enabled {
-                                C_PILL_HOVER
-                            } else {
-                                C_PILL_BG
-                            },
-                            C_INSET_BORDER,
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -2858,15 +3304,12 @@ mod win_impl {
                     }
                     OverlayAction::BrowseScrollUp => {
                         let can_up = vm.remote_dir.clamped_scroll() > 0;
+                        let eff_ht = if can_up { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.0,
-                            if hot && can_up {
-                                C_PILL_HOVER
-                            } else {
-                                C_PILL_BG
-                            },
-                            C_INSET_BORDER,
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -2879,15 +3322,12 @@ mod win_impl {
                     OverlayAction::BrowseScrollDown => {
                         let can_down = vm.remote_dir.clamped_scroll() + REMOTE_LIST_VISIBLE_ROWS
                             < vm.remote_dir.entries.len();
+                        let eff_ht = if can_down { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.0,
-                            if hot && can_down {
-                                C_PILL_HOVER
-                            } else {
-                                C_PILL_BG
-                            },
-                            C_INSET_BORDER,
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -2910,12 +3350,12 @@ mod win_impl {
             &self,
             vm: &OverlayRenderVm,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) {
             let cl = layout.clipboard_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 13.0);
+            self.draw_glass_panel_card(card, 14.0);
 
             // Title centered between Back and Svuota/Close buttons
             self.draw_text(
@@ -2927,16 +3367,23 @@ mod win_impl {
 
             // Subtitle row: active toast (when triggered) or `Cronologia Appunti (ultimi 20)` + count/range
             if let Some(toast) = vm.transfer.active_toast() {
+                let ta = anim.toast_alpha();
                 let is_ok = toast.starts_with('✓')
                     || toast == tr("Appunto inviato al PC")
                     || toast == tr("Link aperto sul PC")
                     || toast == tr("Cronologia appunti svuotata");
                 let (bg, border, fg) = if is_ok {
-                    (C_TOAST_OK_BG, C_TOAST_OK_BORDER, C_EMERALD)
+                    (C_TOAST_OK_VEIL, C_TOAST_OK_BORDER, C_EMERALD)
                 } else {
-                    (C_INSET_BG, C_PANEL_BORDER, C_CYAN)
+                    (C_INSET_BG, C_GLASS_BORDER, C_CYAN)
                 };
-                self.fill_and_stroke_rounded(cl.subtitle_rect, 6.0, bg, border, 1.0);
+                self.fill_and_stroke_rounded(
+                    cl.subtitle_rect,
+                    6.5,
+                    mul_alpha(bg, ta),
+                    mul_alpha(border, ta),
+                    1.0,
+                );
                 self.draw_text(
                     toast,
                     &self.formats.small_left,
@@ -2946,7 +3393,7 @@ mod win_impl {
                         cl.subtitle_rect.w - 16.0,
                         cl.subtitle_rect.h,
                     ),
-                    fg,
+                    mul_alpha(fg, ta),
                 );
             } else {
                 let total = vm.clipboard_history.entries.len();
@@ -2991,7 +3438,13 @@ mod win_impl {
             self.draw_text(hint_txt, &self.formats.small_left, cl.hint_rect, C_TEXT_MUTED);
 
             // Scrollable entries list container
-            self.fill_and_stroke_rounded(cl.list_box_rect, 8.0, C_INSET_BG, C_INSET_BORDER, 1.0);
+            self.fill_and_stroke_rounded(
+                cl.list_box_rect,
+                8.5,
+                C_INSET_BG,
+                C_GLASS_BORDER_SOFT,
+                1.0,
+            );
 
             if vm.clipboard_history.entries.is_empty() {
                 self.draw_text(
@@ -3023,21 +3476,13 @@ mod win_impl {
                         row_inner_w
                     };
                     let row_rect = DipRect::new(row_inner_x, ry, row_w, cl.row_height);
-                    let is_clip_hot = hovered == Some(OverlayAction::SendHistoryClip(item.id))
-                        || pressed == Some(OverlayAction::SendHistoryClip(item.id));
+                    let clip_ht =
+                        effective_hover_t(anim, OverlayAction::SendHistoryClip(item.id), pressed);
                     self.fill_and_stroke_rounded(
                         row_rect,
-                        6.0,
-                        if is_clip_hot {
-                            C_PILL_ACTIVE_BG
-                        } else {
-                            C_PILL_BG
-                        },
-                        if is_clip_hot {
-                            C_PILL_ACTIVE_BORDER
-                        } else {
-                            C_INSET_BORDER
-                        },
+                        6.5,
+                        lerp_color(C_VEIL_REST, C_VEIL_ACTIVE_REST, clip_ht),
+                        lerp_color(C_GLASS_BORDER_SOFT, C_CYAN_BORDER_HOVER, clip_ht),
                         1.0,
                     );
 
@@ -3067,21 +3512,16 @@ mod win_impl {
 
                     if can_open_url {
                         let open_rect = DipRect::new(open_x, ry, open_btn_w, cl.row_height);
-                        let is_open_hot = hovered == Some(OverlayAction::OpenHistoryUrl(item.id))
-                            || pressed == Some(OverlayAction::OpenHistoryUrl(item.id));
+                        let open_ht = effective_hover_t(
+                            anim,
+                            OverlayAction::OpenHistoryUrl(item.id),
+                            pressed,
+                        );
                         self.fill_and_stroke_rounded(
                             open_rect,
-                            6.0,
-                            if is_open_hot {
-                                C_PILL_ACTIVE_HOVER
-                            } else {
-                                C_PILL_ACTIVE_BG
-                            },
-                            if is_open_hot {
-                                C_CYAN
-                            } else {
-                                C_PILL_ACTIVE_BORDER
-                            },
+                            6.5,
+                            lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, open_ht),
+                            lerp_color(C_CYAN_BORDER, C_CYAN, open_ht),
                             1.0,
                         );
                         self.draw_text(tr("Apri"), &self.formats.pill, open_rect, C_CYAN);
@@ -3091,16 +3531,17 @@ mod win_impl {
 
             // Paint header & scroll buttons from `layout.hits`
             for region in &layout.hits {
-                let hot = hovered == Some(region.action) || pressed == Some(region.action);
+                let is_press = pressed == Some(region.action);
+                let ht = effective_hover_t(anim, region.action, pressed);
+                let veil_bg = if is_press {
+                    C_VEIL_PRESS
+                } else {
+                    lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                };
+                let veil_border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, ht);
                 match region.action {
                     OverlayAction::BackToMainView => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            6.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("← Indietro"),
                             &self.formats.pill,
@@ -3110,19 +3551,12 @@ mod win_impl {
                     }
                     OverlayAction::ClearClipboardHistory => {
                         let has_items = !vm.clipboard_history.entries.is_empty();
+                        let eff_ht = if has_items { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.0,
-                            if hot && has_items {
-                                C_ROSE_BG
-                            } else {
-                                C_PILL_BG
-                            },
-                            if hot && has_items {
-                                C_ROSE_BORDER
-                            } else {
-                                C_INSET_BORDER
-                            },
+                            6.5,
+                            lerp_color(C_VEIL_REST, C_ROSE_BG, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_ROSE_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -3130,37 +3564,24 @@ mod win_impl {
                             &self.formats.pill,
                             region.rect,
                             if has_items {
-                                if hot {
-                                    C_ROSE
-                                } else {
-                                    C_TEXT_SECONDARY
-                                }
+                                lerp_color(C_TEXT_SECONDARY, C_ROSE, eff_ht)
                             } else {
                                 C_TEXT_MUTED
                             },
                         );
                     }
                     OverlayAction::CloseMenu => {
-                        self.fill_and_stroke_rounded(
-                            region.rect,
-                            6.0,
-                            if hot { C_PILL_HOVER } else { C_PILL_BG },
-                            C_INSET_BORDER,
-                            1.0,
-                        );
+                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::ClipboardScrollUp => {
                         let can_up = vm.clipboard_history.clamped_scroll() > 0;
+                        let eff_ht = if can_up { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.0,
-                            if hot && can_up {
-                                C_PILL_HOVER
-                            } else {
-                                C_PILL_BG
-                            },
-                            C_INSET_BORDER,
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -3174,15 +3595,12 @@ mod win_impl {
                         let can_down = vm.clipboard_history.clamped_scroll()
                             + CLIPBOARD_LIST_VISIBLE_ROWS
                             < vm.clipboard_history.entries.len();
+                        let eff_ht = if can_down { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.0,
-                            if hot && can_down {
-                                C_PILL_HOVER
-                            } else {
-                                C_PILL_BG
-                            },
-                            C_INSET_BORDER,
+                            5.5,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -3204,15 +3622,17 @@ mod win_impl {
         unsafe fn paint_and_commit(
             &mut self,
             popup_hwnd: HWND,
-            anchor_pt: POINT,
+            surface_origin: POINT,
             vm: &OverlayRenderVm,
             layout: &OverlayLayout,
-            hovered: Option<OverlayAction>,
+            anim: &OverlayAnimState,
             pressed: Option<OverlayAction>,
         ) -> bool {
             let scale = (self.dpi as f32) / 96.0;
-            let px_w = (layout.width_dip * scale).ceil().max(1.0) as i32;
-            let px_h = (layout.height_dip * scale).ceil().max(1.0) as i32;
+            let total_w_dip = layout.width_dip + SURFACE_PAD_X * 2.0;
+            let total_h_dip = layout.height_dip + SURFACE_PAD_TOP + SURFACE_PAD_BOTTOM;
+            let px_w = (total_w_dip * scale).ceil().max(1.0) as i32;
+            let px_h = (total_h_dip * scale).ceil().max(1.0) as i32;
 
             let screen_dc = GetDC(HWND::default());
             if screen_dc.is_invalid() {
@@ -3230,6 +3650,18 @@ mod win_impl {
                 bottom: px_h,
             };
 
+            let panel_driven = vm.reconnecting.is_some() || vm.menu_open;
+            let slide_y = if panel_driven {
+                anim.panel_slide_y_dip()
+            } else {
+                0.0
+            };
+            let source_alpha = if panel_driven {
+                ((anim.panel_alpha() * 255.0).round() as u8).max(4)
+            } else {
+                255
+            };
+
             let mut painted = false;
             for attempt in 0..2 {
                 if self.rt.BindDC(mem_dc, &bind_rect).is_err() {
@@ -3242,22 +3674,28 @@ mod win_impl {
                     break;
                 }
                 self.rt.BeginDraw();
+                self.rt.SetTransform(&IDENTITY_TRANSFORM);
                 self.rt.Clear(Some(&C_TRANSPARENT));
+                self.rt.SetTransform(&translation_matrix(
+                    SURFACE_PAD_X,
+                    SURFACE_PAD_TOP + slide_y,
+                ));
 
                 if let Some((attempt, max_attempts)) = vm.reconnecting {
-                    self.paint_reconnecting_banner(attempt, max_attempts, layout, hovered, pressed);
+                    self.paint_reconnecting_banner(attempt, max_attempts, layout, anim, pressed);
                 } else if !vm.menu_open {
-                    self.paint_collapsed(vm, layout, hovered, pressed);
+                    self.paint_collapsed(vm, layout, anim, pressed);
                 } else {
                     match vm.view {
-                        OverlayView::Main => self.paint_main_view(vm, layout, hovered, pressed),
-                        OverlayView::Files => self.paint_files_view(vm, layout, hovered, pressed),
+                        OverlayView::Main => self.paint_main_view(vm, layout, anim, pressed),
+                        OverlayView::Files => self.paint_files_view(vm, layout, anim, pressed),
                         OverlayView::Clipboard => {
-                            self.paint_clipboard_view(vm, layout, hovered, pressed)
+                            self.paint_clipboard_view(vm, layout, anim, pressed)
                         }
                     }
                 }
 
+                self.rt.SetTransform(&IDENTITY_TRANSFORM);
                 if self.rt.EndDraw(None, None).is_ok() {
                     painted = true;
                     break;
@@ -3271,20 +3709,17 @@ mod win_impl {
 
             let ok = if painted {
                 let pt_src = POINT { x: 0, y: 0 };
-                let size = SIZE {
-                    cx: px_w,
-                    cy: px_h,
-                };
+                let size = SIZE { cx: px_w, cy: px_h };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: source_alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 UpdateLayeredWindow(
                     popup_hwnd,
                     screen_dc,
-                    Some(&anchor_pt),
+                    Some(&surface_origin),
                     Some(&size),
                     mem_dc,
                     Some(&pt_src),
@@ -3306,19 +3741,22 @@ mod win_impl {
             rect: DipRect,
             label: &str,
             active: bool,
-            hovered: bool,
+            hover_t: f32,
+            pressed: bool,
         ) {
             if active {
-                self.fill_cyan_blue_gradient_pill(rect, 6.5, hovered);
+                self.fill_cyan_blue_gradient_pill(rect, 7.0, hover_t);
                 self.draw_text(label, &self.formats.pill, rect, C_WHITE);
                 return;
             }
-            let (bg, border, text_color) = if hovered {
-                (C_PILL_HOVER, C_GLASS_BORDER_HOVER, C_TEXT_PRIMARY)
+            let bg = if pressed {
+                C_VEIL_PRESS
             } else {
-                (C_PILL_BG, C_INSET_BORDER, C_TEXT_SECONDARY)
+                lerp_color(C_VEIL_REST, C_VEIL_HOVER, hover_t)
             };
-            self.fill_and_stroke_rounded(rect, 6.5, bg, border, 1.0);
+            let border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, hover_t);
+            let text_color = lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, hover_t);
+            self.fill_and_stroke_rounded(rect, 7.0, bg, border, 1.0);
             self.draw_text(label, &self.formats.pill, rect, text_color);
         }
 
@@ -3328,20 +3766,25 @@ mod win_impl {
             label: &str,
             state_text: &str,
             is_on: bool,
-            hovered: bool,
+            hover_t: f32,
+            pressed: bool,
         ) {
-            let bg = if hovered { C_PILL_HOVER } else { C_PILL_BG };
-            let border = if is_on {
-                rgba(0x00, 0xD4, 0xFF, 0.42)
-            } else if hovered {
-                C_GLASS_BORDER_HOVER
+            let bg = if pressed {
+                C_VEIL_PRESS
+            } else if is_on {
+                lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, hover_t)
             } else {
-                C_INSET_BORDER
+                lerp_color(C_VEIL_REST, C_VEIL_HOVER, hover_t)
+            };
+            let border = if is_on {
+                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, hover_t)
+            } else {
+                lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, hover_t)
             };
             self.fill_and_stroke_rounded(rect, 6.5, bg, border, 1.0);
             if is_on {
                 // Luminous cyan->blue vertical accent bar on active toggles
-                let bar = DipRect::new(rect.x + 2.0, rect.y + 4.0, 2.5, (rect.h - 8.0).max(4.0));
+                let bar = DipRect::new(rect.x + 2.5, rect.y + 4.0, 2.5, (rect.h - 8.0).max(4.0));
                 if let Ok(grad) = self.make_linear_gradient(
                     D2D_POINT_2F { x: bar.x, y: bar.y },
                     D2D_POINT_2F {
@@ -3357,31 +3800,31 @@ mod win_impl {
             self.draw_text(
                 label,
                 &self.formats.row_label,
-                DipRect::new(rect.x + 9.0, rect.y, rect.w - 73.0, rect.h),
+                DipRect::new(rect.x + 10.0, rect.y, rect.w - 74.0, rect.h),
                 C_TEXT_PRIMARY,
             );
             self.draw_text(
                 state_text,
                 &self.formats.row_value,
                 DipRect::new(rect.x + rect.w - 70.0, rect.y, 62.0, rect.h),
-                if is_on { C_CYAN } else { C_TEXT_SECONDARY },
+                if is_on { C_CYAN } else { C_TEXT_MUTED },
             );
         }
     }
 
-    const C_GLASS_BORDER_HOVER: D2D1_COLOR_F = rgba(0x2E, 0x4A, 0x75, 1.0);
-
     struct OverlayPopupState {
         owner_hwnd: HWND,
         action_msg: u32,
+        anim_wake_msg: u32,
         dpi: u32,
         renderer: OverlayD2dRenderer,
         vm: OverlayRenderVm,
         layout: OverlayLayout,
+        anim: OverlayAnimState,
         hovered: Option<OverlayAction>,
         pressed: Option<OverlayAction>,
         tracking_mouse: bool,
-        last_anchor: POINT,
+        last_surface_origin: POINT,
         visible: bool,
     }
 
@@ -3416,6 +3859,33 @@ mod win_impl {
 
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => {
+                let (sx, sy) = extract_lparam_xy(lparam);
+                let mut pt = POINT {
+                    x: sx as i32,
+                    y: sy as i32,
+                };
+                if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+                let in_content = with_overlay_mut(hwnd, |st| {
+                    let scale = (st.dpi as f32) / 96.0;
+                    let dip_x = (pt.x as f32) / scale - SURFACE_PAD_X;
+                    let dip_y = (pt.y as f32) / scale - SURFACE_PAD_TOP;
+                    if st.vm.menu_open || st.vm.reconnecting.is_some() {
+                        DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
+                            .contains(dip_x, dip_y)
+                    } else {
+                        hit_test_overlay(&st.layout.hits, dip_x, dip_y).is_some()
+                    }
+                })
+                .unwrap_or(false);
+                if in_content {
+                    LRESULT(HTCLIENT as isize)
+                } else {
+                    LRESULT(HTTRANSPARENT as isize)
+                }
+            }
             WM_SETCURSOR => {
                 let over_button =
                     with_overlay_mut(hwnd, |st| st.hovered.is_some()).unwrap_or(false);
@@ -3456,28 +3926,39 @@ mod win_impl {
             }
             WM_MOUSEMOVE => {
                 let (px, py) = extract_lparam_xy(lparam);
-                let need_track = with_overlay_mut(hwnd, |st| {
+                let (need_track, wake_anim) = with_overlay_mut(hwnd, |st| {
                     let scale = (st.dpi as f32) / 96.0;
-                    let hit = hit_test_overlay(&st.layout.hits, px / scale, py / scale);
+                    let dip_x = px / scale - SURFACE_PAD_X;
+                    let dip_y = py / scale - SURFACE_PAD_TOP;
+                    let hit = hit_test_overlay(&st.layout.hits, dip_x, dip_y);
+                    let mut wake = None;
                     if hit != st.hovered {
                         st.hovered = hit;
+                        let now = Instant::now();
+                        let _ = st.anim.set_hovered(hit, now);
                         unsafe {
                             let _ = st.renderer.paint_and_commit(
                                 hwnd,
-                                st.last_anchor,
+                                st.last_surface_origin,
                                 &st.vm,
                                 &st.layout,
-                                st.hovered,
+                                &st.anim,
                                 st.pressed,
                             );
+                        }
+                        if st.anim.is_animating() {
+                            wake = Some((st.owner_hwnd, st.anim_wake_msg));
                         }
                     }
                     let should_arm = !st.tracking_mouse;
                     st.tracking_mouse = true;
-                    should_arm
+                    (should_arm, wake)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, None));
 
+                if let Some((owner, wake_msg)) = wake_anim {
+                    let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
+                }
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3490,52 +3971,75 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                let _ = with_overlay_mut(hwnd, |st| {
+                let wake_anim = with_overlay_mut(hwnd, |st| {
                     st.tracking_mouse = false;
                     if st.hovered.is_some() || st.pressed.is_some() {
                         st.hovered = None;
                         st.pressed = None;
+                        let _ = st.anim.set_hovered(None, Instant::now());
                         unsafe {
                             let _ = st.renderer.paint_and_commit(
                                 hwnd,
-                                st.last_anchor,
+                                st.last_surface_origin,
                                 &st.vm,
                                 &st.layout,
-                                st.hovered,
+                                &st.anim,
                                 st.pressed,
                             );
                         }
+                        if st.anim.is_animating() {
+                            return Some((st.owner_hwnd, st.anim_wake_msg));
+                        }
                     }
-                });
+                    None
+                })
+                .flatten();
+                if let Some((owner, wake_msg)) = wake_anim {
+                    let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (px, py) = extract_lparam_xy(lparam);
                 let _ = unsafe { SetCapture(hwnd) };
-                let _ = with_overlay_mut(hwnd, |st| {
+                let wake_anim = with_overlay_mut(hwnd, |st| {
                     let scale = (st.dpi as f32) / 96.0;
-                    let hit = hit_test_overlay(&st.layout.hits, px / scale, py / scale);
+                    let dip_x = px / scale - SURFACE_PAD_X;
+                    let dip_y = py / scale - SURFACE_PAD_TOP;
+                    let hit = hit_test_overlay(&st.layout.hits, dip_x, dip_y);
                     st.pressed = hit;
                     st.hovered = hit;
+                    let _ = st.anim.set_hovered(hit, Instant::now());
                     unsafe {
                         let _ = st.renderer.paint_and_commit(
                             hwnd,
-                            st.last_anchor,
+                            st.last_surface_origin,
                             &st.vm,
                             &st.layout,
-                            st.hovered,
+                            &st.anim,
                             st.pressed,
                         );
                     }
-                });
+                    if st.anim.is_animating() {
+                        Some((st.owner_hwnd, st.anim_wake_msg))
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                if let Some((owner, wake_msg)) = wake_anim {
+                    let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let (px, py) = extract_lparam_xy(lparam);
                 let _ = unsafe { ReleaseCapture() };
-                let dispatch = with_overlay_mut(hwnd, |st| {
+                let (dispatch, wake_anim) = with_overlay_mut(hwnd, |st| {
                     let scale = (st.dpi as f32) / 96.0;
-                    let hit = hit_test_overlay(&st.layout.hits, px / scale, py / scale);
+                    let dip_x = px / scale - SURFACE_PAD_X;
+                    let dip_y = py / scale - SURFACE_PAD_TOP;
+                    let hit = hit_test_overlay(&st.layout.hits, dip_x, dip_y);
                     let trigger = if hit.is_some() && hit == st.pressed {
                         hit
                     } else {
@@ -3543,20 +4047,32 @@ mod win_impl {
                     };
                     st.pressed = None;
                     st.hovered = hit;
+                    let _ = st.anim.set_hovered(hit, Instant::now());
                     unsafe {
                         let _ = st.renderer.paint_and_commit(
                             hwnd,
-                            st.last_anchor,
+                            st.last_surface_origin,
                             &st.vm,
                             &st.layout,
-                            st.hovered,
+                            &st.anim,
                             st.pressed,
                         );
                     }
-                    trigger.map(|action| (st.owner_hwnd, st.action_msg, action))
+                    let wake = if st.anim.is_animating() {
+                        Some((st.owner_hwnd, st.anim_wake_msg))
+                    } else {
+                        None
+                    };
+                    (
+                        trigger.map(|action| (st.owner_hwnd, st.action_msg, action)),
+                        wake,
+                    )
                 })
-                .flatten();
+                .unwrap_or((None, None));
 
+                if let Some((owner, wake_msg)) = wake_anim {
+                    let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
+                }
                 if let Some((owner, action_msg, action)) = dispatch {
                     let (wp, lp) = encode_overlay_action(action);
                     let _ = unsafe { PostMessageW(owner, action_msg, WPARAM(wp), LPARAM(lp)) };
@@ -3580,6 +4096,7 @@ mod win_impl {
             owner_hwnd: HWND,
             hinstance: HINSTANCE,
             action_msg: u32,
+            anim_wake_msg: u32,
             initial_vm: OverlayRenderVm,
         ) -> Result<Self, String> {
             let dpi = unsafe { GetDpiForWindow(owner_hwnd) }.clamp(96, 384);
@@ -3646,14 +4163,16 @@ mod win_impl {
             let state_ptr = Box::into_raw(Box::new(RefCell::new(OverlayPopupState {
                 owner_hwnd,
                 action_msg,
+                anim_wake_msg,
                 dpi,
                 renderer,
                 vm: initial_vm,
                 layout,
+                anim: OverlayAnimState::new(),
                 hovered: None,
                 pressed: None,
                 tracking_mouse: false,
-                last_anchor: POINT { x: 0, y: 0 },
+                last_surface_origin: POINT { x: 0, y: 0 },
                 visible: false,
             })));
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
@@ -3668,48 +4187,127 @@ mod win_impl {
             Ok(overlay)
         }
 
-        fn compute_anchor(&self, dpi: u32) -> POINT {
-            let margin_px = ((OVERLAY_MARGIN_DIP * (dpi as f32)) / 96.0).round() as i32;
+        fn compute_surface_origin(&self, dpi: u32) -> POINT {
+            let scale = (dpi as f32) / 96.0;
+            let margin_px = (OVERLAY_MARGIN_DIP * scale).round() as i32;
+            let pad_x_px = (SURFACE_PAD_X * scale).round() as i32;
+            let pad_top_px = (SURFACE_PAD_TOP * scale).round() as i32;
             let mut pt = POINT {
                 x: margin_px,
                 y: margin_px,
             };
             let _ = unsafe { ClientToScreen(self.owner_hwnd, &mut pt) };
-            pt
+            POINT {
+                x: pt.x - pad_x_px,
+                y: pt.y - pad_top_px,
+            }
         }
 
         /// Returns `true` when the overlay popup is visible and `(screen_x, screen_y)` lies
-        /// inside its screen bounding box (used to route `WM_MOUSEWHEEL` from the focused viewer
-        /// window to the remote file browser without leaking scroll events to the remote host).
+        /// inside its visible logical content bounds (excluding transparent shadow padding).
         pub fn contains_screen_point(&self, screen_x: i32, screen_y: i32) -> bool {
             if self.hwnd.is_invalid() || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
                 return false;
             }
-            let mut rc = RECT::default();
-            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
+            let mut pt = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            if !unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool() {
                 return false;
             }
-            screen_x >= rc.left
-                && screen_x < rc.right
-                && screen_y >= rc.top
-                && screen_y < rc.bottom
+            with_overlay_mut(self.hwnd, |st| {
+                let scale = (st.dpi as f32) / 96.0;
+                let dip_x = (pt.x as f32) / scale - SURFACE_PAD_X;
+                let dip_y = (pt.y as f32) / scale - SURFACE_PAD_TOP;
+                if st.vm.menu_open || st.vm.reconnecting.is_some() {
+                    DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
+                        .contains(dip_x, dip_y)
+                } else {
+                    hit_test_overlay(&st.layout.hits, dip_x, dip_y).is_some()
+                }
+            })
+            .unwrap_or(false)
+        }
+
+        /// Returns `true` ONLY while the overlay is visible and has an active micro-animation
+        /// (drives the on-demand 16ms Win32 timer in `window.rs`; `false` -> 0% CPU when idle).
+        pub fn is_animating(&self) -> bool {
+            if self.hwnd.is_invalid() {
+                return false;
+            }
+            with_overlay_mut(self.hwnd, |st| st.visible && st.anim.is_animating()).unwrap_or(false)
+        }
+
+        /// Advances active 150ms Fluent micro-animations and repaints via `UpdateLayeredWindow`.
+        /// Returns `true` while further animation frames remain, or `false` once settled / hidden
+        /// so the caller immediately calls `KillTimer` (Quiet-When-Idle).
+        pub fn tick_animation(&mut self, now: Instant) -> bool {
+            if self.hwnd.is_invalid() {
+                return false;
+            }
+            let owner_hidden = unsafe {
+                IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
+            };
+            if owner_hidden {
+                let was_visible = with_overlay_mut(self.hwnd, |st| {
+                    st.anim.settle_all();
+                    st.hovered = None;
+                    st.pressed = None;
+                    let prev = st.visible;
+                    st.visible = false;
+                    prev
+                })
+                .unwrap_or(false);
+                if was_visible {
+                    let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                }
+                return false;
+            }
+
+            with_overlay_mut(self.hwnd, |st| {
+                if !st.visible {
+                    st.anim.settle_all();
+                    return false;
+                }
+                if st.anim.tick(now) {
+                    unsafe {
+                        let _ = st.renderer.paint_and_commit(
+                            self.hwnd,
+                            st.last_surface_origin,
+                            &st.vm,
+                            &st.layout,
+                            &st.anim,
+                            st.pressed,
+                        );
+                    }
+                }
+                st.anim.is_animating()
+            })
+            .unwrap_or(false)
         }
 
         /// Repositions the overlay cleanly without repainting Direct2D (fast path on `WM_MOVE`).
+        /// Settles animations immediately when the owner window minimizes or hides.
         pub fn reposition(&self) {
             let owner_hidden = unsafe {
                 IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
             };
             let dpi = unsafe { GetDpiForWindow(self.owner_hwnd) }.clamp(96, 384);
-            let anchor = self.compute_anchor(dpi);
+            let surface_origin = self.compute_surface_origin(dpi);
             let should_show = with_overlay_mut(self.hwnd, |st| {
-                st.last_anchor = anchor;
+                st.last_surface_origin = surface_origin;
                 let want_visible = !owner_hidden
                     && (st.vm.reconnecting.is_some()
                         || st.vm.menu_open
                         || st.vm.show_button
                         || st.vm.transfer.active
                         || st.vm.transfer.active_toast().is_some());
+                if !want_visible {
+                    st.anim.settle_all();
+                    st.hovered = None;
+                    st.pressed = None;
+                }
                 let prev = st.visible;
                 st.visible = want_visible;
                 (want_visible, prev)
@@ -3726,8 +4324,8 @@ mod win_impl {
                     SetWindowPos(
                         self.hwnd,
                         HWND::default(),
-                        anchor.x,
-                        anchor.y,
+                        surface_origin.x,
+                        surface_origin.y,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -3750,7 +4348,8 @@ mod win_impl {
                 IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
             };
             let dpi = unsafe { GetDpiForWindow(self.owner_hwnd) }.clamp(96, 384);
-            let anchor = self.compute_anchor(dpi);
+            let surface_origin = self.compute_surface_origin(dpi);
+            let now = Instant::now();
 
             let visibility_action = with_overlay_mut(self.hwnd, |st| {
                 let mut needs_repaint = new_vm.is_none();
@@ -3767,21 +4366,40 @@ mod win_impl {
                     let next_toast = vm.transfer.active_toast();
                     let prev_ok = st.vm.transfer.finished && st.vm.transfer.success;
                     let next_ok = vm.transfer.finished && vm.transfer.success;
-                    let menu_or_view_changed = vm.menu_open != st.vm.menu_open
+                    let toast_appeared = next_toast.is_some() && prev_toast != next_toast;
+                    let panel_entered = (vm.menu_open
+                        && (!st.vm.menu_open || st.vm.view != vm.view))
+                        || (st.vm.reconnecting.is_none() && vm.reconnecting.is_some());
+                    let collapsed_back = (st.vm.menu_open && !vm.menu_open)
+                        || (st.vm.reconnecting.is_some() && vm.reconnecting.is_none());
+                    let structure_changed = vm.menu_open != st.vm.menu_open
                         || vm.view != st.vm.view
+                        || vm.reconnecting.is_some() != st.vm.reconnecting.is_some()
+                        || vm.transfer.active != st.vm.transfer.active
+                        || prev_toast.is_some() != next_toast.is_some();
+                    let menu_or_view_changed = structure_changed
                         || vm.show_button != st.vm.show_button
                         || vm.laser_mode_enabled != st.vm.laser_mode_enabled
                         || vm.reconnecting != st.vm.reconnecting
-                        || vm.transfer.active != st.vm.transfer.active
                         || prev_toast != next_toast
                         || (next_toast.is_some() && prev_ok != next_ok);
                     let collapsed_transfer_tick = !vm.menu_open
                         && vm.transfer.active
                         && vm.transfer != st.vm.transfer;
+
                     if menu_or_view_changed || vm.menu_open || collapsed_transfer_tick {
-                        if menu_or_view_changed {
+                        if structure_changed {
                             st.hovered = None;
                             st.pressed = None;
+                            st.anim.clear_hover();
+                        }
+                        if panel_entered {
+                            st.anim.trigger_panel_entrance(now);
+                        } else if collapsed_back {
+                            st.anim.settle_panel();
+                        }
+                        if toast_appeared {
+                            st.anim.trigger_toast_entrance(now);
                         }
                         if vm != st.vm || menu_or_view_changed {
                             st.vm = vm;
@@ -3792,7 +4410,7 @@ mod win_impl {
                         st.vm = vm;
                     }
                 }
-                st.last_anchor = anchor;
+                st.last_surface_origin = surface_origin;
 
                 let want_visible = !owner_hidden
                     && (st.vm.reconnecting.is_some()
@@ -3801,19 +4419,25 @@ mod win_impl {
                         || st.vm.transfer.active
                         || st.vm.transfer.active_toast().is_some());
                 if !want_visible {
+                    st.anim.settle_all();
+                    st.hovered = None;
+                    st.pressed = None;
                     let was_visible = st.visible;
                     st.visible = false;
                     return (false, was_visible);
                 }
 
+                if st.anim.is_animating() && st.anim.tick(now) {
+                    needs_repaint = true;
+                }
                 if needs_repaint || !st.visible {
                     unsafe {
                         let _ = st.renderer.paint_and_commit(
                             self.hwnd,
-                            anchor,
+                            surface_origin,
                             &st.vm,
                             &st.layout,
-                            st.hovered,
+                            &st.anim,
                             st.pressed,
                         );
                     }
@@ -3833,8 +4457,8 @@ mod win_impl {
                         SetWindowPos(
                             self.hwnd,
                             HWND::default(),
-                            anchor.x,
-                            anchor.y,
+                            surface_origin.x,
+                            surface_origin.y,
                             0,
                             0,
                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -4779,5 +5403,86 @@ mod tests {
         // After 1.8s + last ping offset, all pings expire cleanly.
         assert!(!store.prune(t0 + LASER_PING_TTL + Duration::from_millis(250)));
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn overlay_anim_state_eases_out_and_settles_to_idle_within_150ms() {
+        let mut anim = OverlayAnimState::new();
+        let t0 = Instant::now();
+
+        // Starts completely idle (Quiet-When-Idle: 0% CPU before any interaction).
+        assert!(!anim.is_animating());
+        assert_eq!(anim.panel_alpha(), 1.0);
+        assert_eq!(anim.panel_slide_y_dip(), 0.0);
+        assert_eq!(anim.toast_alpha(), 1.0);
+        assert_eq!(anim.toast_slide_y_dip(), 0.0);
+        assert_eq!(anim.hover_t(), 0.0);
+        assert!(!anim.tick(t0 + Duration::from_millis(16)));
+
+        // 1. Panel / reconnect banner entrance: fade 0.0 -> 1.0 + vertical slide -6.0 -> 0.0 DIP.
+        anim.trigger_panel_entrance(t0);
+        assert!(anim.is_animating());
+        assert!((anim.panel_alpha() - 0.0).abs() < 1e-4);
+        assert!((anim.panel_slide_y_dip() + OVERLAY_SLIDE_IN_DIP).abs() < 1e-4);
+
+        let mid = t0 + Duration::from_millis(75);
+        assert!(anim.tick(mid));
+        assert!(anim.is_animating());
+        assert!((anim.panel_alpha() - 0.875).abs() < 0.01);
+        assert!((anim.panel_slide_y_dip() + 0.75).abs() < 0.05);
+
+        // At 150ms exact, final settled frame is flagged dirty once and `is_animating()` becomes false.
+        let end = t0 + OVERLAY_ANIM_DURATION;
+        assert!(anim.tick(end));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.panel_alpha(), 1.0);
+        assert_eq!(anim.panel_slide_y_dip(), 0.0);
+        // Subsequent ticks are pure no-ops.
+        assert!(!anim.tick(end + Duration::from_millis(16)));
+
+        // 2. Smooth hover fade-in, cross-fade to sibling control, and fade-out to idle.
+        let h0 = end + Duration::from_millis(20);
+        assert!(anim.set_hovered(Some(OverlayAction::ToggleVsync), h0));
+        assert!(anim.is_animating());
+        assert_eq!(anim.hover_factor(OverlayAction::ToggleVsync), 0.0);
+
+        let h_mid = h0 + Duration::from_millis(75);
+        assert!(anim.tick(h_mid));
+        let v_mid = anim.hover_factor(OverlayAction::ToggleVsync);
+        assert!((v_mid - 0.875).abs() < 0.01);
+        assert!((anim.hover_t() - v_mid).abs() < 1e-4);
+
+        // Switching hover mid-flight starts cross-fade out on previous item and fade-in on new item.
+        assert!(anim.set_hovered(Some(OverlayAction::ToggleAudioMute), h_mid));
+        assert!(anim.is_animating());
+        assert!((anim.hover_factor(OverlayAction::ToggleVsync) - v_mid).abs() < 0.01);
+        assert_eq!(anim.hover_factor(OverlayAction::ToggleAudioMute), 0.0);
+
+        assert!(anim.tick(h_mid + OVERLAY_ANIM_DURATION));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.hover_factor(OverlayAction::ToggleVsync), 0.0);
+        assert_eq!(anim.hover_factor(OverlayAction::ToggleAudioMute), 1.0);
+
+        // Leaving the overlay smoothly fades out and settles to `is_animating() == false`.
+        let leave_t = h_mid + OVERLAY_ANIM_DURATION + Duration::from_millis(10);
+        assert!(anim.set_hovered(None, leave_t));
+        assert!(anim.is_animating());
+        assert!(anim.tick(leave_t + OVERLAY_ANIM_DURATION));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.hover_factor(OverlayAction::ToggleAudioMute), 0.0);
+        assert_eq!(anim.hover_t(), 0.0);
+
+        // 3. Toast entrance + immediate `settle_all()` on minimize/hide guarantees 0% CPU.
+        let toast_t = leave_t + OVERLAY_ANIM_DURATION + Duration::from_millis(10);
+        anim.trigger_toast_entrance(toast_t);
+        assert!(anim.is_animating());
+        assert_eq!(anim.toast_alpha(), 0.0);
+        assert!((anim.toast_slide_y_dip() + OVERLAY_SLIDE_IN_DIP).abs() < 1e-4);
+
+        anim.settle_all();
+        assert!(!anim.is_animating());
+        assert_eq!(anim.toast_alpha(), 1.0);
+        assert_eq!(anim.toast_slide_y_dip(), 0.0);
+        assert!(!anim.tick(toast_t + Duration::from_millis(16)));
     }
 }

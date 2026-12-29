@@ -36,7 +36,37 @@ pub const MAX_CURSOR_RGBA_BYTES: usize =
 /// Exclusive upper bound for co-op `LaserPing::color_idx` (`0..8`).
 pub const MAX_LASER_COLOR_IDX: u8 = 8;
 
+/// Schema version for typed Aether v2 control channel payloads (`ControlMessage` tags `25..=32`).
+pub const AETHER_CONTROL_SCHEMA_VERSION: u8 = 1;
+/// Maximum byte length for Aether v2 identifiers (`entry_id`, `transfer_id`, `handoff_id`,
+/// `notification_id`, `source_device`).
+pub const MAX_AETHER_ID_BYTES: usize = 64;
+/// Maximum byte length for `AetherClipboardPayload::mime`.
+pub const MAX_AETHER_MIME_BYTES: usize = 64;
+/// Maximum byte length for inline UTF-8 content inside `AetherClipboardPayload`.
+pub const MAX_AETHER_CLIPBOARD_UTF8_BYTES: usize = 64 * 1024;
+/// Maximum byte length for `AetherFileTransferControl::root_name`.
+pub const MAX_AETHER_ROOT_NAME_BYTES: usize = 255;
+/// Maximum byte length for Aether v2 titles (media, ReZume, notifications).
+pub const MAX_AETHER_TITLE_BYTES: usize = 160;
+/// Maximum byte length for `AetherMediaPlaybackState::artist`.
+pub const MAX_AETHER_ARTIST_BYTES: usize = 120;
+/// Maximum byte length for `AetherNotificationBridge::app_name`.
+pub const MAX_AETHER_APP_NAME_BYTES: usize = 80;
+/// Maximum byte length for `AetherNotificationBridge::package_name`.
+pub const MAX_AETHER_PACKAGE_NAME_BYTES: usize = 128;
+/// Maximum byte length for `AetherNotificationBridge::body`.
+pub const MAX_AETHER_NOTIFICATION_BODY_BYTES: usize = 1024;
+/// Maximum byte length for `AetherNotificationBridge::reply_text`.
+pub const MAX_AETHER_REPLY_TEXT_BYTES: usize = 512;
+/// Maximum byte length for `AetherRezumeHandoff::payload`.
+pub const MAX_AETHER_REZUME_PAYLOAD_BYTES: usize = 2048;
+/// Maximum number of displays advertised/targeted by `AetherKvmControl`.
+pub const MAX_AETHER_KVM_MONITORS: u8 = 16;
+
 const _: () = assert!(MAX_CONTROL_MESSAGE_BYTES >= 20_480);
+const _: () = assert!(MAX_AETHER_CLIPBOARD_UTF8_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(MAX_AETHER_KVM_MONITORS as usize <= MAX_DISPLAYS);
 
 /// Native host cursor bitmap (`RGBA8` premultiplied/straight) and hotspot metadata transmitted
 /// from Host to Client (`ControlMessage::CursorShape`, wire tag `23`).
@@ -774,11 +804,195 @@ pub enum ControlMessage {
         y_norm: u16,
         color_idx: u8,
     },
+    ClipboardV2(AetherClipboardPayload),
+    FileTransferV2(AetherFileTransferControl),
+    MediaControlV2(AetherMediaControl),
+    TelemetryV2(AetherDeviceTelemetry),
+    RemoteInputV2(AetherRemoteInputControl),
+    KvmV2(AetherKvmControl),
+    RezumeV2(AetherRezumeHandoff),
+    NotificationV2(AetherNotificationBridge),
 }
 
 /// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
 /// "toggle/set mute state only without modifying the host master volume scalar".
 pub const HOST_VOLUME_KEEP_LEVEL: u8 = 255;
+
+/// Versioned clipboard metadata/inline-text message for Aether v2 (`ControlMessage::ClipboardV2`, tag `25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherClipboardPayload {
+    pub schema_version: u8,
+    pub entry_id: String,
+    pub mime: String,
+    pub content_utf8: String,
+    pub sha256_hex: String,
+    pub source_device: String,
+    pub timestamp_ms: u64,
+    pub sensitive_redacted: bool,
+}
+
+/// Control action for versioned Aether v2 file transfer coordination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherFileTransferAction {
+    Offer,
+    Accept,
+    Reject,
+    Pause,
+    Resume,
+    Cancel,
+    Progress,
+    Completed,
+}
+
+/// Versioned file transfer control message for Aether v2 (`ControlMessage::FileTransferV2`, tag `26`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherFileTransferControl {
+    pub schema_version: u8,
+    pub transfer_id: String,
+    pub action: AetherFileTransferAction,
+    pub root_name: String,
+    pub total_files: u32,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub sha256_hex: Option<String>,
+}
+
+/// Current media playback snapshot carried by [`AetherMediaControl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherMediaPlaybackState {
+    pub is_playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Versioned media remote & playback sync message for Aether v2 (`ControlMessage::MediaControlV2`, tag `27`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherMediaControl {
+    pub schema_version: u8,
+    pub command: Option<RemoteMediaAction>,
+    pub volume_percent: Option<u8>,
+    pub muted: Option<bool>,
+    pub playback_state: Option<AetherMediaPlaybackState>,
+}
+
+/// Active transport/network class reported by [`AetherDeviceTelemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AetherNetworkKind {
+    #[default]
+    Unknown,
+    Lan,
+    Wifi,
+    Cellular,
+    Tailscale,
+    Relay,
+}
+
+/// Versioned device health & network telemetry for Aether v2 (`ControlMessage::TelemetryV2`, tag `28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherDeviceTelemetry {
+    pub schema_version: u8,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub rtt_ms: Option<u16>,
+    pub network_kind: AetherNetworkKind,
+    pub cpu_pct: Option<u8>,
+    pub gpu_pct: Option<u8>,
+    pub wol_capable: bool,
+}
+
+/// Interactive input surface mode negotiated by [`AetherRemoteInputControl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AetherRemoteInputMode {
+    #[default]
+    FullStream,
+    TouchpadOnly,
+    RemoteMedia,
+    GamepadOnly,
+}
+
+/// Versioned remote input mode control for Aether v2 (`ControlMessage::RemoteInputV2`, tag `29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherRemoteInputControl {
+    pub schema_version: u8,
+    pub mode: AetherRemoteInputMode,
+    pub video_enabled: bool,
+    pub haptics_enabled: bool,
+}
+
+/// Action type for software KVM edge/cursor coordination in Aether v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherKvmAction {
+    TopologySync,
+    EdgeEnter,
+    EdgeExit,
+    WarpCursor,
+}
+
+/// Screen edge targeted by [`AetherKvmControl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherKvmEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Versioned software KVM control message for Aether v2 (`ControlMessage::KvmV2`, tag `30`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherKvmControl {
+    pub schema_version: u8,
+    pub action: AetherKvmAction,
+    pub edge: Option<AetherKvmEdge>,
+    pub display_index: u8,
+    pub norm_pos: u16,
+    pub monitor_count: u8,
+}
+
+/// Payload kind carried by [`AetherRezumeHandoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherRezumeKind {
+    Url,
+    MediaTimestamp,
+    TextNote,
+    FilePath,
+}
+
+/// Versioned cross-device continuity handoff for Aether v2 (`ControlMessage::RezumeV2`, tag `31`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherRezumeHandoff {
+    pub schema_version: u8,
+    pub handoff_id: String,
+    pub kind: AetherRezumeKind,
+    pub title: String,
+    pub payload: String,
+    pub position_secs: Option<u32>,
+    pub source_device: String,
+}
+
+/// Lifecycle/reply action carried by [`AetherNotificationBridge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherNotificationAction {
+    Posted,
+    Updated,
+    Dismissed,
+    QuickReply,
+}
+
+/// Versioned mobile-to-desktop notification bridge for Aether v2 (`ControlMessage::NotificationV2`, tag `32`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherNotificationBridge {
+    pub schema_version: u8,
+    pub notification_id: String,
+    pub action: AetherNotificationAction,
+    pub app_name: String,
+    pub package_name: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub reply_text: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseButton {
@@ -995,6 +1209,303 @@ impl ResolutionRequestMode {
                 Ok(())
             }
         }
+    }
+}
+
+fn validate_aether_schema_version(schema_version: u8) -> Result<(), ProtocolError> {
+    if schema_version == 0 {
+        return Err(ProtocolError::InvalidField("schema_version must be > 0"));
+    }
+    if schema_version > AETHER_CONTROL_SCHEMA_VERSION {
+        return Err(ProtocolError::InvalidField("unsupported schema_version"));
+    }
+    Ok(())
+}
+
+fn validate_aether_required_id(id: &str, field: &'static str) -> Result<(), ProtocolError> {
+    if id.is_empty()
+        || id.len() > MAX_AETHER_ID_BYTES
+        || has_disallowed_control_chars(id, false)
+        || id.chars().any(char::is_whitespace)
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_aether_text(
+    text: &str,
+    max_bytes: usize,
+    allow_newlines_tabs: bool,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if text.len() > max_bytes || has_disallowed_control_chars(text, allow_newlines_tabs) {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_aether_sha256_hex(
+    hex: &str,
+    allow_empty: bool,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if allow_empty && hex.is_empty() {
+        return Ok(());
+    }
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_aether_opt_percent(val: Option<u8>, field: &'static str) -> Result<(), ProtocolError> {
+    if matches!(val, Some(pct) if pct > 100) {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+impl AetherClipboardPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        validate_aether_required_id(&self.entry_id, "aether_clipboard entry_id")?;
+        if self.mime.is_empty()
+            || self.mime.len() > MAX_AETHER_MIME_BYTES
+            || !self.mime.bytes().all(|b| (0x20..=0x7E).contains(&b))
+            || self.mime.trim() != self.mime
+        {
+            return Err(ProtocolError::InvalidField("aether_clipboard mime"));
+        }
+        let Some((mime_type, mime_subtype)) = self.mime.split_once('/') else {
+            return Err(ProtocolError::InvalidField("aether_clipboard mime"));
+        };
+        if mime_type.is_empty()
+            || mime_subtype.is_empty()
+            || mime_type.contains(char::is_whitespace)
+            || mime_subtype.starts_with(char::is_whitespace)
+        {
+            return Err(ProtocolError::InvalidField("aether_clipboard mime"));
+        }
+        if self.content_utf8.len() > MAX_AETHER_CLIPBOARD_UTF8_BYTES
+            || self.content_utf8.contains('\0')
+        {
+            return Err(ProtocolError::InvalidField("aether_clipboard content_utf8"));
+        }
+        validate_aether_sha256_hex(&self.sha256_hex, true, "aether_clipboard sha256_hex")?;
+        validate_aether_text(
+            &self.source_device,
+            MAX_AETHER_ID_BYTES,
+            false,
+            "aether_clipboard source_device",
+        )?;
+        Ok(())
+    }
+}
+
+impl AetherFileTransferControl {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        validate_aether_required_id(&self.transfer_id, "aether_file_transfer transfer_id")?;
+        validate_aether_text(
+            &self.root_name,
+            MAX_AETHER_ROOT_NAME_BYTES,
+            false,
+            "aether_file_transfer root_name",
+        )?;
+        if self.action == AetherFileTransferAction::Offer && self.root_name.is_empty() {
+            return Err(ProtocolError::InvalidField(
+                "aether_file_transfer offer requires root_name",
+            ));
+        }
+        if self.root_name.contains('/')
+            || self.root_name.contains('\\')
+            || self.root_name.contains(':')
+            || self.root_name == "."
+            || self.root_name == ".."
+        {
+            return Err(ProtocolError::InvalidField(
+                "aether_file_transfer root_name",
+            ));
+        }
+        if self.total_bytes > 0 && self.transferred_bytes > self.total_bytes {
+            return Err(ProtocolError::InvalidField(
+                "aether_file_transfer transferred_bytes exceeds total_bytes",
+            ));
+        }
+        if let Some(ref hex) = self.sha256_hex {
+            validate_aether_sha256_hex(hex, false, "aether_file_transfer sha256_hex")?;
+        }
+        Ok(())
+    }
+}
+
+impl AetherMediaPlaybackState {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_text(
+            &self.title,
+            MAX_AETHER_TITLE_BYTES,
+            false,
+            "aether_media playback_state title",
+        )?;
+        validate_aether_text(
+            &self.artist,
+            MAX_AETHER_ARTIST_BYTES,
+            false,
+            "aether_media playback_state artist",
+        )?;
+        Ok(())
+    }
+}
+
+impl AetherMediaControl {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        if matches!(self.volume_percent, Some(v) if v > 100 && v != HOST_VOLUME_KEEP_LEVEL) {
+            return Err(ProtocolError::InvalidField(
+                "aether_media volume_percent must be 0..=100 or 255 (keep)",
+            ));
+        }
+        if let Some(ref state) = self.playback_state {
+            state.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl AetherDeviceTelemetry {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        validate_aether_opt_percent(self.battery_pct, "aether_telemetry battery_pct")?;
+        validate_aether_opt_percent(self.cpu_pct, "aether_telemetry cpu_pct")?;
+        validate_aether_opt_percent(self.gpu_pct, "aether_telemetry gpu_pct")?;
+        Ok(())
+    }
+}
+
+impl AetherRemoteInputControl {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        Ok(())
+    }
+}
+
+impl AetherKvmControl {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        if self.monitor_count > MAX_AETHER_KVM_MONITORS {
+            return Err(ProtocolError::InvalidField(
+                "aether_kvm monitor_count must be <= 16",
+            ));
+        }
+        if self.display_index >= MAX_AETHER_KVM_MONITORS {
+            return Err(ProtocolError::InvalidField(
+                "aether_kvm display_index must be < 16",
+            ));
+        }
+        if self.monitor_count > 0 && self.display_index >= self.monitor_count {
+            return Err(ProtocolError::InvalidField(
+                "aether_kvm display_index out of monitor_count range",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AetherRezumeHandoff {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        validate_aether_required_id(&self.handoff_id, "aether_rezume handoff_id")?;
+        validate_aether_text(
+            &self.title,
+            MAX_AETHER_TITLE_BYTES,
+            false,
+            "aether_rezume title",
+        )?;
+        validate_aether_text(
+            &self.source_device,
+            MAX_AETHER_ID_BYTES,
+            false,
+            "aether_rezume source_device",
+        )?;
+        if self.payload.len() > MAX_AETHER_REZUME_PAYLOAD_BYTES {
+            return Err(ProtocolError::InvalidField("aether_rezume payload length"));
+        }
+        match self.kind {
+            AetherRezumeKind::Url => {
+                validate_safe_http_url(&self.payload)?;
+            }
+            AetherRezumeKind::MediaTimestamp => {
+                if self.payload.is_empty() || has_disallowed_control_chars(&self.payload, false) {
+                    return Err(ProtocolError::InvalidField("aether_rezume payload"));
+                }
+            }
+            AetherRezumeKind::TextNote => {
+                if has_disallowed_control_chars(&self.payload, true) {
+                    return Err(ProtocolError::InvalidField("aether_rezume payload"));
+                }
+            }
+            AetherRezumeKind::FilePath => {
+                if self.payload.is_empty()
+                    || has_disallowed_control_chars(&self.payload, false)
+                    || self.payload.starts_with("\\\\")
+                    || self.payload.starts_with("//")
+                    || self.payload.split(['/', '\\']).any(|seg| seg == "..")
+                {
+                    return Err(ProtocolError::InvalidField("aether_rezume payload"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AetherNotificationBridge {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        validate_aether_required_id(&self.notification_id, "aether_notification notification_id")?;
+        validate_aether_text(
+            &self.app_name,
+            MAX_AETHER_APP_NAME_BYTES,
+            false,
+            "aether_notification app_name",
+        )?;
+        if self.package_name.len() > MAX_AETHER_PACKAGE_NAME_BYTES
+            || has_disallowed_control_chars(&self.package_name, false)
+            || self.package_name.chars().any(char::is_whitespace)
+        {
+            return Err(ProtocolError::InvalidField(
+                "aether_notification package_name",
+            ));
+        }
+        validate_aether_text(
+            &self.title,
+            MAX_AETHER_TITLE_BYTES,
+            false,
+            "aether_notification title",
+        )?;
+        validate_aether_text(
+            &self.body,
+            MAX_AETHER_NOTIFICATION_BODY_BYTES,
+            true,
+            "aether_notification body",
+        )?;
+        if let Some(ref reply) = self.reply_text {
+            validate_aether_text(
+                reply,
+                MAX_AETHER_REPLY_TEXT_BYTES,
+                true,
+                "aether_notification reply_text",
+            )?;
+        }
+        if self.action == AetherNotificationAction::QuickReply
+            && self.reply_text.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(ProtocolError::InvalidField(
+                "aether_notification quick_reply requires reply_text",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1235,6 +1746,30 @@ impl ControlMessage {
                         "laser_ping color_idx must be < 8",
                     ));
                 }
+            }
+            Self::ClipboardV2(payload) => {
+                payload.validate()?;
+            }
+            Self::FileTransferV2(ctrl) => {
+                ctrl.validate()?;
+            }
+            Self::MediaControlV2(ctrl) => {
+                ctrl.validate()?;
+            }
+            Self::TelemetryV2(telemetry) => {
+                telemetry.validate()?;
+            }
+            Self::RemoteInputV2(ctrl) => {
+                ctrl.validate()?;
+            }
+            Self::KvmV2(ctrl) => {
+                ctrl.validate()?;
+            }
+            Self::RezumeV2(handoff) => {
+                handoff.validate()?;
+            }
+            Self::NotificationV2(notif) => {
+                notif.validate()?;
             }
             Self::RequestKeyframe
             | Self::Ping { .. }
@@ -2741,5 +3276,632 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    fn sample_valid_sha256() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    fn sample_aether_clipboard() -> AetherClipboardPayload {
+        AetherClipboardPayload {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            entry_id: "clip-01JABC1234".to_owned(),
+            mime: "text/plain".to_owned(),
+            content_utf8: "Hello Aether\n\tclipboard!".to_owned(),
+            sha256_hex: sample_valid_sha256(),
+            source_device: "Studio RTX".to_owned(),
+            timestamp_ms: 1_735_468_800_000,
+            sensitive_redacted: false,
+        }
+    }
+
+    fn sample_aether_file_transfer() -> AetherFileTransferControl {
+        AetherFileTransferControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            transfer_id: "xfer-9001".to_owned(),
+            action: AetherFileTransferAction::Offer,
+            root_name: "project-archive.zip".to_owned(),
+            total_files: 12,
+            total_bytes: 1_048_576,
+            transferred_bytes: 262_144,
+            sha256_hex: Some(sample_valid_sha256()),
+        }
+    }
+
+    fn sample_aether_media() -> AetherMediaControl {
+        AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: Some(RemoteMediaAction::PlayPause),
+            volume_percent: Some(72),
+            muted: Some(false),
+            playback_state: Some(AetherMediaPlaybackState {
+                is_playing: true,
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                position_ms: 42_000,
+                duration_ms: 243_000,
+            }),
+        }
+    }
+
+    fn sample_aether_telemetry() -> AetherDeviceTelemetry {
+        AetherDeviceTelemetry {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: Some(88),
+            charging: true,
+            rtt_ms: Some(4),
+            network_kind: AetherNetworkKind::Lan,
+            cpu_pct: Some(24),
+            gpu_pct: Some(61),
+            wol_capable: true,
+        }
+    }
+
+    fn sample_aether_remote_input() -> AetherRemoteInputControl {
+        AetherRemoteInputControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            mode: AetherRemoteInputMode::TouchpadOnly,
+            video_enabled: false,
+            haptics_enabled: true,
+        }
+    }
+
+    fn sample_aether_kvm() -> AetherKvmControl {
+        AetherKvmControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherKvmAction::EdgeEnter,
+            edge: Some(AetherKvmEdge::Right),
+            display_index: 1,
+            norm_pos: 32_768,
+            monitor_count: 2,
+        }
+    }
+
+    fn sample_aether_rezume() -> AetherRezumeHandoff {
+        AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rez-42".to_owned(),
+            kind: AetherRezumeKind::Url,
+            title: "Rust RFC".to_owned(),
+            payload: "https://example.com/rfc?page=1#summary".to_owned(),
+            position_secs: Some(95),
+            source_device: "Pixel 9 Pro".to_owned(),
+        }
+    }
+
+    fn sample_aether_notification() -> AetherNotificationBridge {
+        AetherNotificationBridge {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: "notif-77".to_owned(),
+            action: AetherNotificationAction::Posted,
+            app_name: "Signal".to_owned(),
+            package_name: "org.thoughtcrime.securesms".to_owned(),
+            title: "Alex".to_owned(),
+            body: "Ci vediamo alle 18?\nPorto il cavo USB-C.".to_owned(),
+            timestamp_ms: 1_735_468_801_234,
+            reply_text: None,
+        }
+    }
+
+    #[test]
+    fn aether_v2_control_messages_roundtrip_and_discriminants() {
+        let cases = [
+            (25u8, ControlMessage::ClipboardV2(sample_aether_clipboard())),
+            (
+                26,
+                ControlMessage::FileTransferV2(sample_aether_file_transfer()),
+            ),
+            (27, ControlMessage::MediaControlV2(sample_aether_media())),
+            (28, ControlMessage::TelemetryV2(sample_aether_telemetry())),
+            (
+                29,
+                ControlMessage::RemoteInputV2(sample_aether_remote_input()),
+            ),
+            (30, ControlMessage::KvmV2(sample_aether_kvm())),
+            (31, ControlMessage::RezumeV2(sample_aether_rezume())),
+            (
+                32,
+                ControlMessage::NotificationV2(sample_aether_notification()),
+            ),
+        ];
+
+        for (expected_tag, msg) in cases {
+            msg.validate().expect("valid Aether v2 control message");
+            let wire = encode_message(&msg).expect("encode Aether v2 control message");
+            assert_eq!(
+                wire[0], expected_tag,
+                "wire tag mismatch for Aether v2 variant {msg:?}"
+            );
+            assert!(wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+            let decoded: ControlMessage =
+                decode_message(&wire).expect("decode Aether v2 control message");
+            decoded.validate().expect("decoded Aether v2 message valid");
+            assert_eq!(decoded, msg);
+        }
+
+        // Max-size 64 KiB clipboard payload + redacted empty sha256 both fit within control cap.
+        let mut max_clip = sample_aether_clipboard();
+        max_clip.content_utf8 = "x".repeat(MAX_AETHER_CLIPBOARD_UTF8_BYTES);
+        max_clip.sha256_hex.clear();
+        let max_clip_msg = ControlMessage::ClipboardV2(max_clip);
+        max_clip_msg.validate().expect("64 KiB ClipboardV2 valid");
+        let max_clip_wire = encode_message(&max_clip_msg).expect("encode 64 KiB ClipboardV2");
+        assert_eq!(max_clip_wire[0], 25);
+        assert!(max_clip_wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+        assert_eq!(
+            decode_message::<ControlMessage>(&max_clip_wire).expect("decode 64 KiB ClipboardV2"),
+            max_clip_msg
+        );
+
+        // MediaControlV2 accepts HOST_VOLUME_KEEP_LEVEL (255).
+        let mut keep_media = sample_aether_media();
+        keep_media.volume_percent = Some(HOST_VOLUME_KEEP_LEVEL);
+        keep_media.muted = Some(true);
+        keep_media.validate().expect("keep-level media valid");
+
+        // FileTransferV2 allows total_bytes == 0 with non-zero transferred_bytes and empty root_name on Cancel.
+        let mut cancel_xfer = sample_aether_file_transfer();
+        cancel_xfer.action = AetherFileTransferAction::Cancel;
+        cancel_xfer.root_name.clear();
+        cancel_xfer.total_bytes = 0;
+        cancel_xfer.transferred_bytes = 4096;
+        cancel_xfer.sha256_hex = None;
+        cancel_xfer.validate().expect("cancel transfer valid");
+
+        // KvmV2 accepts monitor_count == 0 with display_index == 0 and max 16 monitors.
+        let mut kvm_unknown_count = sample_aether_kvm();
+        kvm_unknown_count.monitor_count = 0;
+        kvm_unknown_count.display_index = 0;
+        kvm_unknown_count.validate().expect("monitor_count 0 valid");
+        let mut kvm_max = sample_aether_kvm();
+        kvm_max.monitor_count = MAX_AETHER_KVM_MONITORS;
+        kvm_max.display_index = MAX_AETHER_KVM_MONITORS - 1;
+        kvm_max.validate().expect("16 monitors valid");
+
+        // RezumeV2 supports MediaTimestamp, TextNote, and FilePath.
+        for (kind, payload) in [
+            (AetherRezumeKind::MediaTimestamp, "spotify:track:12345"),
+            (AetherRezumeKind::TextNote, "Line 1\n\tLine 2"),
+            (AetherRezumeKind::FilePath, "C:\\Users\\Alice\\notes.md"),
+        ] {
+            let mut h = sample_aether_rezume();
+            h.kind = kind;
+            h.payload = payload.to_owned();
+            h.validate().expect("valid non-url rezume handoff");
+        }
+
+        // NotificationV2 QuickReply with non-empty reply_text and Dismissed with empty title/body.
+        let mut quick_reply = sample_aether_notification();
+        quick_reply.action = AetherNotificationAction::QuickReply;
+        quick_reply.reply_text = Some("Arrivo subito!".to_owned());
+        quick_reply.validate().expect("valid quick reply");
+
+        let mut dismissed = sample_aether_notification();
+        dismissed.action = AetherNotificationAction::Dismissed;
+        dismissed.app_name.clear();
+        dismissed.title.clear();
+        dismissed.body.clear();
+        dismissed.validate().expect("valid dismissed notification");
+    }
+
+    #[test]
+    fn aether_v2_preserves_legacy_control_message_wire_tags() {
+        let hello = ControlMessage::Hello {
+            protocol_version: crate::PROTOCOL_VERSION,
+            client_platform: PlatformKind::Windows,
+            client_name: "LegacyClient".to_owned(),
+            preferred_codec: CodecId::H264,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            pairing_code: None,
+        };
+        let hello_wire = encode_message(&hello).expect("encode Hello");
+        assert_eq!(hello_wire[0], 0);
+        assert_eq!(
+            decode_message::<ControlMessage>(&hello_wire).expect("decode Hello"),
+            hello
+        );
+
+        let welcome = ControlMessage::Welcome {
+            protocol_version: crate::PROTOCOL_VERSION,
+            host_platform: PlatformKind::Windows,
+            capabilities: DeviceCapabilities {
+                supports_touch: false,
+                supports_mouse_keyboard: true,
+                supports_clipboard: true,
+            },
+            selected_codec: CodecId::Hevc,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+        };
+        let welcome_wire = encode_message(&welcome).expect("encode Welcome");
+        assert_eq!(welcome_wire[0], 1);
+        assert_eq!(
+            decode_message::<ControlMessage>(&welcome_wire).expect("decode Welcome"),
+            welcome
+        );
+
+        // Unit variant RequestKeyframe remains exact single byte `[2]`.
+        let keyframe_wire = encode_message(&ControlMessage::RequestKeyframe).expect("encode kf");
+        assert_eq!(keyframe_wire, [2]);
+
+        let cursor = ControlMessage::CursorShape(CursorShapeData {
+            visible: true,
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            shape_hash: 1,
+            rgba: vec![255, 255, 255, 255],
+        });
+        let cursor_wire = encode_message(&cursor).expect("encode CursorShape");
+        assert_eq!(cursor_wire[0], 23);
+        assert_eq!(
+            decode_message::<ControlMessage>(&cursor_wire).expect("decode CursorShape"),
+            cursor
+        );
+
+        let laser = ControlMessage::LaserPing {
+            x_norm: 0,
+            y_norm: 0,
+            color_idx: 0,
+        };
+        let laser_wire = encode_message(&laser).expect("encode LaserPing");
+        assert_eq!(laser_wire, [24, 0, 0, 0]);
+        assert_eq!(
+            decode_message::<ControlMessage>(&laser_wire).expect("decode LaserPing"),
+            laser
+        );
+    }
+
+    #[test]
+    fn aether_v2_validation_rejects_invalid_versions_bounds_urls_and_control_chars() {
+        // 1. schema_version == 0 and schema_version == 99 rejected on ALL 8 variants.
+        for bad_ver in [0u8, 99u8] {
+            let expected_field = if bad_ver == 0 {
+                "schema_version must be > 0"
+            } else {
+                "unsupported schema_version"
+            };
+
+            let mut c = sample_aether_clipboard();
+            c.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::ClipboardV2(c).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut f = sample_aether_file_transfer();
+            f.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::FileTransferV2(f).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut m = sample_aether_media();
+            m.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::MediaControlV2(m).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut t = sample_aether_telemetry();
+            t.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::TelemetryV2(t).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut r = sample_aether_remote_input();
+            r.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::RemoteInputV2(r).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut k = sample_aether_kvm();
+            k.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::KvmV2(k).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut z = sample_aether_rezume();
+            z.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::RezumeV2(z).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+
+            let mut n = sample_aether_notification();
+            n.schema_version = bad_ver;
+            assert_eq!(
+                ControlMessage::NotificationV2(n).validate(),
+                Err(ProtocolError::InvalidField(expected_field))
+            );
+        }
+
+        // 2. TelemetryV2 out-of-range percentages.
+        let mut bad_batt = sample_aether_telemetry();
+        bad_batt.battery_pct = Some(101);
+        assert!(matches!(
+            ControlMessage::TelemetryV2(bad_batt).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_cpu = sample_aether_telemetry();
+        bad_cpu.cpu_pct = Some(101);
+        assert!(matches!(
+            ControlMessage::TelemetryV2(bad_cpu).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_gpu = sample_aether_telemetry();
+        bad_gpu.gpu_pct = Some(255);
+        assert!(matches!(
+            ControlMessage::TelemetryV2(bad_gpu).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // 3. RezumeV2 unsafe URLs, traversal FilePath, NUL/oversized strings.
+        for bad_url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "https://example.com/%COMSPEC%",
+            "",
+        ] {
+            let mut z = sample_aether_rezume();
+            z.kind = AetherRezumeKind::Url;
+            z.payload = bad_url.to_owned();
+            assert!(
+                matches!(
+                    ControlMessage::RezumeV2(z).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected RezumeV2(Url) to reject {bad_url:?}"
+            );
+        }
+
+        for bad_path in [
+            "../../etc/passwd",
+            "\\\\evil-server\\share\\payload.exe",
+            "\\\\?\\C:\\Windows\\System32\\cmd.exe",
+            "//evil-server/share/payload.exe",
+        ] {
+            let mut traversal_rezume = sample_aether_rezume();
+            traversal_rezume.kind = AetherRezumeKind::FilePath;
+            traversal_rezume.payload = bad_path.to_owned();
+            assert!(
+                matches!(
+                    ControlMessage::RezumeV2(traversal_rezume).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected RezumeV2(FilePath) to reject {bad_path:?}"
+            );
+        }
+
+        let mut oversized_rezume = sample_aether_rezume();
+        oversized_rezume.kind = AetherRezumeKind::TextNote;
+        oversized_rezume.payload = "a".repeat(MAX_AETHER_REZUME_PAYLOAD_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::RezumeV2(oversized_rezume).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_rezume_id = sample_aether_rezume();
+        bad_rezume_id.handoff_id = "bad\0id".to_owned();
+        assert!(matches!(
+            ControlMessage::RezumeV2(bad_rezume_id).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // 4. FileTransferV2: transferred_bytes > total_bytes, traversal root_name, bad sha256, oversize.
+        let mut bad_progress = sample_aether_file_transfer();
+        bad_progress.total_bytes = 1000;
+        bad_progress.transferred_bytes = 1001;
+        assert!(matches!(
+            ControlMessage::FileTransferV2(bad_progress).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut empty_offer = sample_aether_file_transfer();
+        empty_offer.action = AetherFileTransferAction::Offer;
+        empty_offer.root_name.clear();
+        assert!(matches!(
+            ControlMessage::FileTransferV2(empty_offer).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_xfer_id = sample_aether_file_transfer();
+        bad_xfer_id.transfer_id = "xfer 1".to_owned();
+        assert!(matches!(
+            ControlMessage::FileTransferV2(bad_xfer_id).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let oversize_root = "a".repeat(MAX_AETHER_ROOT_NAME_BYTES + 1);
+        for bad_root in [
+            "../secret.txt",
+            "dir/file.txt",
+            "dir\\file.txt",
+            "C:drive.txt",
+            "file.txt:ads",
+            "..",
+            ".",
+            "bad\0name",
+            oversize_root.as_str(),
+        ] {
+            let mut f = sample_aether_file_transfer();
+            f.root_name = bad_root.to_owned();
+            assert!(
+                matches!(
+                    ControlMessage::FileTransferV2(f).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected FileTransferV2 to reject root_name {bad_root:?}"
+            );
+        }
+
+        let bad_hex_64 = "g".repeat(64);
+        for bad_sha in ["", "deadbeef", bad_hex_64.as_str()] {
+            let mut f = sample_aether_file_transfer();
+            f.sha256_hex = Some(bad_sha.to_owned());
+            assert!(matches!(
+                ControlMessage::FileTransferV2(f).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        // 5. ClipboardV2: oversized content/fields, NUL/control chars, malformed mime/sha256.
+        let mut big_clip = sample_aether_clipboard();
+        big_clip.content_utf8 = "a".repeat(MAX_AETHER_CLIPBOARD_UTF8_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::ClipboardV2(big_clip).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut nul_clip = sample_aether_clipboard();
+        nul_clip.content_utf8 = "secret\0leak".to_owned();
+        assert!(matches!(
+            ControlMessage::ClipboardV2(nul_clip).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_clip_id = sample_aether_clipboard();
+        bad_clip_id.entry_id = "bad\0id".to_owned();
+        assert!(matches!(
+            ControlMessage::ClipboardV2(bad_clip_id).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        for bad_mime in ["", "not-a-mime", "text/", "/plain", "text/ plain"] {
+            let mut clip = sample_aether_clipboard();
+            clip.mime = bad_mime.to_owned();
+            assert!(matches!(
+                ControlMessage::ClipboardV2(clip).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        let mut bad_clip_sha = sample_aether_clipboard();
+        bad_clip_sha.sha256_hex = "1234".to_owned();
+        assert!(matches!(
+            ControlMessage::ClipboardV2(bad_clip_sha).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut big_clip_src = sample_aether_clipboard();
+        big_clip_src.source_device = "s".repeat(MAX_AETHER_ID_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::ClipboardV2(big_clip_src).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // 6. MediaControlV2: invalid volume_percent, oversized title/artist.
+        let mut bad_vol = sample_aether_media();
+        bad_vol.volume_percent = Some(101);
+        assert!(matches!(
+            ControlMessage::MediaControlV2(bad_vol).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_title = sample_aether_media();
+        if let Some(ref mut st) = bad_title.playback_state {
+            st.title = "t".repeat(MAX_AETHER_TITLE_BYTES + 1);
+        }
+        assert!(matches!(
+            ControlMessage::MediaControlV2(bad_title).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_artist = sample_aether_media();
+        if let Some(ref mut st) = bad_artist.playback_state {
+            st.artist = "a".repeat(MAX_AETHER_ARTIST_BYTES + 1);
+        }
+        assert!(matches!(
+            ControlMessage::MediaControlV2(bad_artist).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // 7. KvmV2: monitor_count > 16 and out-of-range display_index.
+        let mut too_many_mons = sample_aether_kvm();
+        too_many_mons.monitor_count = MAX_AETHER_KVM_MONITORS + 1;
+        assert!(matches!(
+            ControlMessage::KvmV2(too_many_mons).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_disp_idx = sample_aether_kvm();
+        bad_disp_idx.monitor_count = 2;
+        bad_disp_idx.display_index = 2;
+        assert!(matches!(
+            ControlMessage::KvmV2(bad_disp_idx).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_disp_zero_cnt = sample_aether_kvm();
+        bad_disp_zero_cnt.monitor_count = 0;
+        bad_disp_zero_cnt.display_index = MAX_AETHER_KVM_MONITORS;
+        assert!(matches!(
+            ControlMessage::KvmV2(bad_disp_zero_cnt).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // 8. NotificationV2: NUL/control in app_name/id, oversized strings, empty QuickReply.
+        let mut bad_notif_id = sample_aether_notification();
+        bad_notif_id.notification_id = "notif\0id".to_owned();
+        assert!(matches!(
+            ControlMessage::NotificationV2(bad_notif_id).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_app = sample_aether_notification();
+        bad_app.app_name = "Evil\u{202E}App".to_owned();
+        assert!(matches!(
+            ControlMessage::NotificationV2(bad_app).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut big_app = sample_aether_notification();
+        big_app.app_name = "a".repeat(MAX_AETHER_APP_NAME_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::NotificationV2(big_app).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_pkg = sample_aether_notification();
+        bad_pkg.package_name = "com.bad pkg".to_owned();
+        assert!(matches!(
+            ControlMessage::NotificationV2(bad_pkg).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut big_body = sample_aether_notification();
+        big_body.body = "b".repeat(MAX_AETHER_NOTIFICATION_BODY_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::NotificationV2(big_body).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut big_reply = sample_aether_notification();
+        big_reply.action = AetherNotificationAction::QuickReply;
+        big_reply.reply_text = Some("r".repeat(MAX_AETHER_REPLY_TEXT_BYTES + 1));
+        assert!(matches!(
+            ControlMessage::NotificationV2(big_reply).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        for empty_opt in [None, Some(String::new())] {
+            let mut empty_reply = sample_aether_notification();
+            empty_reply.action = AetherNotificationAction::QuickReply;
+            empty_reply.reply_text = empty_opt;
+            assert!(matches!(
+                ControlMessage::NotificationV2(empty_reply).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
     }
 }
