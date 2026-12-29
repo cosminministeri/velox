@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use velox_core::friends::{ordered_connect_candidates, FriendEntry};
-use velox_core::protocol::{InputEvent, MouseButton};
+use velox_core::protocol::{
+    AetherKvmEdge, InputEvent, MouseButton, MAX_AETHER_KVM_MONITORS,
+};
 use velox_core::settings::KvmEdge;
 
 /// Dwell duration at the configured monitor edge before engaging KVM (prevents accidental crosses
@@ -82,6 +84,133 @@ impl ScreenRect {
             self.top + self.height() / 2,
         )
     }
+
+    pub fn contains_point(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// Maps a local [`KvmEdge`] setting into the wire [`AetherKvmEdge`] enum.
+pub const fn kvm_edge_to_aether(edge: KvmEdge) -> Option<AetherKvmEdge> {
+    match edge {
+        KvmEdge::Off => None,
+        KvmEdge::Left => Some(AetherKvmEdge::Left),
+        KvmEdge::Right => Some(AetherKvmEdge::Right),
+        KvmEdge::Top => Some(AetherKvmEdge::Top),
+        KvmEdge::Bottom => Some(AetherKvmEdge::Bottom),
+    }
+}
+
+/// Multi-monitor-aware outer desktop edge check for `KvmV2`.
+///
+/// 1. Locates the monitor containing `(cursor_x, cursor_y)` (or the nearest valid monitor).
+/// 2. Confirms the cursor is resting on `edge` of that monitor.
+/// 3. Checks whether another local monitor is adjacent immediately across `edge` at the cursor's
+///    orthogonal coordinate: **if an adjacent local monitor exists, returns `None`** so normal
+///    cursor movement across internal monitor bezels never falsely triggers KVM.
+/// 4. Otherwise returns `Some((display_index, norm_pos))`, where `norm_pos` (`0..=65535`) is the
+///    normalized cursor position along the crossed outer edge of that monitor.
+pub fn outer_desktop_edge_cross_allowed(
+    monitors: &[ScreenRect],
+    cursor_x: i32,
+    cursor_y: i32,
+    edge: KvmEdge,
+) -> Option<(u8, u16)> {
+    if edge == KvmEdge::Off || monitors.is_empty() {
+        return None;
+    }
+
+    let mut matched_idx: Option<usize> = None;
+    let mut best_dist_sq: i64 = i64::MAX;
+
+    for (idx, &m) in monitors.iter().enumerate() {
+        if m.right <= m.left || m.bottom <= m.top {
+            continue;
+        }
+        if m.contains_point(cursor_x, cursor_y) {
+            matched_idx = Some(idx);
+            break;
+        }
+        let clamped_x = cursor_x.clamp(m.left, m.right - 1);
+        let clamped_y = cursor_y.clamp(m.top, m.bottom - 1);
+        let dx = i64::from(cursor_x) - i64::from(clamped_x);
+        let dy = i64::from(cursor_y) - i64::from(clamped_y);
+        let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            matched_idx = Some(idx);
+        }
+    }
+
+    let mon_idx = matched_idx?;
+    let cur = monitors[mon_idx];
+
+    if !KvmEdgeState::is_at_edge(edge, cursor_x, cursor_y, cur) {
+        return None;
+    }
+
+    let cx = cursor_x.clamp(cur.left, cur.right - 1);
+    let cy = cursor_y.clamp(cur.top, cur.bottom - 1);
+
+    let has_adjacent_monitor = monitors.iter().enumerate().any(|(idx, &other)| {
+        if idx == mon_idx || other.right <= other.left || other.bottom <= other.top {
+            return false;
+        }
+        match edge {
+            KvmEdge::Right => {
+                other.right > cur.right
+                    && other.left <= cur.right.saturating_add(1)
+                    && other.left >= cur.left
+                    && cy >= other.top
+                    && cy < other.bottom
+            }
+            KvmEdge::Left => {
+                other.left < cur.left
+                    && other.right >= cur.left.saturating_sub(1)
+                    && other.right <= cur.right
+                    && cy >= other.top
+                    && cy < other.bottom
+            }
+            KvmEdge::Bottom => {
+                other.bottom > cur.bottom
+                    && other.top <= cur.bottom.saturating_add(1)
+                    && other.top >= cur.top
+                    && cx >= other.left
+                    && cx < other.right
+            }
+            KvmEdge::Top => {
+                other.top < cur.top
+                    && other.bottom >= cur.top.saturating_sub(1)
+                    && other.bottom <= cur.bottom
+                    && cx >= other.left
+                    && cx < other.right
+            }
+            KvmEdge::Off => false,
+        }
+    });
+
+    if has_adjacent_monitor {
+        return None;
+    }
+
+    let norm_pos = match edge {
+        KvmEdge::Left | KvmEdge::Right => {
+            let h_span = (cur.height() - 1).max(1) as f64;
+            let frac = (((cy - cur.top) as f64) / h_span).clamp(0.0, 1.0);
+            (frac * 65_535.0).round().clamp(0.0, 65_535.0) as u16
+        }
+        KvmEdge::Top | KvmEdge::Bottom => {
+            let w_span = (cur.width() - 1).max(1) as f64;
+            let frac = (((cx - cur.left) as f64) / w_span).clamp(0.0, 1.0);
+            (frac * 65_535.0).round().clamp(0.0, 65_535.0) as u16
+        }
+        KvmEdge::Off => return None,
+    };
+
+    let display_index = u8::try_from(mon_idx)
+        .unwrap_or(MAX_AETHER_KVM_MONITORS - 1)
+        .min(MAX_AETHER_KVM_MONITORS - 1);
+    Some((display_index, norm_pos))
 }
 
 /// Outcome of processing a single mouse move in [`KvmEdgeState`].
@@ -128,11 +257,15 @@ pub struct KvmEdgeState {
     engaged: bool,
     engaged_at: Option<Instant>,
     edge_dwell_since: Option<Instant>,
+    edge_dwell_display: Option<u8>,
     reengage_cooldown_until: Option<Instant>,
     vx: f64,
     vy: f64,
     anchor_x: i32,
     anchor_y: i32,
+    active_display_index: u8,
+    active_entry_rect: Option<ScreenRect>,
+    last_edge_norm_pos: u16,
     esc_down: bool,
     esc_press_times: VecDeque<Instant>,
     pressed_keys: HashSet<(u16, bool)>,
@@ -146,11 +279,15 @@ impl KvmEdgeState {
             engaged: false,
             engaged_at: None,
             edge_dwell_since: None,
+            edge_dwell_display: None,
             reengage_cooldown_until: None,
             vx: 32_768.0,
             vy: 32_768.0,
             anchor_x: 0,
             anchor_y: 0,
+            active_display_index: 0,
+            active_entry_rect: None,
+            last_edge_norm_pos: 32_768,
             esc_down: false,
             esc_press_times: VecDeque::with_capacity(EMERGENCY_ESC_PRESSES + 1),
             pressed_keys: HashSet::new(),
@@ -164,6 +301,18 @@ impl KvmEdgeState {
 
     pub fn is_engaged(&self) -> bool {
         self.engaged
+    }
+
+    pub fn active_display_index(&self) -> u8 {
+        self.active_display_index
+    }
+
+    pub fn last_edge_norm_pos(&self) -> u16 {
+        self.last_edge_norm_pos
+    }
+
+    pub fn active_entry_rect(&self) -> Option<ScreenRect> {
+        self.active_entry_rect
     }
 
     pub fn virtual_norm(&self) -> (u16, u16) {
@@ -245,6 +394,7 @@ impl KvmEdgeState {
                 .is_some_and(|until| now < until)
             {
                 self.edge_dwell_since = None;
+                self.edge_dwell_display = None;
                 return EdgeMoveOutcome::StayLocal;
             }
             if Self::is_at_edge(self.edge, x, y, outer_rect) {
@@ -283,6 +433,7 @@ impl KvmEdgeState {
                 }
             } else {
                 self.edge_dwell_since = None;
+                self.edge_dwell_display = None;
                 return EdgeMoveOutcome::StayLocal;
             }
         }
@@ -322,6 +473,7 @@ impl KvmEdgeState {
             self.engaged = false;
             self.engaged_at = None;
             self.edge_dwell_since = None;
+            self.edge_dwell_display = None;
             self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
             self.esc_press_times.clear();
             return EdgeMoveOutcome::Disengaged {
@@ -334,6 +486,113 @@ impl KvmEdgeState {
         self.vy = next_vy.clamp(0.0, 65_535.0);
         let (x_norm, y_norm) = self.virtual_norm();
         EdgeMoveOutcome::RemoteMove { x_norm, y_norm }
+    }
+
+    /// Multi-monitor-aware mouse move handler using [`outer_desktop_edge_cross_allowed`] so
+    /// internal bezels between adjacent local monitors never trigger KVM, while true outer edges
+    /// engage cleanly with exact per-monitor `display_index` and `norm_pos` (`0..=65535`).
+    pub fn on_mouse_move_monitors<F>(
+        &mut self,
+        x: i32,
+        y: i32,
+        monitors: &[ScreenRect],
+        primary_rect: ScreenRect,
+        now: Instant,
+        park_cursor: F,
+    ) -> EdgeMoveOutcome
+    where
+        F: FnOnce(i32, i32) -> bool,
+    {
+        if self.edge == KvmEdge::Off {
+            return EdgeMoveOutcome::StayLocal;
+        }
+        if monitors.is_empty() {
+            return self.on_mouse_move_multi(x, y, primary_rect, primary_rect, now, park_cursor);
+        }
+
+        if !self.engaged {
+            if self
+                .reengage_cooldown_until
+                .is_some_and(|until| now < until)
+            {
+                self.edge_dwell_since = None;
+                self.edge_dwell_display = None;
+                return EdgeMoveOutcome::StayLocal;
+            }
+            if let Some((display_index, norm_pos)) =
+                outer_desktop_edge_cross_allowed(monitors, x, y, self.edge)
+            {
+                if self.edge_dwell_display != Some(display_index) {
+                    self.edge_dwell_since = Some(now);
+                    self.edge_dwell_display = Some(display_index);
+                    return EdgeMoveOutcome::StayLocal;
+                }
+                match self.edge_dwell_since {
+                    None => {
+                        self.edge_dwell_since = Some(now);
+                        self.edge_dwell_display = Some(display_index);
+                        return EdgeMoveOutcome::StayLocal;
+                    }
+                    Some(since) if now.saturating_duration_since(since) < EDGE_DWELL_DURATION => {
+                        return EdgeMoveOutcome::StayLocal;
+                    }
+                    Some(_) => {
+                        let (ax, ay) = primary_rect.center();
+                        if !park_cursor(ax, ay) {
+                            self.edge_dwell_since = None;
+                            self.edge_dwell_display = None;
+                            self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
+                            return EdgeMoveOutcome::StayLocal;
+                        }
+                        let (vx, vy) = match self.edge {
+                            KvmEdge::Right => (REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos)),
+                            KvmEdge::Left => {
+                                (65_535.0 - REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos))
+                            }
+                            KvmEdge::Bottom => (f64::from(norm_pos), REMOTE_ENTRY_INSET_NORM),
+                            KvmEdge::Top => {
+                                (f64::from(norm_pos), 65_535.0 - REMOTE_ENTRY_INSET_NORM)
+                            }
+                            KvmEdge::Off => (32_768.0, 32_768.0),
+                        };
+                        self.engaged = true;
+                        self.engaged_at = Some(now);
+                        self.edge_dwell_since = None;
+                        self.edge_dwell_display = None;
+                        self.vx = vx;
+                        self.vy = vy;
+                        self.anchor_x = ax;
+                        self.anchor_y = ay;
+                        self.active_display_index = display_index;
+                        self.active_entry_rect = monitors.get(usize::from(display_index)).copied();
+                        self.last_edge_norm_pos = norm_pos;
+                        self.esc_press_times.clear();
+                        let (x_norm, y_norm) = self.virtual_norm();
+                        return EdgeMoveOutcome::Engaged {
+                            x_norm,
+                            y_norm,
+                            anchor_x: ax,
+                            anchor_y: ay,
+                        };
+                    }
+                }
+            } else {
+                self.edge_dwell_since = None;
+                self.edge_dwell_display = None;
+                return EdgeMoveOutcome::StayLocal;
+            }
+        }
+
+        let restore_rect = self.active_entry_rect.unwrap_or(primary_rect);
+        let outcome =
+            self.on_mouse_move_multi(x, y, restore_rect, primary_rect, now, park_cursor);
+        let (x_norm, y_norm) = self.virtual_norm();
+        self.last_edge_norm_pos = match self.edge {
+            KvmEdge::Left | KvmEdge::Right => y_norm,
+            KvmEdge::Top | KvmEdge::Bottom => x_norm,
+            KvmEdge::Off => 32_768,
+        };
+        outcome
     }
 
     /// Processes a raw `WM_MOUSEMOVE` pointer position `(x, y)` on a single monitor rect.
@@ -365,10 +624,14 @@ impl KvmEdgeState {
         self.engaged = true;
         self.engaged_at = Some(now);
         self.edge_dwell_since = None;
+        self.edge_dwell_display = None;
         self.vx = 32_768.0;
         self.vy = 32_768.0;
         self.anchor_x = ax;
         self.anchor_y = ay;
+        self.active_display_index = 0;
+        self.active_entry_rect = Some(primary_rect);
+        self.last_edge_norm_pos = 32_768;
         self.esc_press_times.clear();
         let (x_norm, y_norm) = self.virtual_norm();
         Some((x_norm, y_norm, ax, ay))
@@ -398,6 +661,7 @@ impl KvmEdgeState {
         self.engaged = false;
         self.engaged_at = None;
         self.edge_dwell_since = None;
+        self.edge_dwell_display = None;
         self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
         self.esc_press_times.clear();
         let releases = self.drain_release_events();
@@ -584,13 +848,17 @@ mod platform {
     use velox_core::abr::QualityProfile;
     use velox_core::audio::clipboard_hash;
     use velox_core::protocol::{
-        ClipboardPayload, CodecId, ControlMessage, InputEvent, MouseButton, PlatformKind,
+        AetherKvmAction, AetherKvmControl, ClipboardPayload, CodecId, ControlMessage, InputEvent,
+        MouseButton, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_KVM_MONITORS,
         MAX_CLIPBOARD_BYTES,
     };
     use velox_core::settings::KvmEdge;
     use velox_core::transport::{ClientEvent, QuicClientSession};
     use velox_core::PROTOCOL_VERSION;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
@@ -599,17 +867,18 @@ mod platform {
         CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, PeekMessageW,
         PostQuitMessage, PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
-        MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        MONITORINFOF_PRIMARY, MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
+        WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+        XBUTTON2,
     };
 
     use super::{
-        format_kvm_client_name, ordered_kvm_candidate_addrs, pack_mouse_abs, unpack_mouse_abs,
-        DisengageReason, EdgeMoveOutcome, KvmEdgeConfig, KvmEdgeState, KvmModifierState,
-        KvmStatusCallback, ScreenRect,
+        format_kvm_client_name, kvm_edge_to_aether, ordered_kvm_candidate_addrs, pack_mouse_abs,
+        unpack_mouse_abs, DisengageReason, EdgeMoveOutcome, KvmEdgeConfig, KvmEdgeState,
+        KvmModifierState, KvmStatusCallback, ScreenRect,
     };
 
     const LLMHF_INJECTED: u32 = 0x0000_0001;
@@ -617,17 +886,25 @@ mod platform {
     const KVM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
     const POST_THREAD_MSG_RETRIES: usize = 10;
     const POST_THREAD_MSG_RETRY_DELAY: Duration = Duration::from_millis(10);
+    const MONITOR_TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
     /// Discrete KVM commands sent on an unbounded channel so `Disengage { release_events }`,
     /// `Key`, `MouseButton`, and `MouseScroll` can NEVER be dropped by 1000Hz–8000Hz mouse moves.
     enum KvmNetCmd {
         EngageAndSyncClipboard {
             initial_move: InputEvent,
+            display_index: u8,
+            norm_pos: u16,
+            local_monitor_count: u8,
+            manual: bool,
         },
         Input(InputEvent),
         Disengage {
             release_events: Vec<InputEvent>,
             reason: DisengageReason,
+            display_index: u8,
+            norm_pos: u16,
+            local_monitor_count: u8,
         },
     }
 
@@ -673,6 +950,8 @@ mod platform {
     struct HookRuntime {
         state: KvmEdgeState,
         modifiers: KvmModifierState,
+        monitors: Vec<ScreenRect>,
+        monitors_refreshed_at: Instant,
         engaged_flag: Arc<AtomicBool>,
         stop_requested: Arc<AtomicBool>,
         force_disengage_requested: Arc<AtomicBool>,
@@ -683,6 +962,63 @@ mod platform {
 
     thread_local! {
         static HOOK_RUNTIME: RefCell<Option<HookRuntime>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn enum_monitor_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lparam.0 == 0 {
+                return BOOL(0);
+            }
+            let list = &mut *(lparam.0 as *mut Vec<(bool, ScreenRect)>);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                if r.right > r.left && r.bottom > r.top {
+                    let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                    list.push((
+                        is_primary,
+                        ScreenRect::new(r.left, r.top, r.right, r.bottom),
+                    ));
+                }
+            }
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
+    }
+
+    fn enumerate_monitor_rects() -> Vec<ScreenRect> {
+        let mut raw: Vec<(bool, ScreenRect)> = Vec::with_capacity(4);
+        // SAFETY: `raw` outlives `EnumDisplayMonitors`, which invokes `enum_monitor_cb`
+        // synchronously on this thread with a valid mutable pointer via `LPARAM`.
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_monitor_cb),
+                LPARAM(&mut raw as *mut Vec<(bool, ScreenRect)> as isize),
+            )
+        };
+        if raw.is_empty() {
+            return vec![primary_monitor_rect()];
+        }
+        // Keep primary monitor at index 0 to match `display_mgr::enumerate_displays()` ordering.
+        raw.sort_by_key(|(is_primary, _)| !*is_primary);
+        raw.truncate(usize::from(MAX_AETHER_KVM_MONITORS));
+        raw.into_iter().map(|(_, rect)| rect).collect()
+    }
+
+    fn local_monitor_count_u8(monitors: &[ScreenRect]) -> u8 {
+        u8::try_from(monitors.len())
+            .unwrap_or(1)
+            .clamp(1, MAX_AETHER_KVM_MONITORS)
     }
 
     fn primary_monitor_rect() -> ScreenRect {
@@ -733,8 +1069,14 @@ mod platform {
         if !rt.state.is_engaged() {
             return;
         }
-        let outer = virtual_screen_rect();
-        let ((rx, ry), releases) = rt.state.force_disengage(outer, now);
+        let restore_rect = rt
+            .state
+            .active_entry_rect()
+            .unwrap_or_else(virtual_screen_rect);
+        let display_index = rt.state.active_display_index();
+        let norm_pos = rt.state.last_edge_norm_pos();
+        let local_monitor_count = local_monitor_count_u8(&rt.monitors);
+        let ((rx, ry), releases) = rt.state.force_disengage(restore_rect, now);
         rt.engaged_flag.store(false, Ordering::Release);
         rt.mouse_slot.clear();
         // SAFETY: Restores the local physical cursor just inside the crossed outer edge.
@@ -744,6 +1086,9 @@ mod platform {
         let _ = rt.net_tx.send(KvmNetCmd::Disengage {
             release_events: releases,
             reason,
+            display_index,
+            norm_pos,
+            local_monitor_count,
         });
     }
 
@@ -790,14 +1135,20 @@ mod platform {
                     return false;
                 }
 
-                let outer_rect = virtual_screen_rect();
+                if !rt.state.is_engaged()
+                    && now.saturating_duration_since(rt.monitors_refreshed_at)
+                        >= MONITOR_TOPOLOGY_REFRESH_INTERVAL
+                {
+                    rt.monitors = enumerate_monitor_rects();
+                    rt.monitors_refreshed_at = now;
+                }
                 let primary_rect = primary_monitor_rect();
 
                 match msg {
-                    WM_MOUSEMOVE => match rt.state.on_mouse_move_multi(
+                    WM_MOUSEMOVE => match rt.state.on_mouse_move_monitors(
                         ms.pt.x,
                         ms.pt.y,
-                        outer_rect,
+                        &rt.monitors,
                         primary_rect,
                         now,
                         park_cursor_checked,
@@ -806,10 +1157,17 @@ mod platform {
                         EdgeMoveOutcome::Engaged {
                             x_norm, y_norm, ..
                         } => {
+                            let display_index = rt.state.active_display_index();
+                            let norm_pos = rt.state.last_edge_norm_pos();
+                            let local_monitor_count = local_monitor_count_u8(&rt.monitors);
                             rt.engaged_flag.store(true, Ordering::Release);
                             rt.mouse_slot.clear();
                             let _ = rt.net_tx.send(KvmNetCmd::EngageAndSyncClipboard {
                                 initial_move: InputEvent::MouseMoveAbs { x_norm, y_norm },
+                                display_index,
+                                norm_pos,
+                                local_monitor_count,
+                                manual: false,
                             });
                             true
                         }
@@ -822,6 +1180,9 @@ mod platform {
                             restore_x,
                             restore_y,
                         } => {
+                            let display_index = rt.state.active_display_index();
+                            let norm_pos = rt.state.last_edge_norm_pos();
+                            let local_monitor_count = local_monitor_count_u8(&rt.monitors);
                             let releases = rt.state.drain_release_events();
                             rt.engaged_flag.store(false, Ordering::Release);
                             rt.mouse_slot.clear();
@@ -829,6 +1190,9 @@ mod platform {
                             let _ = rt.net_tx.send(KvmNetCmd::Disengage {
                                 release_events: releases,
                                 reason: DisengageReason::ReturnEdge,
+                                display_index,
+                                norm_pos,
+                                local_monitor_count,
                             });
                             true
                         }
@@ -959,8 +1323,13 @@ mod platform {
                                 rt.s_hotkey_down = true;
                                 rt.engaged_flag.store(true, Ordering::Release);
                                 rt.mouse_slot.clear();
+                                let local_monitor_count = local_monitor_count_u8(&rt.monitors);
                                 let _ = rt.net_tx.send(KvmNetCmd::EngageAndSyncClipboard {
                                     initial_move: InputEvent::MouseMoveAbs { x_norm, y_norm },
+                                    display_index: rt.state.active_display_index(),
+                                    norm_pos: rt.state.last_edge_norm_pos(),
+                                    local_monitor_count,
+                                    manual: true,
                                 });
                             }
                         }
@@ -1135,6 +1504,8 @@ mod platform {
             let mut event_rx: Option<tokio_mpsc::Receiver<ClientEvent>> = None;
             let mut last_sent_clip_hash: Option<u64> = None;
             let mut last_remote_clip_hash: Option<u64> = None;
+            let mut remote_monitor_count: u8 = 0;
+            let mut last_engaged_display: Option<u8> = None;
 
             loop {
                 if shutdown_flag.load(Ordering::Acquire) {
@@ -1150,8 +1521,16 @@ mod platform {
                             break;
                         };
                         match cmd {
-                            KvmNetCmd::EngageAndSyncClipboard { initial_move } => {
+                            KvmNetCmd::EngageAndSyncClipboard {
+                                initial_move,
+                                display_index,
+                                norm_pos,
+                                local_monitor_count,
+                                manual,
+                            } => {
                                 if session.is_none() {
+                                    remote_monitor_count = 0;
+                                    last_engaged_display = None;
                                     status_cb(
                                         crate::i18n::pick(
                                             format!(
@@ -1172,6 +1551,18 @@ mod platform {
                                     };
                                     match connect_res {
                                         Ok((new_sess, new_ev_rx)) => {
+                                            let sync_mc = local_monitor_count
+                                                .clamp(1, MAX_AETHER_KVM_MONITORS);
+                                            let _ = new_sess
+                                                .send_kvm_v2(AetherKvmControl {
+                                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                    action: AetherKvmAction::TopologySync,
+                                                    edge: None,
+                                                    display_index: 0,
+                                                    norm_pos: 0,
+                                                    monitor_count: sync_mc,
+                                                })
+                                                .await;
                                             session = Some(new_sess);
                                             event_rx = Some(new_ev_rx);
                                             status_cb(
@@ -1212,6 +1603,33 @@ mod platform {
                                 }
 
                                 if let Some(ref sess) = session {
+                                    let effective_mc = if remote_monitor_count > 0 {
+                                        remote_monitor_count.clamp(1, MAX_AETHER_KVM_MONITORS)
+                                    } else {
+                                        local_monitor_count.clamp(1, MAX_AETHER_KVM_MONITORS)
+                                    };
+                                    let target_disp =
+                                        display_index.min(effective_mc.saturating_sub(1));
+                                    let kvm_action = if manual
+                                        || last_engaged_display
+                                            .is_some_and(|prev| prev != target_disp)
+                                    {
+                                        AetherKvmAction::WarpCursor
+                                    } else {
+                                        AetherKvmAction::EdgeEnter
+                                    };
+                                    last_engaged_display = Some(target_disp);
+                                    let _ = sess
+                                        .send_kvm_v2(AetherKvmControl {
+                                            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                            action: kvm_action,
+                                            edge: kvm_edge_to_aether(config.edge),
+                                            display_index: target_disp,
+                                            norm_pos,
+                                            monitor_count: effective_mc,
+                                        })
+                                        .await;
+
                                     // Prefer the freshest coalesced cursor position if the user
                                     // already moved the mouse while the session was connecting.
                                     let first_move = match mouse_slot.take_if_dirty() {
@@ -1298,13 +1716,38 @@ mod platform {
                                     }
                                 }
                             }
-                            KvmNetCmd::Disengage { release_events, reason } => {
+                            KvmNetCmd::Disengage {
+                                release_events,
+                                reason,
+                                display_index,
+                                norm_pos,
+                                local_monitor_count,
+                            } => {
                                 if !engaged_flag.load(Ordering::Acquire) {
                                     mouse_slot.clear();
                                 }
                                 if let Some(ref sess) = session {
                                     for ev in release_events {
                                         let _ = sess.send_input(ev);
+                                    }
+                                    if !matches!(reason, DisengageReason::ConnectionLost) {
+                                        let effective_mc = if remote_monitor_count > 0 {
+                                            remote_monitor_count.clamp(1, MAX_AETHER_KVM_MONITORS)
+                                        } else {
+                                            local_monitor_count.clamp(1, MAX_AETHER_KVM_MONITORS)
+                                        };
+                                        let target_disp =
+                                            display_index.min(effective_mc.saturating_sub(1));
+                                        let _ = sess
+                                            .send_kvm_v2(AetherKvmControl {
+                                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                action: AetherKvmAction::EdgeExit,
+                                                edge: kvm_edge_to_aether(config.edge),
+                                                display_index: target_disp,
+                                                norm_pos,
+                                                monitor_count: effective_mc,
+                                            })
+                                            .await;
                                     }
                                 }
                                 let msg = match reason {
@@ -1389,6 +1832,12 @@ mod platform {
                         }
                     } => {
                         match maybe_ev {
+                            Some(ClientEvent::KvmV2(ctrl)) => {
+                                if ctrl.monitor_count > 0 {
+                                    remote_monitor_count =
+                                        ctrl.monitor_count.clamp(1, MAX_AETHER_KVM_MONITORS);
+                                }
+                            }
                             Some(ClientEvent::ClipboardReceived(ClipboardPayload::Text { hash: _, content })) => {
                                 if !content.is_empty() && content.len() <= MAX_CLIPBOARD_BYTES {
                                     // Always compute & store our own verified hash (never trust peer's hash).
@@ -1547,6 +1996,8 @@ mod platform {
                         *cell.borrow_mut() = Some(HookRuntime {
                             state: KvmEdgeState::new(hook_edge),
                             modifiers: initial_modifier_state(),
+                            monitors: enumerate_monitor_rects(),
+                            monitors_refreshed_at: Instant::now(),
                             engaged_flag: Arc::clone(&hook_engaged),
                             stop_requested: Arc::clone(&hook_stop_requested),
                             force_disengage_requested: Arc::clone(&hook_force_disengage),
@@ -2144,5 +2595,182 @@ mod tests {
         assert!(label.len() <= 60);
         assert!(std::str::from_utf8(label.as_bytes()).is_ok());
         assert_eq!(format_kvm_client_name("   "), "Windows-PC (KVM)");
+    }
+
+    #[test]
+    fn outer_desktop_edge_dual_monitor_horizontal_vertical_and_offset() {
+        // 1. Dual-monitor horizontal: Monitor 0 (0..1920, 0..1080) + Monitor 1 (1920..3840, 0..1080).
+        let horiz = [
+            ScreenRect::new(0, 0, 1920, 1080),
+            ScreenRect::new(1920, 0, 3840, 1080),
+        ];
+        // Internal bezel between Mon 0 & Mon 1 MUST return None on both sides!
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 1919, 540, KvmEdge::Right),
+            None
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 1920, 540, KvmEdge::Left),
+            None
+        );
+        // Interior pixels MUST return None.
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 500, 540, KvmEdge::Right),
+            None
+        );
+        // True outer right edge on Monitor 1 -> Some((1, norm_y)).
+        let (idx_r, norm_r) =
+            outer_desktop_edge_cross_allowed(&horiz, 3839, 540, KvmEdge::Right)
+                .expect("outer right on monitor 1");
+        assert_eq!(idx_r, 1);
+        assert!((i32::from(norm_r) - 32_768).abs() < 100);
+        // Exact top/bottom corners along outer right -> 0 and 65535.
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 3839, 0, KvmEdge::Right),
+            Some((1, 0))
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 3839, 1079, KvmEdge::Right),
+            Some((1, 65_535))
+        );
+        // True outer left edge on Monitor 0 -> Some((0, norm_y)).
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 0, 0, KvmEdge::Left),
+            Some((0, 0))
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&horiz, 0, 1079, KvmEdge::Left),
+            Some((0, 65_535))
+        );
+        // Top/Bottom outer edges work on BOTH monitors with per-monitor norm_x!
+        let (idx_top1, norm_top1) =
+            outer_desktop_edge_cross_allowed(&horiz, 2880, 0, KvmEdge::Top)
+                .expect("outer top on monitor 1");
+        assert_eq!(idx_top1, 1);
+        assert!((i32::from(norm_top1) - 32_768).abs() < 100);
+
+        // 2. Dual-monitor vertical: Monitor 0 (0..1920, 0..1080), Monitor 1 above (0..1920, -1080..0).
+        let vert = [
+            ScreenRect::new(0, 0, 1920, 1080),
+            ScreenRect::new(0, -1080, 1920, 0),
+        ];
+        // Internal horizontal bezel MUST return None!
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&vert, 960, 0, KvmEdge::Top),
+            None
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&vert, 960, -1, KvmEdge::Bottom),
+            None
+        );
+        // Outer top on Monitor 1 -> Some((1, norm_x)).
+        let (idx_vt, norm_vt) =
+            outer_desktop_edge_cross_allowed(&vert, 960, -1080, KvmEdge::Top)
+                .expect("outer top on upper monitor");
+        assert_eq!(idx_vt, 1);
+        assert!((i32::from(norm_vt) - 32_768).abs() < 100);
+        // Outer bottom on Monitor 0 -> Some((0, norm_x)).
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&vert, 0, 1079, KvmEdge::Bottom),
+            Some((0, 0))
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&vert, 1919, 1079, KvmEdge::Bottom),
+            Some((0, 65_535))
+        );
+
+        // 3. Offset monitors: Monitor 0 (0..1920, 0..1080), Monitor 1 (1920..3840, 400..1480).
+        let offset = [
+            ScreenRect::new(0, 0, 1920, 1080),
+            ScreenRect::new(1920, 400, 3840, 1480),
+        ];
+        // Shared bezel band y=400..1079 MUST NOT trigger KVM!
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&offset, 1919, 600, KvmEdge::Right),
+            None
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&offset, 1920, 600, KvmEdge::Left),
+            None
+        );
+        // Non-overlapping outer segment on Mon 0 right (y=100 < 400) IS a real outer edge.
+        let (idx_off0, norm_off0) =
+            outer_desktop_edge_cross_allowed(&offset, 1919, 100, KvmEdge::Right)
+                .expect("exposed outer right on monitor 0");
+        assert_eq!(idx_off0, 0);
+        assert!(norm_off0 < 10_000);
+        // Outer right edge on offset Monitor 1 computes norm_pos strictly relative to Monitor 1's 400..1480 span!
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&offset, 3839, 400, KvmEdge::Right),
+            Some((1, 0))
+        );
+        assert_eq!(
+            outer_desktop_edge_cross_allowed(&offset, 3839, 1479, KvmEdge::Right),
+            Some((1, 65_535))
+        );
+        let (idx_off1_mid, norm_off1_mid) =
+            outer_desktop_edge_cross_allowed(&offset, 3839, 940, KvmEdge::Right)
+                .expect("mid right on offset monitor 1");
+        assert_eq!(idx_off1_mid, 1);
+        assert!((i32::from(norm_off1_mid) - 32_768).abs() < 100);
+
+        // Full KvmEdgeState::on_mouse_move_monitors flow on offset topology:
+        // internal bezel stays local; outer edge on Monitor 1 engages and restores onto Monitor 1!
+        let mut st = KvmEdgeState::new(KvmEdge::Right);
+        let t0 = Instant::now();
+        assert_eq!(
+            st.on_mouse_move_monitors(1919, 600, &offset, offset[0], t0, |_, _| true),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert_eq!(
+            st.on_mouse_move_monitors(
+                1919,
+                600,
+                &offset,
+                offset[0],
+                t0 + EDGE_DWELL_DURATION,
+                |_, _| true
+            ),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert!(!st.is_engaged());
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            st.on_mouse_move_monitors(3839, 940, &offset, offset[0], t1, |_, _| true),
+            EdgeMoveOutcome::StayLocal
+        );
+        let EdgeMoveOutcome::Engaged {
+            anchor_x, anchor_y, ..
+        } = st.on_mouse_move_monitors(
+            3839,
+            940,
+            &offset,
+            offset[0],
+            t1 + EDGE_DWELL_DURATION,
+            |_, _| true,
+        )
+        else {
+            panic!("expected monitor 1 outer-edge engage");
+        };
+        assert_eq!(st.active_display_index(), 1);
+        assert!((i32::from(st.last_edge_norm_pos()) - 32_768).abs() < 100);
+
+        let EdgeMoveOutcome::Disengaged {
+            restore_x,
+            restore_y,
+        } = st.on_mouse_move_monitors(
+            anchor_x - 300,
+            anchor_y,
+            &offset,
+            offset[0],
+            t1 + EDGE_DWELL_DURATION + Duration::from_millis(40),
+            |_, _| true,
+        )
+        else {
+            panic!("expected disengage back onto monitor 1");
+        };
+        assert_eq!(restore_x, 3839 - LOCAL_REENTRY_INSET_PX);
+        assert!((restore_y - 940).abs() <= 2);
     }
 }

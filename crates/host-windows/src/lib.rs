@@ -53,10 +53,14 @@ use velox_core::nat::{
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
     validate_safe_http_url, AetherDeviceTelemetry, AetherFileTransferAction,
-    AetherFileTransferControl, AetherMediaControl, ChromaMode, ClipboardPayload, CodecId,
-    DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload, PlatformKind, RemoteMediaAction,
-    RemotePowerAction, ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION,
-    MAX_AETHER_ROOT_NAME_BYTES, MAX_DISPLAYS,
+    AetherFileTransferControl, AetherKvmAction, AetherKvmControl, AetherKvmEdge,
+    AetherMediaControl, AetherNotificationAction, AetherNotificationBridge, AetherRezumeHandoff,
+    AetherRezumeKind, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
+    MediaKind, PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction,
+    ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_APP_NAME_BYTES,
+    MAX_AETHER_ID_BYTES, MAX_AETHER_KVM_MONITORS, MAX_AETHER_NOTIFICATION_BODY_BYTES,
+    MAX_AETHER_PACKAGE_NAME_BYTES, MAX_AETHER_REPLY_TEXT_BYTES, MAX_AETHER_REZUME_PAYLOAD_BYTES,
+    MAX_AETHER_ROOT_NAME_BYTES, MAX_AETHER_TITLE_BYTES, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -3277,6 +3281,242 @@ fn sanitize_aether_root_name(raw: &str) -> String {
         "files".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+const MAX_REZUME_INBOX_ITEMS: usize = 10;
+const MAX_BRIDGED_NOTIFICATIONS: usize = 25;
+
+fn is_disallowed_aether_format_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_aether_single_line(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.trim().chars() {
+        if ch.is_control() || is_disallowed_aether_format_or_bidi(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_aether_multiline(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let disallowed_ctrl = ch.is_control() && !matches!(ch, '\n' | '\r' | '\t');
+        if disallowed_ctrl || is_disallowed_aether_format_or_bidi(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_aether_package_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_AETHER_PACKAGE_NAME_BYTES));
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() || is_disallowed_aether_format_or_bidi(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_AETHER_PACKAGE_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Pure helper computing physical virtual-desktop cursor coordinates for an incoming
+/// `KvmV2` `EdgeEnter` or `WarpCursor` control message.
+///
+/// Selects `display_rects[display_index]` (clamped to `display_rects.len() - 1`) and places
+/// the cursor along the edge **opposite** `edge` at normalized offset `norm_pos` (`0..=65535`),
+/// inset slightly so local edge triggers do not immediately bounce back. When `edge` is `None`,
+/// centers the cursor on the target display.
+pub(crate) fn compute_kvm_warp_cursor_coords(
+    display_rects: &[DisplayRect],
+    display_index: u8,
+    edge: Option<AetherKvmEdge>,
+    norm_pos: u16,
+) -> Option<(i32, i32)> {
+    if display_rects.is_empty() {
+        return None;
+    }
+    let idx = usize::from(display_index).min(display_rects.len() - 1);
+    let rect = display_rects[idx];
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let max_x = rect.right - 1;
+    let max_y = rect.bottom - 1;
+    let w_span = (width - 1).max(0) as f64;
+    let h_span = (height - 1).max(0) as f64;
+    let frac = (f64::from(norm_pos) / 65_535.0).clamp(0.0, 1.0);
+    let inset_x = kvm::LOCAL_REENTRY_INSET_PX.min((width / 2).max(0));
+    let inset_y = kvm::LOCAL_REENTRY_INSET_PX.min((height / 2).max(0));
+
+    let (x, y) = match edge {
+        // Remote exited Right -> enters host Left edge at vertical `norm_pos`.
+        Some(AetherKvmEdge::Right) => (
+            (rect.left + inset_x).min(max_x),
+            (rect.top + (frac * h_span).round() as i32).clamp(rect.top, max_y),
+        ),
+        // Remote exited Left -> enters host Right edge at vertical `norm_pos`.
+        Some(AetherKvmEdge::Left) => (
+            (max_x - inset_x).max(rect.left),
+            (rect.top + (frac * h_span).round() as i32).clamp(rect.top, max_y),
+        ),
+        // Remote exited Bottom -> enters host Top edge at horizontal `norm_pos`.
+        Some(AetherKvmEdge::Bottom) => (
+            (rect.left + (frac * w_span).round() as i32).clamp(rect.left, max_x),
+            (rect.top + inset_y).min(max_y),
+        ),
+        // Remote exited Top -> enters host Bottom edge at horizontal `norm_pos`.
+        Some(AetherKvmEdge::Top) => (
+            (rect.left + (frac * w_span).round() as i32).clamp(rect.left, max_x),
+            (max_y - inset_y).max(rect.top),
+        ),
+        None => (rect.left + width / 2, rect.top + height / 2),
+    };
+    Some((x, y))
+}
+
+fn set_host_cursor_pos(x: i32, y: i32) {
+    #[cfg(windows)]
+    {
+        if service::is_running_as_system() {
+            let _ = service::sync_thread_to_active_input_desktop();
+        }
+        // SAFETY: Win32 `SetCursorPos` takes physical screen coordinates by value.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+    }
+}
+
+/// Builds a validated `http://`/`https://` URL to open locally for an incoming `RezumeV2`
+/// `Url` or `MediaTimestamp` handoff.
+///
+/// Strictly validates both input and output through [`validate_safe_http_url`], rejecting
+/// dangerous schemes (`javascript:`, `file:`, etc.), Unicode tricks, and non-URL payloads.
+/// For `MediaTimestamp` with `position_secs > 0`, appends `?t=<secs>` or `&t=<secs>` before
+/// any `#fragment` unless a `t=` query parameter is already present.
+pub(crate) fn build_rezume_open_url(handoff: &AetherRezumeHandoff) -> Option<String> {
+    if !matches!(
+        handoff.kind,
+        AetherRezumeKind::Url | AetherRezumeKind::MediaTimestamp
+    ) {
+        return None;
+    }
+    let clean_url = validate_safe_http_url(&handoff.payload).ok()?;
+    if handoff.kind == AetherRezumeKind::MediaTimestamp {
+        if let Some(secs) = handoff.position_secs.filter(|&s| s > 0) {
+            let (base, frag) = match clean_url.find('#') {
+                Some(pos) => (&clean_url[..pos], &clean_url[pos..]),
+                None => (clean_url.as_str(), ""),
+            };
+            let has_t_param = base.split_once('?').is_some_and(|(_, query)| {
+                query
+                    .split('&')
+                    .any(|pair| pair.strip_prefix("t=").is_some() || pair.strip_prefix("T=").is_some())
+            });
+            if !has_t_param {
+                let sep = if base.ends_with('?') || base.ends_with('&') {
+                    ""
+                } else if base.contains('?') {
+                    "&"
+                } else {
+                    "?"
+                };
+                let candidate = format!("{base}{sep}t={secs}{frag}");
+                return validate_safe_http_url(&candidate).ok();
+            }
+        }
+    }
+    Some(clean_url)
+}
+
+/// Deduplicates by `handoff_id` and inserts a ReZume handoff item at the front of the ring
+/// (capped at [`MAX_REZUME_INBOX_ITEMS`]).
+pub(crate) fn upsert_rezume_inbox_item(
+    inbox: &mut Vec<service::IpcRezumeItem>,
+    item: service::IpcRezumeItem,
+) {
+    inbox.retain(|existing| existing.handoff_id != item.handoff_id);
+    inbox.insert(0, item);
+    inbox.truncate(MAX_REZUME_INBOX_ITEMS);
+}
+
+/// Applies an incoming `NotificationV2` event to the host's bridged notification inbox
+/// (cap [`MAX_BRIDGED_NOTIFICATIONS`], ordered newest-first, control/Bidi sanitized).
+/// Returns `true` when the inbox changed and should be persisted to IPC.
+pub(crate) fn apply_bridged_notification_event(
+    inbox: &mut Vec<service::IpcBridgedNotification>,
+    notification: &AetherNotificationBridge,
+    source_device: &str,
+    fallback_ts_ms: u64,
+) -> bool {
+    match notification.action {
+        AetherNotificationAction::Posted | AetherNotificationAction::Updated => {
+            let clean_app =
+                sanitize_aether_single_line(&notification.app_name, MAX_AETHER_APP_NAME_BYTES);
+            let clean_pkg = sanitize_aether_package_name(&notification.package_name);
+            let clean_title =
+                sanitize_aether_single_line(&notification.title, MAX_AETHER_TITLE_BYTES);
+            let clean_body = sanitize_aether_multiline(
+                &notification.body,
+                MAX_AETHER_NOTIFICATION_BODY_BYTES,
+            );
+            let clean_source = sanitize_aether_single_line(source_device, MAX_AETHER_ID_BYTES);
+            let ts_ms = if notification.timestamp_ms == 0 {
+                fallback_ts_ms
+            } else {
+                notification.timestamp_ms
+            };
+            inbox.retain(|existing| existing.notification_id != notification.notification_id);
+            inbox.insert(
+                0,
+                service::IpcBridgedNotification {
+                    notification_id: notification.notification_id.clone(),
+                    app_name: clean_app,
+                    package_name: clean_pkg,
+                    title: clean_title,
+                    body: clean_body,
+                    timestamp_ms: ts_ms,
+                    source_device: clean_source,
+                },
+            );
+            inbox.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
+            inbox.truncate(MAX_BRIDGED_NOTIFICATIONS);
+            true
+        }
+        AetherNotificationAction::Dismissed => {
+            let before = inbox.len();
+            inbox.retain(|existing| existing.notification_id != notification.notification_id);
+            inbox.len() != before
+        }
+        AetherNotificationAction::QuickReply => false,
     }
 }
 
@@ -7464,6 +7704,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             Arc::new(Mutex::new(ClipboardHistory::new()));
         service::clear_clipboard_history_ipc(&id_dir);
         service::clear_host_file_push_status(&id_dir);
+        service::clear_notifications_and_rezume_ipc(&id_dir);
 
         let clip_server = Arc::clone(&server);
         let clip_shutdown = Arc::clone(&shutdown);
@@ -7539,6 +7780,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut last_telemetry_v2_broadcast = Instant::now();
         let mut last_ipc_request_poll = Instant::now();
         let mut peer_telemetry: HashMap<u64, AetherDeviceTelemetry> = HashMap::new();
+        let mut rezume_inbox: Vec<service::IpcRezumeItem> = Vec::new();
+        let mut bridged_notifications: Vec<service::IpcBridgedNotification> = Vec::new();
+        let mut bridged_notification_owners: HashMap<String, u64> = HashMap::new();
         let mut last_media_snapshot_reply_at: Option<Instant> = None;
         let last_media_snapshot: Arc<Mutex<Option<AetherMediaControl>>> =
             Arc::new(Mutex::new(None));
@@ -7677,6 +7921,124 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     execute_host_file_push_request(srv, cfg_dir, push_req, slot, sd)
                                         .await;
                                 });
+                            }
+                        }
+
+                        if service::poll_rezume_push_event() || periodic_ipc {
+                            if let Some(item) = service::take_rezume_push_request(&id_dir) {
+                                let effective_source = if item.source_device.trim().is_empty() {
+                                    active_device_name
+                                        .read()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_else(|| host_name.clone())
+                                } else {
+                                    item.source_device.clone()
+                                };
+                                let handoff = AetherRezumeHandoff {
+                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                    handoff_id: item.handoff_id,
+                                    kind: item.kind,
+                                    title: item.title,
+                                    payload: item.payload,
+                                    position_secs: item.position_secs,
+                                    source_device: sanitize_aether_single_line(
+                                        &effective_source,
+                                        MAX_AETHER_ID_BYTES,
+                                    ),
+                                };
+                                if handoff.validate().is_ok() {
+                                    if let Err(err) = server.send_rezume_v2(handoff, None).await {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to forward host ReZume push to clients"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if service::poll_notification_action_event() || periodic_ipc {
+                            if let Some(action) = service::take_notification_action_request(&id_dir)
+                            {
+                                let existing_meta = bridged_notifications
+                                    .iter()
+                                    .find(|n| n.notification_id == action.notification_id)
+                                    .cloned();
+                                let owner_client_id = bridged_notification_owners
+                                    .get(&action.notification_id)
+                                    .copied();
+                                if let Some(ref reply_raw) = action.reply_text {
+                                    let clean_reply = sanitize_aether_multiline(
+                                        reply_raw,
+                                        MAX_AETHER_REPLY_TEXT_BYTES,
+                                    );
+                                    if !clean_reply.trim().is_empty() {
+                                        if let Some(target_cid) = owner_client_id {
+                                            let msg = AetherNotificationBridge {
+                                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                notification_id: action.notification_id.clone(),
+                                                action: AetherNotificationAction::QuickReply,
+                                                app_name: existing_meta
+                                                    .as_ref()
+                                                    .map(|m| m.app_name.clone())
+                                                    .unwrap_or_default(),
+                                                package_name: existing_meta
+                                                    .as_ref()
+                                                    .map(|m| m.package_name.clone())
+                                                    .unwrap_or_default(),
+                                                title: existing_meta
+                                                    .as_ref()
+                                                    .map(|m| m.title.clone())
+                                                    .unwrap_or_default(),
+                                                body: String::new(),
+                                                timestamp_ms: current_unix_ms_u64(),
+                                                reply_text: Some(clean_reply),
+                                            };
+                                            if msg.validate().is_ok() {
+                                                let _ = server
+                                                    .send_notification_v2(msg, Some(target_cid))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                if action.dismiss {
+                                    let before = bridged_notifications.len();
+                                    bridged_notifications
+                                        .retain(|n| n.notification_id != action.notification_id);
+                                    bridged_notification_owners.remove(&action.notification_id);
+                                    if bridged_notifications.len() != before {
+                                        let _ = service::write_notifications_inbox_ipc(
+                                            &id_dir,
+                                            &bridged_notifications,
+                                        );
+                                    }
+                                    if let Some(target_cid) = owner_client_id {
+                                        let msg = AetherNotificationBridge {
+                                            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                            notification_id: action.notification_id,
+                                            action: AetherNotificationAction::Dismissed,
+                                            app_name: existing_meta
+                                                .as_ref()
+                                                .map(|m| m.app_name.clone())
+                                                .unwrap_or_default(),
+                                            package_name: existing_meta
+                                                .as_ref()
+                                                .map(|m| m.package_name.clone())
+                                                .unwrap_or_default(),
+                                            title: String::new(),
+                                            body: String::new(),
+                                            timestamp_ms: current_unix_ms_u64(),
+                                            reply_text: None,
+                                        };
+                                        if msg.validate().is_ok() {
+                                            let _ = server
+                                                .send_notification_v2(msg, Some(target_cid))
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -8314,6 +8676,25 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         !local_mac.is_empty(),
                                     );
                                     let _ = server.send_telemetry_v2(host_tel, Some(cid)).await;
+                                    let kvm_mc = u8::try_from(displays_cache.len())
+                                        .unwrap_or(1)
+                                        .clamp(1, MAX_AETHER_KVM_MONITORS);
+                                    let kvm_disp = active_display_index
+                                        .load(Ordering::Acquire)
+                                        .min(kvm_mc.saturating_sub(1));
+                                    let _ = server
+                                        .send_kvm_v2(
+                                            AetherKvmControl {
+                                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                action: AetherKvmAction::TopologySync,
+                                                edge: None,
+                                                display_index: kvm_disp,
+                                                norm_pos: 0,
+                                                monitor_count: kvm_mc,
+                                            },
+                                            Some(cid),
+                                        )
+                                        .await;
                                 }
                                 let srv = Arc::clone(&server);
                                 let cfg_dir = id_dir.clone();
@@ -8578,6 +8959,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         flag.store(true, Ordering::SeqCst);
                                     }
                                 }
+                                bridged_notifications.clear();
+                                bridged_notification_owners.clear();
+                                rezume_inbox.clear();
                                 service::clear_pending_session_ipc_files(&id_dir);
                                 server.set_live_video_codec(None);
                                 active_chroma.store(
@@ -8620,6 +9004,19 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 peer_telemetry.retain(|id, _| {
                                     remaining_clients.iter().any(|c| c.client_id == *id)
                                 });
+                                let before_notifs = bridged_notifications.len();
+                                bridged_notification_owners.retain(|_, owner_id| {
+                                    remaining_clients.iter().any(|c| c.client_id == *owner_id)
+                                });
+                                bridged_notifications.retain(|n| {
+                                    bridged_notification_owners.contains_key(&n.notification_id)
+                                });
+                                if bridged_notifications.len() != before_notifs {
+                                    let _ = service::write_notifications_inbox_ipc(
+                                        &id_dir,
+                                        &bridged_notifications,
+                                    );
+                                }
                                 if let Some(primary) = remaining_clients.first() {
                                     let primary_rtt = server.client_rtt_ms(primary.client_id).await;
                                     let reported = peer_telemetry.get(&primary.client_id).copied();
@@ -9398,6 +9795,266 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             );
                             laser_overlay.trigger(screen_x, screen_y, color_idx);
                         }
+                        HostEvent::KvmV2 { client_id, control } => {
+                            if control.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid KvmV2");
+                                continue;
+                            }
+                            match control.action {
+                                AetherKvmAction::TopologySync => {
+                                    displays_cache = enumerate_displays();
+                                    let monitor_count = u8::try_from(displays_cache.len())
+                                        .unwrap_or(1)
+                                        .clamp(1, MAX_AETHER_KVM_MONITORS);
+                                    let active_display = active_display_index
+                                        .load(Ordering::Acquire)
+                                        .min(monitor_count.saturating_sub(1));
+                                    if let Err(err) = server
+                                        .send_kvm_v2(
+                                            AetherKvmControl {
+                                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                action: AetherKvmAction::TopologySync,
+                                                edge: None,
+                                                display_index: active_display,
+                                                norm_pos: 0,
+                                                monitor_count,
+                                            },
+                                            Some(client_id),
+                                        )
+                                        .await
+                                    {
+                                        tracing::debug!(
+                                            client_id,
+                                            error = %err,
+                                            "failed to reply to KvmV2 TopologySync"
+                                        );
+                                    }
+                                }
+                                AetherKvmAction::EdgeEnter | AetherKvmAction::WarpCursor => {
+                                    let displays = enumerate_displays();
+                                    let monitor_count = u8::try_from(displays.len())
+                                        .unwrap_or(1)
+                                        .clamp(1, MAX_AETHER_KVM_MONITORS);
+                                    let target_idx =
+                                        control.display_index.min(monitor_count.saturating_sub(1));
+                                    let target_rect = displays
+                                        .get(usize::from(target_idx))
+                                        .and_then(|d| display_rect_for_index(d.index))
+                                        .or_else(|| display_rect_for_index(target_idx))
+                                        .or(active_display_rect);
+                                    if let Some(rect) = target_rect {
+                                        if kvm_only_mode.load(Ordering::Acquire) {
+                                            active_display_index
+                                                .store(target_idx, Ordering::Release);
+                                            active_display_rect = Some(rect);
+                                        }
+                                        if let Some((cx, cy)) = compute_kvm_warp_cursor_coords(
+                                            &[rect],
+                                            0,
+                                            control.edge,
+                                            control.norm_pos,
+                                        ) {
+                                            set_host_cursor_pos(cx, cy);
+                                        }
+                                    }
+                                }
+                                AetherKvmAction::EdgeExit => {
+                                    tracing::trace!(
+                                        client_id,
+                                        display = control.display_index,
+                                        "received KvmV2 EdgeExit"
+                                    );
+                                }
+                            }
+                        }
+                        HostEvent::RezumeV2 {
+                            client_id,
+                            client_name,
+                            handoff,
+                        } => {
+                            if handoff.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid RezumeV2");
+                                continue;
+                            }
+                            let raw_source = if handoff.source_device.trim().is_empty() {
+                                client_name.as_str()
+                            } else {
+                                handoff.source_device.as_str()
+                            };
+                            let sanitized_payload = match handoff.kind {
+                                AetherRezumeKind::TextNote => sanitize_aether_multiline(
+                                    &handoff.payload,
+                                    MAX_AETHER_REZUME_PAYLOAD_BYTES,
+                                ),
+                                _ => handoff.payload.clone(),
+                            };
+                            let ipc_item = service::IpcRezumeItem {
+                                handoff_id: handoff.handoff_id.clone(),
+                                kind: handoff.kind,
+                                title: sanitize_aether_single_line(
+                                    &handoff.title,
+                                    MAX_AETHER_TITLE_BYTES,
+                                ),
+                                payload: sanitized_payload,
+                                position_secs: handoff.position_secs,
+                                source_device: sanitize_aether_single_line(
+                                    raw_source,
+                                    MAX_AETHER_ID_BYTES,
+                                ),
+                            };
+                            upsert_rezume_inbox_item(&mut rezume_inbox, ipc_item);
+                            if let Err(err) =
+                                service::write_rezume_inbox_ipc(&id_dir, &rezume_inbox)
+                            {
+                                tracing::debug!(
+                                    error = %err,
+                                    "failed to persist rezume_inbox.json"
+                                );
+                            }
+                            if let Some(clean_url) = build_rezume_open_url(&handoff) {
+                                let now = Instant::now();
+                                if last_open_url.is_some_and(|prev| {
+                                    now.saturating_duration_since(prev) < OPEN_URL_COOLDOWN
+                                }) || open_url_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                                {
+                                    tracing::debug!(
+                                        client_id,
+                                        "skipping auto-open for rapid RezumeV2 during cooldown"
+                                    );
+                                    continue;
+                                }
+                                last_open_url = Some(now);
+                                let clients_snapshot = server.connected_clients_info().await;
+                                let (remote_addr, is_relayed) = clients_snapshot
+                                    .iter()
+                                    .find(|c| c.client_id == client_id)
+                                    .map(|c| (Some(c.peer_addr), c.is_relayed))
+                                    .or_else(|| {
+                                        active_client_remote
+                                            .as_ref()
+                                            .map(|(addr, _, relayed)| (Some(*addr), *relayed))
+                                    })
+                                    .unwrap_or((None, false));
+                                let audit_dir = id_dir.clone();
+                                let audit_lock = Arc::clone(&audit_log_lock);
+                                let audit_client = client_name.clone();
+                                {
+                                    let _guard = audit_lock.lock().ok();
+                                    append_open_url_audit_log(
+                                        &audit_dir,
+                                        remote_addr,
+                                        is_relayed,
+                                        &audit_client,
+                                        &clean_url,
+                                        "rezume_requested",
+                                    );
+                                }
+                                let in_flight_flag = Arc::clone(&open_url_in_flight);
+                                tokio::task::spawn_blocking(move || {
+                                    struct ResetFlagGuard(Arc<AtomicBool>);
+                                    impl Drop for ResetFlagGuard {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = ResetFlagGuard(in_flight_flag);
+                                    match execute_remote_open_url(&clean_url) {
+                                        Ok(detail) => {
+                                            tracing::info!(
+                                                detail,
+                                                "RezumeV2 URL opened safely in Medium Integrity"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_open_url_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                is_relayed,
+                                                &audit_client,
+                                                &clean_url,
+                                                detail,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "RezumeV2 URL open failed"
+                                            );
+                                            let _guard = audit_lock.lock().ok();
+                                            append_open_url_audit_log(
+                                                &audit_dir,
+                                                remote_addr,
+                                                is_relayed,
+                                                &audit_client,
+                                                &clean_url,
+                                                &format!("rezume_failed:{err}"),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        HostEvent::NotificationV2 {
+                            client_id,
+                            client_name,
+                            notification,
+                        } => {
+                            if notification.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid NotificationV2");
+                                continue;
+                            }
+                            if let Some(&owner_id) =
+                                bridged_notification_owners.get(&notification.notification_id)
+                            {
+                                if owner_id != client_id {
+                                    tracing::debug!(
+                                        client_id,
+                                        owner_id,
+                                        "blocking cross-client NotificationV2 mutation"
+                                    );
+                                    continue;
+                                }
+                            }
+                            if apply_bridged_notification_event(
+                                &mut bridged_notifications,
+                                &notification,
+                                &client_name,
+                                current_unix_ms_u64(),
+                            ) {
+                                match notification.action {
+                                    AetherNotificationAction::Posted
+                                    | AetherNotificationAction::Updated => {
+                                        bridged_notification_owners
+                                            .insert(notification.notification_id.clone(), client_id);
+                                        bridged_notification_owners.retain(|id, _| {
+                                            bridged_notifications
+                                                .iter()
+                                                .any(|n| n.notification_id == *id)
+                                        });
+                                    }
+                                    AetherNotificationAction::Dismissed => {
+                                        bridged_notification_owners
+                                            .remove(&notification.notification_id);
+                                    }
+                                    AetherNotificationAction::QuickReply => {}
+                                }
+                                if let Err(err) = service::write_notifications_inbox_ipc(
+                                    &id_dir,
+                                    &bridged_notifications,
+                                ) {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "failed to persist notifications_inbox.json"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -9410,6 +10067,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        bridged_notifications.clear();
+        bridged_notification_owners.clear();
+        rezume_inbox.clear();
         clear_host_clipboard_history(&host_clipboard_history, &id_dir);
         service::clear_pending_session_ipc_files(&id_dir);
         drop(privacy_curtain);
@@ -10736,5 +11396,310 @@ mod tests {
         assert_eq!(s_from_tick.rtt_ms, Some(28));
         assert_eq!(s_from_tick.network_kind.as_deref(), Some("5G"));
         assert!(active_client_telemetry_changed(&s1, &s_from_tick));
+    }
+
+    #[test]
+    fn compute_kvm_warp_cursor_coords_maps_opposite_edges_and_clamps_displays() {
+        assert_eq!(
+            compute_kvm_warp_cursor_coords(&[], 0, Some(AetherKvmEdge::Right), 32_768),
+            None
+        );
+
+        let rects = [
+            DisplayRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            DisplayRect {
+                left: 1920,
+                top: 400,
+                right: 3840,
+                bottom: 1480,
+            },
+        ];
+
+        // Exited Right -> enters host Left edge with inset at vertical norm_pos.
+        let (rx, ry) =
+            compute_kvm_warp_cursor_coords(&rects, 0, Some(AetherKvmEdge::Right), 32_768)
+                .expect("right->left");
+        assert_eq!(rx, kvm::LOCAL_REENTRY_INSET_PX);
+        assert!((ry - 540).abs() <= 1);
+
+        // Exited Left -> enters host Right edge at top corner (norm_pos = 0).
+        let (lx, ly) =
+            compute_kvm_warp_cursor_coords(&rects, 0, Some(AetherKvmEdge::Left), 0)
+                .expect("left->right");
+        assert_eq!(lx, 1919 - kvm::LOCAL_REENTRY_INSET_PX);
+        assert_eq!(ly, 0);
+
+        // Exited Top -> enters host Bottom edge at rightmost corner (norm_pos = 65535).
+        let (tx, ty) =
+            compute_kvm_warp_cursor_coords(&rects, 0, Some(AetherKvmEdge::Top), 65_535)
+                .expect("top->bottom");
+        assert_eq!(tx, 1919);
+        assert_eq!(ty, 1079 - kvm::LOCAL_REENTRY_INSET_PX);
+
+        // Exited Bottom -> enters host Top edge centered.
+        let (bx, by) =
+            compute_kvm_warp_cursor_coords(&rects, 0, Some(AetherKvmEdge::Bottom), 32_768)
+                .expect("bottom->top");
+        assert!((bx - 960).abs() <= 1);
+        assert_eq!(by, kvm::LOCAL_REENTRY_INSET_PX);
+
+        // Target second offset display (display_index = 1) + out-of-range clamp (display_index = 9).
+        let (m1x, m1y) =
+            compute_kvm_warp_cursor_coords(&rects, 1, Some(AetherKvmEdge::Right), 32_768)
+                .expect("mon1 right->left");
+        assert_eq!(m1x, 1920 + kvm::LOCAL_REENTRY_INSET_PX);
+        assert!((m1y - 940).abs() <= 1);
+
+        let (clamped_x, clamped_y) =
+            compute_kvm_warp_cursor_coords(&rects, 9, None, 0).expect("clamped center");
+        assert_eq!((clamped_x, clamped_y), (1920 + 960, 400 + 540));
+    }
+
+    #[test]
+    fn build_rezume_open_url_handles_timestamps_fragments_and_rejects_unsafe_urls() {
+        let mk = |kind: AetherRezumeKind, payload: &str, position_secs: Option<u32>| {
+            AetherRezumeHandoff {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                handoff_id: "rez-test".to_owned(),
+                kind,
+                title: "Test".to_owned(),
+                payload: payload.to_owned(),
+                position_secs,
+                source_device: "Pixel-9".to_owned(),
+            }
+        };
+
+        // Plain valid HTTPS URL.
+        assert_eq!(
+            build_rezume_open_url(&mk(AetherRezumeKind::Url, "https://example.com/article", None))
+                .as_deref(),
+            Some("https://example.com/article")
+        );
+
+        // MediaTimestamp appends `?t=` when no query string exists.
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::MediaTimestamp,
+                "https://youtu.be/dQw4w9WgXcQ",
+                Some(95)
+            ))
+            .as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ?t=95")
+        );
+
+        // MediaTimestamp appends `&t=` when query string already exists.
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::MediaTimestamp,
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                Some(125)
+            ))
+            .as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125")
+        );
+
+        // MediaTimestamp inserts before `#fragment` cleanly.
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::MediaTimestamp,
+                "https://example.com/watch?v=1#comments",
+                Some(42)
+            ))
+            .as_deref(),
+            Some("https://example.com/watch?v=1&t=42#comments")
+        );
+
+        // Existing `t=` query param is not duplicated.
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::MediaTimestamp,
+                "https://youtu.be/abc?t=30",
+                Some(99)
+            ))
+            .as_deref(),
+            Some("https://youtu.be/abc?t=30")
+        );
+
+        // Rejects dangerous schemes, Unicode best-fit tricks, shell metacharacters, and non-URL kinds.
+        assert_eq!(
+            build_rezume_open_url(&mk(AetherRezumeKind::Url, "javascript:alert(1)", None)),
+            None
+        );
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::Url,
+                "file:///C:/Windows/System32/cmd.exe",
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::Url,
+                "https://example.com/\u{FF02}calc",
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::MediaTimestamp,
+                "spotify:track:12345",
+                Some(40)
+            )),
+            None
+        );
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::TextNote,
+                "https://example.com/note",
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            build_rezume_open_url(&mk(
+                AetherRezumeKind::FilePath,
+                "Documents/report.pdf",
+                None
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn bridged_notifications_upsert_sanitize_dismiss_and_rezume_inbox_cap() {
+        let mut inbox: Vec<service::IpcBridgedNotification> = Vec::new();
+
+        // 1. Posted notification sanitizes control & Bidi chars and inserts cleanly.
+        let n1 = AetherNotificationBridge {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: "0|com.whatsapp|1".to_owned(),
+            action: AetherNotificationAction::Posted,
+            app_name: "WhatsApp\u{202E}\x07".to_owned(),
+            package_name: "com.whatsapp \u{200E}".to_owned(),
+            title: "Marco\u{202E}\r\n".to_owned(),
+            body: "Ciao!\nArrivo\u{202E} subito\x00".to_owned(),
+            timestamp_ms: 1_700_000_001_000,
+            reply_text: None,
+        };
+        assert!(apply_bridged_notification_event(
+            &mut inbox,
+            &n1,
+            "Pixel\u{202E} 9",
+            999
+        ));
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].app_name, "WhatsApp");
+        assert_eq!(inbox[0].package_name, "com.whatsapp");
+        assert_eq!(inbox[0].title, "Marco");
+        assert_eq!(inbox[0].body, "Ciao!\nArrivo subito");
+        assert_eq!(inbox[0].source_device, "Pixel 9");
+
+        // 2. Updated notification with same ID upserts in place (no duplicate).
+        let n1_upd = AetherNotificationBridge {
+            action: AetherNotificationAction::Updated,
+            body: "Messaggio aggiornato".to_owned(),
+            timestamp_ms: 1_700_000_002_000,
+            ..n1.clone()
+        };
+        assert!(apply_bridged_notification_event(
+            &mut inbox,
+            &n1_upd,
+            "Pixel 9",
+            999
+        ));
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].body, "Messaggio aggiornato");
+
+        // 3. Cap at 25 newest-first.
+        for i in 2..=30u64 {
+            let n = AetherNotificationBridge {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                notification_id: format!("n-{i}"),
+                action: AetherNotificationAction::Posted,
+                app_name: "Mail".to_owned(),
+                package_name: "com.mail".to_owned(),
+                title: format!("Msg {i}"),
+                body: format!("Body {i}"),
+                timestamp_ms: 1_700_000_000_000 + i * 1000,
+                reply_text: None,
+            };
+            assert!(apply_bridged_notification_event(&mut inbox, &n, "Pixel 9", 0));
+        }
+        assert_eq!(inbox.len(), MAX_BRIDGED_NOTIFICATIONS);
+        assert_eq!(inbox[0].notification_id, "n-30");
+        assert_eq!(inbox[24].notification_id, "n-6");
+
+        // 4. Dismiss removes matching ID; dismissing missing ID returns false; inbound QuickReply ignored.
+        let dismiss = AetherNotificationBridge {
+            action: AetherNotificationAction::Dismissed,
+            notification_id: "n-30".to_owned(),
+            ..n1.clone()
+        };
+        assert!(apply_bridged_notification_event(
+            &mut inbox,
+            &dismiss,
+            "Pixel 9",
+            0
+        ));
+        assert_eq!(inbox.len(), MAX_BRIDGED_NOTIFICATIONS - 1);
+        assert_eq!(inbox[0].notification_id, "n-29");
+        assert!(!apply_bridged_notification_event(
+            &mut inbox,
+            &dismiss,
+            "Pixel 9",
+            0
+        ));
+
+        let quick_reply = AetherNotificationBridge {
+            action: AetherNotificationAction::QuickReply,
+            notification_id: "n-29".to_owned(),
+            reply_text: Some("ok".to_owned()),
+            ..n1
+        };
+        assert!(!apply_bridged_notification_event(
+            &mut inbox,
+            &quick_reply,
+            "Pixel 9",
+            0
+        ));
+
+        // 5. ReZume inbox deduplicates by handoff_id and caps at 10 newest-first.
+        let mut rez_inbox = Vec::new();
+        for i in 0..15u32 {
+            upsert_rezume_inbox_item(
+                &mut rez_inbox,
+                service::IpcRezumeItem {
+                    handoff_id: format!("h-{i}"),
+                    kind: AetherRezumeKind::Url,
+                    title: format!("Title {i}"),
+                    payload: format!("https://example.com/{i}"),
+                    position_secs: None,
+                    source_device: "Pixel 9".to_owned(),
+                },
+            );
+        }
+        assert_eq!(rez_inbox.len(), MAX_REZUME_INBOX_ITEMS);
+        assert_eq!(rez_inbox[0].handoff_id, "h-14");
+        upsert_rezume_inbox_item(
+            &mut rez_inbox,
+            service::IpcRezumeItem {
+                handoff_id: "h-10".to_owned(),
+                kind: AetherRezumeKind::Url,
+                title: "Updated 10".to_owned(),
+                payload: "https://example.com/10".to_owned(),
+                position_secs: None,
+                source_device: "Pixel 9".to_owned(),
+            },
+        );
+        assert_eq!(rez_inbox.len(), MAX_REZUME_INBOX_ITEMS);
+        assert_eq!(rez_inbox[0].handoff_id, "h-10");
+        assert_eq!(rez_inbox[0].title, "Updated 10");
     }
 }

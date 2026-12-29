@@ -10,4 +10,5 @@
     <string name="screen_host_notification_stop">Stop</string>
     <string name="share_to_pc_label">Send to PC with Velox</string>
     <string name="clipboard_tile_label">Velox Clipboard</string>
+    <string name="notification_bridge_label">Velox Notification Bridge</string>
 </resources>

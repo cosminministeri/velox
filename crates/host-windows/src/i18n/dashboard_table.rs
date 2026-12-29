@@ -16,6 +16,23 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Copia" => "Copy",
         "Invia" => "Send",
         "Apri" => "Open",
+        "Notifiche" => "Notifications",
+        "Bridge notifiche Android · risposte rapide dal PC" => {
+            "Android notification bridge · quick replies from PC"
+        }
+        "REZUME RICEVUTI" => "RECEIVED REZUME",
+        "ReZume →" => "ReZume →",
+        "Nessuna notifica dal telefono" => "No notifications from your phone",
+        "Collega il tuo Android e attiva il Bridge Notifiche nelle impostazioni dell'app" => {
+            "Connect your Android and enable Notification Bridge in the app settings"
+        }
+        "Rispondi" => "Reply",
+        "Ignora" => "Dismiss",
+        "LA TUA RISPOSTA" => "YOUR REPLY",
+        "La risposta viene inviata subito al telefono Android connesso." => {
+            "Your reply is sent right away to the connected Android phone."
+        }
+        "Invia risposta" => "Send reply",
         "I miei dispositivi" => "My devices",
         "Invisibile" => "Invisible",
         "Aggiungi un PC o un telefono per iniziare" => "Add a PC or phone to get started",
@@ -374,6 +391,21 @@ mod tests {
             ("Copia", "Copy"),
             ("Invia", "Send"),
             ("Apri", "Open"),
+            ("Notifiche", "Notifications"),
+            (
+                "Bridge notifiche Android · risposte rapide dal PC",
+                "Android notification bridge · quick replies from PC",
+            ),
+            ("REZUME RICEVUTI", "RECEIVED REZUME"),
+            ("ReZume →", "ReZume →"),
+            (
+                "Nessuna notifica dal telefono",
+                "No notifications from your phone",
+            ),
+            ("Rispondi", "Reply"),
+            ("Ignora", "Dismiss"),
+            ("LA TUA RISPOSTA", "YOUR REPLY"),
+            ("Invia risposta", "Send reply"),
             ("Pronto · Visibile", "Ready · Visible"),
             ("+ Aggiungi dispositivo", "+ Add device"),
             ("Questo PC", "This PC"),

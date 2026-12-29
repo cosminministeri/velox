@@ -88,6 +88,10 @@ pub const GRID_CARD_H: f32 = 174.0;
 pub const GRID_GAP: f32 = 18.0;
 pub const CLIPBOARD_CARD_H: f32 = 86.0;
 pub const CLIPBOARD_CARD_GAP: f32 = 12.0;
+pub const REZUME_CARD_H: f32 = 82.0;
+pub const REZUME_CARD_GAP: f32 = 10.0;
+pub const NOTIFICATION_CARD_H: f32 = 108.0;
+pub const NOTIFICATION_CARD_GAP: f32 = 12.0;
 
 const TAG_CTA_BANNER_H: f32 = 64.0;
 const TAG_CTA_BANNER_GAP: f32 = 12.0;
@@ -140,6 +144,10 @@ pub const RECT_MODAL_ADD_SIG: (i32, i32, i32, i32) = (24, 206, 308, 34);
 pub const MODAL_USERNAME_W: i32 = 430;
 pub const MODAL_USERNAME_H: i32 = 228;
 pub const RECT_MODAL_USERNAME_INPUT: (i32, i32, i32, i32) = (24, 84, 382, 34);
+
+pub const MODAL_QUICK_REPLY_W: i32 = 460;
+pub const MODAL_QUICK_REPLY_H: i32 = 224;
+pub const RECT_MODAL_QUICK_REPLY_INPUT: (i32, i32, i32, i32) = (24, 90, 412, 34);
 
 // ── Responsive Layout Geometry Helpers (Single Source of Truth) ───────────────────────────────
 
@@ -305,6 +313,18 @@ pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarL
         update_badge,
         footer_rect,
     }
+}
+
+/// Computes the discreet Aether blue unread dot center `(cx, cy)` on the `Appunti` sidebar pill
+/// when Android bridged notifications are active (`notifications_count > 0`).
+pub fn compute_sidebar_clipboard_badge_dot(
+    nav_rc: DipRect,
+    notifications_count: usize,
+) -> Option<(f32, f32)> {
+    if notifications_count == 0 {
+        return None;
+    }
+    Some((nav_rc.x + nav_rc.w - 16.0, nav_rc.y + nav_rc.h * 0.5))
 }
 
 /// Centered In-App Approval overlay modal rect (`480 × 360` DIP) centered over the stage.
@@ -549,9 +569,15 @@ pub fn device_card_index_at_point(
     None
 }
 
-/// Computes maximum vertical scroll offset in DIPs for the `NavView::Clipboard` viewport.
-pub fn compute_clipboard_max_scroll(entry_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
-    if entry_count == 0 {
+/// Computes maximum vertical scroll offset in DIPs for the `ClipboardSubTab::Clipboard` stage
+/// including optional incoming ReZume handoff cards above the clipboard history list.
+pub fn compute_clipboard_tab_max_scroll(
+    entry_count: usize,
+    rezume_count: usize,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if entry_count == 0 && rezume_count == 0 {
         return 0.0;
     }
     let cw = if canvas_w > 1.0 {
@@ -564,8 +590,44 @@ pub fn compute_clipboard_max_scroll(entry_count: usize, canvas_w: f32, canvas_h:
     } else {
         DASHBOARD_H as f32
     };
-    let total_h = (entry_count as f32) * CLIPBOARD_CARD_H
-        + (entry_count.saturating_sub(1) as f32) * CLIPBOARD_CARD_GAP
+    let rezume_h = if rezume_count > 0 {
+        24.0 + (rezume_count as f32) * REZUME_CARD_H
+            + (rezume_count.saturating_sub(1) as f32) * REZUME_CARD_GAP
+            + if entry_count > 0 { 16.0 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let clips_h = if entry_count > 0 {
+        (entry_count as f32) * CLIPBOARD_CARD_H
+            + (entry_count.saturating_sub(1) as f32) * CLIPBOARD_CARD_GAP
+    } else {
+        0.0
+    };
+    let total_h = rezume_h + clips_h + 8.0;
+    (total_h - clipboard_viewport(cw, ch).h.max(1.0)).max(0.0)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for the `ClipboardSubTab::Notifications` stage.
+pub fn compute_notifications_max_scroll(
+    notif_count: usize,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if notif_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 {
+        canvas_w
+    } else {
+        DASHBOARD_W as f32
+    };
+    let ch = if canvas_h > 1.0 {
+        canvas_h
+    } else {
+        DASHBOARD_H as f32
+    };
+    let total_h = (notif_count as f32) * NOTIFICATION_CARD_H
+        + (notif_count.saturating_sub(1) as f32) * NOTIFICATION_CARD_GAP
         + 8.0;
     (total_h - clipboard_viewport(cw, ch).h.max(1.0)).max(0.0)
 }
@@ -612,11 +674,76 @@ fn compute_card_transfer_layout(card_rc: DipRect, active: bool) -> CardTransferL
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct ClipboardHeaderLayout {
+    pub title_rc: DipRect,
+    pub subtitle_rc: DipRect,
+    pub clear_btn: Option<DipRect>,
+    pub seg_track: DipRect,
+    pub tab_clipboard: DipRect,
+    pub tab_notifications: DipRect,
+}
+
+/// Computes non-overlapping header geometry for the unified `Appunti | Notifiche` stage.
+pub fn compute_clipboard_header_layout(
+    canvas_w: f32,
+    show_clear: bool,
+    notifications_count: usize,
+) -> ClipboardHeaderLayout {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    let seg_h = 34.0;
+    let seg_y = STAGE_HEADER_TOP + 6.0;
+    let seg_pad = 3.0;
+    let seg_gap = 2.0;
+    let tab_clip_w = 92.0;
+    let tab_notif_w = if notifications_count > 0 {
+        126.0
+    } else {
+        102.0
+    };
+    let seg_w = seg_pad * 2.0 + tab_clip_w + seg_gap + tab_notif_w;
+    let seg_x = sx + sw - seg_w;
+    let seg_track = DipRect::new(seg_x, seg_y, seg_w, seg_h);
+    let tab_clipboard = DipRect::new(
+        seg_x + seg_pad,
+        seg_y + seg_pad,
+        tab_clip_w,
+        seg_h - seg_pad * 2.0,
+    );
+    let tab_notifications = DipRect::new(
+        tab_clipboard.x + tab_clip_w + seg_gap,
+        seg_y + seg_pad,
+        tab_notif_w,
+        seg_h - seg_pad * 2.0,
+    );
+
+    let (clear_btn, title_right) = if show_clear {
+        let clear_w = 112.0;
+        let clear_x = seg_x - 10.0 - clear_w;
+        (
+            Some(DipRect::new(clear_x, seg_y + 1.0, clear_w, 32.0)),
+            clear_x - 12.0,
+        )
+    } else {
+        (None, seg_x - 12.0)
+    };
+    let title_w = (title_right - sx).max(160.0);
+    ClipboardHeaderLayout {
+        title_rc: DipRect::new(sx, STAGE_HEADER_TOP, title_w, 34.0),
+        subtitle_rc: DipRect::new(sx, STAGE_HEADER_TOP + 34.0, title_w, 20.0),
+        clear_btn,
+        seg_track,
+        tab_clipboard,
+        tab_notifications,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ClipboardCardLayout {
     content_x: f32,
     content_w: f32,
     copy_btn: DipRect,
     send_btn: Option<DipRect>,
+    rezume_btn: Option<DipRect>,
     open_btn: Option<DipRect>,
 }
 
@@ -627,23 +754,31 @@ fn compute_clipboard_card_layout(
 ) -> ClipboardCardLayout {
     let btn_h = 30.0;
     let btn_y = card_rc.y + (card_rc.h - btn_h) * 0.5;
-    let gap = 8.0;
-    let mut right_cursor = card_rc.x + card_rc.w - 16.0;
+    let gap = 6.0;
+    let mut right_cursor = card_rc.x + card_rc.w - 14.0;
 
-    let copy_w = 68.0;
+    let copy_w = 64.0;
     right_cursor -= copy_w;
     let copy_btn = DipRect::new(right_cursor, btn_y, copy_w, btn_h);
 
     let send_btn = if has_active_client {
-        let send_w = 68.0;
+        let send_w = 62.0;
         right_cursor -= gap + send_w;
         Some(DipRect::new(right_cursor, btn_y, send_w, btn_h))
     } else {
         None
     };
 
+    let rezume_btn = if has_active_client {
+        let rz_w = 84.0;
+        right_cursor -= gap + rz_w;
+        Some(DipRect::new(right_cursor, btn_y, rz_w, btn_h))
+    } else {
+        None
+    };
+
     let open_btn = if is_safe_url {
-        let open_w = 64.0;
+        let open_w = 58.0;
         right_cursor -= gap + open_w;
         Some(DipRect::new(right_cursor, btn_y, open_w, btn_h))
     } else {
@@ -651,13 +786,116 @@ fn compute_clipboard_card_layout(
     };
 
     let content_x = card_rc.x + 18.0;
-    let content_w = (right_cursor - content_x - 16.0).max(120.0);
+    let content_w = (right_cursor - content_x - 12.0).max(120.0);
     ClipboardCardLayout {
         content_x,
         content_w,
         copy_btn,
         send_btn,
+        rezume_btn,
         open_btn,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RezumeCardLayout {
+    content_x: f32,
+    content_w: f32,
+    copy_btn: DipRect,
+    open_btn: Option<DipRect>,
+}
+
+fn compute_rezume_card_layout(card_rc: DipRect, is_safe_url: bool) -> RezumeCardLayout {
+    let btn_h = 30.0;
+    let btn_y = card_rc.y + (card_rc.h - btn_h) * 0.5;
+    let gap = 8.0;
+    let mut right_cursor = card_rc.x + card_rc.w - 16.0;
+
+    let copy_w = 68.0;
+    right_cursor -= copy_w;
+    let copy_btn = DipRect::new(right_cursor, btn_y, copy_w, btn_h);
+
+    let open_btn = if is_safe_url {
+        let open_w = 68.0;
+        right_cursor -= gap + open_w;
+        Some(DipRect::new(right_cursor, btn_y, open_w, btn_h))
+    } else {
+        None
+    };
+
+    let content_x = card_rc.x + 18.0;
+    let content_w = (right_cursor - content_x - 14.0).max(140.0);
+    RezumeCardLayout {
+        content_x,
+        content_w,
+        copy_btn,
+        open_btn,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NotificationCardLayout {
+    content_x: f32,
+    content_w: f32,
+    title_rc: DipRect,
+    body_rc: DipRect,
+    reply_btn: DipRect,
+    dismiss_btn: DipRect,
+}
+
+fn compute_notification_card_layout(card_rc: DipRect) -> NotificationCardLayout {
+    let btn_h = 30.0;
+    let btn_y = card_rc.y + (card_rc.h - btn_h) * 0.5;
+    let gap = 8.0;
+    let mut right_cursor = card_rc.x + card_rc.w - 16.0;
+
+    let dismiss_w = 70.0;
+    right_cursor -= dismiss_w;
+    let dismiss_btn = DipRect::new(right_cursor, btn_y, dismiss_w, btn_h);
+
+    let reply_w = 84.0;
+    right_cursor -= gap + reply_w;
+    let reply_btn = DipRect::new(right_cursor, btn_y, reply_w, btn_h);
+
+    let content_x = card_rc.x + 18.0;
+    let content_w = (right_cursor - content_x - 14.0).max(160.0);
+    let title_rc = DipRect::new(content_x, card_rc.y + 40.0, content_w, 22.0);
+    let body_rc = DipRect::new(content_x, card_rc.y + 64.0, content_w, 34.0);
+    NotificationCardLayout {
+        content_x,
+        content_w,
+        title_rc,
+        body_rc,
+        reply_btn,
+        dismiss_btn,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuickReplyModalLayout {
+    input_rc: DipRect,
+    feedback_rc: DipRect,
+    submit_rc: DipRect,
+    cancel_rc: DipRect,
+}
+
+fn compute_quick_reply_modal_layout() -> QuickReplyModalLayout {
+    let w = MODAL_QUICK_REPLY_W as f32;
+    let h = MODAL_QUICK_REPLY_H as f32;
+    let input_rc = DipRect::new(
+        RECT_MODAL_QUICK_REPLY_INPUT.0 as f32,
+        RECT_MODAL_QUICK_REPLY_INPUT.1 as f32,
+        RECT_MODAL_QUICK_REPLY_INPUT.2 as f32,
+        RECT_MODAL_QUICK_REPLY_INPUT.3 as f32,
+    );
+    let feedback_rc = DipRect::new(24.0, 130.0, w - 48.0, 34.0);
+    let submit_rc = DipRect::new(24.0, h - 50.0, 276.0, 34.0);
+    let cancel_rc = DipRect::new(310.0, h - 50.0, 126.0, 34.0);
+    QuickReplyModalLayout {
+        input_rc,
+        feedback_rc,
+        submit_rc,
+        cancel_rc,
     }
 }
 
@@ -1072,6 +1310,13 @@ pub enum NavView {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardSubTab {
+    #[default]
+    Clipboard,
+    Notifications,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardHit {
     WindowMinimize,
@@ -1079,6 +1324,8 @@ pub enum DashboardHit {
     WindowClose,
     NavSelect(NavView),
     NavClipboard,
+    ClipboardSubTabClipboard,
+    ClipboardSubTabNotifications,
     RenameThisPc,
     ToggleAcceptingConnections,
     OpenQrModal,
@@ -1108,7 +1355,12 @@ pub enum DashboardHit {
     ClearClipboardHistory,
     CopyClipboardEntry(u64),
     SendClipboardEntry(u64),
+    SendRezumeEntry(u64),
     OpenClipboardEntryUrl(u64),
+    OpenRezumeItem(usize),
+    CopyRezumeItem(usize),
+    ReplyNotification(usize),
+    DismissNotification(usize),
     CheckOrApplyUpdate,
     InstallOrElevateService,
     ToggleAdvancedSettings,
@@ -1398,6 +1650,30 @@ pub struct ClipboardEntryVm {
     pub is_safe_url: bool,
 }
 
+/// Incoming ReZume continuity handoff card rendered atop `ClipboardSubTab::Clipboard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RezumeItemVm {
+    pub index: usize,
+    pub handoff_id: String,
+    pub title: String,
+    pub payload_preview: String,
+    pub source_label: String,
+    pub time_label: String,
+    pub is_safe_url: bool,
+}
+
+/// Android bridged notification card rendered inside `ClipboardSubTab::Notifications`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgedNotificationVm {
+    pub index: usize,
+    pub notification_id: String,
+    pub app_name: String,
+    pub source_device: String,
+    pub title: String,
+    pub body: String,
+    pub time_label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingCloudFriendVm {
     pub index: usize,
@@ -1478,8 +1754,12 @@ pub struct DashboardRenderVm {
     pub grid_scroll_y: f32,
     pub home_feedback: String,
     pub home_feedback_is_err: bool,
+    pub clipboard_sub_tab: ClipboardSubTab,
     pub clipboard_entries: Vec<ClipboardEntryVm>,
+    pub rezume_items: Vec<RezumeItemVm>,
+    pub bridged_notifications: Vec<BridgedNotificationVm>,
     pub clipboard_scroll_y: f32,
+    pub notifications_scroll_y: f32,
     pub clipboard_feedback: String,
     pub clipboard_feedback_is_err: bool,
     pub show_advanced_settings: bool,
@@ -1511,6 +1791,7 @@ pub enum ModalVmKind {
     InviteFriend,
     AddFriend,
     EditUsername,
+    QuickReplyNotification,
 }
 
 #[derive(Debug, Clone)]
@@ -2682,6 +2963,16 @@ impl D2dUiRenderer {
                 NavView::Settings => self.draw_icon_gear(icon_cx, icon_cy, icon_color),
             }
 
+            let unread_dot = if spec.view == NavView::Clipboard {
+                compute_sidebar_clipboard_badge_dot(*nav_rc, vm.bridged_notifications.len())
+            } else {
+                None
+            };
+            let label_w = if unread_dot.is_some() {
+                (nav_rc.w - 60.0).max(64.0)
+            } else {
+                nav_rc.w - 46.0
+            };
             let text_color = if active || hov {
                 C_TEXT_PRIMARY
             } else {
@@ -2690,9 +2981,12 @@ impl D2dUiRenderer {
             self.draw_text(
                 tr(spec.label_it),
                 &self.formats.nav_item,
-                DipRect::new(nav_rc.x + 38.0, nav_rc.y, nav_rc.w - 46.0, nav_rc.h),
+                DipRect::new(nav_rc.x + 38.0, nav_rc.y, label_w, nav_rc.h),
                 text_color,
             );
+            if let Some((dot_cx, dot_cy)) = unread_dot {
+                self.draw_glow_dot(dot_cx, dot_cy, 3.8, C_BLUE_VIVID);
+            }
 
             hits.push(HitRegion {
                 rect: *nav_rc,
@@ -3724,7 +4018,7 @@ impl D2dUiRenderer {
         }
     }
 
-    // ── Main Stage: `NavView::Clipboard` (`Appunti` — Cronologia Aether Glass) ───────────────
+    // ── Main Stage: `NavView::Clipboard` (`Appunti` | `Notifiche` — Aether Glass) ────────────
 
     unsafe fn draw_clipboard_stage(
         &self,
@@ -3736,29 +4030,26 @@ impl D2dUiRenderer {
         let rt = &self.rt;
         let (sx, sw) = stage_content_bounds(canvas_w);
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
+        let notif_count = vm.bridged_notifications.len();
+        let show_clear =
+            vm.clipboard_sub_tab == ClipboardSubTab::Clipboard && !vm.clipboard_entries.is_empty();
+        let hdr = compute_clipboard_header_layout(canvas_w, show_clear, notif_count);
 
-        // 1. Header (`Appunti` + subtitle + optional `Cancella tutto` pill)
-        let clear_w = 128.0_f32;
-        let title_w = if vm.clipboard_entries.is_empty() {
-            sw
-        } else {
-            (sw - clear_w - 16.0).max(200.0)
+        // 1. Header: Title + Subtitle + optional `Cancella tutto` + Segmented Pill `Appunti | Notifiche`
+        let (stage_title, stage_sub) = match vm.clipboard_sub_tab {
+            ClipboardSubTab::Clipboard => (
+                tr("Appunti"),
+                tr("Cronologia sincronizzata · protetta da password manager"),
+            ),
+            ClipboardSubTab::Notifications => (
+                tr("Notifiche"),
+                tr("Bridge notifiche Android · risposte rapide dal PC"),
+            ),
         };
-        self.draw_text(
-            tr("Appunti"),
-            &self.formats.stage_title,
-            DipRect::new(sx, STAGE_HEADER_TOP, title_w, 34.0),
-            C_TEXT_PRIMARY,
-        );
-        self.draw_text(
-            tr("Cronologia sincronizzata · protetta da password manager"),
-            &self.formats.small,
-            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, title_w, 20.0),
-            C_TEXT_SECONDARY,
-        );
+        self.draw_text(stage_title, &self.formats.stage_title, hdr.title_rc, C_TEXT_PRIMARY);
+        self.draw_text(stage_sub, &self.formats.small, hdr.subtitle_rc, C_TEXT_SECONDARY);
 
-        if !vm.clipboard_entries.is_empty() {
-            let clr_rc = DipRect::new(sx + sw - clear_w, STAGE_HEADER_TOP + 8.0, clear_w, 32.0);
+        if let Some(clr_rc) = hdr.clear_btn {
             let hit = DashboardHit::ClearClipboardHistory;
             let hov = vm.hovered == Some(hit);
             let prs = vm.pressed == Some(hit);
@@ -3789,160 +4080,597 @@ impl D2dUiRenderer {
             hits.push(HitRegion { rect: clr_rc, hit });
         }
 
+        // Segmented Aether Glass switcher (`Appunti` | `Notifiche (N)`)
+        self.fill_and_stroke_rrect(
+            hdr.seg_track,
+            hdr.seg_track.h * 0.5,
+            C_TRACK_RECESSED,
+            C_TILE_BORDER,
+            1.0,
+        );
+        self.draw_top_rim(hdr.seg_track, hdr.seg_track.h * 0.5, 0.08);
+        let notif_tab_label = if notif_count > 0 {
+            format!("{} ({})", tr("Notifiche"), notif_count)
+        } else {
+            tr("Notifiche").to_owned()
+        };
+        for (rc, label, active, hit) in [
+            (
+                hdr.tab_clipboard,
+                tr("Appunti").to_owned(),
+                vm.clipboard_sub_tab == ClipboardSubTab::Clipboard,
+                DashboardHit::ClipboardSubTabClipboard,
+            ),
+            (
+                hdr.tab_notifications,
+                notif_tab_label,
+                vm.clipboard_sub_tab == ClipboardSubTab::Notifications,
+                DashboardHit::ClipboardSubTabNotifications,
+            ),
+        ] {
+            let hov = vm.hovered == Some(hit);
+            let prs = vm.pressed == Some(hit);
+            let r = rc.h * 0.5;
+            if active {
+                self.fill_and_stroke_rrect(
+                    rc,
+                    r,
+                    if prs { C_ACCENT_BG_HOVER } else { C_ACCENT_BG },
+                    C_ACCENT_BORDER,
+                    1.0,
+                );
+                self.draw_top_rim(rc, r, 0.18);
+                self.draw_text(&label, &self.formats.pill_small, rc, C_ACCENT_PILL);
+            } else {
+                if hov || prs {
+                    self.fill_rrect(
+                        rc,
+                        r,
+                        if prs {
+                            rgba(0xFF, 0xFF, 0xFF, 0.10)
+                        } else {
+                            rgba(0xFF, 0xFF, 0xFF, 0.06)
+                        },
+                    );
+                }
+                self.draw_text(
+                    &label,
+                    &self.formats.pill_small,
+                    rc,
+                    if hov { C_TEXT_PRIMARY } else { C_TEXT_SECONDARY },
+                );
+            }
+            hits.push(HitRegion { rect: rc, hit });
+        }
+
         // 2. Scrollable Viewport (`y: 108..canvas_h - 28`)
         let vp = clipboard_viewport(canvas_w, canvas_h);
-        if vm.clipboard_entries.is_empty() {
-            let card_w = vp.w.min(460.0);
-            let card_h = 188.0;
-            let card_x = vp.x + (vp.w - card_w) * 0.5;
-            let card_y = vp.y + ((vp.h - card_h) * 0.38).max(20.0) + slide_y;
-            let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
-            self.draw_stage_glass_card(empty_rc, 20.0, false);
+        match vm.clipboard_sub_tab {
+            ClipboardSubTab::Clipboard => {
+                if vm.clipboard_entries.is_empty() && vm.rezume_items.is_empty() {
+                    let card_w = vp.w.min(460.0);
+                    let card_h = 188.0;
+                    let card_x = vp.x + (vp.w - card_w) * 0.5;
+                    let card_y = vp.y + ((vp.h - card_h) * 0.38).max(20.0) + slide_y;
+                    let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
+                    self.draw_stage_glass_card(empty_rc, 20.0, false);
 
-            let badge = DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
-            self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-            self.draw_top_rim(badge, 24.0, 0.22);
-            self.draw_nav_clipboard_icon(
-                badge.x + badge.w * 0.5,
-                badge.y + badge.h * 0.5,
-                C_ACCENT_PILL,
-            );
-
-            self.draw_text(
-                tr("Nessun appunto recente"),
-                &self.formats.hero_device_name,
-                DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
-                C_TEXT_PRIMARY,
-            );
-            self.draw_text(
-                tr("Copia testo su questo PC o su un dispositivo connesso per vederlo qui"),
-                &self.formats.small_center_wrap,
-                DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 44.0),
-                C_TEXT_SECONDARY,
-            );
-        } else {
-            let max_scroll =
-                compute_clipboard_max_scroll(vm.clipboard_entries.len(), canvas_w, canvas_h);
-            let clamped_scroll = vm.clipboard_scroll_y.clamp(0.0, max_scroll);
-            let has_active_client = vm.active_client_name.is_some();
-
-            rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (idx, entry) in vm.clipboard_entries.iter().enumerate() {
-                let cy = vp.y - clamped_scroll
-                    + slide_y
-                    + (idx as f32) * (CLIPBOARD_CARD_H + CLIPBOARD_CARD_GAP);
-                let card_rc = DipRect::new(vp.x, cy, vp.w, CLIPBOARD_CARD_H);
-                if card_rc.y + card_rc.h < vp.y - 4.0 || card_rc.y > vp.y + vp.h + 4.0 {
-                    continue;
-                }
-
-                let copy_hit = DashboardHit::CopyClipboardEntry(entry.id);
-                let send_hit = DashboardHit::SendClipboardEntry(entry.id);
-                let open_hit = DashboardHit::OpenClipboardEntryUrl(entry.id);
-                let card_hov = vm.hovered == Some(copy_hit)
-                    || vm.hovered == Some(send_hit)
-                    || vm.hovered == Some(open_hit);
-
-                self.draw_stage_glass_card(card_rc, 18.0, card_hov);
-
-                let lay = compute_clipboard_card_layout(card_rc, has_active_client, entry.is_safe_url);
-
-                // Source badge pill + relative timestamp
-                let badge_chars = entry.source_label.chars().count().clamp(6, 24) as f32;
-                let badge_w = (badge_chars * 6.8 + 20.0).clamp(74.0, (lay.content_w - 64.0).max(74.0));
-                let badge_rc = DipRect::new(lay.content_x, card_rc.y + 12.0, badge_w, 22.0);
-                if entry.from_remote {
-                    self.fill_and_stroke_rrect(badge_rc, 11.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-                    self.draw_text(
-                        &entry.source_label,
-                        &self.formats.micro_center,
-                        badge_rc,
+                    let badge =
+                        DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
+                    self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+                    self.draw_top_rim(badge, 24.0, 0.22);
+                    self.draw_nav_clipboard_icon(
+                        badge.x + badge.w * 0.5,
+                        badge.y + badge.h * 0.5,
                         C_ACCENT_PILL,
                     );
-                } else {
-                    self.fill_and_stroke_rrect(badge_rc, 11.0, C_TILE_REST, C_TILE_BORDER, 1.0);
+
                     self.draw_text(
-                        &entry.source_label,
-                        &self.formats.micro_center,
-                        badge_rc,
+                        tr("Nessun appunto recente"),
+                        &self.formats.hero_device_name,
+                        DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
+                        C_TEXT_PRIMARY,
+                    );
+                    self.draw_text(
+                        tr("Copia testo su questo PC o su un dispositivo connesso per vederlo qui"),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 44.0),
                         C_TEXT_SECONDARY,
                     );
-                }
-
-                let time_x = badge_rc.x + badge_rc.w + 10.0;
-                let time_w = (lay.content_x + lay.content_w - time_x).max(36.0);
-                self.draw_text(
-                    &entry.time_label,
-                    &self.formats.small,
-                    DipRect::new(time_x, card_rc.y + 13.0, time_w, 20.0),
-                    C_TEXT_MUTED,
-                );
-
-                // Preview text (1–2 wrapped lines, strictly clipped inside card)
-                self.draw_text(
-                    &entry.preview,
-                    &self.formats.small_wrap,
-                    DipRect::new(lay.content_x, card_rc.y + 40.0, lay.content_w, 34.0),
-                    C_TEXT_PRIMARY,
-                );
-
-                // Right-side action pills: [Apri] [Invia] [Copia]
-                if let Some(open_rc) = lay.open_btn {
-                    let oh = vm.hovered == Some(open_hit);
-                    let op = vm.pressed == Some(open_hit);
-                    self.fill_and_stroke_rrect(
-                        open_rc,
-                        open_rc.h * 0.5,
-                        if op {
-                            C_ACCENT_BG_HOVER
-                        } else if oh {
-                            rgba(0x0A, 0x84, 0xFF, 0.28)
-                        } else {
-                            C_ACCENT_BG
-                        },
-                        C_ACCENT_BORDER,
-                        1.0,
+                } else {
+                    let max_scroll = compute_clipboard_tab_max_scroll(
+                        vm.clipboard_entries.len(),
+                        vm.rezume_items.len(),
+                        canvas_w,
+                        canvas_h,
                     );
-                    self.draw_top_rim(open_rc, open_rc.h * 0.5, if oh { 0.20 } else { 0.12 });
-                    self.draw_text(tr("Apri"), &self.formats.pill_small, open_rc, C_ACCENT_PILL);
-                    if let Some(clipped) = intersect_rects(open_rc, vp) {
-                        hits.push(HitRegion {
-                            rect: clipped,
-                            hit: open_hit,
-                        });
-                    }
-                }
+                    let clamped_scroll = vm.clipboard_scroll_y.clamp(0.0, max_scroll);
+                    let has_active_client = vm.active_client_name.is_some();
 
-                if let Some(send_rc) = lay.send_btn {
-                    let sh = vm.hovered == Some(send_hit);
-                    let sp = vm.pressed == Some(send_hit);
-                    self.draw_accent_pill_button(send_rc, tr("Invia"), sh, sp, send_rc.h * 0.5);
-                    if let Some(clipped) = intersect_rects(send_rc, vp) {
-                        hits.push(HitRegion {
-                            rect: clipped,
-                            hit: send_hit,
-                        });
-                    }
-                }
+                    rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let mut cursor_y = vp.y - clamped_scroll + slide_y;
 
-                let ch = vm.hovered == Some(copy_hit);
-                let cp = vm.pressed == Some(copy_hit);
-                self.draw_glass_pill_button(
-                    lay.copy_btn,
-                    tr("Copia"),
-                    ch,
-                    cp,
-                    lay.copy_btn.h * 0.5,
-                );
-                if let Some(clipped) = intersect_rects(lay.copy_btn, vp) {
-                    hits.push(HitRegion {
-                        rect: clipped,
-                        hit: copy_hit,
-                    });
+                    // 2a. Incoming ReZume handoff cards (when present)
+                    if !vm.rezume_items.is_empty() {
+                        if cursor_y + 20.0 >= vp.y - 4.0 && cursor_y <= vp.y + vp.h + 4.0 {
+                            self.draw_text(
+                                tr("REZUME RICEVUTI"),
+                                &self.formats.section,
+                                DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, 18.0),
+                                C_ACCENT_PILL,
+                            );
+                        }
+                        cursor_y += 24.0;
+
+                        for (idx, item) in vm.rezume_items.iter().enumerate() {
+                            let card_rc = DipRect::new(vp.x, cursor_y, vp.w, REZUME_CARD_H);
+                            cursor_y += REZUME_CARD_H
+                                + if idx + 1 < vm.rezume_items.len() {
+                                    REZUME_CARD_GAP
+                                } else {
+                                    0.0
+                                };
+                            if card_rc.y + card_rc.h < vp.y - 4.0 || card_rc.y > vp.y + vp.h + 4.0
+                            {
+                                continue;
+                            }
+
+                            let open_hit = DashboardHit::OpenRezumeItem(item.index);
+                            let copy_hit = DashboardHit::CopyRezumeItem(item.index);
+                            let card_hov =
+                                vm.hovered == Some(open_hit) || vm.hovered == Some(copy_hit);
+
+                            self.fill_and_stroke_rrect(
+                                card_rc,
+                                18.0,
+                                if card_hov {
+                                    rgba(0x0A, 0x84, 0xFF, 0.12)
+                                } else {
+                                    rgba(0x0A, 0x84, 0xFF, 0.075)
+                                },
+                                C_ACCENT_BORDER,
+                                1.0,
+                            );
+                            self.draw_top_rim(card_rc, 18.0, if card_hov { 0.24 } else { 0.16 });
+
+                            let lay = compute_rezume_card_layout(card_rc, item.is_safe_url);
+
+                            let tag_rc = DipRect::new(lay.content_x, card_rc.y + 11.0, 62.0, 20.0);
+                            self.fill_and_stroke_rrect(
+                                tag_rc,
+                                10.0,
+                                C_ACCENT_BG,
+                                C_ACCENT_BORDER,
+                                1.0,
+                            );
+                            self.draw_text(
+                                "ReZume",
+                                &self.formats.micro_center,
+                                tag_rc,
+                                C_ACCENT_PILL,
+                            );
+
+                            let meta_x = tag_rc.x + tag_rc.w + 8.0;
+                            let meta_w = (lay.content_x + lay.content_w - meta_x).max(60.0);
+                            let meta_txt = if item.time_label.is_empty() {
+                                item.source_label.clone()
+                            } else {
+                                format!("{} · {}", item.source_label, item.time_label)
+                            };
+                            self.draw_text(
+                                &meta_txt,
+                                &self.formats.small,
+                                DipRect::new(meta_x, card_rc.y + 12.0, meta_w, 18.0),
+                                C_TEXT_SECONDARY,
+                            );
+
+                            if item.payload_preview.is_empty() {
+                                self.draw_text(
+                                    &item.title,
+                                    &self.formats.setting_label,
+                                    DipRect::new(lay.content_x, card_rc.y + 42.0, lay.content_w, 22.0),
+                                    C_TEXT_PRIMARY,
+                                );
+                            } else {
+                                self.draw_text(
+                                    &item.title,
+                                    &self.formats.setting_label,
+                                    DipRect::new(lay.content_x, card_rc.y + 36.0, lay.content_w, 20.0),
+                                    C_TEXT_PRIMARY,
+                                );
+                                self.draw_text(
+                                    &item.payload_preview,
+                                    &self.formats.small,
+                                    DipRect::new(lay.content_x, card_rc.y + 56.0, lay.content_w, 18.0),
+                                    C_TEXT_MUTED,
+                                );
+                            }
+
+                            if let Some(open_rc) = lay.open_btn {
+                                let oh = vm.hovered == Some(open_hit);
+                                let op = vm.pressed == Some(open_hit);
+                                self.draw_accent_pill_button(
+                                    open_rc,
+                                    tr("Apri"),
+                                    oh,
+                                    op,
+                                    open_rc.h * 0.5,
+                                );
+                                if let Some(clipped) = intersect_rects(open_rc, vp) {
+                                    hits.push(HitRegion {
+                                        rect: clipped,
+                                        hit: open_hit,
+                                    });
+                                }
+                            }
+
+                            let ch = vm.hovered == Some(copy_hit);
+                            let cp = vm.pressed == Some(copy_hit);
+                            self.draw_glass_pill_button(
+                                lay.copy_btn,
+                                tr("Copia"),
+                                ch,
+                                cp,
+                                lay.copy_btn.h * 0.5,
+                            );
+                            if let Some(clipped) = intersect_rects(lay.copy_btn, vp) {
+                                hits.push(HitRegion {
+                                    rect: clipped,
+                                    hit: copy_hit,
+                                });
+                            }
+                        }
+
+                        if !vm.clipboard_entries.is_empty() {
+                            cursor_y += 16.0;
+                        }
+                    }
+
+                    // 2b. Clipboard history cards
+                    for (idx, entry) in vm.clipboard_entries.iter().enumerate() {
+                        let cy = cursor_y + (idx as f32) * (CLIPBOARD_CARD_H + CLIPBOARD_CARD_GAP);
+                        let card_rc = DipRect::new(vp.x, cy, vp.w, CLIPBOARD_CARD_H);
+                        if card_rc.y + card_rc.h < vp.y - 4.0 || card_rc.y > vp.y + vp.h + 4.0 {
+                            continue;
+                        }
+
+                        let copy_hit = DashboardHit::CopyClipboardEntry(entry.id);
+                        let send_hit = DashboardHit::SendClipboardEntry(entry.id);
+                        let rezume_hit = DashboardHit::SendRezumeEntry(entry.id);
+                        let open_hit = DashboardHit::OpenClipboardEntryUrl(entry.id);
+                        let card_hov = vm.hovered == Some(copy_hit)
+                            || vm.hovered == Some(send_hit)
+                            || vm.hovered == Some(rezume_hit)
+                            || vm.hovered == Some(open_hit);
+
+                        self.draw_stage_glass_card(card_rc, 18.0, card_hov);
+
+                        let lay = compute_clipboard_card_layout(
+                            card_rc,
+                            has_active_client,
+                            entry.is_safe_url,
+                        );
+
+                        // Source badge pill + relative timestamp
+                        let badge_chars = entry.source_label.chars().count().clamp(6, 24) as f32;
+                        let badge_w =
+                            (badge_chars * 6.8 + 20.0).clamp(74.0, (lay.content_w - 64.0).max(74.0));
+                        let badge_rc = DipRect::new(lay.content_x, card_rc.y + 12.0, badge_w, 22.0);
+                        if entry.from_remote {
+                            self.fill_and_stroke_rrect(
+                                badge_rc,
+                                11.0,
+                                C_ACCENT_BG,
+                                C_ACCENT_BORDER,
+                                1.0,
+                            );
+                            self.draw_text(
+                                &entry.source_label,
+                                &self.formats.micro_center,
+                                badge_rc,
+                                C_ACCENT_PILL,
+                            );
+                        } else {
+                            self.fill_and_stroke_rrect(
+                                badge_rc,
+                                11.0,
+                                C_TILE_REST,
+                                C_TILE_BORDER,
+                                1.0,
+                            );
+                            self.draw_text(
+                                &entry.source_label,
+                                &self.formats.micro_center,
+                                badge_rc,
+                                C_TEXT_SECONDARY,
+                            );
+                        }
+
+                        let time_x = badge_rc.x + badge_rc.w + 10.0;
+                        let time_w = (lay.content_x + lay.content_w - time_x).max(36.0);
+                        self.draw_text(
+                            &entry.time_label,
+                            &self.formats.small,
+                            DipRect::new(time_x, card_rc.y + 13.0, time_w, 20.0),
+                            C_TEXT_MUTED,
+                        );
+
+                        // Preview text (1–2 wrapped lines, strictly clipped inside card)
+                        self.draw_text(
+                            &entry.preview,
+                            &self.formats.small_wrap,
+                            DipRect::new(lay.content_x, card_rc.y + 40.0, lay.content_w, 34.0),
+                            C_TEXT_PRIMARY,
+                        );
+
+                        // Right-side action pills: [Apri] [ReZume →] [Invia] [Copia]
+                        if let Some(open_rc) = lay.open_btn {
+                            let oh = vm.hovered == Some(open_hit);
+                            let op = vm.pressed == Some(open_hit);
+                            self.fill_and_stroke_rrect(
+                                open_rc,
+                                open_rc.h * 0.5,
+                                if op {
+                                    C_ACCENT_BG_HOVER
+                                } else if oh {
+                                    rgba(0x0A, 0x84, 0xFF, 0.28)
+                                } else {
+                                    C_ACCENT_BG
+                                },
+                                C_ACCENT_BORDER,
+                                1.0,
+                            );
+                            self.draw_top_rim(open_rc, open_rc.h * 0.5, if oh { 0.20 } else { 0.12 });
+                            self.draw_text(
+                                tr("Apri"),
+                                &self.formats.pill_small,
+                                open_rc,
+                                C_ACCENT_PILL,
+                            );
+                            if let Some(clipped) = intersect_rects(open_rc, vp) {
+                                hits.push(HitRegion {
+                                    rect: clipped,
+                                    hit: open_hit,
+                                });
+                            }
+                        }
+
+                        if let Some(rz_rc) = lay.rezume_btn {
+                            let rh = vm.hovered == Some(rezume_hit);
+                            let rp = vm.pressed == Some(rezume_hit);
+                            self.fill_and_stroke_rrect(
+                                rz_rc,
+                                rz_rc.h * 0.5,
+                                if rp {
+                                    C_ACCENT_BG_HOVER
+                                } else if rh {
+                                    rgba(0x0A, 0x84, 0xFF, 0.28)
+                                } else {
+                                    C_ACCENT_BG
+                                },
+                                C_ACCENT_BORDER,
+                                1.0,
+                            );
+                            self.draw_top_rim(rz_rc, rz_rc.h * 0.5, if rh { 0.22 } else { 0.12 });
+                            self.draw_text(
+                                tr("ReZume →"),
+                                &self.formats.pill_small,
+                                rz_rc,
+                                C_ACCENT_PILL,
+                            );
+                            if let Some(clipped) = intersect_rects(rz_rc, vp) {
+                                hits.push(HitRegion {
+                                    rect: clipped,
+                                    hit: rezume_hit,
+                                });
+                            }
+                        }
+
+                        if let Some(send_rc) = lay.send_btn {
+                            let sh = vm.hovered == Some(send_hit);
+                            let sp = vm.pressed == Some(send_hit);
+                            self.draw_accent_pill_button(
+                                send_rc,
+                                tr("Invia"),
+                                sh,
+                                sp,
+                                send_rc.h * 0.5,
+                            );
+                            if let Some(clipped) = intersect_rects(send_rc, vp) {
+                                hits.push(HitRegion {
+                                    rect: clipped,
+                                    hit: send_hit,
+                                });
+                            }
+                        }
+
+                        let ch = vm.hovered == Some(copy_hit);
+                        let cp = vm.pressed == Some(copy_hit);
+                        self.draw_glass_pill_button(
+                            lay.copy_btn,
+                            tr("Copia"),
+                            ch,
+                            cp,
+                            lay.copy_btn.h * 0.5,
+                        );
+                        if let Some(clipped) = intersect_rects(lay.copy_btn, vp) {
+                            hits.push(HitRegion {
+                                rect: clipped,
+                                hit: copy_hit,
+                            });
+                        }
+                    }
+                    rt.PopAxisAlignedClip();
+                    self.draw_scrollbar(vp, clamped_scroll, max_scroll);
                 }
             }
-            rt.PopAxisAlignedClip();
-            self.draw_scrollbar(vp, clamped_scroll, max_scroll);
+            ClipboardSubTab::Notifications => {
+                if vm.bridged_notifications.is_empty() {
+                    let card_w = vp.w.min(480.0);
+                    let card_h = 196.0;
+                    let card_x = vp.x + (vp.w - card_w) * 0.5;
+                    let card_y = vp.y + ((vp.h - card_h) * 0.38).max(20.0) + slide_y;
+                    let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
+                    self.draw_stage_glass_card(empty_rc, 20.0, false);
+
+                    let badge =
+                        DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
+                    self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+                    self.draw_top_rim(badge, 24.0, 0.22);
+                    self.draw_nav_bell_icon(
+                        badge.x + badge.w * 0.5,
+                        badge.y + badge.h * 0.5,
+                        C_ACCENT_PILL,
+                    );
+
+                    self.draw_text(
+                        tr("Nessuna notifica dal telefono"),
+                        &self.formats.hero_device_name,
+                        DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
+                        C_TEXT_PRIMARY,
+                    );
+                    self.draw_text(
+                        tr("Collega il tuo Android e attiva il Bridge Notifiche nelle impostazioni dell'app"),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 48.0),
+                        C_TEXT_SECONDARY,
+                    );
+                } else {
+                    let max_scroll = compute_notifications_max_scroll(
+                        vm.bridged_notifications.len(),
+                        canvas_w,
+                        canvas_h,
+                    );
+                    let clamped_scroll = vm.notifications_scroll_y.clamp(0.0, max_scroll);
+
+                    rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    for (idx, notif) in vm.bridged_notifications.iter().enumerate() {
+                        let cy = vp.y - clamped_scroll
+                            + slide_y
+                            + (idx as f32) * (NOTIFICATION_CARD_H + NOTIFICATION_CARD_GAP);
+                        let card_rc = DipRect::new(vp.x, cy, vp.w, NOTIFICATION_CARD_H);
+                        if card_rc.y + card_rc.h < vp.y - 4.0 || card_rc.y > vp.y + vp.h + 4.0 {
+                            continue;
+                        }
+
+                        let reply_hit = DashboardHit::ReplyNotification(notif.index);
+                        let dismiss_hit = DashboardHit::DismissNotification(notif.index);
+                        let card_hov =
+                            vm.hovered == Some(reply_hit) || vm.hovered == Some(dismiss_hit);
+
+                        self.draw_stage_glass_card(card_rc, 18.0, card_hov);
+
+                        let lay = compute_notification_card_layout(card_rc);
+
+                        // Top row: `app_name` accent glass pill + `source_device` + relative time
+                        let app_chars = notif.app_name.chars().count().clamp(5, 22) as f32;
+                        let app_w =
+                            (app_chars * 6.8 + 20.0).clamp(64.0, (lay.content_w - 96.0).max(64.0));
+                        let app_rc = DipRect::new(lay.content_x, card_rc.y + 12.0, app_w, 22.0);
+                        self.fill_and_stroke_rrect(
+                            app_rc,
+                            11.0,
+                            C_ACCENT_BG,
+                            C_ACCENT_BORDER,
+                            1.0,
+                        );
+                        self.draw_text(
+                            &notif.app_name,
+                            &self.formats.micro_center,
+                            app_rc,
+                            C_ACCENT_PILL,
+                        );
+
+                        let meta_x = app_rc.x + app_rc.w + 10.0;
+                        let meta_w = (lay.content_x + lay.content_w - meta_x).max(48.0);
+                        let meta_txt = if notif.source_device.is_empty() {
+                            notif.time_label.clone()
+                        } else if notif.time_label.is_empty() {
+                            notif.source_device.clone()
+                        } else {
+                            format!("{} · {}", notif.source_device, notif.time_label)
+                        };
+                        self.draw_text(
+                            &meta_txt,
+                            &self.formats.small,
+                            DipRect::new(meta_x, card_rc.y + 13.0, meta_w, 20.0),
+                            C_TEXT_MUTED,
+                        );
+
+                        // Title (SemiBold) + 1-2 lines body (strictly clipped anti-overflow)
+                        self.draw_text(
+                            &notif.title,
+                            &self.formats.setting_label,
+                            lay.title_rc,
+                            C_TEXT_PRIMARY,
+                        );
+                        if !notif.body.is_empty() {
+                            self.draw_text(
+                                &notif.body,
+                                &self.formats.small_wrap,
+                                lay.body_rc,
+                                C_TEXT_SECONDARY,
+                            );
+                        }
+
+                        // Action pills: [Rispondi] [Ignora]
+                        let rh = vm.hovered == Some(reply_hit);
+                        let rp = vm.pressed == Some(reply_hit);
+                        self.draw_accent_pill_button(
+                            lay.reply_btn,
+                            tr("Rispondi"),
+                            rh,
+                            rp,
+                            lay.reply_btn.h * 0.5,
+                        );
+                        if let Some(clipped) = intersect_rects(lay.reply_btn, vp) {
+                            hits.push(HitRegion {
+                                rect: clipped,
+                                hit: reply_hit,
+                            });
+                        }
+
+                        let dh = vm.hovered == Some(dismiss_hit);
+                        let dp = vm.pressed == Some(dismiss_hit);
+                        self.fill_and_stroke_rrect(
+                            lay.dismiss_btn,
+                            lay.dismiss_btn.h * 0.5,
+                            if dp {
+                                C_RED_SOFT_BG_HOVER
+                            } else if dh {
+                                C_RED_SOFT_BG
+                            } else {
+                                C_TILE_REST
+                            },
+                            if dh {
+                                C_RED_SOFT_BORDER
+                            } else {
+                                C_TILE_BORDER
+                            },
+                            1.0,
+                        );
+                        self.draw_top_rim(
+                            lay.dismiss_btn,
+                            lay.dismiss_btn.h * 0.5,
+                            if dh { 0.16 } else { 0.08 },
+                        );
+                        self.draw_text(
+                            tr("Ignora"),
+                            &self.formats.pill_small,
+                            lay.dismiss_btn,
+                            if dh { C_RED_SOFT_TEXT } else { C_TEXT_SECONDARY },
+                        );
+                        if let Some(clipped) = intersect_rects(lay.dismiss_btn, vp) {
+                            hits.push(HitRegion {
+                                rect: clipped,
+                                hit: dismiss_hit,
+                            });
+                        }
+                    }
+                    rt.PopAxisAlignedClip();
+                    self.draw_scrollbar(vp, clamped_scroll, max_scroll);
+                }
+            }
         }
 
         // 3. Subtle Animated Feedback Toast at bottom of stage
@@ -5822,6 +6550,9 @@ impl D2dUiRenderer {
             ModalVmKind::InviteFriend => (MODAL_INVITE_W as f32, MODAL_INVITE_H as f32),
             ModalVmKind::AddFriend => (MODAL_ADD_W as f32, MODAL_ADD_H as f32),
             ModalVmKind::EditUsername => (MODAL_USERNAME_W as f32, MODAL_USERNAME_H as f32),
+            ModalVmKind::QuickReplyNotification => {
+                (MODAL_QUICK_REPLY_W as f32, MODAL_QUICK_REPLY_H as f32)
+            }
         };
         self.draw_aether_canvas(w, h);
         let frame = DipRect::new(0.5, 0.5, w - 1.0, h - 1.0);
@@ -6302,6 +7033,57 @@ impl D2dUiRenderer {
                 );
                 hits.push(HitRegion {
                     rect: cancel_rc,
+                    hit: ModalHit::Cancel,
+                });
+            }
+            ModalVmKind::QuickReplyNotification => {
+                let lay = compute_quick_reply_modal_layout();
+                self.draw_text(
+                    tr("LA TUA RISPOSTA"),
+                    &self.formats.section,
+                    DipRect::new(24.0, 68.0, w - 48.0, 16.0),
+                    C_ACCENT_PILL,
+                );
+                self.draw_input_box(lay.input_rc, vm.focused_edit == 1, 10.0);
+                if !vm.feedback.is_empty() {
+                    self.draw_text(
+                        &vm.feedback,
+                        &self.formats.small_wrap,
+                        lay.feedback_rc,
+                        if vm.feedback_is_err {
+                            C_RED_SOFT_TEXT
+                        } else {
+                            C_GREEN_LIGHT
+                        },
+                    );
+                } else {
+                    let hint = if vm.extra_info.is_empty() {
+                        tr("La risposta viene inviata subito al telefono Android connesso.")
+                    } else {
+                        vm.extra_info.as_str()
+                    };
+                    self.draw_text(hint, &self.formats.small_wrap, lay.feedback_rc, C_TEXT_MUTED);
+                }
+                self.draw_accent_pill_button(
+                    lay.submit_rc,
+                    tr("Invia risposta"),
+                    vm.hovered == Some(ModalHit::Submit),
+                    vm.pressed == Some(ModalHit::Submit),
+                    17.0,
+                );
+                hits.push(HitRegion {
+                    rect: lay.submit_rc,
+                    hit: ModalHit::Submit,
+                });
+                self.draw_secondary_button(
+                    lay.cancel_rc,
+                    tr("Annulla"),
+                    vm.hovered == Some(ModalHit::Cancel),
+                    vm.pressed == Some(ModalHit::Cancel),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect: lay.cancel_rc,
                     hit: ModalHit::Cancel,
                 });
             }
@@ -6943,6 +7725,40 @@ impl D2dUiRenderer {
             &b,
             1.25,
             None,
+        );
+    }
+
+    /// Clean vector notification bell icon for `ClipboardSubTab::Notifications` empty state.
+    unsafe fn draw_nav_bell_icon(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        let dome = DipRect::new(cx - 5.6, cy - 6.8, 11.2, 11.2);
+        self.rt
+            .DrawRoundedRectangle(&dome.rounded(5.2), &b, 1.4, None);
+        self.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 7.4,
+                y: cy + 4.4,
+            },
+            D2D_POINT_2F {
+                x: cx + 7.4,
+                y: cy + 4.4,
+            },
+            &b,
+            1.4,
+            None,
+        );
+        self.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 7.2,
+                },
+                radiusX: 1.8,
+                radiusY: 1.8,
+            },
+            &b,
         );
     }
 
@@ -8195,8 +9011,8 @@ mod tests {
             (DASHBOARD_W as f32, DASHBOARD_H as f32),
             (1440.0, 900.0),
         ] {
-            assert_eq!(compute_clipboard_max_scroll(0, cw, ch), 0.0);
-            assert!(compute_clipboard_max_scroll(20, cw, ch) > 500.0);
+            assert_eq!(compute_clipboard_tab_max_scroll(0, 0, cw, ch), 0.0);
+            assert!(compute_clipboard_tab_max_scroll(20, 0, cw, ch) > 500.0);
 
             let vp = clipboard_viewport(cw, ch);
             let card_rc = DipRect::new(vp.x, vp.y, vp.w, CLIPBOARD_CARD_H);
@@ -8208,10 +9024,14 @@ mod tests {
                     if let Some(s) = lay.send_btn {
                         parts.push(s);
                     }
+                    if let Some(r) = lay.rezume_btn {
+                        parts.push(r);
+                    }
                     if let Some(o) = lay.open_btn {
                         parts.push(o);
                     }
                     assert_eq!(lay.send_btn.is_some(), has_client);
+                    assert_eq!(lay.rezume_btn.is_some(), has_client);
                     assert_eq!(lay.open_btn.is_some(), is_url);
                     for i in 0..parts.len() {
                         assert!(parts[i].x >= card_rc.x && parts[i].x + parts[i].w <= card_rc.x + card_rc.w);
@@ -8224,6 +9044,142 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sprint4b_sidebar_four_items_unread_badge_and_notifications_rezume_layouts_never_overlap() {
+        // 1. Sidebar strictly stays at 4 clean items (`Dispositivi`, `Appunti`, `Condividi questo PC`, `Impostazioni`).
+        assert_eq!(SIDEBAR_NAV_ITEMS.len(), 4);
+        assert_eq!(SIDEBAR_NAV_ITEMS[1].view, NavView::Clipboard);
+
+        let sb = compute_sidebar_layout(DASHBOARD_H as f32, false);
+        let clip_nav_rc = sb.nav_items[1];
+        assert!(compute_sidebar_clipboard_badge_dot(clip_nav_rc, 0).is_none());
+        let (dot_cx, dot_cy) =
+            compute_sidebar_clipboard_badge_dot(clip_nav_rc, 3).expect("unread dot when count > 0");
+        assert!(clip_nav_rc.contains(dot_cx, dot_cy));
+        // Label rect when unread dot is present ends strictly before the dot.
+        let label_rc = DipRect::new(
+            clip_nav_rc.x + 38.0,
+            clip_nav_rc.y,
+            (clip_nav_rc.w - 60.0).max(64.0),
+            clip_nav_rc.h,
+        );
+        assert!(label_rc.x + label_rc.w < dot_cx - 4.0);
+
+        // 2. Unified `Appunti | Notifiche` header segmented pill, notification cards, ReZume cards
+        //    and scroll metrics across minimum, default, and wide desktop viewports.
+        assert_eq!(ClipboardSubTab::default(), ClipboardSubTab::Clipboard);
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+            (1440.0, 900.0),
+        ] {
+            for show_clear in [false, true] {
+                for notif_count in [0usize, 1, 12] {
+                    let hdr = compute_clipboard_header_layout(cw, show_clear, notif_count);
+                    assert!(intersect_rects(hdr.title_rc, hdr.seg_track).is_none());
+                    assert!(intersect_rects(hdr.subtitle_rc, hdr.seg_track).is_none());
+                    assert!(intersect_rects(hdr.tab_clipboard, hdr.tab_notifications).is_none());
+                    if let Some(clr) = hdr.clear_btn {
+                        assert!(intersect_rects(hdr.title_rc, clr).is_none());
+                        assert!(intersect_rects(clr, hdr.seg_track).is_none());
+                    }
+                }
+            }
+
+            // Scroll bounds for notifications & ReZume + clipboard combined.
+            assert_eq!(compute_notifications_max_scroll(0, cw, ch), 0.0);
+            assert!(compute_notifications_max_scroll(12, cw, ch) > 500.0);
+            assert_eq!(compute_clipboard_tab_max_scroll(0, 0, cw, ch), 0.0);
+            assert!(compute_clipboard_tab_max_scroll(10, 3, cw, ch) > 500.0);
+
+            let vp = clipboard_viewport(cw, ch);
+
+            // ReZume card layout anti-overlap (with and without `Apri`).
+            let rz_rc = DipRect::new(vp.x, vp.y, vp.w, REZUME_CARD_H);
+            for is_url in [false, true] {
+                let lay = compute_rezume_card_layout(rz_rc, is_url);
+                let content_rc =
+                    DipRect::new(lay.content_x, rz_rc.y + 8.0, lay.content_w, rz_rc.h - 16.0);
+                let mut parts = vec![content_rc, lay.copy_btn];
+                if let Some(o) = lay.open_btn {
+                    parts.push(o);
+                }
+                assert_eq!(lay.open_btn.is_some(), is_url);
+                for i in 0..parts.len() {
+                    assert!(parts[i].x >= rz_rc.x && parts[i].x + parts[i].w <= rz_rc.x + rz_rc.w);
+                    for j in (i + 1)..parts.len() {
+                        assert!(
+                            intersect_rects(parts[i], parts[j]).is_none(),
+                            "ReZume card overlap at {cw}x{ch} is_url={is_url}"
+                        );
+                    }
+                }
+            }
+
+            // Notification card layout anti-overlap (`title`, `body`, `Rispondi`, `Ignora`).
+            let notif_rc = DipRect::new(vp.x, vp.y, vp.w, NOTIFICATION_CARD_H);
+            let nlay = compute_notification_card_layout(notif_rc);
+            let parts = [nlay.title_rc, nlay.body_rc, nlay.reply_btn, nlay.dismiss_btn];
+            for i in 0..parts.len() {
+                assert!(
+                    parts[i].x >= notif_rc.x && parts[i].x + parts[i].w <= notif_rc.x + notif_rc.w
+                );
+                assert!(
+                    parts[i].y >= notif_rc.y && parts[i].y + parts[i].h <= notif_rc.y + notif_rc.h
+                );
+                for j in (i + 1)..parts.len() {
+                    assert!(
+                        intersect_rects(parts[i], parts[j]).is_none(),
+                        "notification card overlap at {cw}x{ch}: {:?} vs {:?}",
+                        parts[i],
+                        parts[j]
+                    );
+                }
+            }
+        }
+
+        // 3. `ModalVmKind::QuickReplyNotification` modal geometry & non-overlapping controls.
+        let qr_vm = ModalRenderVm {
+            kind: ModalVmKind::QuickReplyNotification,
+            title: "Rispondi · WhatsApp".to_owned(),
+            subtitle: "Marco: Ci vediamo alle 18?".to_owned(),
+            extra_info: String::new(),
+            selected_access: 0,
+            feedback: String::new(),
+            feedback_is_err: false,
+            focused_edit: 1,
+            hovered: Some(ModalHit::Submit),
+            pressed: None,
+        };
+        assert_eq!(qr_vm.kind, ModalVmKind::QuickReplyNotification);
+        let qm = compute_quick_reply_modal_layout();
+        let modal_bounds = DipRect::new(
+            0.0,
+            0.0,
+            MODAL_QUICK_REPLY_W as f32,
+            MODAL_QUICK_REPLY_H as f32,
+        );
+        let mparts = [qm.input_rc, qm.feedback_rc, qm.submit_rc, qm.cancel_rc];
+        for i in 0..mparts.len() {
+            assert!(
+                mparts[i].x >= modal_bounds.x
+                    && mparts[i].x + mparts[i].w <= modal_bounds.x + modal_bounds.w
+            );
+            assert!(
+                mparts[i].y >= modal_bounds.y
+                    && mparts[i].y + mparts[i].h <= modal_bounds.y + modal_bounds.h
+            );
+            for j in (i + 1)..mparts.len() {
+                assert!(
+                    intersect_rects(mparts[i], mparts[j]).is_none(),
+                    "QuickReply modal overlap: {:?} vs {:?}",
+                    mparts[i],
+                    mparts[j]
+                );
             }
         }
     }

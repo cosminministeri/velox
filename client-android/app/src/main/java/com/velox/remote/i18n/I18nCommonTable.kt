@@ -223,5 +223,17 @@ internal object I18nCommonTable {
         "Tocca per Sospendere" to "Tap to Sleep",
         "Back" to "Back",
         "Start" to "Start",
+
+        // ReZume Handoff & Notification Bridge (Sprint 4)
+        "Apri su PC" to "Open on PC",
+        "ReZume inviato al PC" to "ReZume sent to PC",
+        "Nota ReZume inviata al PC" to "ReZume note sent to PC",
+        "Impossibile inviare la nota ReZume" to "Unable to send ReZume note",
+        "Nota ReZume copiata da %s" to "ReZume note copied from %s",
+        "ReZume dal PC: %s" to "ReZume from PC: %s",
+        "Chiudi ReZume" to "Dismiss ReZume",
+        "Apri link ReZume" to "Open ReZume link",
+        "Nessun browser disponibile per aprire il link" to "No browser available to open the link",
+        "Impossibile aprire il link sul telefono" to "Unable to open link on phone",
     )
 }

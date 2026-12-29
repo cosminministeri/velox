@@ -146,6 +146,7 @@ object VeloxPrefs {
     private const val KEY_TAILSCALE_API_KEY = "tailscale_api_key"
     private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_STATS_HUD_ENABLED = "stats_hud_enabled"
+    private const val KEY_NOTIFICATION_BRIDGE_ENABLED = "notification_bridge_enabled"
     private const val MAX_SAVED_PEERS = 32
     private const val MAX_SAVED_FRIENDS = 64
     private const val MAX_INBOUND_SECRETS = 64
@@ -188,6 +189,22 @@ object VeloxPrefs {
         val prefs = (context.applicationContext ?: context)
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit { putBoolean(KEY_SHARP_CHROMA_444, enabled) }
+    }
+
+    /**
+     * Opt-in privacy-first toggle for forwarding Android notifications to a connected Velox PC
+     * (`NotificationV2`). Strictly `false` by default.
+     */
+    fun isNotificationBridgeEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_NOTIFICATION_BRIDGE_ENABLED, false)
+    }
+
+    fun setNotificationBridgeEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_NOTIFICATION_BRIDGE_ENABLED, enabled) }
     }
 
     fun defaultRelayPortSafe(): Int = try {

@@ -146,6 +146,17 @@ fn lookup(italian: &str) -> Option<&'static str> {
             "Connection lost: reconnection failed"
         }
 
+        // ReZume v2 handoff toasts (Sprint 4B)
+        "ReZume: link pronto in Cronologia Appunti" => {
+            "ReZume: link ready in Clipboard History"
+        }
+        "ReZume: nota aggiunta in Cronologia Appunti" => {
+            "ReZume: note added to Clipboard History"
+        }
+        "ReZume ricevuto (Solo Vista): apertura disattivata" => {
+            "ReZume received (View-Only): open disabled"
+        }
+
         _ => return None,
     })
 }
@@ -233,7 +244,22 @@ mod tests {
                 tr("File & Progetti (Ag-Sync) →"),
                 "Files & Projects (Ag-Sync) →"
             );
-            assert_eq!(tr("Cronologia Appunti →"), "Clipboard History →");
+            assert_eq!(
+                tr("Cronologia Appunti →"),
+                "Clipboard History →"
+            );
+            assert_eq!(
+                tr("ReZume: link pronto in Cronologia Appunti"),
+                "ReZume: link ready in Clipboard History"
+            );
+            assert_eq!(
+                tr("ReZume: nota aggiunta in Cronologia Appunti"),
+                "ReZume: note added to Clipboard History"
+            );
+            assert_eq!(
+                tr("ReZume ricevuto (Solo Vista): apertura disattivata"),
+                "ReZume received (View-Only): open disabled"
+            );
             assert_eq!(
                 tr("NAT simmetrico rilevato (4G/CGNAT o router restrittivo): la connessione diretta è bloccata dalla rete. Usa Tailscale oppure configura un Server Relay UDP nelle Impostazioni."),
                 "Symmetric NAT detected (4G/CGNAT or strict router): direct P2P is blocked by your network. Use Tailscale or configure a UDP Relay Server in Settings."

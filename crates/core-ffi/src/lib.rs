@@ -46,11 +46,12 @@ use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
     validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
     AetherFileTransferAction, AetherFileTransferControl, AetherMediaControl,
-    AetherMediaPlaybackState, AetherNetworkKind, AetherRemoteInputControl, AetherRemoteInputMode,
-    AndroidAction, ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData,
-    DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind,
-    RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
-    HOST_VOLUME_KEEP_LEVEL,
+    AetherMediaPlaybackState, AetherNetworkKind, AetherNotificationAction,
+    AetherNotificationBridge, AetherRemoteInputControl, AetherRemoteInputMode,
+    AetherRezumeHandoff, AetherRezumeKind, AndroidAction, ChromaMode, ClipboardPayload, CodecId,
+    ControlMessage, CursorShapeData, DeviceCapabilities, GamepadState, InputEvent, MediaKind,
+    MouseButton, PlatformKind, RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
+    AETHER_CONTROL_SCHEMA_VERSION, HOST_VOLUME_KEEP_LEVEL,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{
@@ -120,6 +121,8 @@ enum ClientCallbackMsg {
     FileTransferV2(FfiAetherFileTransferControl),
     TelemetryV2(FfiAetherDeviceTelemetry),
     RemoteInputV2(FfiAetherRemoteInputControl),
+    RezumeV2(FfiAetherRezumeHandoff),
+    NotificationV2(FfiAetherNotificationBridge),
     Disconnected(String),
 }
 
@@ -911,6 +914,146 @@ impl From<FfiAetherRemoteInputControl> for AetherRemoteInputControl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherRezumeKind {
+    Url,
+    MediaTimestamp,
+    TextNote,
+    FilePath,
+}
+
+impl From<AetherRezumeKind> for FfiAetherRezumeKind {
+    fn from(value: AetherRezumeKind) -> Self {
+        match value {
+            AetherRezumeKind::Url => Self::Url,
+            AetherRezumeKind::MediaTimestamp => Self::MediaTimestamp,
+            AetherRezumeKind::TextNote => Self::TextNote,
+            AetherRezumeKind::FilePath => Self::FilePath,
+        }
+    }
+}
+
+impl From<FfiAetherRezumeKind> for AetherRezumeKind {
+    fn from(value: FfiAetherRezumeKind) -> Self {
+        match value {
+            FfiAetherRezumeKind::Url => Self::Url,
+            FfiAetherRezumeKind::MediaTimestamp => Self::MediaTimestamp,
+            FfiAetherRezumeKind::TextNote => Self::TextNote,
+            FfiAetherRezumeKind::FilePath => Self::FilePath,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherRezumeHandoff {
+    pub handoff_id: String,
+    pub kind: FfiAetherRezumeKind,
+    pub title: String,
+    pub payload: String,
+    pub position_secs: Option<u32>,
+    pub source_device: String,
+}
+
+impl From<AetherRezumeHandoff> for FfiAetherRezumeHandoff {
+    fn from(value: AetherRezumeHandoff) -> Self {
+        Self {
+            handoff_id: value.handoff_id,
+            kind: value.kind.into(),
+            title: value.title,
+            payload: value.payload,
+            position_secs: value.position_secs,
+            source_device: value.source_device,
+        }
+    }
+}
+
+impl From<FfiAetherRezumeHandoff> for AetherRezumeHandoff {
+    fn from(value: FfiAetherRezumeHandoff) -> Self {
+        Self {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: value.handoff_id,
+            kind: value.kind.into(),
+            title: value.title,
+            payload: value.payload,
+            position_secs: value.position_secs,
+            source_device: value.source_device,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherNotificationAction {
+    Posted,
+    Updated,
+    Dismissed,
+    QuickReply,
+}
+
+impl From<AetherNotificationAction> for FfiAetherNotificationAction {
+    fn from(value: AetherNotificationAction) -> Self {
+        match value {
+            AetherNotificationAction::Posted => Self::Posted,
+            AetherNotificationAction::Updated => Self::Updated,
+            AetherNotificationAction::Dismissed => Self::Dismissed,
+            AetherNotificationAction::QuickReply => Self::QuickReply,
+        }
+    }
+}
+
+impl From<FfiAetherNotificationAction> for AetherNotificationAction {
+    fn from(value: FfiAetherNotificationAction) -> Self {
+        match value {
+            FfiAetherNotificationAction::Posted => Self::Posted,
+            FfiAetherNotificationAction::Updated => Self::Updated,
+            FfiAetherNotificationAction::Dismissed => Self::Dismissed,
+            FfiAetherNotificationAction::QuickReply => Self::QuickReply,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherNotificationBridge {
+    pub notification_id: String,
+    pub action: FfiAetherNotificationAction,
+    pub app_name: String,
+    pub package_name: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub reply_text: Option<String>,
+}
+
+impl From<AetherNotificationBridge> for FfiAetherNotificationBridge {
+    fn from(value: AetherNotificationBridge) -> Self {
+        Self {
+            notification_id: value.notification_id,
+            action: value.action.into(),
+            app_name: value.app_name,
+            package_name: value.package_name,
+            title: value.title,
+            body: value.body,
+            timestamp_ms: value.timestamp_ms,
+            reply_text: value.reply_text,
+        }
+    }
+}
+
+impl From<FfiAetherNotificationBridge> for AetherNotificationBridge {
+    fn from(value: FfiAetherNotificationBridge) -> Self {
+        Self {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: value.notification_id,
+            action: value.action.into(),
+            app_name: value.app_name,
+            package_name: value.package_name,
+            title: value.title,
+            body: value.body,
+            timestamp_ms: value.timestamp_ms,
+            reply_text: value.reply_text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInboxKeypair {
     pub private_key_b64: String,
@@ -1255,6 +1398,20 @@ pub trait RemoteInputV2Callback: Send + Sync {
     fn on_remote_input_v2(&self, control: FfiAetherRemoteInputControl);
 }
 
+/// Optional callback interface for receiving Aether v2 cross-device ReZume handoffs
+/// (`RezumeV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait RezumeV2Callback: Send + Sync {
+    fn on_rezume_v2(&self, handoff: FfiAetherRezumeHandoff);
+}
+
+/// Optional callback interface for receiving Aether v2 notification bridge actions from the host
+/// (`NotificationV2`, e.g. Dismiss or QuickReply) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait NotificationV2Callback: Send + Sync {
+    fn on_notification_v2(&self, notification: FfiAetherNotificationBridge);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -1440,6 +1597,9 @@ pub struct VeloxClientHandle {
     telemetry_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherDeviceTelemetry, dyn TelemetryV2Callback>>>,
     remote_input_v2_slot:
         Arc<Mutex<CallbackSlot<FfiAetherRemoteInputControl, dyn RemoteInputV2Callback>>>,
+    rezume_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherRezumeHandoff, dyn RezumeV2Callback>>>,
+    notification_v2_slot:
+        Arc<Mutex<CallbackSlot<FfiAetherNotificationBridge, dyn NotificationV2Callback>>>,
     disconnected: Arc<AtomicBool>,
     cb_tx: SyncSender<ClientCallbackMsg>,
 }
@@ -1587,6 +1747,11 @@ fn finish_client_session(
     let remote_input_v2_slot: Arc<
         Mutex<CallbackSlot<FfiAetherRemoteInputControl, dyn RemoteInputV2Callback>>,
     > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let rezume_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherRezumeHandoff, dyn RezumeV2Callback>>> =
+        Arc::new(Mutex::new(CallbackSlot::new()));
+    let notification_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherNotificationBridge, dyn NotificationV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
     let disconnected = Arc::new(AtomicBool::new(false));
     let rumble_cb_thread = Arc::clone(&rumble_callback);
     let latest_rumble_evt = Arc::clone(&latest_rumble);
@@ -1604,6 +1769,10 @@ fn finish_client_session(
     let telemetry_v2_evt = Arc::clone(&telemetry_v2_slot);
     let remote_input_v2_cb_thread = Arc::clone(&remote_input_v2_slot);
     let remote_input_v2_evt = Arc::clone(&remote_input_v2_slot);
+    let rezume_v2_cb_thread = Arc::clone(&rezume_v2_slot);
+    let rezume_v2_evt = Arc::clone(&rezume_v2_slot);
+    let notification_v2_cb_thread = Arc::clone(&notification_v2_slot);
+    let notification_v2_evt = Arc::clone(&notification_v2_slot);
     let disconnected_cb = Arc::clone(&disconnected);
     let disconnected_evt = Arc::clone(&disconnected);
     let displays_rx = Arc::clone(&displays);
@@ -1705,6 +1874,24 @@ fn finish_client_session(
                             rcb.on_remote_input_v2(control);
                         }
                     }
+                    ClientCallbackMsg::RezumeV2(handoff) => {
+                        let maybe_cb = rezume_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(zcb) = maybe_cb {
+                            zcb.on_rezume_v2(handoff);
+                        }
+                    }
+                    ClientCallbackMsg::NotificationV2(notification) => {
+                        let maybe_cb = notification_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(ncb) = maybe_cb {
+                            ncb.on_notification_v2(notification);
+                        }
+                    }
                     ClientCallbackMsg::Disconnected(reason) => {
                         disconnected_cb.store(true, Ordering::SeqCst);
                         if let Ok(mut g) = clipboard_v2_cb_thread.lock() {
@@ -1720,6 +1907,12 @@ fn finish_client_session(
                             g.clear();
                         }
                         if let Ok(mut g) = remote_input_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = rezume_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = notification_v2_cb_thread.lock() {
                             g.clear();
                         }
                         cb.on_disconnected(reason);
@@ -2003,6 +2196,38 @@ fn finish_client_session(
                         );
                     }
                 }
+                ClientEvent::KvmV2(_) => {}
+                ClientEvent::RezumeV2(handoff) => {
+                    let ffi_rez = FfiAetherRezumeHandoff::from(handoff);
+                    let should_dispatch = if let Ok(mut guard) = rezume_v2_evt.lock() {
+                        guard.latest = Some(ffi_rez.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(&cb_tx, ClientCallbackMsg::RezumeV2(ffi_rez));
+                    }
+                }
+                ClientEvent::NotificationV2(notification) => {
+                    let ffi_notif = FfiAetherNotificationBridge::from(notification);
+                    let should_dispatch = if let Ok(mut guard) = notification_v2_evt.lock() {
+                        guard.latest = Some(ffi_notif.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::NotificationV2(ffi_notif),
+                        );
+                    }
+                }
                 ClientEvent::Disconnected { reason } => {
                     disconnected_evt.store(true, Ordering::SeqCst);
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
@@ -2032,6 +2257,8 @@ fn finish_client_session(
         file_transfer_v2_slot,
         telemetry_v2_slot,
         remote_input_v2_slot,
+        rezume_v2_slot,
+        notification_v2_slot,
         disconnected,
         cb_tx: cb_tx_handle,
     }))
@@ -3215,6 +3442,110 @@ impl VeloxClientHandle {
         }
     }
 
+    pub fn set_rezume_v2_callback(&self, cb: Option<Box<dyn RezumeV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.rezume_v2_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(&self.cb_tx, ClientCallbackMsg::RezumeV2(cached));
+        }
+    }
+
+    pub fn set_notification_v2_callback(&self, cb: Option<Box<dyn NotificationV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.notification_v2_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::NotificationV2(cached),
+            );
+        }
+    }
+
+    pub fn send_rezume_v2(&self, handoff: FfiAetherRezumeHandoff) -> Result<(), FfiError> {
+        let core_handoff: AetherRezumeHandoff = handoff.into();
+        core_handoff.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "session is disconnected".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_rezume_v2(core_handoff),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_rezume_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn send_notification_v2(
+        &self,
+        notification: FfiAetherNotificationBridge,
+    ) -> Result<(), FfiError> {
+        let core_notif: AetherNotificationBridge = notification.into();
+        core_notif.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "session is disconnected".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_notification_v2(core_notif),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_notification_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
     pub fn send_telemetry_v2(&self, telemetry: FfiAetherDeviceTelemetry) -> Result<(), FfiError> {
         let core_tel: AetherDeviceTelemetry = telemetry.into();
         core_tel.validate().map_err(|e| FfiError::ConnectionFailed {
@@ -3397,6 +3728,12 @@ impl VeloxClientHandle {
             guard.clear();
         }
         if let Ok(mut guard) = self.remote_input_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.rezume_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.notification_v2_slot.lock() {
             guard.clear();
         }
         self.session.disconnect("client disconnected");
@@ -3797,7 +4134,10 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::FileTransferV2 { .. }
                     | HostEvent::MediaControlV2 { .. }
                     | HostEvent::TelemetryV2 { .. }
-                    | HostEvent::RemoteInputV2 { .. } => {}
+                    | HostEvent::RemoteInputV2 { .. }
+                    | HostEvent::KvmV2 { .. }
+                    | HostEvent::RezumeV2 { .. }
+                    | HostEvent::NotificationV2 { .. } => {}
                 }
             }
         });
@@ -7506,6 +7846,356 @@ mod tests {
         assert!(client
             .send_telemetry_v2(phone_tel)
             .is_err());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn ffi_rezume_v2_and_notification_v2_conversions_and_validation() {
+        for (ffi_k, core_k) in [
+            (FfiAetherRezumeKind::Url, AetherRezumeKind::Url),
+            (
+                FfiAetherRezumeKind::MediaTimestamp,
+                AetherRezumeKind::MediaTimestamp,
+            ),
+            (FfiAetherRezumeKind::TextNote, AetherRezumeKind::TextNote),
+            (FfiAetherRezumeKind::FilePath, AetherRezumeKind::FilePath),
+        ] {
+            assert_eq!(AetherRezumeKind::from(ffi_k), core_k);
+            assert_eq!(FfiAetherRezumeKind::from(core_k), ffi_k);
+        }
+
+        for (ffi_a, core_a) in [
+            (
+                FfiAetherNotificationAction::Posted,
+                AetherNotificationAction::Posted,
+            ),
+            (
+                FfiAetherNotificationAction::Updated,
+                AetherNotificationAction::Updated,
+            ),
+            (
+                FfiAetherNotificationAction::Dismissed,
+                AetherNotificationAction::Dismissed,
+            ),
+            (
+                FfiAetherNotificationAction::QuickReply,
+                AetherNotificationAction::QuickReply,
+            ),
+        ] {
+            assert_eq!(AetherNotificationAction::from(ffi_a), core_a);
+            assert_eq!(FfiAetherNotificationAction::from(core_a), ffi_a);
+        }
+
+        let rez_ffi = FfiAetherRezumeHandoff {
+            handoff_id: "rez-01".to_owned(),
+            kind: FfiAetherRezumeKind::Url,
+            title: "Docs".to_owned(),
+            payload: "https://velox.app/docs".to_owned(),
+            position_secs: Some(42),
+            source_device: "Pixel 9".to_owned(),
+        };
+        let rez_core = AetherRezumeHandoff::from(rez_ffi.clone());
+        assert_eq!(rez_core.schema_version, AETHER_CONTROL_SCHEMA_VERSION);
+        assert!(rez_core.validate().is_ok());
+        assert_eq!(FfiAetherRezumeHandoff::from(rez_core), rez_ffi);
+
+        let notif_ffi = FfiAetherNotificationBridge {
+            notification_id: "notif-01".to_owned(),
+            action: FfiAetherNotificationAction::QuickReply,
+            app_name: "WhatsApp".to_owned(),
+            package_name: "com.whatsapp".to_owned(),
+            title: "Alice".to_owned(),
+            body: "Ciao!".to_owned(),
+            timestamp_ms: 1_735_000_000_000,
+            reply_text: Some("Arrivo subito!".to_owned()),
+        };
+        let notif_core = AetherNotificationBridge::from(notif_ffi.clone());
+        assert_eq!(notif_core.schema_version, AETHER_CONTROL_SCHEMA_VERSION);
+        assert!(notif_core.validate().is_ok());
+        assert_eq!(FfiAetherNotificationBridge::from(notif_core), notif_ffi);
+    }
+
+    #[test]
+    fn client_rezume_v2_and_notification_v2_roundtrip_and_unseen_replay() {
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, cert, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _: Vec<u8>, _: u32, _: u8) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_clipboard_image(&self, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_file_received(&self, _: String, _: String, _: u32) {}
+            fn on_stats(&self, _: FfiSessionStats) {}
+            fn on_disconnected(&self, _: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(cert),
+            Some(pin),
+            "android-rezume-test".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected(_))) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Invalid RezumeV2 payloads MUST be rejected locally before wire send.
+        assert!(client
+            .send_rezume_v2(FfiAetherRezumeHandoff {
+                handoff_id: "bad-url-1".to_owned(),
+                kind: FfiAetherRezumeKind::Url,
+                title: "Bad".to_owned(),
+                payload: "javascript:alert(1)".to_owned(),
+                position_secs: None,
+                source_device: "Pixel".to_owned(),
+            })
+            .is_err());
+        assert!(client
+            .send_rezume_v2(FfiAetherRezumeHandoff {
+                handoff_id: String::new(),
+                kind: FfiAetherRezumeKind::TextNote,
+                title: "Empty id".to_owned(),
+                payload: "hello".to_owned(),
+                position_secs: None,
+                source_device: "Pixel".to_owned(),
+            })
+            .is_err());
+        assert!(client
+            .send_rezume_v2(FfiAetherRezumeHandoff {
+                handoff_id: "bad-path-1".to_owned(),
+                kind: FfiAetherRezumeKind::FilePath,
+                title: "Traversal".to_owned(),
+                payload: "..\\secret.txt".to_owned(),
+                position_secs: None,
+                source_device: "Pixel".to_owned(),
+            })
+            .is_err());
+
+        // Invalid NotificationV2 payloads MUST be rejected locally before wire send.
+        assert!(client
+            .send_notification_v2(FfiAetherNotificationBridge {
+                notification_id: "bad-reply-1".to_owned(),
+                action: FfiAetherNotificationAction::QuickReply,
+                app_name: "WhatsApp".to_owned(),
+                package_name: "com.whatsapp".to_owned(),
+                title: "Bob".to_owned(),
+                body: "Hi".to_owned(),
+                timestamp_ms: 1_735_000_000_000,
+                reply_text: None,
+            })
+            .is_err());
+        assert!(client
+            .send_notification_v2(FfiAetherNotificationBridge {
+                notification_id: "bad-pkg-1".to_owned(),
+                action: FfiAetherNotificationAction::Posted,
+                app_name: "App".to_owned(),
+                package_name: "com.bad package".to_owned(),
+                title: "T".to_owned(),
+                body: "B".to_owned(),
+                timestamp_ms: 1_735_000_000_000,
+                reply_text: None,
+            })
+            .is_err());
+        assert!(client
+            .send_notification_v2(FfiAetherNotificationBridge {
+                notification_id: String::new(),
+                action: FfiAetherNotificationAction::Dismissed,
+                app_name: "App".to_owned(),
+                package_name: "com.app".to_owned(),
+                title: String::new(),
+                body: String::new(),
+                timestamp_ms: 1_735_000_000_000,
+                reply_text: None,
+            })
+            .is_err());
+
+        // Host sends RezumeV2 & NotificationV2(QuickReply) BEFORE client attaches callbacks -> unseen replay.
+        let host_rez = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "pc-rez-42".to_owned(),
+            kind: AetherRezumeKind::Url,
+            title: "GitHub PR".to_owned(),
+            payload: "https://github.com/cosminministeri/velox".to_owned(),
+            position_secs: None,
+            source_device: "Desktop-PC".to_owned(),
+        };
+        let host_notif = AetherNotificationBridge {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: "n_deadbeef".to_owned(),
+            action: AetherNotificationAction::QuickReply,
+            app_name: "Telegram".to_owned(),
+            package_name: "org.telegram.messenger".to_owned(),
+            title: "Marco".to_owned(),
+            body: String::new(),
+            timestamp_ms: 1_735_000_123_000,
+            reply_text: Some("Ok perfetto!".to_owned()),
+        };
+        rt.block_on(async {
+            server
+                .send_rezume_v2(host_rez.clone(), None)
+                .await
+                .expect("host send_rezume_v2");
+            server
+                .send_notification_v2(host_notif.clone(), None)
+                .await
+                .expect("host send_notification_v2");
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let rez_seen: Arc<Mutex<Vec<FfiAetherRezumeHandoff>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureRez(Arc<Mutex<Vec<FfiAetherRezumeHandoff>>>);
+        impl RezumeV2Callback for CaptureRez {
+            fn on_rezume_v2(&self, handoff: FfiAetherRezumeHandoff) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(handoff);
+                }
+            }
+        }
+        let notif_seen: Arc<Mutex<Vec<FfiAetherNotificationBridge>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        struct CaptureNotif(Arc<Mutex<Vec<FfiAetherNotificationBridge>>>);
+        impl NotificationV2Callback for CaptureNotif {
+            fn on_notification_v2(&self, notification: FfiAetherNotificationBridge) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(notification);
+                }
+            }
+        }
+
+        client.set_rezume_v2_callback(Some(Box::new(CaptureRez(Arc::clone(&rez_seen)))));
+        client.set_notification_v2_callback(Some(Box::new(CaptureNotif(Arc::clone(&notif_seen)))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let have_all = rez_seen.lock().map(|g| !g.is_empty()).unwrap_or(false)
+                && notif_seen.lock().map(|g| !g.is_empty()).unwrap_or(false);
+            if have_all {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            rez_seen.lock().expect("rez lock").as_slice(),
+            &[FfiAetherRezumeHandoff::from(host_rez)]
+        );
+        assert_eq!(
+            notif_seen.lock().expect("notif lock").as_slice(),
+            &[FfiAetherNotificationBridge::from(host_notif)]
+        );
+
+        // Outbound Android -> Host RezumeV2 & NotificationV2.
+        let phone_rez = FfiAetherRezumeHandoff {
+            handoff_id: "phone-rez-7".to_owned(),
+            kind: FfiAetherRezumeKind::Url,
+            title: "Shared Link".to_owned(),
+            payload: "https://velox.app/handoff".to_owned(),
+            position_secs: None,
+            source_device: "Pixel 9".to_owned(),
+        };
+        let phone_notif = FfiAetherNotificationBridge {
+            notification_id: "n_cafebabe".to_owned(),
+            action: FfiAetherNotificationAction::Posted,
+            app_name: "WhatsApp".to_owned(),
+            package_name: "com.whatsapp".to_owned(),
+            title: "Giulia".to_owned(),
+            body: "Ci vediamo alle 18".to_owned(),
+            timestamp_ms: 1_735_000_200_000,
+            reply_text: None,
+        };
+        client
+            .send_rezume_v2(phone_rez.clone())
+            .expect("send_rezume_v2");
+        client
+            .send_notification_v2(phone_notif.clone())
+            .expect("send_notification_v2");
+
+        let (saw_rez, saw_notif) = rt.block_on(async {
+            let mut got_rez = false;
+            let mut got_notif = false;
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline && !(got_rez && got_notif) {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::RezumeV2 { handoff, .. })) => {
+                        if FfiAetherRezumeHandoff::from(handoff) == phone_rez {
+                            got_rez = true;
+                        }
+                    }
+                    Ok(Some(HostEvent::NotificationV2 { notification, .. })) => {
+                        if FfiAetherNotificationBridge::from(notification) == phone_notif {
+                            got_notif = true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            (got_rez, got_notif)
+        });
+        assert!(saw_rez, "host must receive RezumeV2 from client");
+        assert!(saw_notif, "host must receive NotificationV2 from client");
+
+        client.disconnect();
+        assert!(client
+            .rezume_v2_slot
+            .lock()
+            .expect("rez slot")
+            .callback
+            .is_none());
+        assert!(client
+            .notification_v2_slot
+            .lock()
+            .expect("notif slot")
+            .callback
+            .is_none());
+        assert!(client.send_rezume_v2(phone_rez).is_err());
+        assert!(client.send_notification_v2(phone_notif).is_err());
 
         rt.block_on(async {
             server.shutdown().await;

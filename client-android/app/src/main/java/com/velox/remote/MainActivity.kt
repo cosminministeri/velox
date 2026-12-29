@@ -1,6 +1,7 @@
 package com.velox.remote
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -12,21 +13,55 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
+import com.velox.remote.ffi.FfiAetherRezumeHandoff
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
+import com.velox.remote.i18n.trf
 import com.velox.remote.input.GamepadController
 import com.velox.remote.tile.ACTION_SEND_CLIPBOARD_QUICK
 import com.velox.remote.tile.VeloxTileBridge
@@ -36,6 +71,9 @@ import com.velox.remote.ui.IncomingFriendRequestDialog
 import com.velox.remote.ui.LanguagePickerScreen
 import com.velox.remote.ui.RemoteControllerScreen
 import com.velox.remote.ui.StreamScreen
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
+import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxTheme
 import com.velox.remote.update.AppUpdater
 import kotlinx.coroutines.CoroutineScope
@@ -230,34 +268,62 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        if (remoteMode == FfiAetherRemoteInputMode.FULL_STREAM) {
-                            StreamScreen(
-                                session = currentSession,
-                                gamepadController = gamepadController,
-                                onOpenRemoteController = {
-                                    currentSession.setRemoteInputMode(
-                                        FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                        val incomingRezume by currentSession.incomingRezume.collectAsState()
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (remoteMode == FfiAetherRemoteInputMode.FULL_STREAM) {
+                                StreamScreen(
+                                    session = currentSession,
+                                    gamepadController = gamepadController,
+                                    onOpenRemoteController = {
+                                        currentSession.setRemoteInputMode(
+                                            FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                        )
+                                    },
+                                    onReconnectAttempt = lastReconnectFactory,
+                                    onReconnectSucceeded = handleReconnected,
+                                    onReconnectExitWithMessage = handleReconnectExit,
+                                    onExitStream = handleExitSession,
+                                )
+                            } else {
+                                RemoteControllerScreen(
+                                    session = currentSession,
+                                    gamepadController = gamepadController,
+                                    onSwitchToFullStream = {
+                                        currentSession.setRemoteInputMode(
+                                            FfiAetherRemoteInputMode.FULL_STREAM,
+                                        )
+                                    },
+                                    onReconnectAttempt = lastReconnectFactory,
+                                    onReconnectSucceeded = handleReconnected,
+                                    onReconnectExitWithMessage = handleReconnectExit,
+                                    onExitSession = handleExitSession,
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = incomingRezume != null,
+                                enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 2 },
+                                exit = fadeOut(tween(130)) + slideOutVertically(tween(150)) { -it / 2 },
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .zIndex(12f)
+                                    .statusBarsPadding()
+                                    .displayCutoutPadding()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                incomingRezume?.let { handoff ->
+                                    IncomingRezumeBanner(
+                                        handoff = handoff,
+                                        onOpen = {
+                                            currentSession.dismissIncomingRezume()
+                                            openIncomingRezumeUrl(handoff)
+                                        },
+                                        onDismiss = {
+                                            currentSession.dismissIncomingRezume()
+                                        },
                                     )
-                                },
-                                onReconnectAttempt = lastReconnectFactory,
-                                onReconnectSucceeded = handleReconnected,
-                                onReconnectExitWithMessage = handleReconnectExit,
-                                onExitStream = handleExitSession,
-                            )
-                        } else {
-                            RemoteControllerScreen(
-                                session = currentSession,
-                                gamepadController = gamepadController,
-                                onSwitchToFullStream = {
-                                    currentSession.setRemoteInputMode(
-                                        FfiAetherRemoteInputMode.FULL_STREAM,
-                                    )
-                                },
-                                onReconnectAttempt = lastReconnectFactory,
-                                onReconnectSucceeded = handleReconnected,
-                                onReconnectExitWithMessage = handleReconnectExit,
-                                onExitSession = handleExitSession,
-                            )
+                                }
+                            }
                         }
                     }
                 }
@@ -468,6 +534,14 @@ class MainActivity : ComponentActivity() {
         } else {
             null
         }
+        val sharedSubject = if (sharedText != null) {
+            incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+                ?.trim()
+                ?.take(160)
+                .orEmpty()
+        } else {
+            ""
+        }
 
         // Clear processed share intent so activity recreation never re-dispatches the same payload.
         setIntent(Intent(Intent.ACTION_MAIN))
@@ -512,12 +586,12 @@ class MainActivity : ComponentActivity() {
             val validUrl = ActiveClientSession.validateHttpUrlSafe(sharedText)
             if (targetSession != null) {
                 if (validUrl != null && !isAndroidHost(targetSession)) {
-                    val opened = targetSession.sendOpenUrl(validUrl)
+                    val opened = targetSession.sendRezumeUrl(validUrl, title = sharedSubject)
                     if (crossTaskSession != null) {
                         if (opened) {
                             Toast.makeText(
                                 applicationContext,
-                                tr("Link aperto nel browser del PC"),
+                                tr("ReZume inviato al PC"),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
@@ -558,10 +632,33 @@ class MainActivity : ComponentActivity() {
             val (text, isUrl) = pending
             val validUrl = if (isUrl) ActiveClientSession.validateHttpUrlSafe(text) else null
             if (validUrl != null && !isAndroidHost(session)) {
-                session.sendOpenUrl(validUrl)
+                session.sendRezumeUrl(validUrl)
             } else {
                 sendSharedTextToSession(session, text)
             }
+        }
+    }
+
+    private fun openIncomingRezumeUrl(handoff: FfiAetherRezumeHandoff) {
+        val safeUrl = ActiveClientSession.validateHttpUrlSafe(handoff.payload) ?: return
+        val intent = Intent(Intent.ACTION_VIEW, safeUrl.toUri()).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                applicationContext,
+                tr("Nessun browser disponibile per aprire il link"),
+                Toast.LENGTH_SHORT,
+            ).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(
+                applicationContext,
+                tr("Impossibile aprire il link sul telefono"),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
@@ -700,5 +797,101 @@ class MainActivity : ComponentActivity() {
 
         @Volatile
         private var liveSessionRef: ActiveClientSession? = null
+    }
+}
+
+@Composable
+private fun IncomingRezumeBanner(
+    handoff: FfiAetherRezumeHandoff,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val displayTitle = remember(handoff.handoffId, handoff.title, handoff.payload) {
+        handoff.title.trim().ifBlank {
+            try {
+                handoff.payload.toUri().host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+                    ?: handoff.payload
+            } catch (_: RuntimeException) {
+                handoff.payload
+            }
+        }
+    }
+    val openDesc = tr("Apri link ReZume")
+    val dismissDesc = tr("Chiudi ReZume")
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 460.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(FluentGlassElevatedFillBrush)
+                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = trf("ReZume dal PC: %s", displayTitle),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = VeloxColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                onClick = onOpen,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .widthIn(min = 56.dp)
+                    .semantics { contentDescription = openDesc },
+                shape = RoundedCornerShape(10.dp),
+                color = VeloxColors.Cyan,
+                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = tr("Apri"),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = VeloxColors.CyanDeep,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Surface(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .widthIn(min = 44.dp)
+                    .semantics { contentDescription = dismissDesc },
+                shape = RoundedCornerShape(10.dp),
+                color = VeloxColors.SlateContainer,
+                border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "×",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = VeloxColors.TextSecondary,
+                    )
+                }
+            }
+        }
     }
 }

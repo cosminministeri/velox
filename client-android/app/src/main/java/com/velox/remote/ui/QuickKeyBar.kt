@@ -1348,13 +1348,13 @@ fun QuickControlsPanel(
                                         ) {
                                             Box(
                                                 modifier = Modifier.padding(
-                                                    horizontal = 12.dp,
+                                                    horizontal = 10.dp,
                                                     vertical = 12.dp,
                                                 ),
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 Text(
-                                                    text = tr("Apri"),
+                                                    text = tr("Apri su PC"),
                                                     style = MaterialTheme.typography.labelMedium.copy(
                                                         fontWeight = FontWeight.SemiBold,
                                                     ),

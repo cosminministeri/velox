@@ -10,4 +10,5 @@
     <string name="screen_host_notification_stop">Interrompi</string>
     <string name="share_to_pc_label">Invia al PC con Velox</string>
     <string name="clipboard_tile_label">Appunti Velox</string>
+    <string name="notification_bridge_label">Bridge Notifiche Velox</string>
 </resources>

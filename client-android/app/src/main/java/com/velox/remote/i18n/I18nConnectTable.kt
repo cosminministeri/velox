@@ -299,5 +299,17 @@ internal object I18nConnectTable {
         "Online · %d ms · %s" to "Online · %d ms · %s",
         "Online · %d ms" to "Online · %d ms",
         "Online · %s" to "Online · %s",
+
+        // Notification Bridge Settings (Sprint 4)
+        "Bridge Notifiche verso PC" to "PC Notification Bridge",
+        "Attivo" to "Active",
+        "Disattivo" to "Off",
+        "Permesso richiesto" to "Permission required",
+        "Mostra le notifiche del telefono sul PC connesso con risposta rapida e chiusura sincronizzata." to
+            "Forward phone notifications to your connected PC with quick reply and synced dismiss.",
+        "Consenti l'accesso alle notifiche di Android per attivare il bridge." to
+            "Allow Android notification access to enable the bridge.",
+        "Impossibile aprire l'accesso alle notifiche di Android." to
+            "Unable to open Android notification access settings.",
     )
 }

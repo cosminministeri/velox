@@ -16,12 +16,15 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
@@ -32,8 +35,12 @@ import com.velox.remote.ffi.FfiAetherDeviceTelemetry
 import com.velox.remote.ffi.FfiAetherFileTransferControl
 import com.velox.remote.ffi.FfiAetherMediaControl
 import com.velox.remote.ffi.FfiAetherNetworkKind
+import com.velox.remote.ffi.FfiAetherNotificationAction
+import com.velox.remote.ffi.FfiAetherNotificationBridge
 import com.velox.remote.ffi.FfiAetherRemoteInputControl
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
+import com.velox.remote.ffi.FfiAetherRezumeHandoff
+import com.velox.remote.ffi.FfiAetherRezumeKind
 import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiCursorShape
@@ -58,13 +65,17 @@ import com.velox.remote.ffi.FileTransferV2Callback
 import com.velox.remote.ffi.GamepadRumbleCallback
 import com.velox.remote.ffi.LaserPingCallback
 import com.velox.remote.ffi.MediaControlV2Callback
+import com.velox.remote.ffi.NotificationV2Callback
 import com.velox.remote.ffi.RemoteInputV2Callback
+import com.velox.remote.ffi.RezumeV2Callback
 import com.velox.remote.ffi.TelemetryV2Callback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
 import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.ffi.validateHttpUrlFfi
+import com.velox.remote.host.VeloxNotificationBridgeBus
+import com.velox.remote.host.VeloxNotificationListenerService
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
 import com.velox.remote.tile.VeloxTileBridge
@@ -494,6 +505,12 @@ class ActiveClientSession private constructor(
     private val stagingCancelled = AtomicBoolean(false)
     private val listDirRequestSeq = AtomicLong(0L)
     private val laserPingIdGen = AtomicLong(1L)
+    private val rezumeSeq = AtomicLong(0L)
+    private val connectedAtElapsedMs: Long = SystemClock.elapsedRealtime()
+    @Volatile
+    private var hostSupportsAetherV2: Boolean = false
+    @Volatile
+    private var notificationBridgeSink: VeloxNotificationBridgeBus.BridgeSink? = null
     private val sinkLock = Any()
     private val micLock = Any()
     private val ptsLock = Any()
@@ -612,6 +629,9 @@ class ActiveClientSession private constructor(
     private val _latestFileTransferV2 = MutableStateFlow<FfiAetherFileTransferControl?>(null)
     val latestFileTransferV2: StateFlow<FfiAetherFileTransferControl?> =
         _latestFileTransferV2.asStateFlow()
+
+    private val _incomingRezume = MutableStateFlow<FfiAetherRezumeHandoff?>(null)
+    val incomingRezume: StateFlow<FfiAetherRezumeHandoff?> = _incomingRezume.asStateFlow()
 
     private val _decodeMs = MutableStateFlow(0f)
     val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
@@ -733,8 +753,10 @@ class ActiveClientSession private constructor(
                 _hostVolumeMuted.value = false
             }
             _latestFileTransferV2.value = null
+            _incomingRezume.value = null
             _hostDeviceTelemetry.value = null
             _currentRttMs.value = 0
+            detachNotificationBridge()
             synchronized(muteLock) {
                 audioMutedBeforeVideoLess = null
                 if (!wasNetworkDrop) {
@@ -768,6 +790,7 @@ class ActiveClientSession private constructor(
         appContext = appCtx
         defaultAppContext = appCtx
         if (closed.get()) return
+        syncNotificationBridgeRegistration()
         sessionScope.launch {
             FileSyncStorage.cleanupStaleUploadStages(appCtx.cacheDir)
             val alreadyConfigured = receiveDir?.isDirectory == true
@@ -1873,32 +1896,157 @@ class ActiveClientSession private constructor(
     }
 
     /**
-     * Validates `rawUrl` via the core Rust HTTP/HTTPS validator (`validateHttpUrlFfi`) and opens
-     * it in the remote PC's default browser on `Dispatchers.IO`.
+     * Dismisses the currently displayed PC → Android ReZume banner, if any.
+     */
+    fun dismissIncomingRezume() {
+        _incomingRezume.value = null
+    }
+
+    /**
+     * Sends a validated `http://` / `https://` URL to the remote PC via Aether `RezumeV2`
+     * (falling back cleanly to legacy `OpenUrl` for `v0.22.0` hosts that do not advertise
+     * Aether v2 support or if `sendRezumeV2` fails).
      *
      * Returns `true` when the URL is valid and queued for dispatch, `false` otherwise.
      */
-    fun sendOpenUrl(rawUrl: String): Boolean {
+    fun sendRezumeUrl(rawUrl: String, title: String = ""): Boolean {
         if (closed.get() || !::handle.isInitialized) return false
         val valid = validateHttpUrlSafe(rawUrl) ?: return false
+        val safeTitle = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            title.ifBlank { extractUrlTitleFallback(valid) },
+            MAX_REZUME_TITLE_BYTES,
+        )
+        val safeSource = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            localDeviceName(),
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        )
+        val handoff = FfiAetherRezumeHandoff(
+            handoffId = "rez_${sessionId}_${rezumeSeq.incrementAndGet()}",
+            kind = FfiAetherRezumeKind.URL,
+            title = safeTitle,
+            payload = valid,
+            positionSecs = null,
+            sourceDevice = safeSource,
+        )
         sessionScope.launch {
             controlMutex.withLock {
                 if (closed.get() || !::handle.isInitialized) return@withLock
-                try {
-                    handle.sendOpenUrl(valid)
-                    if (!closed.get()) {
-                        postTransferNotice(tr("Link aperto sul PC"))
+                val useV2 = hostSupportsAetherV2 ||
+                    (SystemClock.elapsedRealtime() - connectedAtElapsedMs) < REZUME_V2_PROBE_WINDOW_MS
+                var v2Succeeded = false
+                if (useV2) {
+                    try {
+                        handle.sendRezumeV2(handoff)
+                        v2Succeeded = true
+                        if (!closed.get()) {
+                            postTransferNotice(tr("ReZume inviato al PC"))
+                        }
+                    } catch (_: FfiException) {
+                        // Fall back to legacy OpenUrl below.
+                    } catch (_: IllegalStateException) {
+                        return@withLock
+                    } catch (_: LinkageError) {
+                        // Native library mismatch; fall back to legacy OpenUrl below.
                     }
-                } catch (_: FfiException) {
-                    if (!closed.get()) {
-                        postTransferNotice(tr("Impossibile aprire il link sul PC"))
+                }
+                if (!v2Succeeded && !closed.get()) {
+                    try {
+                        handle.sendOpenUrl(valid)
+                        if (!closed.get()) {
+                            postTransferNotice(tr("Link aperto sul PC"))
+                        }
+                    } catch (_: FfiException) {
+                        if (!closed.get()) {
+                            postTransferNotice(tr("Impossibile aprire il link sul PC"))
+                        }
+                    } catch (_: IllegalStateException) {
+                        // Handle already destroyed.
                     }
-                } catch (_: IllegalStateException) {
-                    // Handle already destroyed.
                 }
             }
         }
         return true
+    }
+
+    /**
+     * Sends a plain-text continuity note to the remote PC via Aether `RezumeV2(TEXT_NOTE)`.
+     */
+    fun sendRezumeNote(text: String, title: String = ""): Boolean {
+        if (closed.get() || !::handle.isInitialized) return false
+        val safeBody = VeloxNotificationListenerService.sanitizeMultiLineUtf8(
+            text,
+            MAX_REZUME_PAYLOAD_BYTES,
+        )
+        if (safeBody.isBlank()) return false
+        val safeTitle = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            title,
+            MAX_REZUME_TITLE_BYTES,
+        )
+        val safeSource = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            localDeviceName(),
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        )
+        val handoff = FfiAetherRezumeHandoff(
+            handoffId = "note_${sessionId}_${rezumeSeq.incrementAndGet()}",
+            kind = FfiAetherRezumeKind.TEXT_NOTE,
+            title = safeTitle,
+            payload = safeBody,
+            positionSecs = null,
+            sourceDevice = safeSource,
+        )
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.sendRezumeV2(handoff)
+                    if (!closed.get()) {
+                        postTransferNotice(tr("Nota ReZume inviata al PC"))
+                    }
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        postTransferNotice(tr("Impossibile inviare la nota ReZume"))
+                    }
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                } catch (_: LinkageError) {
+                    // Native library mismatch.
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Validates `rawUrl` via the core Rust HTTP/HTTPS validator (`validateHttpUrlFfi`) and opens
+     * it on the remote PC using `RezumeV2(URL)` with automatic `v0.22.0` `OpenUrl` fallback.
+     */
+    fun sendOpenUrl(rawUrl: String): Boolean = sendRezumeUrl(rawUrl)
+
+    /**
+     * Sends a sanitized Android notification event (`NotificationV2`) to the connected PC off
+     * the main/binder thread (`Dispatchers.IO`).
+     */
+    fun sendNotificationV2(notification: FfiAetherNotificationBridge) {
+        if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) return
+        if (::welcome.isInitialized && welcome.hostPlatform == FfiPlatform.ANDROID) return
+        val ctx = appContext ?: defaultAppContext
+        if (ctx == null || !VeloxPrefs.isNotificationBridgeEnabled(ctx)) return
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) {
+                    return@withLock
+                }
+                try {
+                    handle.sendNotificationV2(notification)
+                } catch (_: FfiException) {
+                    // Best-effort notification bridge push; host may be legacy or closing.
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                } catch (_: LinkageError) {
+                    // Native library mismatch.
+                }
+            }
+        }
     }
 
     /**
@@ -2186,6 +2334,7 @@ class ActiveClientSession private constructor(
                 object : ClipboardV2Callback {
                     override fun onClipboardV2(payload: FfiAetherClipboard) {
                         if (closed.get()) return
+                        hostSupportsAetherV2 = true
                         handleIncomingClipboardV2(payload)
                     }
                 },
@@ -2200,6 +2349,7 @@ class ActiveClientSession private constructor(
                 object : MediaControlV2Callback {
                     override fun onMediaControlV2(control: FfiAetherMediaControl) {
                         if (closed.get()) return
+                        hostSupportsAetherV2 = true
                         applyIncomingMediaControlV2(control)
                     }
                 },
@@ -2214,6 +2364,7 @@ class ActiveClientSession private constructor(
                 object : FileTransferV2Callback {
                     override fun onFileTransferV2(control: FfiAetherFileTransferControl) {
                         if (closed.get()) return
+                        hostSupportsAetherV2 = true
                         _latestFileTransferV2.value = control
                         if (control.action == "progress" || control.action == "completed") {
                             refreshTransferStatusSnapshot()
@@ -2231,6 +2382,7 @@ class ActiveClientSession private constructor(
                 object : TelemetryV2Callback {
                     override fun onTelemetryV2(telemetry: FfiAetherDeviceTelemetry) {
                         if (closed.get()) return
+                        hostSupportsAetherV2 = true
                         _hostDeviceTelemetry.value = HostTelemetryState(
                             batteryPct = telemetry.batteryPct?.toInt()?.takeIf { it in 0..100 },
                             charging = telemetry.charging,
@@ -2253,6 +2405,7 @@ class ActiveClientSession private constructor(
                 object : RemoteInputV2Callback {
                     override fun onRemoteInputV2(control: FfiAetherRemoteInputControl) {
                         if (closed.get()) return
+                        hostSupportsAetherV2 = true
                         synchronized(muteLock) {
                             _remoteInputMode.value = control.mode
                         }
@@ -2264,6 +2417,137 @@ class ActiveClientSession private constructor(
         } catch (_: LinkageError) {
             // Native library mismatch.
         }
+        try {
+            clientHandle.setRezumeV2Callback(
+                object : RezumeV2Callback {
+                    override fun onRezumeV2(handoff: FfiAetherRezumeHandoff) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingRezumeV2(handoff)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setNotificationV2Callback(
+                object : NotificationV2Callback {
+                    override fun onNotificationV2(notification: FfiAetherNotificationBridge) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingNotificationV2(notification)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+    }
+
+    private fun handleIncomingRezumeV2(handoff: FfiAetherRezumeHandoff) {
+        if (closed.get()) return
+        val safeTitle = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            handoff.title,
+            MAX_REZUME_TITLE_BYTES,
+        )
+        val safeSource = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            handoff.sourceDevice,
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        )
+        when (handoff.kind) {
+            FfiAetherRezumeKind.URL,
+            FfiAetherRezumeKind.MEDIA_TIMESTAMP,
+            -> {
+                val safeUrl = validateHttpUrlSafe(handoff.payload) ?: return
+                _incomingRezume.value = handoff.copy(
+                    title = safeTitle,
+                    payload = safeUrl,
+                    sourceDevice = safeSource,
+                )
+            }
+
+            FfiAetherRezumeKind.TEXT_NOTE -> {
+                val note = handoff.payload
+                if (note.isBlank() || note.indexOf('\u0000') >= 0) return
+                val sourceLabel = safeSource.ifBlank { hostLabel }
+                val activeSync = synchronized(sinkLock) { clipboardSync }
+                if (activeSync != null) {
+                    activeSync.applyRemoteClipboard(note, sourceDevice = sourceLabel)
+                } else {
+                    val ctx = appContext ?: defaultAppContext
+                    if (ctx != null) {
+                        Handler(Looper.getMainLooper()).post {
+                            if (closed.get()) return@post
+                            try {
+                                val mgr = ctx.getSystemService(ClipboardManager::class.java)
+                                mgr?.setPrimaryClip(ClipData.newPlainText("Velox ReZume", note))
+                            } catch (_: RuntimeException) {
+                                // Best-effort clipboard copy when Activity is not focused.
+                            }
+                        }
+                    }
+                    ClipboardHistoryStore.record(
+                        text = note,
+                        fromRemote = true,
+                        sourceDevice = sourceLabel,
+                    )
+                }
+                postTransferNotice(trf("Nota ReZume copiata da %s", sourceLabel))
+            }
+
+            FfiAetherRezumeKind.FILE_PATH -> {
+                // Intentionally ignored on Android (never open arbitrary local file paths remotely).
+            }
+        }
+    }
+
+    private fun handleIncomingNotificationV2(notification: FfiAetherNotificationBridge) {
+        if (closed.get()) return
+        if (::welcome.isInitialized && welcome.hostPlatform == FfiPlatform.ANDROID) return
+        val ctx = appContext ?: defaultAppContext ?: return
+        if (!VeloxPrefs.isNotificationBridgeEnabled(ctx)) return
+        if (notification.action != FfiAetherNotificationAction.DISMISSED &&
+            notification.action != FfiAetherNotificationAction.QUICK_REPLY
+        ) {
+            return
+        }
+        sessionScope.launch {
+            if (closed.get()) return@launch
+            VeloxNotificationBridgeBus.handleRemoteAction(notification)
+        }
+    }
+
+    private fun syncNotificationBridgeRegistration() {
+        if (closed.get() || !::welcome.isInitialized || welcome.hostPlatform == FfiPlatform.ANDROID) {
+            detachNotificationBridge()
+            return
+        }
+        val ctx = appContext ?: defaultAppContext
+        if (ctx != null && VeloxPrefs.isNotificationBridgeEnabled(ctx)) {
+            val sink = VeloxNotificationBridgeBus.BridgeSink { notif ->
+                sendNotificationV2(notif)
+            }
+            notificationBridgeSink = sink
+            VeloxNotificationBridgeBus.registerSession(sessionId, sink)
+        } else {
+            detachNotificationBridge()
+        }
+    }
+
+    private fun detachNotificationBridge() {
+        notificationBridgeSink = null
+        VeloxNotificationBridgeBus.unregisterSession(sessionId)
+    }
+
+    private fun extractUrlTitleFallback(validUrl: String): String = try {
+        validUrl.toUri().host?.removePrefix("www.")?.takeIf { it.isNotBlank() } ?: validUrl
+    } catch (_: RuntimeException) {
+        validUrl
     }
 
     private fun handleIncomingClipboardV2(payload: FfiAetherClipboard) {
@@ -3030,8 +3314,10 @@ class ActiveClientSession private constructor(
             _hostVolumeMuted.value = false
         }
         _latestFileTransferV2.value = null
+        _incomingRezume.value = null
         _hostDeviceTelemetry.value = null
         _currentRttMs.value = 0
+        detachNotificationBridge()
         synchronized(muteLock) {
             audioMutedBeforeVideoLess = null
             _remoteInputMode.value = FfiAetherRemoteInputMode.FULL_STREAM
@@ -3095,6 +3381,20 @@ class ActiveClientSession private constructor(
             }
             try {
                 handle.setRemoteInputV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setRezumeV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setNotificationV2Callback(null)
             } catch (_: IllegalStateException) {
                 // Already closed.
             } catch (_: LinkageError) {
@@ -3173,6 +3473,10 @@ class ActiveClientSession private constructor(
         private const val MAX_DIRECT_CLIPBOARD_CHARS = 2_097_152
         private const val MAX_DIRECT_CLIPBOARD_UTF8_BYTES = 2_097_152
         private const val MAX_CLIPBOARD_V2_UTF8_BYTES = 65_536
+        private const val MAX_REZUME_TITLE_BYTES = 160
+        private const val MAX_REZUME_PAYLOAD_BYTES = 2_048
+        private const val MAX_AETHER_SOURCE_DEVICE_BYTES = 64
+        private const val REZUME_V2_PROBE_WINDOW_MS = 1_500L
         private const val MAX_MEDIA_META_CHARS = 128
         private const val LOCAL_VOLUME_GRACE_MS = 350L
         private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
@@ -3565,6 +3869,7 @@ class ActiveClientSession private constructor(
             session.handle = clientHandle
             session.welcome = welcomeInfo
             session.attachVisualCallbacks(clientHandle)
+            session.syncNotificationBridgeRegistration()
             session._activeCodec.value = welcomeInfo.selectedCodec
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight

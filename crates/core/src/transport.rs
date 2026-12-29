@@ -27,8 +27,9 @@ use crate::protocol::{
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
     validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
-    AetherFileTransferAction, AetherFileTransferControl, AetherMediaControl,
-    AetherRemoteInputControl, ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
+    AetherFileTransferAction, AetherFileTransferControl, AetherKvmControl, AetherMediaControl,
+    AetherNotificationBridge, AetherRemoteInputControl, AetherRezumeHandoff, ChromaMode,
+    ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
     MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
     ResolutionRequestMode, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN,
     INPUT_DATAGRAM_MAGIC, MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
@@ -2184,6 +2185,20 @@ pub enum HostEvent {
         control: AetherRemoteInputControl,
         all_video_paused: bool,
     },
+    KvmV2 {
+        client_id: u64,
+        control: AetherKvmControl,
+    },
+    RezumeV2 {
+        client_id: u64,
+        client_name: String,
+        handoff: AetherRezumeHandoff,
+    },
+    NotificationV2 {
+        client_id: u64,
+        client_name: String,
+        notification: AetherNotificationBridge,
+    },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -3886,6 +3901,91 @@ impl QuicHostServer {
         Ok(sent)
     }
 
+    /// Sends a validated Aether v2 KVM multi-monitor topology/edge message (`KvmV2`, tag `30`)
+    /// to a specific `FullControl` client (or all `FullControl` clients when `target_client_id` is `None`).
+    pub async fn send_kvm_v2(
+        &self,
+        control: AetherKvmControl,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        control.validate()?;
+        let msg = ControlMessage::KvmV2(control);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a validated Aether v2 ReZume continuity handoff (`RezumeV2`, tag `31`) to a specific
+    /// `FullControl` client (or all `FullControl` clients when `target_client_id` is `None`).
+    pub async fn send_rezume_v2(
+        &self,
+        handoff: AetherRezumeHandoff,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        handoff.validate()?;
+        let msg = ControlMessage::RezumeV2(handoff);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a validated Aether v2 notification bridge action (`NotificationV2`, tag `32`, e.g.
+    /// `Dismissed` or `QuickReply` from Windows PC back to Android) to a specific `FullControl`
+    /// client (or all `FullControl` clients when `target_client_id` is `None`).
+    pub async fn send_notification_v2(
+        &self,
+        notification: AetherNotificationBridge,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        notification.validate()?;
+        let msg = ControlMessage::NotificationV2(notification);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
     /// Returns the smoothed QUIC RTT in milliseconds for `client_id`, if connected.
     pub async fn client_rtt_ms(&self, client_id: u64) -> Option<u16> {
         let guard = self.active_clients.read().await;
@@ -5207,6 +5307,8 @@ async fn handle_host_connection(
     let ctrl_task = tokio::spawn(async move {
         let mut last_laser_ping_at: Option<Instant> = None;
         let mut last_telemetry_v2_at: Option<Instant> = None;
+        let mut last_rezume_v2_at: Option<Instant> = None;
+        let mut last_notification_v2_at: Option<Instant> = None;
         loop {
             let frame = tokio::select! {
                 _ = wait_for_shutdown(&mut sd_ctrl) => break,
@@ -5412,16 +5514,42 @@ async fn handle_host_connection(
                         }
                     }
                 }
-                ControlMessage::KvmV2(_)
-                | ControlMessage::RezumeV2(_)
-                | ControlMessage::NotificationV2(_) => {
-                    // Validated post-handshake; no privileged action executed until Sprint 4
-                    // wires dedicated per-feature ACL/ViewOnly handlers.
-                    tracing::debug!(
-                        client_id,
-                        allow_host_control,
-                        "deferred Aether v2 control message received (wired in Sprint 4)"
-                    );
+                ControlMessage::KvmV2(control) => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::KvmV2 { client_id, control });
+                    }
+                }
+                ControlMessage::RezumeV2(handoff) => {
+                    if allow_host_control {
+                        let now = Instant::now();
+                        let allowed = last_rezume_v2_at.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= Duration::from_millis(300)
+                        });
+                        if allowed {
+                            last_rezume_v2_at = Some(now);
+                            let _ = evt_ctrl.try_send(HostEvent::RezumeV2 {
+                                client_id,
+                                client_name: client_name_ctrl.clone(),
+                                handoff,
+                            });
+                        }
+                    }
+                }
+                ControlMessage::NotificationV2(notification) => {
+                    if allow_host_control {
+                        let now = Instant::now();
+                        let allowed = last_notification_v2_at.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= Duration::from_millis(150)
+                        });
+                        if allowed {
+                            last_notification_v2_at = Some(now);
+                            let _ = evt_ctrl.try_send(HostEvent::NotificationV2 {
+                                client_id,
+                                client_name: client_name_ctrl.clone(),
+                                notification,
+                            });
+                        }
+                    }
                 }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
@@ -5745,6 +5873,9 @@ pub enum ClientEvent {
     MediaControlV2(AetherMediaControl),
     TelemetryV2(AetherDeviceTelemetry),
     RemoteInputV2(AetherRemoteInputControl),
+    KvmV2(AetherKvmControl),
+    RezumeV2(AetherRezumeHandoff),
+    NotificationV2(AetherNotificationBridge),
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -6473,12 +6604,34 @@ impl QuicClientSession {
                     ControlMessage::RemoteInputV2(control) => {
                         let _ = evt_ctrl.try_send(ClientEvent::RemoteInputV2(control));
                     }
-                    ControlMessage::KvmV2(_)
-                    | ControlMessage::RezumeV2(_)
-                    | ControlMessage::NotificationV2(_) => {
-                        tracing::debug!(
-                            "deferred Aether v2 control message received (wired in Sprint 4)"
-                        );
+                    ControlMessage::KvmV2(control) => {
+                        let _ = evt_ctrl.try_send(ClientEvent::KvmV2(control));
+                    }
+                    ControlMessage::RezumeV2(handoff) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::RezumeV2(handoff)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::NotificationV2(notification) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::NotificationV2(notification)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     ControlMessage::Disconnect { reason } => {
                         if !closed_ctrl.swap(true, Ordering::SeqCst) {
@@ -7567,6 +7720,48 @@ impl QuicClientSession {
             return Err(TransportError::ChannelClosed);
         }
         let msg = ControlMessage::RemoteInputV2(control);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 KVM multi-monitor control message (`KvmV2`, tag `30`).
+    pub async fn send_kvm_v2(&self, control: AetherKvmControl) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::KvmV2(control);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 ReZume continuity handoff (`RezumeV2`, tag `31`).
+    pub async fn send_rezume_v2(&self, handoff: AetherRezumeHandoff) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::RezumeV2(handoff);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 notification bridge event (`NotificationV2`, tag `32`).
+    pub async fn send_notification_v2(
+        &self,
+        notification: AetherNotificationBridge,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::NotificationV2(notification);
         msg.validate()?;
         self.control_tx
             .send(msg)
@@ -12910,6 +13105,295 @@ mod tests {
         assert!(server.all_clients_video_paused().await);
 
         drop(phone_remote);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sprint4_kvm_rezume_notification_v2_roundtrip_and_view_only_gate() {
+        use crate::protocol::{
+            AetherKvmAction, AetherKvmEdge, AetherNotificationAction, AetherRezumeKind,
+            AETHER_CONTROL_SCHEMA_VERSION,
+        };
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("generate identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let addr = server.local_addr();
+
+        let (full_client, mut full_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "PixelPhone".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("FULL-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect full");
+
+        let (view_client, mut view_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "SpectatorPhone".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("VIEW-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect view");
+
+        let mut connected = 0usize;
+        while connected < 2 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly peer MUST be blocked on KvmV2, RezumeV2, and NotificationV2.
+        view_client
+            .send_kvm_v2(AetherKvmControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                action: AetherKvmAction::EdgeEnter,
+                edge: Some(AetherKvmEdge::Right),
+                display_index: 0,
+                norm_pos: 32768,
+                monitor_count: 2,
+            })
+            .await
+            .expect("view kvm");
+        view_client
+            .send_rezume_v2(AetherRezumeHandoff {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                handoff_id: "rez-blocked".to_owned(),
+                kind: AetherRezumeKind::Url,
+                title: "Blocked".to_owned(),
+                payload: "https://evil.example/".to_owned(),
+                position_secs: None,
+                source_device: "SpectatorPhone".to_owned(),
+            })
+            .await
+            .expect("view rezume");
+        view_client
+            .send_notification_v2(AetherNotificationBridge {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                notification_id: "notif-blocked".to_owned(),
+                action: AetherNotificationAction::Posted,
+                app_name: "Messages".to_owned(),
+                package_name: "com.example.msg".to_owned(),
+                title: "Spoof".to_owned(),
+                body: "Blocked".to_owned(),
+                timestamp_ms: 1000,
+                reply_text: None,
+            })
+            .await
+            .expect("view notif");
+
+        // 2. FullControl peer sends KvmV2, RezumeV2, and NotificationV2 -> Host receives ONLY these!
+        let kvm_msg = AetherKvmControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherKvmAction::WarpCursor,
+            edge: Some(AetherKvmEdge::Right),
+            display_index: 1,
+            norm_pos: 24000,
+            monitor_count: 2,
+        };
+        let rez_msg = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rez-1".to_owned(),
+            kind: AetherRezumeKind::Url,
+            title: "Velox Docs".to_owned(),
+            payload: "https://velox.app/guide".to_owned(),
+            position_secs: Some(95),
+            source_device: "PixelPhone".to_owned(),
+        };
+        let notif_msg = AetherNotificationBridge {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: "notif-1".to_owned(),
+            action: AetherNotificationAction::Posted,
+            app_name: "WhatsApp".to_owned(),
+            package_name: "com.whatsapp".to_owned(),
+            title: "Sara".to_owned(),
+            body: "Arrivo tra 5 minuti".to_owned(),
+            timestamp_ms: 1_700_000_000_000,
+            reply_text: None,
+        };
+        full_client.send_kvm_v2(kvm_msg).await.expect("send kvm");
+        full_client
+            .send_rezume_v2(rez_msg.clone())
+            .await
+            .expect("send rezume");
+        full_client
+            .send_notification_v2(notif_msg.clone())
+            .await
+            .expect("send notif");
+
+        let (mut got_kvm, mut got_rez, mut got_notif) = (false, false, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(got_kvm && got_rez && got_notif) && Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(400), host_rx.recv()).await
+            {
+                match ev {
+                    HostEvent::KvmV2 { control, .. } => {
+                        assert_eq!(control, kvm_msg);
+                        got_kvm = true;
+                    }
+                    HostEvent::RezumeV2 {
+                        client_name,
+                        handoff,
+                        ..
+                    } => {
+                        assert_eq!(client_name, "PixelPhone");
+                        assert_eq!(handoff, rez_msg);
+                        got_rez = true;
+                    }
+                    HostEvent::NotificationV2 {
+                        client_name,
+                        notification,
+                        ..
+                    } => {
+                        assert_eq!(client_name, "PixelPhone");
+                        assert_eq!(notification, notif_msg);
+                        got_notif = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_kvm && got_rez && got_notif, "host received all 3 Sprint 4 events");
+
+        // 3. Host sends KvmV2, RezumeV2, NotificationV2 (QuickReply) -> ONLY FullControl receives!
+        let host_kvm = AetherKvmControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherKvmAction::TopologySync,
+            edge: None,
+            display_index: 0,
+            norm_pos: 0,
+            monitor_count: 2,
+        };
+        let host_rez = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rez-pc-1".to_owned(),
+            kind: AetherRezumeKind::TextNote,
+            title: "Nota dal PC".to_owned(),
+            payload: "Ricordati la lista spesa".to_owned(),
+            position_secs: None,
+            source_device: "Cosmin-Fisso".to_owned(),
+        };
+        let host_reply = AetherNotificationBridge {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            notification_id: "notif-1".to_owned(),
+            action: AetherNotificationAction::QuickReply,
+            app_name: "WhatsApp".to_owned(),
+            package_name: "com.whatsapp".to_owned(),
+            title: "Sara".to_owned(),
+            body: String::new(),
+            timestamp_ms: 1_700_000_005_000,
+            reply_text: Some("Perfetto, ti aspetto!".to_owned()),
+        };
+        assert_eq!(server.send_kvm_v2(host_kvm, None).await.expect("host kvm"), 1);
+        assert_eq!(
+            server
+                .send_rezume_v2(host_rez.clone(), None)
+                .await
+                .expect("host rezume"),
+            1
+        );
+        assert_eq!(
+            server
+                .send_notification_v2(host_reply.clone(), None)
+                .await
+                .expect("host reply"),
+            1
+        );
+
+        let (mut c_kvm, mut c_rez, mut c_notif) = (false, false, false);
+        let c_deadline = Instant::now() + Duration::from_secs(3);
+        while !(c_kvm && c_rez && c_notif) && Instant::now() < c_deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(400), full_rx.recv()).await
+            {
+                match ev {
+                    ClientEvent::KvmV2(c) => {
+                        assert_eq!(c, host_kvm);
+                        c_kvm = true;
+                    }
+                    ClientEvent::RezumeV2(r) => {
+                        assert_eq!(r, host_rez);
+                        c_rez = true;
+                    }
+                    ClientEvent::NotificationV2(n) => {
+                        assert_eq!(n, host_reply);
+                        c_notif = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(c_kvm && c_rez && c_notif, "FullControl client received all 3 host Sprint 4 events");
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), view_rx.recv()).await
+        {
+            assert!(
+                !matches!(
+                    ev,
+                    ClientEvent::KvmV2(_)
+                        | ClientEvent::RezumeV2(_)
+                        | ClientEvent::NotificationV2(_)
+                ),
+                "ViewOnly client must never receive host KvmV2/RezumeV2/NotificationV2"
+            );
+        }
+
+        drop(full_client);
+        drop(view_client);
         server.shutdown().await;
     }
 }

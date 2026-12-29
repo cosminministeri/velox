@@ -171,6 +171,8 @@ import com.velox.remote.host.PendingIncomingFriendRequest
 import com.velox.remote.host.PhoneHostUiState
 import com.velox.remote.host.TailscalePeerDiscovery
 import com.velox.remote.host.VeloxAccessibilityService
+import com.velox.remote.host.VeloxNotificationBridgeBus
+import com.velox.remote.host.VeloxNotificationListenerService
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
@@ -293,6 +295,7 @@ private data class LoadedConnectPrefs(
     val savedGitHubToken: String?,
     val statsHudEnabled: Boolean,
     val sharpChroma444Enabled: Boolean,
+    val notificationBridgeEnabled: Boolean,
     val cloudSignalingEnabled: Boolean,
     val cloudSignalingUrl: String,
     val pendingCloudRequests: List<PendingCloudFriendRequest>,
@@ -384,6 +387,8 @@ fun ConnectScreen(
     var selectedProfileName by rememberSaveable { mutableStateOf(FfiQualityProfile.AUTO.name) }
     var statsHudEnabled by rememberSaveable { mutableStateOf(false) }
     var sharpChroma444Enabled by rememberSaveable { mutableStateOf(false) }
+    var notificationBridgeEnabled by rememberSaveable { mutableStateOf(false) }
+    var isNotifListenerGranted by remember { mutableStateOf(false) }
 
     // Connection & 1-tap pairing state
     var isConnecting by remember { mutableStateOf(false) }
@@ -799,6 +804,7 @@ fun ConnectScreen(
                 savedGitHubToken = VeloxPrefs.getGitHubToken(context),
                 statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
                 sharpChroma444Enabled = VeloxPrefs.isSharpChroma444Enabled(context),
+                notificationBridgeEnabled = VeloxPrefs.isNotificationBridgeEnabled(context),
                 cloudSignalingEnabled = VeloxPrefs.isCloudSignalingEnabled(context),
                 cloudSignalingUrl = VeloxPrefs.getCloudSignalingUrl(context),
                 pendingCloudRequests = VeloxPrefs.getPendingCloudFriendRequests(context),
@@ -814,6 +820,7 @@ fun ConnectScreen(
         githubTokenSaved = loaded.savedGitHubToken
         statsHudEnabled = loaded.statsHudEnabled
         sharpChroma444Enabled = loaded.sharpChroma444Enabled
+        notificationBridgeEnabled = loaded.notificationBridgeEnabled
         cloudSignalingEnabled = loaded.cloudSignalingEnabled
         cloudSignalingUrl = loaded.cloudSignalingUrl
         pendingCloudRequests = loaded.pendingCloudRequests
@@ -3444,9 +3451,7 @@ fun ConnectScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isLifecycleResumed = true
-                    if (initialAccessibilityEnabled == null) {
-                        resumeTick += 1
-                    }
+                    resumeTick += 1
                 }
 
                 Lifecycle.Event.ON_PAUSE -> {
@@ -3487,11 +3492,15 @@ fun ConnectScreen(
     LaunchedEffect(context, initialAccessibilityEnabled, isA11yConnected, resumeTick) {
         if (initialAccessibilityEnabled != null) {
             isA11yEnabled = initialAccessibilityEnabled
-            return@LaunchedEffect
+        } else {
+            val appCtx = context.applicationContext ?: context
+            isA11yEnabled = withContext(Dispatchers.IO) {
+                VeloxAccessibilityService.isEnabledInSettings(appCtx)
+            }
         }
         val appCtx = context.applicationContext ?: context
-        isA11yEnabled = withContext(Dispatchers.IO) {
-            VeloxAccessibilityService.isEnabledInSettings(appCtx)
+        isNotifListenerGranted = withContext(Dispatchers.IO) {
+            VeloxNotificationListenerService.isPermissionGranted(appCtx)
         }
     }
 
@@ -3552,6 +3561,18 @@ fun ConnectScreen(
             context.startActivity(intent)
         } catch (_: RuntimeException) {
             shareError = tr("Impossibile aprire le impostazioni Accessibilità.")
+        }
+    }
+
+    val openNotificationListenerSettings: () -> Unit = {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: RuntimeException) {
+            homeNotice = tr("Impossibile aprire l'accesso alle notifiche di Android.")
         }
     }
 
@@ -4359,6 +4380,19 @@ fun ConnectScreen(
                     VeloxScreenHostService.stopHost(context)
                 },
                 onOpenAccessibility = openAccessibility,
+                notificationBridgeEnabled = notificationBridgeEnabled,
+                isNotifListenerGranted = isNotifListenerGranted,
+                onToggleNotificationBridge = { enabled ->
+                    notificationBridgeEnabled = enabled
+                    scope.launch(Dispatchers.IO) {
+                        val appCtx = context.applicationContext ?: context
+                        VeloxPrefs.setNotificationBridgeEnabled(appCtx, enabled)
+                        if (!enabled) {
+                            VeloxNotificationBridgeBus.clearIfDisabled()
+                        }
+                    }
+                },
+                onOpenNotificationListenerSettings = openNotificationListenerSettings,
                 onCopyShareUri = copyShareUri,
                 onCopyFriendInvite = copyFriendInvite,
                 installedVersion = installedVersion,
@@ -7126,6 +7160,10 @@ private fun SettingsOverlayScreen(
     onStartShare: () -> Unit,
     onStopShare: () -> Unit,
     onOpenAccessibility: () -> Unit,
+    notificationBridgeEnabled: Boolean,
+    isNotifListenerGranted: Boolean,
+    onToggleNotificationBridge: (Boolean) -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
     onCopyShareUri: () -> Unit,
     onCopyFriendInvite: () -> Unit,
     installedVersion: String,
@@ -7486,6 +7524,96 @@ private fun SettingsOverlayScreen(
                         }
                         if (shareError != null) {
                             Text(text = shareError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
+                        }
+                    }
+
+                    // 2b. Bridge Notifiche verso PC (opt-in privacy-first)
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = tr("Bridge Notifiche verso PC"),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                val bridgeActive = notificationBridgeEnabled && isNotifListenerGranted
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StatusDot(isOnline = bridgeActive)
+                                    Text(
+                                        text = when {
+                                            bridgeActive -> tr("Attivo")
+                                            notificationBridgeEnabled -> tr("Permesso richiesto")
+                                            else -> tr("Disattivo")
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = when {
+                                            bridgeActive -> VeloxColors.Emerald
+                                            notificationBridgeEnabled -> VeloxColors.Amber
+                                            else -> VeloxColors.TextMuted
+                                        },
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = notificationBridgeEnabled,
+                                onCheckedChange = onToggleNotificationBridge,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VeloxColors.Obsidian,
+                                    checkedTrackColor = VeloxColors.Cyan,
+                                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                                    uncheckedTrackColor = VeloxColors.SlateContainer,
+                                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                                ),
+                            )
+                        }
+
+                        Text(
+                            text = tr("Mostra le notifiche del telefono sul PC connesso con risposta rapida e chiusura sincronizzata."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextSecondary,
+                        )
+
+                        if (!isNotifListenerGranted) {
+                            HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = tr("Consenti l'accesso alle notifiche di Android per attivare il bridge."),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (notificationBridgeEnabled) VeloxColors.Amber else VeloxColors.TextMuted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = onOpenNotificationListenerSettings,
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (notificationBridgeEnabled) VeloxColors.AmberBorder else VeloxColors.CyanBorder,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = tr("Abilita"),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (notificationBridgeEnabled) VeloxColors.Amber else VeloxColors.Cyan,
+                                    )
+                                }
+                            }
                         }
                     }
 

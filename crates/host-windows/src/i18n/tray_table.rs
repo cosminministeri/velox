@@ -70,6 +70,29 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Link aperto nel browser" => "Link opened in browser",
         "URL non valido o bloccato per sicurezza." => "Invalid or unsafe URL blocked.",
         "Impossibile aprire il link." => "Unable to open link.",
+        "ReZume inviato al dispositivo" => "ReZume sent to device",
+        "Impossibile inviare ReZume al dispositivo." => {
+            "Unable to send ReZume to device."
+        }
+        "Appunto" => "Note",
+        "App" => "App",
+        "Notifica Android" => "Android Notification",
+        "Nuova notifica dal telefono" => "New notification from your phone",
+        "Rispondi" => "Reply",
+        "Risposta rapida" => "Quick reply",
+        "Risposta rapida — Velox" => "Quick reply — Velox",
+        "Invia una risposta rapida alla notifica" => {
+            "Send a quick reply to this notification"
+        }
+        "La risposta viene inviata subito al telefono Android connesso." => {
+            "Your reply is sent right away to the connected Android phone."
+        }
+        "Inserisci un messaggio di risposta." => "Enter a reply message.",
+        "Risposta inviata al telefono" => "Reply sent to phone",
+        "Impossibile inviare la risposta al telefono." => {
+            "Unable to send reply to phone."
+        }
+        "Notifica ignorata" => "Notification dismissed",
         "Rinomina dispositivo" => "Rename device",
         "Rinomina dispositivo — Velox" => "Rename device — Velox",
         "Scegli un nome per riconoscere questo dispositivo" => {
@@ -398,6 +421,12 @@ mod tests {
             "Copiato negli appunti",
             "Inviato al dispositivo",
             "Link aperto nel browser",
+            "ReZume inviato al dispositivo",
+            "Impossibile inviare ReZume al dispositivo.",
+            "Notifica Android",
+            "Risposta rapida — Velox",
+            "Risposta inviata al telefono",
+            "Notifica ignorata",
             "Questo PC",
             "Dispositivo remoto",
             "ora",

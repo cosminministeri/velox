@@ -80,6 +80,18 @@ pub const HOST_FILE_PUSH_STATUS_FILENAME: &str = "host_file_push_status.json";
 pub const HOST_FILE_PUSH_EVENT: &str = "Global\\VeloxHostFilePush";
 /// Named kernel auto-reset event signaled to cancel an active host-to-client file push.
 pub const HOST_FILE_PUSH_CANCEL_EVENT: &str = "Global\\VeloxHostFilePushCancel";
+/// Runtime IPC file carrying bridged mobile notifications (max 25 items, SYSTEM+Admins).
+pub const NOTIFICATIONS_INBOX_FILENAME: &str = "notifications_inbox.json";
+/// Runtime IPC file carrying a Dashboard-initiated notification dismiss/reply action.
+pub const NOTIFICATION_ACTION_FILENAME: &str = "notification_action.json";
+/// Named kernel auto-reset event signaled when a notification action request is ready.
+pub const NOTIFICATION_ACTION_EVENT: &str = "Global\\VeloxNotificationAction";
+/// Runtime IPC file carrying recent ReZume continuity handoff items (max 10 items, SYSTEM+Admins).
+pub const REZUME_INBOX_FILENAME: &str = "rezume_inbox.json";
+/// Runtime IPC file carrying a Dashboard-initiated ReZume push request to connected clients.
+pub const REZUME_PUSH_FILENAME: &str = "rezume_push.json";
+/// Named kernel auto-reset event signaled when a ReZume push request is ready.
+pub const REZUME_PUSH_EVENT: &str = "Global\\VeloxRezumePush";
 
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
@@ -94,6 +106,12 @@ const MAX_HOST_FILE_PUSH_IPC_BYTES: usize = 64 * 1024;
 const MAX_HOST_FILE_PUSH_STATUS_BYTES: usize = 8 * 1024;
 const MAX_HOST_FILE_PUSH_PATHS: usize = 64;
 const MAX_HOST_FILE_PUSH_PATH_BYTES: usize = 4096;
+const MAX_BRIDGED_NOTIFICATIONS_IPC: usize = 25;
+const MAX_NOTIFICATIONS_INBOX_IPC_BYTES: usize = 128 * 1024;
+const MAX_NOTIFICATION_ACTION_IPC_BYTES: usize = 4 * 1024;
+const MAX_REZUME_INBOX_IPC: usize = 10;
+const MAX_REZUME_INBOX_IPC_BYTES: usize = 64 * 1024;
+const MAX_REZUME_PUSH_IPC_BYTES: usize = 8 * 1024;
 const MAX_JSON_SKIP_DEPTH: usize = 8;
 const SENT_FRIEND_REQUEST_TTL_SECS: u64 = 48 * 3600;
 const SENT_FRIEND_REQUEST_CAP: usize = 64;
@@ -105,6 +123,39 @@ static IN_PROCESS_APPROVAL_ACK: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_CLIPBOARD_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_HOST_FILE_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_NOTIFICATION_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_REZUME_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// Single bridged mobile notification shared between host runtime and Dashboard via IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcBridgedNotification {
+    pub notification_id: String,
+    pub app_name: String,
+    pub package_name: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub source_device: String,
+}
+
+/// Notification dismiss / quick-reply action submitted by the Velox Dashboard to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcNotificationAction {
+    pub notification_id: String,
+    pub dismiss: bool,
+    pub reply_text: Option<String>,
+}
+
+/// Single ReZume continuity handoff item shared between host runtime and Dashboard via IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcRezumeItem {
+    pub handoff_id: String,
+    pub kind: velox_core::AetherRezumeKind,
+    pub title: String,
+    pub payload: String,
+    pub position_secs: Option<u32>,
+    pub source_device: String,
+}
 
 /// Single clipboard history item shared between the host runtime and Dashboard via IPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3359,7 +3410,8 @@ pub fn clear_host_file_push_status(dir: &Path) {
 }
 
 /// Safely removes all transient session runtime IPC files (`clipboard_history.json`,
-/// `clipboard_push.json`, `host_file_push.json`, `host_file_push_status.json`, `now_playing.json`)
+/// `clipboard_push.json`, `host_file_push.json`, `host_file_push_status.json`, `now_playing.json`,
+/// `notifications_inbox.json`, `notification_action.json`, `rezume_inbox.json`, `rezume_push.json`)
 /// without following symlinks or NTFS reparse points.
 pub fn clear_pending_session_ipc_files(dir: &Path) {
     for name in [
@@ -3368,9 +3420,635 @@ pub fn clear_pending_session_ipc_files(dir: &Path) {
         HOST_FILE_PUSH_IPC_FILENAME,
         HOST_FILE_PUSH_STATUS_FILENAME,
         NOW_PLAYING_FILENAME,
+        NOTIFICATIONS_INBOX_FILENAME,
+        NOTIFICATION_ACTION_FILENAME,
+        REZUME_INBOX_FILENAME,
+        REZUME_PUSH_FILENAME,
     ] {
         remove_ipc_file_safe(&dir.join(name));
     }
+}
+
+pub(crate) fn clear_notifications_and_rezume_ipc(dir: &Path) {
+    for name in [
+        NOTIFICATIONS_INBOX_FILENAME,
+        NOTIFICATION_ACTION_FILENAME,
+        REZUME_INBOX_FILENAME,
+        REZUME_PUSH_FILENAME,
+    ] {
+        remove_ipc_file_safe(&dir.join(name));
+    }
+}
+
+fn is_unsafe_ipc_char_allow_multiline(ch: char) -> bool {
+    if matches!(ch, '\n' | '\r' | '\t') {
+        return false;
+    }
+    is_unsafe_ipc_char(ch)
+}
+
+fn is_valid_aether_ipc_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= velox_core::protocol::MAX_AETHER_ID_BYTES
+        && !id
+            .chars()
+            .any(|ch| is_unsafe_ipc_char(ch) || ch.is_whitespace())
+}
+
+fn sanitize_ipc_utf8_bytes(raw: &str, max_bytes: usize, allow_multiline: bool) -> String {
+    let trimmed = if allow_multiline { raw } else { raw.trim() };
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
+    for ch in trimmed.chars() {
+        let bad = if allow_multiline {
+            is_unsafe_ipc_char_allow_multiline(ch)
+        } else {
+            is_unsafe_ipc_char(ch)
+        };
+        if bad {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_ipc_package_name(raw: &str) -> String {
+    let max_bytes = velox_core::protocol::MAX_AETHER_PACKAGE_NAME_BYTES;
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if is_unsafe_ipc_char(ch) || ch.is_whitespace() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn rezume_kind_to_str(kind: velox_core::AetherRezumeKind) -> &'static str {
+    match kind {
+        velox_core::AetherRezumeKind::Url => "url",
+        velox_core::AetherRezumeKind::MediaTimestamp => "media_timestamp",
+        velox_core::AetherRezumeKind::TextNote => "text_note",
+        velox_core::AetherRezumeKind::FilePath => "file_path",
+    }
+}
+
+fn parse_rezume_kind_str(s: &str) -> Option<velox_core::AetherRezumeKind> {
+    match s {
+        "url" => Some(velox_core::AetherRezumeKind::Url),
+        "media_timestamp" => Some(velox_core::AetherRezumeKind::MediaTimestamp),
+        "text_note" => Some(velox_core::AetherRezumeKind::TextNote),
+        "file_path" => Some(velox_core::AetherRezumeKind::FilePath),
+        _ => None,
+    }
+}
+
+fn validate_ipc_rezume_item(item: &IpcRezumeItem) -> Result<(), String> {
+    let wire = velox_core::AetherRezumeHandoff {
+        schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+        handoff_id: item.handoff_id.clone(),
+        kind: item.kind,
+        title: item.title.clone(),
+        payload: item.payload.clone(),
+        position_secs: item.position_secs,
+        source_device: item.source_device.clone(),
+    };
+    wire.validate()
+        .map_err(|e| format!("invalid rezume IPC item: {e}"))
+}
+
+fn serialize_rezume_item_json(item: &IpcRezumeItem) -> String {
+    let mut entry = String::with_capacity(item.payload.len().min(512) + 160);
+    entry.push('{');
+    push_json_key(&mut entry, "handoff_id", true);
+    push_json_str(&mut entry, &item.handoff_id);
+    push_json_key(&mut entry, "kind", false);
+    push_json_str(&mut entry, rezume_kind_to_str(item.kind));
+    push_json_key(&mut entry, "title", false);
+    push_json_str(&mut entry, &item.title);
+    push_json_key(&mut entry, "payload", false);
+    push_json_str(&mut entry, &item.payload);
+    push_json_key(&mut entry, "position_secs", false);
+    match item.position_secs {
+        Some(secs) => entry.push_str(&secs.to_string()),
+        None => entry.push_str("null"),
+    }
+    push_json_key(&mut entry, "source_device", false);
+    push_json_str(&mut entry, &item.source_device);
+    entry.push('}');
+    entry
+}
+
+fn parse_rezume_item_object(parser: &mut JsonParser<'_>) -> Option<IpcRezumeItem> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut handoff_id = String::new();
+    let mut kind: Option<velox_core::AetherRezumeKind> = None;
+    let mut title = String::new();
+    let mut payload = String::new();
+    let mut position_secs: Option<u32> = None;
+    let mut source_device = String::new();
+    let mut has_id = false;
+    let mut has_payload = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "handoff_id" => {
+                handoff_id = parser.parse_string()?;
+                has_id = true;
+            }
+            "kind" => {
+                let raw_kind = parser.parse_string()?;
+                kind = Some(parse_rezume_kind_str(&raw_kind)?);
+            }
+            "title" => {
+                title = parser.parse_string()?;
+            }
+            "payload" => {
+                payload = parser.parse_string()?;
+                has_payload = true;
+            }
+            "position_secs" => {
+                position_secs = match parser.parse_opt_u64()? {
+                    Some(v) => Some(u32::try_from(v).ok()?),
+                    None => None,
+                };
+            }
+            "source_device" => {
+                source_device = parser.parse_string()?;
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if !has_id || !has_payload {
+        return None;
+    }
+    let item = IpcRezumeItem {
+        handoff_id,
+        kind: kind?,
+        title,
+        payload,
+        position_secs,
+        source_device,
+    };
+    validate_ipc_rezume_item(&item).ok()?;
+    Some(item)
+}
+
+/// Atomically writes `notifications_inbox.json` (capped at 25 items, `SYSTEM + Administrators` DACL).
+pub fn write_notifications_inbox_ipc(
+    dir: &Path,
+    items: &[IpcBridgedNotification],
+) -> Result<(), String> {
+    use velox_core::protocol::{
+        MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_ID_BYTES, MAX_AETHER_NOTIFICATION_BODY_BYTES,
+        MAX_AETHER_TITLE_BYTES,
+    };
+
+    let mut out = String::with_capacity(512);
+    out.push('[');
+    let mut written = 0usize;
+    for item in items {
+        if written >= MAX_BRIDGED_NOTIFICATIONS_IPC {
+            break;
+        }
+        if !is_valid_aether_ipc_id(&item.notification_id) {
+            continue;
+        }
+        let clean_app = sanitize_ipc_utf8_bytes(&item.app_name, MAX_AETHER_APP_NAME_BYTES, false);
+        let clean_pkg = sanitize_ipc_package_name(&item.package_name);
+        let clean_title = sanitize_ipc_utf8_bytes(&item.title, MAX_AETHER_TITLE_BYTES, false);
+        let clean_body =
+            sanitize_ipc_utf8_bytes(&item.body, MAX_AETHER_NOTIFICATION_BODY_BYTES, true);
+        let clean_source = sanitize_ipc_utf8_bytes(&item.source_device, MAX_AETHER_ID_BYTES, false);
+
+        let mut entry = String::with_capacity(clean_body.len().min(512) + 192);
+        entry.push('{');
+        push_json_key(&mut entry, "notification_id", true);
+        push_json_str(&mut entry, &item.notification_id);
+        push_json_key(&mut entry, "app_name", false);
+        push_json_str(&mut entry, &clean_app);
+        push_json_key(&mut entry, "package_name", false);
+        push_json_str(&mut entry, &clean_pkg);
+        push_json_key(&mut entry, "title", false);
+        push_json_str(&mut entry, &clean_title);
+        push_json_key(&mut entry, "body", false);
+        push_json_str(&mut entry, &clean_body);
+        push_json_key(&mut entry, "timestamp_ms", false);
+        entry.push_str(&item.timestamp_ms.to_string());
+        push_json_key(&mut entry, "source_device", false);
+        push_json_str(&mut entry, &clean_source);
+        entry.push('}');
+
+        let comma_len = usize::from(written > 0);
+        if out.len() + comma_len + entry.len() + 1 > MAX_NOTIFICATIONS_INBOX_IPC_BYTES {
+            break;
+        }
+        if written > 0 {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        written += 1;
+    }
+    out.push(']');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        NOTIFICATIONS_INBOX_FILENAME,
+        &out,
+        MAX_NOTIFICATIONS_INBOX_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `notifications_inbox.json` (bounded, anti-reparse, capped at 25 items).
+pub fn read_notifications_inbox_ipc(dir: &Path) -> Vec<IpcBridgedNotification> {
+    use velox_core::protocol::{
+        MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_ID_BYTES, MAX_AETHER_NOTIFICATION_BODY_BYTES,
+        MAX_AETHER_TITLE_BYTES,
+    };
+
+    let path = dir.join(NOTIFICATIONS_INBOX_FILENAME);
+    let Some(raw) = read_bounded_ipc_file(&path, MAX_NOTIFICATIONS_INBOX_IPC_BYTES) else {
+        return Vec::new();
+    };
+    let parse = || -> Option<Vec<IpcBridgedNotification>> {
+        let mut parser = JsonParser::new(&raw);
+        parser.skip_ws();
+        parser.expect_byte(b'[')?;
+        parser.skip_ws();
+        let mut out = Vec::new();
+        if parser.peek_byte() == Some(b']') {
+            parser.pos += 1;
+            parser.skip_ws();
+            return (parser.pos == parser.bytes.len()).then_some(out);
+        }
+
+        loop {
+            parser.skip_ws();
+            parser.expect_byte(b'{')?;
+            parser.skip_ws();
+            if parser.peek_byte() == Some(b'}') {
+                return None;
+            }
+
+            let mut notification_id = String::new();
+            let mut app_name = String::new();
+            let mut package_name = String::new();
+            let mut title = String::new();
+            let mut body = String::new();
+            let mut timestamp_ms = 0u64;
+            let mut source_device = String::new();
+            let mut has_id = false;
+
+            loop {
+                parser.skip_ws();
+                let key = parser.parse_string()?;
+                parser.skip_ws();
+                parser.expect_byte(b':')?;
+                parser.skip_ws();
+                match key.as_str() {
+                    "notification_id" => {
+                        notification_id = parser.parse_string()?;
+                        has_id = true;
+                    }
+                    "app_name" => {
+                        app_name = sanitize_ipc_utf8_bytes(
+                            &parser.parse_string()?,
+                            MAX_AETHER_APP_NAME_BYTES,
+                            false,
+                        );
+                    }
+                    "package_name" => {
+                        package_name = sanitize_ipc_package_name(&parser.parse_string()?);
+                    }
+                    "title" => {
+                        title = sanitize_ipc_utf8_bytes(
+                            &parser.parse_string()?,
+                            MAX_AETHER_TITLE_BYTES,
+                            false,
+                        );
+                    }
+                    "body" => {
+                        body = sanitize_ipc_utf8_bytes(
+                            &parser.parse_string()?,
+                            MAX_AETHER_NOTIFICATION_BODY_BYTES,
+                            true,
+                        );
+                    }
+                    "timestamp_ms" => timestamp_ms = parser.parse_u64()?,
+                    "source_device" => {
+                        source_device = sanitize_ipc_utf8_bytes(
+                            &parser.parse_string()?,
+                            MAX_AETHER_ID_BYTES,
+                            false,
+                        );
+                    }
+                    _ => parser.skip_value(0)?,
+                }
+                parser.skip_ws();
+                match parser.peek_byte()? {
+                    b',' => parser.pos += 1,
+                    b'}' => {
+                        parser.pos += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+
+            if has_id
+                && is_valid_aether_ipc_id(&notification_id)
+                && out.len() < MAX_BRIDGED_NOTIFICATIONS_IPC
+            {
+                out.push(IpcBridgedNotification {
+                    notification_id,
+                    app_name,
+                    package_name,
+                    title,
+                    body,
+                    timestamp_ms,
+                    source_device,
+                });
+            }
+
+            parser.skip_ws();
+            match parser.peek_byte()? {
+                b',' => parser.pos += 1,
+                b']' => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+
+        parser.skip_ws();
+        (parser.pos == parser.bytes.len()).then_some(out)
+    };
+    parse().unwrap_or_default()
+}
+
+/// Validates, atomically writes `notification_action.json` (`SYSTEM + Administrators` DACL),
+/// and signals `NOTIFICATION_ACTION_EVENT`.
+pub fn write_notification_action_request(
+    dir: &Path,
+    action: &IpcNotificationAction,
+) -> Result<(), String> {
+    use velox_core::protocol::MAX_AETHER_REPLY_TEXT_BYTES;
+
+    if !is_valid_aether_ipc_id(&action.notification_id) {
+        return Err("invalid notification_id".to_owned());
+    }
+    let validated_reply = match action.reply_text.as_deref() {
+        Some(txt) => {
+            if txt.trim().is_empty()
+                || txt.len() > MAX_AETHER_REPLY_TEXT_BYTES
+                || txt.chars().any(is_unsafe_ipc_char_allow_multiline)
+            {
+                return Err("invalid notification reply_text".to_owned());
+            }
+            Some(txt)
+        }
+        None => None,
+    };
+    if !action.dismiss && validated_reply.is_none() {
+        return Err("notification action requires dismiss or reply_text".to_owned());
+    }
+
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_json_key(&mut out, "notification_id", true);
+    push_json_str(&mut out, &action.notification_id);
+    push_json_key(&mut out, "dismiss", false);
+    out.push_str(if action.dismiss { "true" } else { "false" });
+    push_json_key(&mut out, "reply_text", false);
+    push_json_opt_str(&mut out, validated_reply);
+    push_json_key(&mut out, "ts", false);
+    out.push_str(&current_unix_secs().to_string());
+    out.push('}');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        NOTIFICATION_ACTION_FILENAME,
+        &out,
+        MAX_NOTIFICATION_ACTION_IPC_BYTES,
+    )?;
+    IN_PROCESS_NOTIFICATION_ACTION_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(NOTIFICATION_ACTION_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `notification_action.json`.
+pub fn take_notification_action_request(dir: &Path) -> Option<IpcNotificationAction> {
+    use velox_core::protocol::MAX_AETHER_REPLY_TEXT_BYTES;
+
+    let raw = claim_and_read_bounded_ipc_file(
+        dir,
+        NOTIFICATION_ACTION_FILENAME,
+        MAX_NOTIFICATION_ACTION_IPC_BYTES,
+    )?;
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut notification_id = String::new();
+    let mut dismiss = false;
+    let mut reply_text: Option<String> = None;
+    let mut has_id = false;
+    let mut has_dismiss = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "notification_id" => {
+                notification_id = parser.parse_string()?;
+                has_id = true;
+            }
+            "dismiss" => {
+                dismiss = parser.parse_bool()?;
+                has_dismiss = true;
+            }
+            "reply_text" => {
+                reply_text = parser.parse_opt_string()?;
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len()
+        || !has_id
+        || !has_dismiss
+        || !is_valid_aether_ipc_id(&notification_id)
+    {
+        return None;
+    }
+    if let Some(ref txt) = reply_text {
+        if txt.trim().is_empty()
+            || txt.len() > MAX_AETHER_REPLY_TEXT_BYTES
+            || txt.chars().any(is_unsafe_ipc_char_allow_multiline)
+        {
+            return None;
+        }
+    }
+    if !dismiss && reply_text.is_none() {
+        return None;
+    }
+
+    Some(IpcNotificationAction {
+        notification_id,
+        dismiss,
+        reply_text,
+    })
+}
+
+pub(crate) fn poll_notification_action_event() -> bool {
+    let local = IN_PROCESS_NOTIFICATION_ACTION_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(NOTIFICATION_ACTION_EVENT);
+    local || kernel
+}
+
+/// Atomically writes `rezume_inbox.json` (capped at 10 items, `SYSTEM + Administrators` DACL).
+pub fn write_rezume_inbox_ipc(dir: &Path, items: &[IpcRezumeItem]) -> Result<(), String> {
+    let mut out = String::with_capacity(512);
+    out.push('[');
+    let mut written = 0usize;
+    for item in items {
+        if written >= MAX_REZUME_INBOX_IPC {
+            break;
+        }
+        if validate_ipc_rezume_item(item).is_err() {
+            continue;
+        }
+        let entry = serialize_rezume_item_json(item);
+        let comma_len = usize::from(written > 0);
+        if out.len() + comma_len + entry.len() + 1 > MAX_REZUME_INBOX_IPC_BYTES {
+            break;
+        }
+        if written > 0 {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        written += 1;
+    }
+    out.push(']');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        REZUME_INBOX_FILENAME,
+        &out,
+        MAX_REZUME_INBOX_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `rezume_inbox.json` (bounded, anti-reparse, capped at 10 items).
+pub fn read_rezume_inbox_ipc(dir: &Path) -> Vec<IpcRezumeItem> {
+    let path = dir.join(REZUME_INBOX_FILENAME);
+    let Some(raw) = read_bounded_ipc_file(&path, MAX_REZUME_INBOX_IPC_BYTES) else {
+        return Vec::new();
+    };
+    let parse = || -> Option<Vec<IpcRezumeItem>> {
+        let mut parser = JsonParser::new(&raw);
+        parser.skip_ws();
+        parser.expect_byte(b'[')?;
+        parser.skip_ws();
+        let mut out = Vec::new();
+        if parser.peek_byte() == Some(b']') {
+            parser.pos += 1;
+            parser.skip_ws();
+            return (parser.pos == parser.bytes.len()).then_some(out);
+        }
+
+        loop {
+            let item = parse_rezume_item_object(&mut parser)?;
+            if out.len() < MAX_REZUME_INBOX_IPC {
+                out.push(item);
+            }
+            parser.skip_ws();
+            match parser.peek_byte()? {
+                b',' => parser.pos += 1,
+                b']' => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+
+        parser.skip_ws();
+        (parser.pos == parser.bytes.len()).then_some(out)
+    };
+    parse().unwrap_or_default()
+}
+
+/// Validates, atomically writes `rezume_push.json` (`SYSTEM + Administrators` DACL),
+/// and signals `REZUME_PUSH_EVENT`.
+pub fn write_rezume_push_request(dir: &Path, item: &IpcRezumeItem) -> Result<(), String> {
+    validate_ipc_rezume_item(item)?;
+    let out = serialize_rezume_item_json(item);
+    write_admin_only_file_atomic_bounded(dir, REZUME_PUSH_FILENAME, &out, MAX_REZUME_PUSH_IPC_BYTES)?;
+    IN_PROCESS_REZUME_PUSH_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(REZUME_PUSH_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `rezume_push.json`.
+pub fn take_rezume_push_request(dir: &Path) -> Option<IpcRezumeItem> {
+    let raw =
+        claim_and_read_bounded_ipc_file(dir, REZUME_PUSH_FILENAME, MAX_REZUME_PUSH_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let item = parse_rezume_item_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(item)
+}
+
+pub(crate) fn poll_rezume_push_event() -> bool {
+    let local = IN_PROCESS_REZUME_PUSH_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(REZUME_PUSH_EVENT);
+    local || kernel
 }
 
 /// Signals cancellation of any active host-to-client file push (in-process + `HOST_FILE_PUSH_CANCEL_EVENT`).
@@ -3432,6 +4110,14 @@ impl<'a> JsonParser<'a> {
             Some(None)
         } else {
             self.parse_string().map(Some)
+        }
+    }
+
+    fn parse_opt_u64(&mut self) -> Option<Option<u64>> {
+        if self.consume_literal(b"null") {
+            Some(None)
+        } else {
+            self.parse_u64().map(Some)
         }
     }
 
@@ -3707,9 +4393,11 @@ mod win {
         FRIEND_RESPONSE_TOAST_FILENAME, FRIENDS_LOCK_MUTEX, HANDLED_FRIEND_REQUESTS_FILENAME,
         HOST_FILE_PUSH_CANCEL_EVENT, HOST_FILE_PUSH_EVENT, HOST_FILE_PUSH_IPC_FILENAME,
         HOST_FILE_PUSH_STATUS_FILENAME, INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT,
-        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, NOW_PLAYING_FILENAME,
+        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
+        NOTIFICATION_ACTION_EVENT, NOTIFICATION_ACTION_FILENAME, NOW_PLAYING_FILENAME,
         PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
-        PENDING_FRIEND_REQUESTS_FILENAME, SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
+        PENDING_FRIEND_REQUESTS_FILENAME, REZUME_INBOX_FILENAME, REZUME_PUSH_EVENT,
+        REZUME_PUSH_FILENAME, SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
         SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
         UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
@@ -6111,6 +6799,10 @@ mod win {
             CLIPBOARD_PUSH_IPC_FILENAME,
             HOST_FILE_PUSH_IPC_FILENAME,
             HOST_FILE_PUSH_STATUS_FILENAME,
+            NOTIFICATIONS_INBOX_FILENAME,
+            NOTIFICATION_ACTION_FILENAME,
+            REZUME_INBOX_FILENAME,
+            REZUME_PUSH_FILENAME,
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -7107,6 +7799,10 @@ mod win {
                     CLIPBOARD_PUSH_IPC_FILENAME,
                     HOST_FILE_PUSH_IPC_FILENAME,
                     HOST_FILE_PUSH_STATUS_FILENAME,
+                    NOTIFICATIONS_INBOX_FILENAME,
+                    NOTIFICATION_ACTION_FILENAME,
+                    REZUME_INBOX_FILENAME,
+                    REZUME_PUSH_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
@@ -7766,6 +8462,10 @@ mod win {
             create_named_auto_event(HOST_FILE_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
         let _host_file_push_cancel_event =
             create_named_auto_event(HOST_FILE_PUSH_CANCEL_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _notification_action_event =
+            create_named_auto_event(NOTIFICATION_ACTION_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _rezume_push_event =
+            create_named_auto_event(REZUME_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
 
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
@@ -9336,6 +10036,210 @@ mod tests {
             CLIPBOARD_PUSH_IPC_FILENAME,
             HOST_FILE_PUSH_IPC_FILENAME,
             HOST_FILE_PUSH_STATUS_FILENAME,
+        ] {
+            assert!(
+                !base.join(fname).exists(),
+                "expected {fname} to be removed by clear_pending_session_ipc_files"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sprint4_notifications_and_rezume_ipc_roundtrip_caps_and_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-sprint4-ipc-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // 1. Notifications inbox: roundtrip + cap 25 + corrupt/oversized rejection.
+        let mut notifs = Vec::new();
+        for idx in 0..30u64 {
+            notifs.push(IpcBridgedNotification {
+                notification_id: format!("0|com.chat.app|{idx}|null|1000"),
+                app_name: format!("ChatApp {idx}"),
+                package_name: "com.chat.app".to_owned(),
+                title: format!("Alice #{idx}"),
+                body: format!("Line 1 \"hi\"\nLine 2 \\ ok {idx}"),
+                timestamp_ms: 1_700_000_000_000 + idx,
+                source_device: "Pixel-9".to_owned(),
+            });
+        }
+        write_notifications_inbox_ipc(&base, &notifs).expect("write notifications inbox");
+        let loaded_notifs = read_notifications_inbox_ipc(&base);
+        assert_eq!(loaded_notifs.len(), 25);
+        assert_eq!(loaded_notifs[0], notifs[0]);
+        assert_eq!(loaded_notifs[24], notifs[24]);
+
+        // Oversized & corrupt notifications inbox rejected cleanly.
+        let big_notifs = "x".repeat(MAX_NOTIFICATIONS_INBOX_IPC_BYTES + 128);
+        std::fs::write(base.join(NOTIFICATIONS_INBOX_FILENAME), big_notifs.as_bytes())
+            .expect("write oversized notifs");
+        assert!(read_notifications_inbox_ipc(&base).is_empty());
+        std::fs::write(base.join(NOTIFICATIONS_INBOX_FILENAME), b"{corrupt")
+            .expect("write corrupt notifs");
+        assert!(read_notifications_inbox_ipc(&base).is_empty());
+
+        // 2. Notification action request: validation, roundtrip, single consume, oversized/corrupt rejection.
+        assert!(write_notification_action_request(
+            &base,
+            &IpcNotificationAction {
+                notification_id: "".to_owned(),
+                dismiss: true,
+                reply_text: None,
+            }
+        )
+        .is_err());
+        assert!(write_notification_action_request(
+            &base,
+            &IpcNotificationAction {
+                notification_id: "n-1".to_owned(),
+                dismiss: false,
+                reply_text: Some("   ".to_owned()),
+            }
+        )
+        .is_err());
+        let reply_act = IpcNotificationAction {
+            notification_id: "0|com.whatsapp|77".to_owned(),
+            dismiss: false,
+            reply_text: Some("Arrivo tra 5 minuti!\nA dopo".to_owned()),
+        };
+        write_notification_action_request(&base, &reply_act).expect("write notification action");
+        assert!(poll_notification_action_event());
+        assert_eq!(take_notification_action_request(&base), Some(reply_act));
+        assert!(take_notification_action_request(&base).is_none());
+
+        let dismiss_act = IpcNotificationAction {
+            notification_id: "0|com.whatsapp|77".to_owned(),
+            dismiss: true,
+            reply_text: None,
+        };
+        write_notification_action_request(&base, &dismiss_act).expect("write dismiss action");
+        assert_eq!(take_notification_action_request(&base), Some(dismiss_act));
+
+        let big_act = "y".repeat(MAX_NOTIFICATION_ACTION_IPC_BYTES + 64);
+        std::fs::write(base.join(NOTIFICATION_ACTION_FILENAME), big_act.as_bytes())
+            .expect("write oversized notif action");
+        assert!(take_notification_action_request(&base).is_none());
+        std::fs::write(base.join(NOTIFICATION_ACTION_FILENAME), b"not-json")
+            .expect("write corrupt notif action");
+        assert!(take_notification_action_request(&base).is_none());
+
+        // 3. ReZume inbox: roundtrip all 4 kinds + cap 10 + oversized/corrupt rejection.
+        let mut rezume_items = Vec::new();
+        for idx in 0..14u32 {
+            let (kind, payload, pos) = match idx % 4 {
+                0 => (
+                    velox_core::AetherRezumeKind::Url,
+                    format!("https://example.com/page/{idx}"),
+                    None,
+                ),
+                1 => (
+                    velox_core::AetherRezumeKind::MediaTimestamp,
+                    format!("https://youtu.be/abc123_{idx}"),
+                    Some(120 + idx),
+                ),
+                2 => (
+                    velox_core::AetherRezumeKind::TextNote,
+                    format!("Note line 1\nLine 2 #{idx}"),
+                    None,
+                ),
+                _ => (
+                    velox_core::AetherRezumeKind::FilePath,
+                    format!("Documents/report_{idx}.pdf"),
+                    None,
+                ),
+            };
+            rezume_items.push(IpcRezumeItem {
+                handoff_id: format!("rez-{idx}"),
+                kind,
+                title: format!("Item #{idx}"),
+                payload,
+                position_secs: pos,
+                source_device: "Pixel-9".to_owned(),
+            });
+        }
+        write_rezume_inbox_ipc(&base, &rezume_items).expect("write rezume inbox");
+        let loaded_rez = read_rezume_inbox_ipc(&base);
+        assert_eq!(loaded_rez.len(), 10);
+        assert_eq!(loaded_rez[0], rezume_items[0]);
+        assert_eq!(loaded_rez[9], rezume_items[9]);
+
+        let big_rez = "z".repeat(MAX_REZUME_INBOX_IPC_BYTES + 64);
+        std::fs::write(base.join(REZUME_INBOX_FILENAME), big_rez.as_bytes())
+            .expect("write oversized rezume inbox");
+        assert!(read_rezume_inbox_ipc(&base).is_empty());
+        std::fs::write(base.join(REZUME_INBOX_FILENAME), b"[{\"handoff_id\":\"x\"}]")
+            .expect("write corrupt rezume inbox");
+        assert!(read_rezume_inbox_ipc(&base).is_empty());
+
+        // 4. ReZume push request: rejects unsafe URL & traversal, roundtrips valid, consumes once.
+        assert!(write_rezume_push_request(
+            &base,
+            &IpcRezumeItem {
+                handoff_id: "bad-url".to_owned(),
+                kind: velox_core::AetherRezumeKind::Url,
+                title: "Bad".to_owned(),
+                payload: "javascript:alert(1)".to_owned(),
+                position_secs: None,
+                source_device: "PC".to_owned(),
+            }
+        )
+        .is_err());
+        assert!(write_rezume_push_request(
+            &base,
+            &IpcRezumeItem {
+                handoff_id: "bad-path".to_owned(),
+                kind: velox_core::AetherRezumeKind::FilePath,
+                title: "Bad".to_owned(),
+                payload: "../secret.key".to_owned(),
+                position_secs: None,
+                source_device: "PC".to_owned(),
+            }
+        )
+        .is_err());
+        let push_item = IpcRezumeItem {
+            handoff_id: "push-42".to_owned(),
+            kind: velox_core::AetherRezumeKind::MediaTimestamp,
+            title: "Demo Video".to_owned(),
+            payload: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            position_secs: Some(95),
+            source_device: "Gaming-PC".to_owned(),
+        };
+        write_rezume_push_request(&base, &push_item).expect("write rezume push");
+        assert!(poll_rezume_push_event());
+        assert_eq!(take_rezume_push_request(&base), Some(push_item.clone()));
+        assert!(take_rezume_push_request(&base).is_none());
+
+        let big_rez_push = "w".repeat(MAX_REZUME_PUSH_IPC_BYTES + 64);
+        std::fs::write(base.join(REZUME_PUSH_FILENAME), big_rez_push.as_bytes())
+            .expect("write oversized rezume push");
+        assert!(take_rezume_push_request(&base).is_none());
+
+        // 5. `clear_pending_session_ipc_files` removes all 4 new IPC files cleanly.
+        write_notifications_inbox_ipc(&base, &notifs[..1]).expect("reseed notifs");
+        write_notification_action_request(
+            &base,
+            &IpcNotificationAction {
+                notification_id: "n-clean".to_owned(),
+                dismiss: true,
+                reply_text: None,
+            },
+        )
+        .expect("reseed notif action");
+        write_rezume_inbox_ipc(&base, &rezume_items[..1]).expect("reseed rezume inbox");
+        write_rezume_push_request(&base, &push_item).expect("reseed rezume push");
+        clear_pending_session_ipc_files(&base);
+        for fname in [
+            NOTIFICATIONS_INBOX_FILENAME,
+            NOTIFICATION_ACTION_FILENAME,
+            REZUME_INBOX_FILENAME,
+            REZUME_PUSH_FILENAME,
         ] {
             assert!(
                 !base.join(fname).exists(),

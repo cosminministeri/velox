@@ -9,7 +9,7 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
 | **Sprint 1** | **UI Windows "Griglia Parsec × Aether Glass" (`ui_d2d.rs` + `tray.rs`) + Estensione Schema Protocollo Condiviso** (varianti tipizzate e versionate backward-compatible per `Clipboard`, `FileTransfer`, `MediaControl`, `Telemetry`, `RemoteInput`, `Kvm`, `Rezume`, `Notification` + unit test) | `DONE` |
 | **Sprint 2** | **Fase 1:** Clipboard Sync bidirezionale + cronologia, Drag & Drop File sulle card con progress bar, Media & Volume Control da telefono | `DONE` |
 | **Sprint 3** | **Fase 2:** Floating Toolbar a scomparsa sullo streaming, Telemetria live (batteria/ping/rete + WoL), modalità Android Touchpad / Telecomando / Gamepad senza video | `DONE` |
-| **Sprint 4** | **Fase 3:** KVM multi-monitor (edge switching), ReZume (handoff link/contenuti), bridge Notifiche Android → Windows | `PENDING` |
+| **Sprint 4** | **Fase 3:** KVM multi-monitor (edge switching), ReZume (handoff link/contenuti), bridge Notifiche Android → Windows | `DONE` |
 | **Sprint 5** | **Parità UI Android Aether Glass (Jetpack Compose)** + fix completo CI GitHub Actions (Rust/Android) | `PENDING` |
 
 ---
@@ -78,3 +78,24 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
   - `StreamScreen.kt`: Floating Toolbar Aether/Fluent Glass top-center a scomparsa (`3.5s` → handle `52×6.dp`, `displayCutout` + `safeDrawing`) con switch 1-tap verso `Controller`.
   - Nuovo `RemoteControllerScreen.kt` + `MainActivity.kt` + `ActiveClientSession.kt`: switch istantaneo senza disconnessione QUIC (preservato anche durante roaming auto-reconnect), 3 modalità native **Touchpad** (multi-touch + `Click SX`/`DX` con rilascio su `ON_PAUSE`/`ON_STOP`), **Telecomando** (D-Pad circolare + `OK`, Media & Volume PC live con throttling/snap, 2-tap `Blocca`/`Sospendi PC`), **Gamepad** (Xbox 360 virtuale multi-touch `0x47` con stick LS/RS + D-Pad + ABXY + LT/LB/RT/RB + rumble reale + neutralizzazione garantita su `ON_PAUSE`/`ON_STOP`/dispose).
 - **Audit Chiusura Sprint 3 (`PASS`):** `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace` (`438/438` PASS), `scripts/build-android-ffi.ps1` + Gradle `:app:assembleDebug :app:lintDebug` (`BUILD SUCCESSFUL`, 0 errori), Audit Ostile (chiusi 2 `[ALTO]` + 1 `[MEDIO]`), deploy live `Velox.exe` + verifica visiva Dashboard (`● Online · 56 ms · TS`, `[::]:47984` e `0.0.0.0:47986` attivi).
+
+---
+
+## Dettaglio Sprint 4 (Completato & Auditato)
+
+- **Core Transport (`crates/core/src/transport.rs`):**
+  - Cablati gli ultimi 3 canali Aether v2 (`KvmV2` tag `30`, `RezumeV2` tag `31`, `NotificationV2` tag `32`) su `QuicHostServer` e `QuicClientSession` con gate `ViewOnly`, validazione anti-DoS e rate-limit per client (`300ms` ReZume, `150ms` Notifiche). Zero varianti Aether differite rimaste.
+- **Host Windows KVM Multi-Monitor, ReZume & Notification IPC (`crates/host-windows/src/{kvm.rs, service.rs, lib.rs}`):**
+  - `kvm.rs`: supporto multi-monitor completo (`outer_desktop_edge_cross_allowed`, `KvmEdgeState::on_mouse_move_monitors`, `EnumDisplayMonitors` con primario a indice `0`, zero falsi trigger sulle cornici interne tra monitor orizzontali/verticali/sfalsati, restore esatto sul monitor di uscita) + trasmissione `KvmV2` (`TopologySync`/`EdgeEnter`/`WarpCursor`/`EdgeExit`).
+  - `service.rs`: 4 nuovi canali IPC blindati `SYSTEM+Admins` anti-reparse (`notifications_inbox.json`, `notification_action.json` + `Global\VeloxNotificationAction`, `rezume_inbox.json`, `rezume_push.json` + `Global\VeloxRezumePush`) registrati in `SECRET_FILES` e `clear_pending_session_ipc_files`.
+  - `lib.rs`: `KvmV2` cursor warp fisico (`compute_kvm_warp_cursor_coords`), `RezumeV2` (inbox cap 10, `build_rezume_open_url` con gestione `?t=`/`&t=` prima di `#fragment` + `execute_remote_open_url` Medium Integrity + audit log + sanitizzazione Bidi su `TextNote`), `NotificationV2` (inbox cap 25 con ownership strict per `client_id`: `QuickReply` e `Dismissed` instradati solo al client proprietario senza broadcast multi-client, anti-spoof cross-client e pruning automatico su disconnect parziale/totale).
+- **Dashboard Windows Notifiche/ReZume & Viewer (`ui_d2d.rs`, `tray.rs`, `i18n/*`, `crates/client-windows`):**
+  - Sidebar snella invariata a 4 voci con pallino blu Aether discreto su `Appunti` quando ci sono notifiche Android attive; sotto-schede segmentate **`Appunti | Notifiche (N)`** dentro `NavView::Clipboard`.
+  - Sotto-scheda `Appunti`: pillola **`ReZume →`** su ogni clip con client connesso + sezione **`REZUME RICEVUTI`** (`Apri` con preservazione `MediaTimestamp` `?t=<secs>` off-UI-thread, `Copia`).
+  - Sotto-scheda `Notifiche`: card notifiche Android sanitizzate (`app_name`, `source_device`, titolo/corpo, **`Rispondi`** tramite modale Direct2D Aether Glass `QuickReplyNotification`, **`Ignora`** sincronizzato), polling IPC strettamente Quiet-When-Idle su `file_mtime_stamp`, e Windows Tray Balloon rate-limited `>= 3s`.
+  - Viewer Windows: gestione completa di `KvmV2`, `RezumeV2` (toast + cronologia appunti nel rispetto di `ViewOnly`) e `NotificationV2`.
+- **UniFFI & Android (`crates/core-ffi`, `client-android`):**
+  - Esposti `FfiAetherRezumeKind`/`FfiAetherRezumeHandoff`/`FfiAetherNotificationAction`/`FfiAetherNotificationBridge`, callback e metodi su `VeloxClientHandle`; `.so` ARM64 e `velox_core_ffi.kt` rigenerati.
+  - Nuovo `VeloxNotificationListenerService.kt` + `VeloxNotificationBridgeBus`: opt-in privacy-first (default `false` in `Impostazioni → Generale`), `O(1)` `0%` CPU/batteria a riposo, filtri anti-ongoing/foreground/group-summary/`VISIBILITY_SECRET`/self, esecuzione nativa `DISMISSED` (`cancelNotification`) e `QUICK_REPLY` (`RemoteInput` `PendingIntent` con priorità `SEMANTIC_ACTION_REPLY`).
+  - ReZume bidirezionale Android: `Apri su PC` + Android Share Sheet `ACTION_SEND` (`RezumeV2(URL)` con fallback `v0.22.0`), banner flottante `IncomingRezumeBanner` (`Apri`/`×`, zero auto-apertura silenziosa) per URL dal PC e copia sicura su Main Looper per `TEXT_NOTE`.
+- **Audit Chiusura Sprint 4 (`PASS`):** `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace` (`450/450` PASS), Gradle `:app:assembleDebug :app:lintDebug` (0 errori), Audit Ostile (chiusi 1 `[ALTO]` isolamento `client_id` su `QuickReply`/`Dismissed` + 2 `[MEDIO]` sanitizzazione `TextNote` host e preservazione `MediaTimestamp` su `OpenRezumeItem`).

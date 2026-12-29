@@ -42,9 +42,10 @@ use velox_core::file_sync::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    decode_message, encode_message, AetherDeviceTelemetry, AetherNetworkKind, AndroidAction,
-    ChromaMode, ClipboardPayload, CodecId, ControlMessage, InputEvent, MediaKind, PlatformKind,
-    ProtocolError, ResolutionRequestMode, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
+    decode_message, encode_message, validate_safe_http_url, AetherDeviceTelemetry,
+    AetherNetworkKind, AetherRezumeHandoff, AetherRezumeKind, AndroidAction, ChromaMode,
+    ClipboardPayload, CodecId, ControlMessage, InputEvent, MediaKind, PlatformKind, ProtocolError,
+    ResolutionRequestMode, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
 };
 use velox_core::security::{normalize_fingerprint, parse_extended_pairing_uri, SecurityError};
 use velox_core::settings::GraphicsEngine;
@@ -3814,6 +3815,48 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                             );
                             None
                         }
+                        Some(ClientEvent::KvmV2(ctrl)) => {
+                            tracing::debug!(
+                                action = ?ctrl.action,
+                                edge = ?ctrl.edge,
+                                display_index = ctrl.display_index,
+                                monitor_count = ctrl.monitor_count,
+                                norm_pos = ctrl.norm_pos,
+                                "received KvmV2 multi-monitor topology/edge control update"
+                            );
+                            None
+                        }
+                        Some(ClientEvent::RezumeV2(handoff)) => {
+                            tracing::debug!(
+                                handoff_id = %handoff.handoff_id,
+                                kind = ?handoff.kind,
+                                source = %handoff.source_device,
+                                position_secs = ?handoff.position_secs,
+                                "received RezumeV2 continuity handoff from host"
+                            );
+                            let outcome =
+                                process_incoming_rezume_v2(&handoff, supports_clipboard);
+                            if let Some(clip_text) = outcome.clipboard_text {
+                                pump_window.enqueue_remote_clipboard_text_v2(
+                                    clip_text,
+                                    outcome.source_device,
+                                );
+                            }
+                            if let Some(toast) = outcome.toast {
+                                pump_window.set_file_transfer_toast(toast);
+                            }
+                            None
+                        }
+                        Some(ClientEvent::NotificationV2(notif)) => {
+                            tracing::debug!(
+                                notification_id = %notif.notification_id,
+                                action = ?notif.action,
+                                app_name = %notif.app_name,
+                                package_name = %notif.package_name,
+                                "received NotificationV2 bridge event from host"
+                            );
+                            None
+                        }
                     }
                 }
             };
@@ -4284,6 +4327,141 @@ where
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RezumeClientOutcome {
+    clipboard_text: Option<String>,
+    source_device: Option<String>,
+    toast: Option<String>,
+}
+
+fn sanitize_rezume_label(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new();
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        );
+        if ch.is_control() || is_bidi {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() && !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            last_was_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_rezume_position(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Processes an incoming Aether v2 ReZume handoff (`ClientEvent::RezumeV2`) safely:
+/// - Validates HTTP(S) URLs strictly via `validate_safe_http_url` (never auto-opens on ViewOnly
+///   or without explicit user click in Clipboard History).
+/// - Inserts validated `Url`, `MediaTimestamp` (with safe HTTP(S) URL), and `TextNote` into the
+///   viewer's `clipboard_history` when `supports_clipboard` is enabled.
+/// - Emits a sanitized bilingual overlay toast so the user can open links in 1 click.
+fn process_incoming_rezume_v2(
+    handoff: &AetherRezumeHandoff,
+    supports_clipboard: bool,
+) -> RezumeClientOutcome {
+    let source = {
+        let clean = sanitize_rezume_label(&handoff.source_device, 32);
+        (!clean.is_empty()).then_some(clean)
+    };
+    match handoff.kind {
+        AetherRezumeKind::Url | AetherRezumeKind::MediaTimestamp => {
+            let Ok(safe_url) = validate_safe_http_url(&handoff.payload) else {
+                tracing::debug!(
+                    handoff_id = %handoff.handoff_id,
+                    kind = ?handoff.kind,
+                    "ignoring RezumeV2 handoff without safe HTTP(S) URL"
+                );
+                return RezumeClientOutcome::default();
+            };
+            if !supports_clipboard {
+                let toast = match source.as_deref() {
+                    Some(src) => pick(
+                        format!("ReZume da {src} (Solo Vista): apertura disattivata"),
+                        format!("ReZume from {src} (View-Only): open disabled"),
+                    ),
+                    None => tr("ReZume ricevuto (Solo Vista): apertura disattivata").to_owned(),
+                };
+                return RezumeClientOutcome {
+                    clipboard_text: None,
+                    source_device: None,
+                    toast: Some(toast),
+                };
+            }
+            let pos_suffix = handoff
+                .position_secs
+                .map(|s| format!(" ({})", format_rezume_position(s)))
+                .unwrap_or_default();
+            let toast = match source.as_deref() {
+                Some(src) => pick(
+                    format!("ReZume da {src}{pos_suffix}: link pronto in Appunti"),
+                    format!("ReZume from {src}{pos_suffix}: link ready in Clipboard"),
+                ),
+                None if !pos_suffix.is_empty() => pick(
+                    format!("ReZume{pos_suffix}: link pronto in Cronologia Appunti"),
+                    format!("ReZume{pos_suffix}: link ready in Clipboard History"),
+                ),
+                None => tr("ReZume: link pronto in Cronologia Appunti").to_owned(),
+            };
+            RezumeClientOutcome {
+                clipboard_text: Some(safe_url),
+                source_device: source,
+                toast: Some(toast),
+            }
+        }
+        AetherRezumeKind::TextNote => {
+            if !supports_clipboard || handoff.payload.trim().is_empty() {
+                return RezumeClientOutcome::default();
+            }
+            let toast = match source.as_deref() {
+                Some(src) => pick(
+                    format!("ReZume da {src}: nota aggiunta agli Appunti"),
+                    format!("ReZume from {src}: note added to Clipboard"),
+                ),
+                None => tr("ReZume: nota aggiunta in Cronologia Appunti").to_owned(),
+            };
+            RezumeClientOutcome {
+                clipboard_text: Some(handoff.payload.clone()),
+                source_device: source,
+                toast: Some(toast),
+            }
+        }
+        AetherRezumeKind::FilePath => RezumeClientOutcome::default(),
     }
 }
 
@@ -6041,5 +6219,90 @@ mod tests {
                 "from_drop=true must reject unsafe/sensitive path: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn rezume_v2_handler_validates_urls_and_respects_view_only_and_text_notes() {
+        let url_handoff = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rz-1".to_owned(),
+            kind: AetherRezumeKind::Url,
+            title: "Docs".to_owned(),
+            payload: "https://example.com/guide".to_owned(),
+            position_secs: None,
+            source_device: "Pixel 9".to_owned(),
+        };
+
+        // FullControl / clipboard enabled: enqueues safe URL into clipboard history + toast.
+        let full = process_incoming_rezume_v2(&url_handoff, true);
+        assert_eq!(
+            full.clipboard_text.as_deref(),
+            Some("https://example.com/guide")
+        );
+        assert_eq!(full.source_device.as_deref(), Some("Pixel 9"));
+        assert!(full.toast.as_deref().is_some_and(|t| t.contains("ReZume")));
+
+        // ViewOnly (`supports_clipboard = false`): never enqueues clipboard or auto-opens.
+        let view_only = process_incoming_rezume_v2(&url_handoff, false);
+        assert!(view_only.clipboard_text.is_none());
+        assert!(view_only.toast.is_some());
+
+        // Unsafe URL is strictly rejected.
+        let mut unsafe_url = url_handoff.clone();
+        unsafe_url.payload = "javascript:alert(1)".to_owned();
+        let rejected = process_incoming_rezume_v2(&unsafe_url, true);
+        assert!(rejected.clipboard_text.is_none());
+        assert!(rejected.toast.is_none());
+
+        // MediaTimestamp with valid HTTPS URL includes formatted timestamp in toast.
+        let media = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rz-2".to_owned(),
+            kind: AetherRezumeKind::MediaTimestamp,
+            title: "Demo Video".to_owned(),
+            payload: "https://youtu.be/abc123".to_owned(),
+            position_secs: Some(125),
+            source_device: "Pixel 9".to_owned(),
+        };
+        let media_out = process_incoming_rezume_v2(&media, true);
+        assert_eq!(
+            media_out.clipboard_text.as_deref(),
+            Some("https://youtu.be/abc123")
+        );
+        assert!(media_out.toast.as_deref().is_some_and(|t| t.contains("02:05")));
+
+        // TextNote adds to clipboard history when clipboard is supported, ignored on ViewOnly.
+        let note = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rz-3".to_owned(),
+            kind: AetherRezumeKind::TextNote,
+            title: "Appunto".to_owned(),
+            payload: "Ricorda la build release".to_owned(),
+            position_secs: None,
+            source_device: "Workstation".to_owned(),
+        };
+        let note_ok = process_incoming_rezume_v2(&note, true);
+        assert_eq!(
+            note_ok.clipboard_text.as_deref(),
+            Some("Ricorda la build release")
+        );
+        assert!(note_ok.toast.is_some());
+        let note_vo = process_incoming_rezume_v2(&note, false);
+        assert!(note_vo.clipboard_text.is_none());
+        assert!(note_vo.toast.is_none());
+
+        // FilePath never auto-opens or pollutes clipboard.
+        let fp = AetherRezumeHandoff {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            handoff_id: "rz-4".to_owned(),
+            kind: AetherRezumeKind::FilePath,
+            title: "secret".to_owned(),
+            payload: r"C:\Windows\System32\calc.exe".to_owned(),
+            position_secs: None,
+            source_device: "Remote".to_owned(),
+        };
+        let fp_out = process_incoming_rezume_v2(&fp, true);
+        assert!(fp_out.clipboard_text.is_none());
+        assert!(fp_out.toast.is_none());
     }
 }

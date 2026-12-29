@@ -438,7 +438,8 @@ mod platform {
     };
     use windows::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, Shell_NotifyIconW, HDROP,
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
@@ -477,8 +478,8 @@ mod platform {
         ScannedBundle,
     };
     use velox_core::protocol::{
-        validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl, CodecId,
-        ControlMessage, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION,
+        validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl,
+        AetherRezumeKind, CodecId, ControlMessage, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION,
     };
     use velox_core::PROTOCOL_VERSION;
 
@@ -500,22 +501,28 @@ mod platform {
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
     use crate::service::{
-        ApprovalDecisionKind, HostFilePushRequest, PendingApprovalDecision, PendingApprovalRequest,
-        CLIPBOARD_HISTORY_IPC_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME,
+        read_notifications_inbox_ipc, read_rezume_inbox_ipc, write_notification_action_request,
+        write_rezume_push_request, ApprovalDecisionKind, HostFilePushRequest,
+        IpcBridgedNotification, IpcNotificationAction, IpcRezumeItem, PendingApprovalDecision,
+        PendingApprovalRequest, CLIPBOARD_HISTORY_IPC_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
+        PENDING_FRIEND_REQUESTS_FILENAME, REZUME_INBOX_FILENAME,
     };
     use crate::telemetry::{classify_peer_network_kind, network_kind_badge_label};
     use crate::ui_d2d::{
-        compute_clipboard_max_scroll, compute_home_max_scroll, compute_settings_max_scroll,
-        device_card_index_at_point, hit_test, peer_name_matches_active, search_box_rect,
-        search_edit_box_dip, window_controls_rect, CardTransferVm, ClipboardEntryVm,
-        CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
-        GuestInviteVm, HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
-        PendingApprovalVm, PendingCloudFriendVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H,
-        DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
-        MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
-        MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
-        RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
-        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, TITLEBAR_H,
+        compute_clipboard_tab_max_scroll, compute_home_max_scroll,
+        compute_notifications_max_scroll, compute_settings_max_scroll, device_card_index_at_point,
+        hit_test, peer_name_matches_active, search_box_rect, search_edit_box_dip,
+        window_controls_rect, BridgedNotificationVm, CardTransferVm, ClipboardEntryVm,
+        ClipboardSubTab, CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm,
+        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, HomeScrollMetrics,
+        ModalHit, ModalRenderVm, ModalVmKind, NavView, PendingApprovalVm, PendingCloudFriendVm,
+        RezumeItemVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H, DASHBOARD_MIN_H,
+        DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W,
+        MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_QUICK_REPLY_H,
+        MODAL_QUICK_REPLY_W, MODAL_RENAME_H, MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W,
+        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT,
+        RECT_MODAL_MANUAL_PIN, RECT_MODAL_MANUAL_TARGET, RECT_MODAL_QUICK_REPLY_INPUT,
+        RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, TITLEBAR_H,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -2926,13 +2933,23 @@ mod platform {
         selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
         optional_drivers_status: String,
         grid_scroll_y: f32,
+        clipboard_sub_tab: ClipboardSubTab,
         clipboard_history: ClipboardHistory,
         clipboard_scroll_y: f32,
+        notifications_scroll_y: f32,
         clipboard_feedback: String,
         clipboard_feedback_is_err: bool,
         last_clipboard_ipc_stamp: Option<(u64, std::time::SystemTime)>,
         last_self_copied_clip: Option<(String, Instant)>,
         had_active_clients_for_clipboard: bool,
+        bridged_notifications: Vec<IpcBridgedNotification>,
+        last_notifications_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        seen_notification_ids: HashSet<String>,
+        dismissed_notification_ids: HashSet<String>,
+        last_notification_balloon_at: Option<Instant>,
+        rezume_items: Vec<IpcRezumeItem>,
+        last_rezume_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        had_active_clients_for_aether_inbox: bool,
         card_transfers: HashMap<String, CardTransferState>,
         ipc_file_push_active: bool,
         ipc_file_push_target_key: Option<String>,
@@ -3116,6 +3133,202 @@ mod platform {
         let copy_len = tooltip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tooltip[..copy_len]);
         if let Some(last) = nid.szTip.last_mut() {
+            *last = 0;
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    const NOTIFICATION_BALLOON_COOLDOWN: Duration = Duration::from_secs(3);
+    const MAX_SEEN_NOTIFICATION_IDS: usize = 256;
+
+    fn sanitize_single_line_ui_text(raw: &str, max_chars: usize) -> String {
+        let mut cleaned = String::new();
+        let mut last_was_space = false;
+        for ch in raw.chars() {
+            let is_bidi = matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+            if ch.is_control() || is_bidi {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !cleaned.is_empty() && !last_was_space {
+                    cleaned.push(' ');
+                    last_was_space = true;
+                }
+            } else {
+                cleaned.push(ch);
+                last_was_space = false;
+            }
+        }
+        let trimmed = cleaned.trim();
+        let mut out = String::new();
+        for (idx, ch) in trimmed.chars().enumerate() {
+            if idx >= max_chars {
+                out.push('…');
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+        if raw.len() <= max_bytes {
+            return raw.to_owned();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].to_owned()
+    }
+
+    fn sanitize_multiline_payload(raw: &str, max_bytes: usize) -> String {
+        let filtered: String = raw
+            .chars()
+            .filter(|ch| {
+                let is_bidi = matches!(
+                    *ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                );
+                !is_bidi && (!ch.is_control() || matches!(*ch, '\n' | '\r' | '\t'))
+            })
+            .collect();
+        truncate_utf8_bytes(&filtered, max_bytes)
+    }
+
+    fn derive_rezume_url_title(safe_url: &str) -> String {
+        let without_scheme = safe_url
+            .strip_prefix("https://")
+            .or_else(|| safe_url.strip_prefix("http://"))
+            .unwrap_or(safe_url);
+        let clean = sanitize_single_line_ui_text(without_scheme, 48);
+        let candidate = if clean.is_empty() {
+            "Link".to_owned()
+        } else {
+            clean
+        };
+        truncate_utf8_bytes(&candidate, 120)
+    }
+
+    fn build_ipc_rezume_item_from_clip(
+        entry_id: u64,
+        text: &str,
+        device_name: &str,
+        now_unix: u64,
+    ) -> Result<IpcRezumeItem, &'static str> {
+        let source_clean = sanitize_single_line_ui_text(device_name, 48);
+        let source_device = truncate_utf8_bytes(
+            if source_clean.is_empty() {
+                "Windows PC"
+            } else {
+                &source_clean
+            },
+            64,
+        );
+        let handoff_id = format!("rz-{now_unix}-{entry_id}");
+        if let Ok(safe_url) = validate_safe_http_url(text) {
+            return Ok(IpcRezumeItem {
+                handoff_id,
+                kind: AetherRezumeKind::Url,
+                title: derive_rezume_url_title(&safe_url),
+                payload: safe_url,
+                position_secs: None,
+                source_device,
+            });
+        }
+        let payload = sanitize_multiline_payload(text.trim(), 4096);
+        if payload.is_empty() {
+            return Err("empty clipboard entry");
+        }
+        let preview_title = sanitize_single_line_ui_text(&payload, 48);
+        let title = truncate_utf8_bytes(
+            if preview_title.is_empty() {
+                tr("Appunto")
+            } else {
+                &preview_title
+            },
+            120,
+        );
+        Ok(IpcRezumeItem {
+            handoff_id,
+            kind: AetherRezumeKind::TextNote,
+            title,
+            payload,
+            position_secs: None,
+            source_device,
+        })
+    }
+
+    fn build_notification_balloon_strings(notif: &IpcBridgedNotification) -> (String, String) {
+        let app = sanitize_single_line_ui_text(&notif.app_name, 36);
+        let title_hdr = if app.is_empty() {
+            format!("{} · Velox", tr("Notifica Android"))
+        } else {
+            format!("{app} · Velox")
+        };
+        let n_title = sanitize_single_line_ui_text(&notif.title, 72);
+        let n_body = sanitize_single_line_ui_text(&notif.body, 140);
+        let body_txt = match (n_title.is_empty(), n_body.is_empty()) {
+            (false, false) => format!("{n_title}: {n_body}"),
+            (false, true) => n_title,
+            (true, false) => n_body,
+            (true, true) => tr("Nuova notifica dal telefono").to_owned(),
+        };
+        (
+            sanitize_single_line_ui_text(&title_hdr, 58),
+            sanitize_single_line_ui_text(&body_txt, 196),
+        )
+    }
+
+    fn should_emit_notification_balloon(
+        window_visible_active: bool,
+        active_view: NavView,
+        clipboard_sub_tab: ClipboardSubTab,
+        last_balloon_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if window_visible_active
+            && active_view == NavView::Clipboard
+            && clipboard_sub_tab == ClipboardSubTab::Notifications
+        {
+            return false;
+        }
+        last_balloon_at.is_none_or(|t| now.saturating_duration_since(t) >= NOTIFICATION_BALLOON_COOLDOWN)
+    }
+
+    unsafe fn show_tray_notification_balloon(hwnd: HWND, title: &str, body: &str) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..NOTIFYICONDATAW::default()
+        };
+        let title_w = encode_wide_null(title);
+        let tlen = title_w.len().min(nid.szInfoTitle.len());
+        nid.szInfoTitle[..tlen].copy_from_slice(&title_w[..tlen]);
+        if let Some(last) = nid.szInfoTitle.last_mut() {
+            *last = 0;
+        }
+        let body_w = encode_wide_null(body);
+        let blen = body_w.len().min(nid.szInfo.len());
+        nid.szInfo[..blen].copy_from_slice(&body_w[..blen]);
+        if let Some(last) = nid.szInfo.last_mut() {
             *last = 0;
         }
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -3999,6 +4212,139 @@ mod platform {
             clamp_dashboard_scrolls(ctx);
         }
         purged
+    }
+
+    /// Quiet-When-Idle IPC synchronization for Android Bridged Notifications (`notifications_inbox.json`)
+    /// and ReZume Handoffs (`rezume_inbox.json`):
+    /// - When `active_client_count == 0`: **zero** disk reads and **zero** repaints; on `>0 -> 0`
+    ///   transition clears both in-RAM lists immediately (clearing the sidebar unread dot).
+    /// - When `active_client_count > 0`: strictly gated on `file_mtime_stamp` (`size + mtime`),
+    ///   so unchanged files trigger **0 JSON reads and 0 repaints**.
+    /// - Returns `(needs_repaint, optional_tray_balloon)` where `optional_tray_balloon` is rate-limited
+    ///   (`>= 3s`) and suppressed whenever the Dashboard is already visible on the `Notifiche` sub-tab.
+    fn sync_aether_inboxes_session_lifecycle(
+        ctx: &DashboardContext,
+        active_client_count: usize,
+        window_visible_active: bool,
+        force: bool,
+    ) -> (bool, Option<(String, String)>) {
+        if active_client_count == 0 {
+            let should_clear = {
+                let mut st = ctx.state.borrow_mut();
+                let was = st.had_active_clients_for_aether_inbox;
+                st.had_active_clients_for_aether_inbox = false;
+                was
+            };
+            if !should_clear {
+                return (false, None);
+            }
+            let had_data = {
+                let mut st = ctx.state.borrow_mut();
+                let had = !st.bridged_notifications.is_empty() || !st.rezume_items.is_empty();
+                st.bridged_notifications.clear();
+                st.rezume_items.clear();
+                st.seen_notification_ids.clear();
+                st.dismissed_notification_ids.clear();
+                st.last_notifications_ipc_stamp = None;
+                st.last_rezume_ipc_stamp = None;
+                st.notifications_scroll_y = 0.0;
+                had
+            };
+            if had_data {
+                clamp_dashboard_scrolls(ctx);
+            }
+            return (had_data, None);
+        }
+
+        ctx.state.borrow_mut().had_active_clients_for_aether_inbox = true;
+        let notif_path = ctx.config.config_dir.join(NOTIFICATIONS_INBOX_FILENAME);
+        let rezume_path = ctx.config.config_dir.join(REZUME_INBOX_FILENAME);
+        let notif_stamp = file_mtime_stamp(&notif_path);
+        let rezume_stamp = file_mtime_stamp(&rezume_path);
+
+        let (notif_changed, rezume_changed) = {
+            let st = ctx.state.borrow();
+            (
+                force || notif_stamp != st.last_notifications_ipc_stamp,
+                force || rezume_stamp != st.last_rezume_ipc_stamp,
+            )
+        };
+        if !notif_changed && !rezume_changed {
+            return (false, None);
+        }
+
+        let fresh_notifs = notif_changed.then(|| read_notifications_inbox_ipc(&ctx.config.config_dir));
+        let fresh_rezume = rezume_changed.then(|| read_rezume_inbox_ipc(&ctx.config.config_dir));
+
+        let mut dirty = false;
+        let mut balloon: Option<(String, String)> = None;
+        let now = Instant::now();
+
+        {
+            let mut st = ctx.state.borrow_mut();
+            if let Some(raw_notifs) = fresh_notifs {
+                st.last_notifications_ipc_stamp = notif_stamp;
+                // Prune dismissed & seen IDs that are no longer present in the host inbox.
+                let active_ids: HashSet<&str> = raw_notifs
+                    .iter()
+                    .map(|n| n.notification_id.as_str())
+                    .collect();
+                st.dismissed_notification_ids
+                    .retain(|id| active_ids.contains(id.as_str()));
+                if st.seen_notification_ids.len() >= MAX_SEEN_NOTIFICATION_IDS {
+                    st.seen_notification_ids
+                        .retain(|id| active_ids.contains(id.as_str()));
+                }
+
+                let filtered: Vec<IpcBridgedNotification> = raw_notifs
+                    .into_iter()
+                    .filter(|n| !st.dismissed_notification_ids.contains(&n.notification_id))
+                    .collect();
+
+                let mut newest_unseen: Option<&IpcBridgedNotification> = None;
+                for n in &filtered {
+                    if !st.seen_notification_ids.contains(&n.notification_id) {
+                        if newest_unseen.is_none() {
+                            newest_unseen = Some(n);
+                        }
+                        st.seen_notification_ids.insert(n.notification_id.clone());
+                    }
+                }
+
+                if let Some(unseen) = newest_unseen {
+                    if should_emit_notification_balloon(
+                        window_visible_active,
+                        st.active_view,
+                        st.clipboard_sub_tab,
+                        st.last_notification_balloon_at,
+                        now,
+                    ) {
+                        st.last_notification_balloon_at = Some(now);
+                        balloon = Some(build_notification_balloon_strings(unseen));
+                    }
+                }
+
+                if st.bridged_notifications != filtered {
+                    st.bridged_notifications = filtered;
+                    dirty = true;
+                }
+            }
+
+            if let Some(items) = fresh_rezume {
+                st.last_rezume_ipc_stamp = rezume_stamp;
+                if st.rezume_items != items {
+                    st.rezume_items = items;
+                    if st.active_view == NavView::Clipboard {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        if dirty {
+            clamp_dashboard_scrolls(ctx);
+        }
+        (dirty, balloon)
     }
 
     /// Quiet-When-Idle SMTC Now Playing publisher:
@@ -6840,7 +7186,7 @@ mod platform {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     enum ModalKind {
         RenameDevice,
         RenameSavedFriend,
@@ -6849,6 +7195,11 @@ mod platform {
         InviteFriend,
         AddFriend,
         EditUsername,
+        QuickReplyNotification {
+            notification_id: String,
+            app_name: String,
+            title: String,
+        },
     }
 
     enum ModalOutcome {
@@ -6863,6 +7214,10 @@ mod platform {
         SendFriendRequest(String),
         UsernameUpdated(String),
         SignalingUpdated(Option<String>),
+        QuickReplySubmitted {
+            notification_id: String,
+            reply_text: String,
+        },
     }
 
     struct ModalUiState {
@@ -7022,6 +7377,38 @@ mod platform {
                         title: tr("Modifica Username Velox").to_owned(),
                         subtitle: sub,
                         extra_info: String::new(),
+                        selected_access: 0,
+                        feedback: st.feedback.0.clone(),
+                        feedback_is_err: st.feedback.1,
+                        focused_edit: st.focused_edit,
+                        hovered: st.hovered,
+                        pressed: st.pressed,
+                    }
+                }
+                ModalKind::QuickReplyNotification {
+                    ref app_name,
+                    ref title,
+                    ..
+                } => {
+                    let app_clean = sanitize_single_line_ui_text(app_name, 32);
+                    let hdr = if app_clean.is_empty() {
+                        tr("Risposta rapida").to_owned()
+                    } else {
+                        format!("{} · {app_clean}", tr("Rispondi"))
+                    };
+                    let sub = sanitize_single_line_ui_text(title, 72);
+                    ModalRenderVm {
+                        kind: ModalVmKind::QuickReplyNotification,
+                        title: hdr,
+                        subtitle: if sub.is_empty() {
+                            tr("Invia una risposta rapida alla notifica").to_owned()
+                        } else {
+                            sub
+                        },
+                        extra_info: tr(
+                            "La risposta viene inviata subito al telefono Android connesso.",
+                        )
+                        .to_owned(),
                         selected_access: 0,
                         feedback: st.feedback.0.clone(),
                         feedback_is_err: st.feedback.1,
@@ -7288,6 +7675,30 @@ mod platform {
                         }
                     }
                 }
+                ModalKind::QuickReplyNotification {
+                    ref notification_id,
+                    ..
+                } => {
+                    let raw_reply = read_window_text(mctx.edit_primary);
+                    let reply_text = sanitize_multiline_payload(raw_reply.trim(), 512);
+                    if reply_text.is_empty() {
+                        mctx.state.borrow_mut().feedback = (
+                            tr("Inserisci un messaggio di risposta.").to_owned(),
+                            true,
+                        );
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return;
+                    }
+                    {
+                        let mut st = mctx.state.borrow_mut();
+                        st.outcome = Some(ModalOutcome::QuickReplySubmitted {
+                            notification_id: notification_id.clone(),
+                            reply_text,
+                        });
+                        st.done = true;
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
             },
             ModalHit::SaveSignaling => {
                 let raw_sig = read_window_text(mctx.edit_secondary);
@@ -7442,6 +7853,11 @@ mod platform {
                         }
                         ModalKind::EditUsername
                             if dip_box_contains(RECT_MODAL_USERNAME_INPUT, dx, dy) =>
+                        {
+                            Some(mctx.edit_primary)
+                        }
+                        ModalKind::QuickReplyNotification { .. }
+                            if dip_box_contains(RECT_MODAL_QUICK_REPLY_INPUT, dx, dy) =>
                         {
                             Some(mctx.edit_primary)
                         }
@@ -7633,6 +8049,11 @@ mod platform {
                 MODAL_USERNAME_W,
                 MODAL_USERNAME_H,
             ),
+            ModalKind::QuickReplyNotification { .. } => (
+                tr("Risposta rapida — Velox"),
+                MODAL_QUICK_REPLY_W,
+                MODAL_QUICK_REPLY_H,
+            ),
         };
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let ex_style = WS_EX_DLGMODALFRAME;
@@ -7792,6 +8213,22 @@ mod platform {
                 ),
                 HWND::default(),
             ),
+            ModalKind::QuickReplyNotification { .. } => (
+                create_dark_edit(
+                    dlg,
+                    params.hinstance,
+                    params.dpi,
+                    dwm_backdrop_active,
+                    DarkEditSpec {
+                        box_dip: RECT_MODAL_QUICK_REPLY_INPUT,
+                        id: ID_MODAL_EDIT_PRIMARY,
+                        text: params.default_primary,
+                        font: params.gdi.font_ui,
+                        limit: 512,
+                    },
+                ),
+                HWND::default(),
+            ),
         };
 
         let init_focus_hwnd = if params.focus_secondary && !edit_secondary.0.is_null() {
@@ -7820,6 +8257,9 @@ mod platform {
                 Some((RECT_MODAL_ADD_SIG, true)),
             ),
             ModalKind::EditUsername => (Some((RECT_MODAL_USERNAME_INPUT, true)), None),
+            ModalKind::QuickReplyNotification { .. } => {
+                (Some((RECT_MODAL_QUICK_REPLY_INPUT, false)), None)
+            }
         };
 
         let d2d = D2dUiRenderer::new_with_backdrop(params.dpi, dwm_backdrop_active).ok();
@@ -7878,7 +8318,7 @@ mod platform {
                     continue;
                 }
                 if vk == VK_RETURN.0 {
-                    let hit = if params.kind == ModalKind::AddFriend
+                    let hit = if matches!(mctx.kind, ModalKind::AddFriend)
                         && !edit_secondary.0.is_null()
                         && msg.hwnd == edit_secondary
                     {
@@ -8218,13 +8658,23 @@ mod platform {
                 )
                 .to_owned(),
                 grid_scroll_y: 0.0,
+                clipboard_sub_tab: ClipboardSubTab::Clipboard,
                 clipboard_history: ClipboardHistory::new(),
                 clipboard_scroll_y: 0.0,
+                notifications_scroll_y: 0.0,
                 clipboard_feedback: String::new(),
                 clipboard_feedback_is_err: false,
                 last_clipboard_ipc_stamp: None,
                 last_self_copied_clip: None,
                 had_active_clients_for_clipboard: false,
+                bridged_notifications: Vec::new(),
+                last_notifications_ipc_stamp: None,
+                seen_notification_ids: HashSet::new(),
+                dismissed_notification_ids: HashSet::new(),
+                last_notification_balloon_at: None,
+                rezume_items: Vec::new(),
+                last_rezume_ipc_stamp: None,
+                had_active_clients_for_aether_inbox: false,
                 card_transfers: HashMap::new(),
                 ipc_file_push_active: false,
                 ipc_file_push_target_key: None,
@@ -8931,12 +9381,19 @@ mod platform {
             st.canvas_h,
         );
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set);
-        let max_clip = compute_clipboard_max_scroll(
+        let max_clip = compute_clipboard_tab_max_scroll(
             st.clipboard_history.len(),
+            st.rezume_items.len(),
             st.canvas_w,
             st.canvas_h,
         );
         st.clipboard_scroll_y = st.clipboard_scroll_y.clamp(0.0, max_clip);
+        let max_notif = compute_notifications_max_scroll(
+            st.bridged_notifications.len(),
+            st.canvas_w,
+            st.canvas_h,
+        );
+        st.notifications_scroll_y = st.notifications_scroll_y.clamp(0.0, max_notif);
     }
 
     unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
@@ -8994,6 +9451,7 @@ mod platform {
             let (active_count, _) = current_active_clients(ctx);
             if active_count > 0 {
                 let _ = merge_clipboard_history_from_ipc(ctx, true);
+                let _ = sync_aether_inboxes_session_lifecycle(ctx, active_count, true, true);
             }
             if ctx.state.borrow().clipboard_history.is_empty() {
                 if let Some(text) = read_local_clipboard_text_safe() {
@@ -9273,6 +9731,78 @@ mod platform {
                 })
                 .collect();
 
+            let rezume_items: Vec<RezumeItemVm> = st
+                .rezume_items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let source_clean = sanitize_single_line_ui_text(&item.source_device, 32);
+                    let source_label = if source_clean.is_empty() {
+                        tr("Dispositivo remoto").to_owned()
+                    } else {
+                        source_clean
+                    };
+                    let title_clean = sanitize_single_line_ui_text(&item.title, 64);
+                    let payload_clean = sanitize_single_line_ui_text(&item.payload, 96);
+                    let (title, payload_preview) = if title_clean.is_empty() {
+                        (payload_clean, String::new())
+                    } else if title_clean == payload_clean {
+                        (title_clean, String::new())
+                    } else {
+                        (title_clean, payload_clean)
+                    };
+                    let time_label = item
+                        .position_secs
+                        .map(|secs| format!("{:02}:{:02}", secs / 60, secs % 60))
+                        .unwrap_or_default();
+                    let is_safe_url = matches!(
+                        item.kind,
+                        AetherRezumeKind::Url | AetherRezumeKind::MediaTimestamp
+                    ) && validate_safe_http_url(&item.payload).is_ok();
+                    RezumeItemVm {
+                        index: idx,
+                        handoff_id: item.handoff_id.clone(),
+                        title,
+                        payload_preview,
+                        source_label,
+                        time_label,
+                        is_safe_url,
+                    }
+                })
+                .collect();
+
+            let bridged_notifications: Vec<BridgedNotificationVm> = st
+                .bridged_notifications
+                .iter()
+                .enumerate()
+                .map(|(idx, notif)| {
+                    let app_clean = sanitize_single_line_ui_text(&notif.app_name, 28);
+                    let app_name = if app_clean.is_empty() {
+                        tr("App").to_owned()
+                    } else {
+                        app_clean
+                    };
+                    let source_device = sanitize_single_line_ui_text(&notif.source_device, 28);
+                    let title_clean = sanitize_single_line_ui_text(&notif.title, 72);
+                    let body_clean = sanitize_single_line_ui_text(&notif.body, 180);
+                    let title = if title_clean.is_empty() {
+                        app_name.clone()
+                    } else {
+                        title_clean
+                    };
+                    let ts_secs = notif.timestamp_ms / 1000;
+                    BridgedNotificationVm {
+                        index: idx,
+                        notification_id: notif.notification_id.clone(),
+                        app_name,
+                        source_device,
+                        title,
+                        body: body_clean,
+                        time_label: format_relative_clipboard_time(ts_secs, now_unix),
+                    }
+                })
+                .collect();
+
             DashboardRenderVm {
                 canvas_w,
                 canvas_h,
@@ -9309,8 +9839,12 @@ mod platform {
                 grid_scroll_y: st.grid_scroll_y,
                 home_feedback: home_fb,
                 home_feedback_is_err: home_fb_err,
+                clipboard_sub_tab: st.clipboard_sub_tab,
                 clipboard_entries,
+                rezume_items,
+                bridged_notifications,
                 clipboard_scroll_y: st.clipboard_scroll_y,
+                notifications_scroll_y: st.notifications_scroll_y,
                 clipboard_feedback: st.clipboard_feedback.clone(),
                 clipboard_feedback_is_err: st.clipboard_feedback_is_err,
                 show_advanced_settings: st.show_advanced_settings,
@@ -11328,6 +11862,30 @@ mod platform {
             DashboardHit::NavClipboard => {
                 set_active_view(hwnd, ctx, NavView::Clipboard);
             }
+            DashboardHit::ClipboardSubTabClipboard => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.clipboard_sub_tab = ClipboardSubTab::Clipboard;
+                    st.hovered = None;
+                    st.pressed = None;
+                }
+                clamp_dashboard_scrolls(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ClipboardSubTabNotifications => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.clipboard_sub_tab = ClipboardSubTab::Notifications;
+                    st.hovered = None;
+                    st.pressed = None;
+                }
+                let (active_count, _) = current_active_clients(ctx);
+                if active_count > 0 {
+                    let _ = sync_aether_inboxes_session_lifecycle(ctx, active_count, true, true);
+                }
+                clamp_dashboard_scrolls(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::ClearClipboardHistory => {
                 {
                     let mut st = ctx.state.borrow_mut();
@@ -11449,6 +12007,255 @@ mod platform {
                             );
                         }
                     }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::SendRezumeEntry(id) => {
+                let (active_count, _) = current_active_clients(ctx);
+                if active_count == 0 {
+                    set_clipboard_feedback(
+                        ctx,
+                        tr("Nessun dispositivo connesso a questo PC.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let entry_opt = {
+                    let st = ctx.state.borrow();
+                    st.clipboard_history
+                        .get_by_id(id)
+                        .map(|e| (e.text.clone(), st.live.device_name.clone()))
+                };
+                if let Some((text, device_name)) = entry_opt {
+                    match build_ipc_rezume_item_from_clip(
+                        id,
+                        &text,
+                        &device_name,
+                        now_unix_secs_u64(),
+                    ) {
+                        Ok(item) => {
+                            match write_rezume_push_request(&ctx.config.config_dir, &item) {
+                                Ok(()) => {
+                                    set_clipboard_feedback(
+                                        ctx,
+                                        tr("ReZume inviato al dispositivo").to_owned(),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::debug!(error = %err, "write_rezume_push_request failed");
+                                    set_clipboard_feedback(
+                                        ctx,
+                                        tr("Impossibile inviare ReZume al dispositivo.").to_owned(),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("Impossibile inviare ReZume al dispositivo.").to_owned(),
+                                true,
+                            );
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::OpenRezumeItem(idx) => {
+                let item_opt = ctx.state.borrow().rezume_items.get(idx).cloned();
+                if let Some(item) = item_opt {
+                    let handoff = velox_core::protocol::AetherRezumeHandoff {
+                        schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                        handoff_id: item.handoff_id,
+                        kind: item.kind,
+                        title: item.title,
+                        payload: item.payload.clone(),
+                        position_secs: item.position_secs,
+                        source_device: item.source_device,
+                    };
+                    let safe_url_opt = crate::build_rezume_open_url(&handoff)
+                        .or_else(|| validate_safe_http_url(&item.payload).ok());
+                    match safe_url_opt {
+                        Some(safe_url) => {
+                            let spawned = std::thread::Builder::new()
+                                .name("velox-rezume-open-url".to_owned())
+                                .spawn(move || {
+                                    if let Err(err) = crate::execute_remote_open_url(&safe_url) {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "execute_remote_open_url (ReZume) failed"
+                                        );
+                                    }
+                                });
+                            if spawned.is_ok() {
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Link aperto nel browser").to_owned(),
+                                    false,
+                                );
+                            } else {
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Impossibile aprire il link.").to_owned(),
+                                    true,
+                                );
+                            }
+                        }
+                        None => {
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("URL non valido o bloccato per sicurezza.").to_owned(),
+                                true,
+                            );
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::CopyRezumeItem(idx) => {
+                let payload_opt = ctx
+                    .state
+                    .borrow()
+                    .rezume_items
+                    .get(idx)
+                    .map(|item| item.payload.clone());
+                if let Some(payload) = payload_opt {
+                    ctx.state.borrow_mut().last_self_copied_clip =
+                        Some((payload.clone(), Instant::now() + Duration::from_secs(2)));
+                    let ok = write_local_clipboard_text_safe(&payload);
+                    if !ok {
+                        ctx.state.borrow_mut().last_self_copied_clip = None;
+                    }
+                    set_clipboard_feedback(
+                        ctx,
+                        if ok {
+                            tr("Copiato negli appunti").to_owned()
+                        } else {
+                            tr("Errore copia negli appunti.").to_owned()
+                        },
+                        !ok,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::ReplyNotification(idx) => {
+                let (active_count, _) = current_active_clients(ctx);
+                if active_count == 0 {
+                    set_clipboard_feedback(
+                        ctx,
+                        tr("Nessun dispositivo connesso a questo PC.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let notif_opt = ctx
+                    .state
+                    .borrow()
+                    .bridged_notifications
+                    .get(idx)
+                    .map(|n| (n.notification_id.clone(), n.app_name.clone(), n.title.clone()));
+                if let Some((notification_id, app_name, title)) = notif_opt {
+                    let gdi_ref = ctx.gdi.borrow();
+                    let reply_outcome = run_child_modal(
+                        hwnd,
+                        ctx,
+                        ModalDialogParams {
+                            parent: hwnd,
+                            hinstance: ctx.hinstance,
+                            dpi: ctx.dpi.get(),
+                            gdi: &gdi_ref,
+                            kind: ModalKind::QuickReplyNotification {
+                                notification_id,
+                                app_name,
+                                title,
+                            },
+                            default_primary: "",
+                            default_secondary: "",
+                            focus_secondary: false,
+                            own_tag: None,
+                            pairing_pin: String::new(),
+                            primary_link: String::new(),
+                            on_signaling_saved: None,
+                            on_access_key_saved: None,
+                        },
+                    );
+                    drop(gdi_ref);
+                    if let Some(ModalOutcome::QuickReplySubmitted {
+                        notification_id,
+                        reply_text,
+                    }) = reply_outcome
+                    {
+                        let (still_active, _) = current_active_clients(ctx);
+                        if still_active == 0 {
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("Nessun dispositivo connesso a questo PC.").to_owned(),
+                                true,
+                            );
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        let action = IpcNotificationAction {
+                            notification_id,
+                            dismiss: false,
+                            reply_text: Some(reply_text),
+                        };
+                        match write_notification_action_request(&ctx.config.config_dir, &action) {
+                            Ok(()) => {
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Risposta inviata al telefono").to_owned(),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "write_notification_action_request (reply) failed"
+                                );
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Impossibile inviare la risposta al telefono.").to_owned(),
+                                    true,
+                                );
+                            }
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            DashboardHit::DismissNotification(idx) => {
+                let dismissed_id = {
+                    let mut st = ctx.state.borrow_mut();
+                    if idx < st.bridged_notifications.len() {
+                        let removed = st.bridged_notifications.remove(idx);
+                        st.dismissed_notification_ids
+                            .insert(removed.notification_id.clone());
+                        Some(removed.notification_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(notification_id) = dismissed_id {
+                    clamp_dashboard_scrolls(ctx);
+                    let action = IpcNotificationAction {
+                        notification_id,
+                        dismiss: true,
+                        reply_text: None,
+                    };
+                    if let Err(err) =
+                        write_notification_action_request(&ctx.config.config_dir, &action)
+                    {
+                        tracing::debug!(
+                            error = %err,
+                            "write_notification_action_request (dismiss) failed"
+                        );
+                    }
+                    set_clipboard_feedback(ctx, tr("Notifica ignorata").to_owned(), false);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -13531,6 +14338,15 @@ mod platform {
                         let (active_client_count, _) = current_active_clients(ctx);
                         tick_now_playing_publisher(ctx, active_client_count);
                         let _ = sync_clipboard_session_lifecycle(ctx, active_client_count);
+                        let (_, maybe_balloon) = sync_aether_inboxes_session_lifecycle(
+                            ctx,
+                            active_client_count,
+                            false,
+                            false,
+                        );
+                        if let Some((b_title, b_body)) = maybe_balloon {
+                            show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                        }
                         let _ = tick_card_transfers_and_ipc_status(ctx);
                     } else {
                         let (just_restored, due_periodic) = {
@@ -13557,11 +14373,26 @@ mod platform {
                         tick_now_playing_publisher(ctx, active_client_count);
                         let clip_dirty = sync_clipboard_session_lifecycle(ctx, active_client_count)
                             && ctx.state.borrow().active_view == NavView::Clipboard;
+                        let (aether_inbox_dirty, maybe_balloon) =
+                            sync_aether_inboxes_session_lifecycle(
+                                ctx,
+                                active_client_count,
+                                true,
+                                false,
+                            );
+                        if let Some((b_title, b_body)) = maybe_balloon {
+                            show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                        }
                         let tx_dirty = tick_card_transfers_and_ipc_status(ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         ensure_ui_anim_timer(hwnd, ctx);
                         let has_approval_countdown = ctx.state.borrow().pending_approval.is_some();
-                        if just_restored || live_dirty || clip_dirty || tx_dirty || has_approval_countdown
+                        if just_restored
+                            || live_dirty
+                            || clip_dirty
+                            || aether_inbox_dirty
+                            || tx_dirty
+                            || has_approval_countdown
                         {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -13992,23 +14823,48 @@ mod platform {
                                 false
                             }
                         } else if st.active_view == NavView::Clipboard {
-                            let max_scroll = compute_clipboard_max_scroll(
-                                st.clipboard_history.len(),
-                                st.canvas_w,
-                                st.canvas_h,
-                            );
-                            if max_scroll > 0.0 {
-                                let base = st.clipboard_scroll_y.min(max_scroll);
-                                let next =
-                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
-                                let ch = (next - st.clipboard_scroll_y).abs() > 0.5;
-                                st.clipboard_scroll_y = next;
-                                ch
-                            } else if st.clipboard_scroll_y > 0.0 {
-                                st.clipboard_scroll_y = 0.0;
-                                true
-                            } else {
-                                false
+                            match st.clipboard_sub_tab {
+                                ClipboardSubTab::Clipboard => {
+                                    let max_scroll = compute_clipboard_tab_max_scroll(
+                                        st.clipboard_history.len(),
+                                        st.rezume_items.len(),
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                    );
+                                    if max_scroll > 0.0 {
+                                        let base = st.clipboard_scroll_y.min(max_scroll);
+                                        let next = (base - (delta as f32 / 120.0) * 44.0)
+                                            .clamp(0.0, max_scroll);
+                                        let ch = (next - st.clipboard_scroll_y).abs() > 0.5;
+                                        st.clipboard_scroll_y = next;
+                                        ch
+                                    } else if st.clipboard_scroll_y > 0.0 {
+                                        st.clipboard_scroll_y = 0.0;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                ClipboardSubTab::Notifications => {
+                                    let max_scroll = compute_notifications_max_scroll(
+                                        st.bridged_notifications.len(),
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                    );
+                                    if max_scroll > 0.0 {
+                                        let base = st.notifications_scroll_y.min(max_scroll);
+                                        let next = (base - (delta as f32 / 120.0) * 44.0)
+                                            .clamp(0.0, max_scroll);
+                                        let ch = (next - st.notifications_scroll_y).abs() > 0.5;
+                                        st.notifications_scroll_y = next;
+                                        ch
+                                    } else if st.notifications_scroll_y > 0.0 {
+                                        st.notifications_scroll_y = 0.0;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
                             }
                         } else if st.active_view == NavView::Settings {
                             let (_, guests) =
@@ -15839,6 +16695,108 @@ mod platform {
                 super::normalize_network_badge_label("Relay").as_deref(),
                 Some("Relay")
             );
+        }
+
+        #[test]
+        fn sprint4b_rezume_builder_and_notification_balloon_rate_limit_and_sanitization() {
+            use crate::ui_d2d::{ClipboardSubTab, NavView};
+            // 1. ReZume clip builder turns safe URLs into `Url` and plain text into `TextNote`.
+            let url_item = super::build_ipc_rezume_item_from_clip(
+                7,
+                "https://example.com/watch?v=42",
+                "Workstation-PC",
+                1_700_000_000,
+            )
+            .expect("valid URL rezume item");
+            assert_eq!(url_item.kind, velox_core::AetherRezumeKind::Url);
+            assert_eq!(url_item.payload, "https://example.com/watch?v=42");
+            assert_eq!(url_item.source_device, "Workstation-PC");
+
+            let text_item = super::build_ipc_rezume_item_from_clip(
+                8,
+                "Spesa:\n- Caffè\u{202E}rtl",
+                "PC\x07Casa",
+                1_700_000_001,
+            )
+            .expect("valid TextNote rezume item");
+            assert_eq!(text_item.kind, velox_core::AetherRezumeKind::TextNote);
+            assert!(!text_item.payload.contains('\u{202E}'));
+            assert!(!text_item.source_device.contains('\x07'));
+
+            // Unsafe javascript URL falls back cleanly to TextNote (never Url).
+            let js_item = super::build_ipc_rezume_item_from_clip(
+                9,
+                "javascript:alert(1)",
+                "PC",
+                1_700_000_002,
+            )
+            .expect("text note fallback");
+            assert_eq!(js_item.kind, velox_core::AetherRezumeKind::TextNote);
+
+            // Empty text rejected cleanly.
+            assert!(super::build_ipc_rezume_item_from_clip(10, "   \r\n ", "PC", 10).is_err());
+
+            // 2. Tray balloon sanitization strips control & Bidi chars cleanly.
+            let notif = crate::service::IpcBridgedNotification {
+                notification_id: "n-1".to_owned(),
+                app_name: "WhatsApp\u{202E}\x00".to_owned(),
+                package_name: "com.whatsapp".to_owned(),
+                title: "Marco\r\n".to_owned(),
+                body: "Arrivo tra 5 minuti\x07!".to_owned(),
+                timestamp_ms: 1_700_000_000_000,
+                source_device: "Pixel 9".to_owned(),
+            };
+            let (b_title, b_body) = super::build_notification_balloon_strings(&notif);
+            assert!(b_title.contains("WhatsApp"));
+            assert!(!b_title.contains('\u{202E}'));
+            assert!(!b_title.contains('\0'));
+            assert!(b_body.contains("Marco: Arrivo tra 5 minuti!"));
+            assert!(!b_body.contains('\x07'));
+
+            // 3. Balloon rate limit (>= 3s) & suppression when already viewing Notifiche tab.
+            let t0 = std::time::Instant::now();
+            assert!(!super::should_emit_notification_balloon(
+                true,
+                NavView::Clipboard,
+                ClipboardSubTab::Notifications,
+                None,
+                t0
+            ));
+            assert!(super::should_emit_notification_balloon(
+                true,
+                NavView::Clipboard,
+                ClipboardSubTab::Clipboard,
+                None,
+                t0
+            ));
+            assert!(super::should_emit_notification_balloon(
+                true,
+                NavView::Home,
+                ClipboardSubTab::Notifications,
+                None,
+                t0
+            ));
+            assert!(super::should_emit_notification_balloon(
+                false,
+                NavView::Clipboard,
+                ClipboardSubTab::Notifications,
+                None,
+                t0
+            ));
+            assert!(!super::should_emit_notification_balloon(
+                false,
+                NavView::Home,
+                ClipboardSubTab::Clipboard,
+                Some(t0),
+                t0 + std::time::Duration::from_secs(2)
+            ));
+            assert!(super::should_emit_notification_balloon(
+                false,
+                NavView::Home,
+                ClipboardSubTab::Clipboard,
+                Some(t0),
+                t0 + std::time::Duration::from_secs(3)
+            ));
         }
     }
 }
