@@ -2310,16 +2310,20 @@ impl DibDoubleBuffer {
         Some(self.dc)
     }
 
-    /// Ensures the top pixel row has opaque alpha (`0xFF`) in Windows 10 non-backdrop mode,
-    /// where `D2D1_ALPHA_MODE_IGNORE` leaves alpha `0x00` and DWM's `cyTopHeight = 1`
-    /// shadow margin would otherwise composite a 1px white/transparent line at `y = 0`.
-    unsafe fn make_top_row_opaque(&mut self) {
-        if self.bits.is_null() || self.width <= 0 || self.height <= 0 {
+    /// Forces opaque alpha (`0xFF`) across the top `rows` pixel rows of the DIB buffer.
+    /// Guarantees that DWM composition over the titlebar band (`0..TITLEBAR_H`) never bleeds
+    /// non-client pixels or a 1px transparent top line when using `D2D1_ALPHA_MODE_IGNORE`
+    /// with `cyTopHeight = 1` shadow margins (at any DPI 100%..200%+).
+    unsafe fn make_rows_opaque(&mut self, rows: i32) {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 || rows <= 0 {
             return;
         }
-        let row_bytes = (self.width as usize).saturating_mul(4);
-        let row0 = std::slice::from_raw_parts_mut(self.bits, row_bytes);
-        for px in row0.as_chunks_mut::<4>().0 {
+        let clamped_rows = rows.min(self.height) as usize;
+        let total_bytes = clamped_rows
+            .saturating_mul(self.width as usize)
+            .saturating_mul(4);
+        let slice = std::slice::from_raw_parts_mut(self.bits, total_bytes);
+        for px in slice.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
     }
@@ -2347,6 +2351,19 @@ impl Drop for DibDoubleBuffer {
     fn drop(&mut self) {
         unsafe { self.release() };
     }
+}
+
+/// Computes the number of physical pixel rows covering the entire frameless titlebar strip
+/// (`0..ceil(TITLEBAR_H * dpi / 96.0)`) clamped to `height_px`, so every titlebar pixel is
+/// stamped with opaque alpha (`0xFF`) across 100%..200%+ DPI.
+#[inline]
+pub(crate) fn titlebar_opaque_row_count(dpi: u32, height_px: i32) -> i32 {
+    if height_px <= 0 {
+        return 0;
+    }
+    let safe_dpi = dpi.clamp(96, 384) as f32;
+    let rows = (TITLEBAR_H * (safe_dpi / 96.0)).ceil() as i32;
+    rows.clamp(1, height_px)
 }
 
 pub struct D2dUiRenderer {
@@ -2453,7 +2470,8 @@ impl D2dUiRenderer {
             self.draw_dashboard_scene(vm, &mut hits);
             if self.rt.EndDraw(None, None).is_ok() {
                 if !self.glass_backdrop {
-                    self.buf.make_top_row_opaque();
+                    let titlebar_rows = titlebar_opaque_row_count(self.dpi, h);
+                    self.buf.make_rows_opaque(titlebar_rows);
                 }
                 let _ = BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
                 return Some(hits);
@@ -2517,7 +2535,7 @@ impl D2dUiRenderer {
             self.draw_modal_scene(vm, &mut hits);
             if self.rt.EndDraw(None, None).is_ok() {
                 if !self.glass_backdrop {
-                    self.buf.make_top_row_opaque();
+                    self.buf.make_rows_opaque(1);
                 }
                 let _ = BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
                 return Some(hits);
@@ -8522,6 +8540,14 @@ mod tests {
             // Drag zone in center of titlebar returns None -> WM_NCHITTEST returns HTCAPTION!
             assert_eq!(hit_test(&regions, cw * 0.5, 18.0), None);
         }
+
+        // Opaque titlebar band covers 0..TITLEBAR_H at every standard Windows DPI scale
+        assert_eq!(titlebar_opaque_row_count(96, 650), 40);
+        assert_eq!(titlebar_opaque_row_count(120, 812), 50);
+        assert_eq!(titlebar_opaque_row_count(144, 975), 60);
+        assert_eq!(titlebar_opaque_row_count(192, 1300), 80);
+        assert_eq!(titlebar_opaque_row_count(96, 20), 20);
+        assert_eq!(titlebar_opaque_row_count(96, 0), 0);
     }
 
     #[test]

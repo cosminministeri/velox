@@ -463,7 +463,8 @@ mod platform {
         WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
         WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
         WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+        WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SETFONT,
         WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
         WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
         WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -7017,9 +7018,44 @@ mod platform {
         apply_edit_padding(edit, dpi);
     }
 
+    /// Configures the frameless Aether Glass main dashboard window with Windows 11 dark mode,
+    /// native rounded corners (`DWMWCP_ROUND`), and a minimal `1px` top DWM shadow margin
+    /// (`cyTopHeight = 1`) instead of `-1` sheet-of-glass extension.
+    ///
+    /// Why minimal margins instead of `MARGINS(-1)`: on Windows 11, extending DWM glass across
+    /// the caption strip of a `WS_OVERLAPPEDWINDOW` causes DWM to paint native `— □ ×` caption
+    /// glyphs into the backdrop layer behind the client area, causing visible double/ghosted
+    /// buttons whenever the client titlebar has `< 1.0` alpha. Keeping `cyTopHeight = 1` + opaque
+    /// `0xFF` titlebar pixels preserves Win11 rounded corners, native drop shadow, Aero Snap,
+    /// drag/resize, and taskbar system menu with ZERO native caption ghosting.
+    unsafe fn apply_frameless_aether_frame(hwnd: HWND) {
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let shadow_margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
+    }
+
     /// Applies native Windows 11 Fluent Glass DWM attributes (dark mode, rounded corners,
     /// Desktop Acrylic with Mica Alt / Mica fallback) and extends the glass frame into the
     /// client area ONLY when `DWMWA_SYSTEMBACKDROP_TYPE` succeeds (Windows 11 22H2+).
+    /// Used for standalone dialogs that retain a native Win32 caption bar.
     /// Returns `false` on Windows 10 / unsupported RDP so the renderer uses its clean opaque fallback.
     unsafe fn apply_fluent_glass_backdrop(hwnd: HWND) -> bool {
         let dark_mode: i32 = 1;
@@ -8412,18 +8448,10 @@ mod platform {
         };
 
         let dwm_backdrop_active = unsafe {
-            let active = apply_fluent_glass_backdrop(hwnd);
-            if !active {
-                // Frameless fallback on Windows 10: 1px top DWM glass margin preserves native
-                // window drop shadow while keeping opaque Direct2D `#151518` + ClearType crisp.
-                let shadow_margins = MARGINS {
-                    cxLeftWidth: 0,
-                    cxRightWidth: 0,
-                    cyTopHeight: 1,
-                    cyBottomHeight: 0,
-                };
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
-            }
+            // Frameless custom-titlebar window: apply dark mode + Win11 rounded corners + minimal
+            // 1px shadow margin (never `-1` sheet-of-glass) so DWM never paints ghosted native
+            // `— □ ×` caption buttons behind our Direct2D window controls.
+            apply_frameless_aether_frame(hwnd);
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_VELOX_SHOW_DASHBOARD, MSGFLT_ALLOW, None);
             // UIPI-safe Drag & Drop: allow Medium-integrity Explorer drops into Admin Velox.exe.
             DragAcceptFiles(hwnd, true);
@@ -8431,7 +8459,7 @@ mod platform {
             for msg in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
                 let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
             }
-            active
+            false
         };
         // Event-driven OS clipboard listener (0% CPU at idle; cleaned up in WM_DESTROY).
         let clipboard_listener_registered = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
@@ -13936,6 +13964,16 @@ mod platform {
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCPAINT => LRESULT(0),
+            WM_NCACTIVATE => {
+                // Keep activation/focus transitions working without letting `DefWindowProcW`
+                // repaint native non-client caption chrome/buttons over our frameless canvas.
+                if IsIconic(hwnd).as_bool() {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                } else {
+                    LRESULT(1)
+                }
             }
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 && lparam.0 != 0 {
