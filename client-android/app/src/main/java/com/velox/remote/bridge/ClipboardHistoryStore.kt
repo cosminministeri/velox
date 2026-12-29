@@ -11,9 +11,10 @@ data class ClipboardHistoryItem(
     val preview: String,
     val fromRemote: Boolean,
     val timestampMs: Long,
+    val sourceDevice: String? = null,
 ) {
     override fun toString(): String =
-        "ClipboardHistoryItem(id=$id, fromRemote=$fromRemote, length=${text.length}, timestampMs=$timestampMs)"
+        "ClipboardHistoryItem(id=$id, fromRemote=$fromRemote, sourceDevice=$sourceDevice, length=${text.length}, timestampMs=$timestampMs)"
 }
 
 /**
@@ -29,6 +30,7 @@ object ClipboardHistoryStore {
     const val MAX_ITEMS = 20
     const val MAX_TEXT_BYTES = 64 * 1024
     const val MAX_PREVIEW_CHARS = 96
+    const val MAX_SOURCE_DEVICE_CHARS = 64
 
     private data class StoredEntry(
         val sha256: String,
@@ -47,8 +49,14 @@ object ClipboardHistoryStore {
      *
      * Blank strings, strings containing NUL characters, strings whose UTF-8 encoding exceeds
      * [MAX_TEXT_BYTES], or strings that yield an empty sanitized preview are ignored.
+     * When a duplicate SHA-256 arrives (e.g. legacy clipboard followed by `ClipboardV2`), a
+     * non-blank [sourceDevice] updates the existing entry in place without duplicating it.
      */
-    fun record(text: String, fromRemote: Boolean) {
+    fun record(
+        text: String,
+        fromRemote: Boolean,
+        sourceDevice: String? = null,
+    ) {
         if (text.isEmpty() || text.isBlank() || text.indexOf('\u0000') >= 0) return
         // Every UTF-16 char encodes to >= 1 UTF-8 byte; reject oversized inputs before allocating.
         if (text.length > MAX_TEXT_BYTES) return
@@ -58,6 +66,7 @@ object ClipboardHistoryStore {
         val preview = sanitizePreview(text)
         if (preview.isEmpty()) return
 
+        val cleanSource = sanitizeSourceDevice(sourceDevice)
         val hash = sha256Hex(utf8Bytes)
         val nowMs = System.currentTimeMillis()
 
@@ -65,10 +74,16 @@ object ClipboardHistoryStore {
             val existingIdx = entries.indexOfFirst { it.sha256 == hash }
             val item = if (existingIdx >= 0) {
                 val existing = entries.removeAt(existingIdx).item
+                val mergedSource = when {
+                    cleanSource != null -> cleanSource
+                    existing.fromRemote == fromRemote -> existing.sourceDevice
+                    else -> null
+                }
                 existing.copy(
                     preview = preview,
                     fromRemote = fromRemote,
                     timestampMs = nowMs,
+                    sourceDevice = mergedSource,
                 )
             } else {
                 ClipboardHistoryItem(
@@ -77,6 +92,7 @@ object ClipboardHistoryStore {
                     preview = preview,
                     fromRemote = fromRemote,
                     timestampMs = nowMs,
+                    sourceDevice = cleanSource,
                 )
             }
             entries.add(0, StoredEntry(hash, item))
@@ -95,6 +111,39 @@ object ClipboardHistoryStore {
             entries.clear()
             _items.value = emptyList()
         }
+    }
+
+    internal fun sanitizeSourceDevice(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val sb = StringBuilder(minOf(raw.length, MAX_SOURCE_DEVICE_CHARS))
+        var pendingSpace = false
+        var i = 0
+        val len = raw.length
+        while (i < len) {
+            val cp = Character.codePointAt(raw, i)
+            val charCount = Character.charCount(cp)
+            i += charCount
+            if (isBidiOrHiddenFormat(cp)) continue
+            if (isLineBreakOrWhitespace(cp)) {
+                if (sb.isNotEmpty()) pendingSpace = true
+                continue
+            }
+            val cpType = Character.getType(cp)
+            if (Character.isISOControl(cp) ||
+                cpType == Character.CONTROL.toInt() ||
+                cpType == Character.SURROGATE.toInt()
+            ) {
+                continue
+            }
+            val neededUnits = (if (pendingSpace) 1 else 0) + charCount
+            if (sb.length + neededUnits > MAX_SOURCE_DEVICE_CHARS) break
+            if (pendingSpace) {
+                sb.append(' ')
+                pendingSpace = false
+            }
+            sb.appendCodePoint(cp)
+        }
+        return sb.toString().trim().ifEmpty { null }
     }
 
     internal fun sanitizePreview(text: String): String {

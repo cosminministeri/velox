@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use velox_core::audio::clipboard_hash;
+#[cfg(any(windows, test))]
+use velox_core::clipboard_history::MAX_CLIPBOARD_HISTORY_TEXT_BYTES;
 use velox_core::protocol::{
     ClipboardPayload, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILES, MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_CLIPBOARD_IMAGE_DIMENSION,
@@ -657,23 +659,34 @@ impl Drop for HostClipboardDaemon {
 }
 
 /// Decodes a NUL-terminated UTF-16 clipboard slice without silent truncation: returns `None`
-/// if the text is empty, contains interior NULs, or exceeds `MAX_CLIPBOARD_BYTES` UTF-8 bytes.
+/// if the text is empty, contains interior NULs, or exceeds `max_bytes` UTF-8 bytes.
 #[cfg(any(windows, test))]
-fn decode_clipboard_utf16(wide_slice: &[u16], has_more_units: bool) -> Option<String> {
+fn decode_clipboard_utf16_capped(
+    wide_slice: &[u16],
+    has_more_units: bool,
+    max_bytes: usize,
+) -> Option<String> {
     let units = match wide_slice.iter().position(|&unit| unit == 0) {
         Some(nul_pos) => &wide_slice[..nul_pos],
         None if has_more_units => return None,
         None => wide_slice,
     };
-    if units.len() > MAX_CLIPBOARD_BYTES {
+    if units.len() > max_bytes {
         return None;
     }
     let text = String::from_utf16_lossy(units);
-    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES || text.contains('\0') {
+    if text.is_empty() || text.len() > max_bytes || text.contains('\0') {
         None
     } else {
         Some(text)
     }
+}
+
+/// Decodes a NUL-terminated UTF-16 clipboard slice without silent truncation: returns `None`
+/// if the text is empty, contains interior NULs, or exceeds `MAX_CLIPBOARD_BYTES` UTF-8 bytes.
+#[cfg(test)]
+fn decode_clipboard_utf16(wide_slice: &[u16], has_more_units: bool) -> Option<String> {
+    decode_clipboard_utf16_capped(wide_slice, has_more_units, MAX_CLIPBOARD_BYTES)
 }
 
 /// Pure privacy gate used by `is_clipboard_sensitive_locked` to decide whether the current
@@ -745,11 +758,11 @@ mod platform {
     };
 
     use super::{
-        build_bmp_from_dib, build_bottom_up_bgra_dib, decode_clipboard_utf16,
+        build_bmp_from_dib, build_bottom_up_bgra_dib, decode_clipboard_utf16_capped,
         encode_dropfiles_bytes, hash_clipboard_file_paths, parse_png_dimensions,
         should_skip_sensitive_clipboard, trim_png_to_iend, ClipboardCommand, ClipboardSyncTracker,
         LocalClipboardContent, LocalClipboardEvent, ReadClipboardOutcome, BITMAP_INFO_HEADER_LEN,
-        DROPFILES_HEADER_LEN, MAX_CLIPBOARD_DIB_BYTES,
+        DROPFILES_HEADER_LEN, MAX_CLIPBOARD_DIB_BYTES, MAX_CLIPBOARD_HISTORY_TEXT_BYTES,
     };
 
     // Compile-time verification that our portable DROPFILES header length matches Win32's struct.
@@ -1304,8 +1317,8 @@ mod platform {
         build_bottom_up_bgra_dib(w, h, &bgra)
     }
 
-    /// Reads UTF-16 text from an already-opened clipboard session.
-    fn read_text_while_open() -> Option<String> {
+    /// Reads UTF-16 text from an already-opened clipboard session enforcing `max_bytes`.
+    fn read_text_while_open_capped(max_bytes: usize) -> Option<String> {
         let fmt = u32::from(CF_UNICODETEXT.0);
         // SAFETY: Clipboard is open on this thread.
         let handle = unsafe { GetClipboardData(fmt) }.ok()?;
@@ -1316,12 +1329,17 @@ mod platform {
         }
         let locked = GlobalLockGuard::lock(hglobal)?;
         let total_units = byte_len / 2;
-        let max_scan_units = MAX_CLIPBOARD_BYTES.saturating_add(1);
+        let max_scan_units = max_bytes.saturating_add(1);
         let scan_units = total_units.min(max_scan_units);
         let has_more_units = total_units > scan_units;
         // SAFETY: `locked.ptr` is locked for reading `scan_units` UTF-16 units.
         let wide_slice = unsafe { std::slice::from_raw_parts(locked.ptr.cast::<u16>(), scan_units) };
-        decode_clipboard_utf16(wide_slice, has_more_units)
+        decode_clipboard_utf16_capped(wide_slice, has_more_units, max_bytes)
+    }
+
+    /// Reads UTF-16 text from an already-opened clipboard session.
+    fn read_text_while_open() -> Option<String> {
+        read_text_while_open_capped(MAX_CLIPBOARD_BYTES)
     }
 
     /// Reads raw bytes from an already-opened clipboard format, enforcing `max_bytes`.
@@ -1941,6 +1959,107 @@ mod platform {
         read_text_while_open()
     }
 
+    /// Checks the 4 password-manager privacy formats (`ExcludeClipboardContentFromMonitorProcessing`,
+    /// `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory == 0`, `CanUploadToCloudClipboard == 0`)
+    /// atomically under a brief RAII `OpenClipboard`/`CloseClipboard` guard (fail-closed if locked).
+    pub fn is_local_clipboard_sensitive_now() -> bool {
+        let Some(temp_owner) = TempMessageWindow::create() else {
+            return true;
+        };
+        let Some(_clip) = ClipboardGuard::open(temp_owner.hwnd()) else {
+            return true;
+        };
+        is_clipboard_sensitive_locked()
+    }
+
+    /// Fail-closed read of local UTF-16 clipboard text capped to `MAX_CLIPBOARD_HISTORY_TEXT_BYTES`.
+    /// Returns `None` if password-manager sensitive, empty, contains NUL, or exceeds the 64 KiB cap.
+    pub fn read_local_clipboard_text_safe() -> Option<String> {
+        let fmt = u32::from(CF_UNICODETEXT.0);
+        // SAFETY: Fast pre-check before creating temporary owner window.
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        let temp_owner = TempMessageWindow::create()?;
+        let _clip = ClipboardGuard::open(temp_owner.hwnd())?;
+        if is_clipboard_sensitive_locked() {
+            tracing::debug!("skipping password-manager marked clipboard content (safe read)");
+            return None;
+        }
+        // SAFETY: Re-verified under the active clipboard lock.
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        read_text_while_open_capped(MAX_CLIPBOARD_HISTORY_TEXT_BYTES)
+    }
+
+    /// Writes clean UTF-16 text (`CF_UNICODETEXT`) to the local Windows clipboard using a real
+    /// message-only owner window and RAII `CloseClipboard` guard with zero leaked allocations.
+    pub fn write_local_clipboard_text_safe(text: &str) -> bool {
+        if text.is_empty() || text.contains('\0') || text.len() > MAX_CLIPBOARD_BYTES {
+            return false;
+        }
+        write_clipboard_text(text)
+    }
+
+    /// Writes sensitive UTF-16 text (e.g. personal keys, PINs, `velox://` access links) to the
+    /// local Windows clipboard **atomically with all 4 Windows password-manager privacy markers**
+    /// (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+    /// `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`) under a single
+    /// `OpenClipboard` lock so it is never captured by Windows Clipboard History, Cloud Clipboard,
+    /// `HostClipboardDaemon`, or the Velox `Appunti` history tab.
+    ///
+    /// Fail-closed: if privacy markers cannot be applied, the clipboard is emptied and `false`
+    /// is returned so the secret is never left unprotected.
+    pub fn write_sensitive_clipboard_text_safe(text: &str) -> bool {
+        if text.is_empty() || text.contains('\0') || text.len() > MAX_CLIPBOARD_BYTES {
+            return false;
+        }
+        let fmts = sensitive_clipboard_formats();
+        let cf_exclude_monitor = fmts.first().copied().unwrap_or(0);
+        let cf_viewer_ignore = fmts.get(1).copied().unwrap_or(0);
+        let cf_can_include_history = fmts.get(2).copied().unwrap_or(0);
+        let cf_can_upload_cloud = fmts.get(3).copied().unwrap_or(0);
+        if cf_exclude_monitor == 0
+            || cf_viewer_ignore == 0
+            || cf_can_include_history == 0
+            || cf_can_upload_cloud == 0
+        {
+            return false;
+        }
+
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        let Some(temp_owner) = TempMessageWindow::create() else {
+            return false;
+        };
+        let Some(_clip) = ClipboardGuard::open(temp_owner.hwnd()) else {
+            return false;
+        };
+        // SAFETY: Clipboard is open with non-NULL `temp_owner.hwnd()`.
+        if unsafe { EmptyClipboard() }.is_err() {
+            return false;
+        }
+
+        // SAFETY: `wide` lives across `alloc_and_set_clipboard_bytes` and has `byte_len` bytes.
+        let text_bytes =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), byte_len) };
+        let zero_dword = 0u32.to_le_bytes();
+
+        let ok = alloc_and_set_clipboard_bytes(u32::from(CF_UNICODETEXT.0), text_bytes)
+            && alloc_and_set_clipboard_bytes(cf_exclude_monitor, &zero_dword)
+            && alloc_and_set_clipboard_bytes(cf_viewer_ignore, &zero_dword)
+            && alloc_and_set_clipboard_bytes(cf_can_include_history, &zero_dword)
+            && alloc_and_set_clipboard_bytes(cf_can_upload_cloud, &zero_dword);
+
+        if !ok {
+            // Fail-closed: never leave an unmarked secret behind on partial failure.
+            let _ = unsafe { EmptyClipboard() };
+            return false;
+        }
+        true
+    }
+
     /// Writes UTF-16 text into the Windows clipboard (`CF_UNICODETEXT`) using a real message-only
     /// owner window (never `OpenClipboard(NULL)`). Preserved for direct UI/tray callers (`tray.rs`).
     pub fn write_clipboard_text(text: &str) -> bool {
@@ -1975,13 +2094,32 @@ mod platform {
         None
     }
 
+    pub fn is_local_clipboard_sensitive_now() -> bool {
+        false
+    }
+
+    pub fn read_local_clipboard_text_safe() -> Option<String> {
+        None
+    }
+
+    pub fn write_local_clipboard_text_safe(_text: &str) -> bool {
+        false
+    }
+
+    pub fn write_sensitive_clipboard_text_safe(_text: &str) -> bool {
+        false
+    }
+
     pub fn write_clipboard_text(_text: &str) -> bool {
         false
     }
 }
 
 pub(crate) use platform::read_privacy_safe_clipboard_text;
-pub use platform::{read_clipboard_text, write_clipboard_text};
+pub use platform::{
+    is_local_clipboard_sensitive_now, read_clipboard_text, read_local_clipboard_text_safe,
+    write_clipboard_text, write_local_clipboard_text_safe, write_sensitive_clipboard_text_safe,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2321,5 +2459,34 @@ mod tests {
             // Smoke-check helper invocation when clipboard is not opened (safe no-panic fallback).
             let _ = platform::is_clipboard_sensitive_locked();
         }
+    }
+
+    #[test]
+    fn safe_clipboard_text_helpers_enforce_bounds_and_reject_invalid_inputs() {
+        // Empty, interior-NUL, and oversized writes are rejected without mutating the OS clipboard.
+        assert!(!write_local_clipboard_text_safe(""));
+        assert!(!write_local_clipboard_text_safe("secret\0tail"));
+        let too_big = "a".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(!write_local_clipboard_text_safe(&too_big));
+
+        // Sensitive writer enforces the exact same invalid-input rejections fail-closed.
+        assert!(!write_sensitive_clipboard_text_safe(""));
+        assert!(!write_sensitive_clipboard_text_safe("pin\x001234"));
+        assert!(!write_sensitive_clipboard_text_safe(&too_big));
+
+        // Capped UTF-16 decoding enforces MAX_CLIPBOARD_HISTORY_TEXT_BYTES without silent truncation.
+        let mut exact: Vec<u16> = vec![u16::from(b'Z'); MAX_CLIPBOARD_HISTORY_TEXT_BYTES];
+        exact.push(0);
+        let ok = decode_clipboard_utf16_capped(&exact, false, MAX_CLIPBOARD_HISTORY_TEXT_BYTES)
+            .expect("exact 64 KiB clip accepted");
+        assert_eq!(ok.len(), MAX_CLIPBOARD_HISTORY_TEXT_BYTES);
+
+        let over = vec![u16::from(b'Z'); MAX_CLIPBOARD_HISTORY_TEXT_BYTES + 1];
+        assert!(
+            decode_clipboard_utf16_capped(&over, true, MAX_CLIPBOARD_HISTORY_TEXT_BYTES).is_none()
+        );
+        assert!(
+            decode_clipboard_utf16_capped(&over, false, MAX_CLIPBOARD_HISTORY_TEXT_BYTES).is_none()
+        );
     }
 }

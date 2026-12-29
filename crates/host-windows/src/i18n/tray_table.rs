@@ -32,8 +32,43 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         // Guest access levels & status labels
         "Rinomina" => "Rename",
         "Rimuovi" => "Remove",
+        "Invia file…" => "Send files…",
         "Accendi (WoL)" => "Wake (WoL)",
         "Disconnetti" => "Disconnect",
+        "Questo PC" => "This PC",
+        "Dispositivo remoto" => "Remote device",
+        "ora" => "now",
+
+        // Card Drag & Drop File Transfer & Clipboard Tab feedback
+        "Trascina il file sopra la card di un dispositivo online" => {
+            "Drop files onto an online device card"
+        }
+        "Il dispositivo è offline: accendilo o connettiti prima di inviare file." => {
+            "Device is offline: wake or connect it before sending files."
+        }
+        "Collega prima questo dispositivo (1 click su Connetti) per inviare file direttamente." => {
+            "Pair this device first (click Connect) to send files directly."
+        }
+        "Trasferimento già in corso su questo dispositivo." => {
+            "A transfer is already in progress for this device."
+        }
+        "Invio in corso…" => "Sending…",
+        "Connessione…" => "Connecting…",
+        "Annullamento…" => "Cancelling…",
+        "✓ Inviato" => "✓ Sent",
+        "Invio annullato" => "Transfer cancelled",
+        "Invio non riuscito" => "Transfer failed",
+        "File non valido o non accessibile." => "Invalid or inaccessible file.",
+        "Cronologia appunti svuotata" => "Clipboard history cleared",
+        "Copiato negli appunti" => "Copied to clipboard",
+        "Inviato al dispositivo" => "Sent to device",
+        "Nessun dispositivo connesso a questo PC." => "No device connected to this PC.",
+        "Impossibile inviare l'appunto al dispositivo." => {
+            "Unable to send clip to device."
+        }
+        "Link aperto nel browser" => "Link opened in browser",
+        "URL non valido o bloccato per sicurezza." => "Invalid or unsafe URL blocked.",
+        "Impossibile aprire il link." => "Unable to open link.",
         "Rinomina dispositivo" => "Rename device",
         "Rinomina dispositivo — Velox" => "Rename device — Velox",
         "Scegli un nome per riconoscere questo dispositivo" => {
@@ -346,6 +381,24 @@ mod tests {
             "Avvia Velox come Amministratore per usare Directory Globale e Amici.",
             "Apertura pagina Virtual Display Driver…",
             "Impossibile aprire la pagina Virtual Display Driver.",
+            "Invia file…",
+            "Trascina il file sopra la card di un dispositivo online",
+            "Il dispositivo è offline: accendilo o connettiti prima di inviare file.",
+            "Collega prima questo dispositivo (1 click su Connetti) per inviare file direttamente.",
+            "Trasferimento già in corso su questo dispositivo.",
+            "Invio in corso…",
+            "Connessione…",
+            "Annullamento…",
+            "✓ Inviato",
+            "Invio annullato",
+            "Invio non riuscito",
+            "Cronologia appunti svuotata",
+            "Copiato negli appunti",
+            "Inviato al dispositivo",
+            "Link aperto nel browser",
+            "Questo PC",
+            "Dispositivo remoto",
+            "ora",
         ];
         for key in probes {
             let en = lookup(key).unwrap_or_else(|| panic!("missing tray_table key: {key}"));

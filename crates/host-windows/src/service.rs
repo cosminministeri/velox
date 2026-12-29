@@ -64,12 +64,36 @@ pub const EVENT_APPROVAL_REQUEST: &str = "Global\\VeloxApprovalRequest";
 pub const EVENT_APPROVAL_ACK: &str = "Global\\VeloxApprovalAck";
 /// Named kernel event signaled by the live Velox Dashboard after writing `pending_decision.json`.
 pub const EVENT_APPROVAL_DECISION: &str = "Global\\VeloxApprovalDecision";
+/// Runtime IPC file carrying current user-session WinRT Now Playing metadata to the host.
+pub const NOW_PLAYING_FILENAME: &str = "now_playing.json";
+/// Runtime IPC file carrying the active session's clipboard history (max 20 items, SYSTEM+Admins).
+pub const CLIPBOARD_HISTORY_IPC_FILENAME: &str = "clipboard_history.json";
+/// Runtime IPC file carrying a Dashboard-initiated clipboard text push to connected clients.
+pub const CLIPBOARD_PUSH_IPC_FILENAME: &str = "clipboard_push.json";
+/// Named kernel auto-reset event signaled when a new clipboard push request is ready.
+pub const CLIPBOARD_PUSH_EVENT: &str = "Global\\VeloxClipboardPush";
+/// Runtime IPC file carrying a Dashboard-initiated host-to-client file push request.
+pub const HOST_FILE_PUSH_IPC_FILENAME: &str = "host_file_push.json";
+/// Runtime IPC file carrying live progress/status for an active host-to-client file push.
+pub const HOST_FILE_PUSH_STATUS_FILENAME: &str = "host_file_push_status.json";
+/// Named kernel auto-reset event signaled when a new host-to-client file push request is ready.
+pub const HOST_FILE_PUSH_EVENT: &str = "Global\\VeloxHostFilePush";
+/// Named kernel auto-reset event signaled to cancel an active host-to-client file push.
+pub const HOST_FILE_PUSH_CANCEL_EVENT: &str = "Global\\VeloxHostFilePushCancel";
 
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
 const MAX_APPROVAL_IPC_BYTES: usize = 8 * 1024;
 const MAX_CLOUD_SECRET_IPC_BYTES: usize = 64 * 1024;
 const MAX_CLOUD_TOAST_BYTES: usize = 4 * 1024;
+const MAX_NOW_PLAYING_IPC_BYTES: usize = 4 * 1024;
+const NOW_PLAYING_MAX_AGE_SECS: u64 = 10;
+const MAX_CLIPBOARD_HISTORY_IPC_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_PUSH_IPC_BYTES: usize = 192 * 1024;
+const MAX_HOST_FILE_PUSH_IPC_BYTES: usize = 64 * 1024;
+const MAX_HOST_FILE_PUSH_STATUS_BYTES: usize = 8 * 1024;
+const MAX_HOST_FILE_PUSH_PATHS: usize = 64;
+const MAX_HOST_FILE_PUSH_PATH_BYTES: usize = 4096;
 const MAX_JSON_SKIP_DEPTH: usize = 8;
 const SENT_FRIEND_REQUEST_TTL_SECS: u64 = 48 * 3600;
 const SENT_FRIEND_REQUEST_CAP: usize = 64;
@@ -78,6 +102,39 @@ const HANDLED_FRIEND_REQUEST_CAP: usize = 64;
 
 static LIVE_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static IN_PROCESS_APPROVAL_ACK: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_CLIPBOARD_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_HOST_FILE_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// Single clipboard history item shared between the host runtime and Dashboard via IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcClipboardHistoryItem {
+    pub text: String,
+    pub from_remote: bool,
+    pub source_device: Option<String>,
+    pub timestamp_unix: u64,
+}
+
+/// Host-to-client file push request submitted by the Velox Dashboard (`File` tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFilePushRequest {
+    pub target_client_name: String,
+    pub paths: Vec<String>,
+}
+
+/// Live progress and completion state for a host-to-client file push transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostFilePushStatus {
+    pub active: bool,
+    pub target_client_name: String,
+    pub root_name: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub files_done: u32,
+    pub total_files: u32,
+    pub finished: bool,
+    pub error: Option<String>,
+}
 
 /// Cross-process approval request payload displayed inside the Velox Direct2D Dashboard modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1532,12 +1589,15 @@ fn is_symlink_or_reparse_path(path: &Path) -> bool {
     }
 }
 
-fn read_bounded_ipc_file(path: &Path, max_bytes: usize) -> Option<String> {
+fn read_bounded_ipc_file_with_mtime(
+    path: &Path,
+    max_bytes: usize,
+) -> Option<(String, SystemTime)> {
     if is_symlink_or_reparse_path(path) {
         return None;
     }
     #[cfg(windows)]
-    let file = {
+    let (file, mtime) = {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -1550,16 +1610,16 @@ fn read_bounded_ipc_file(path: &Path, max_bytes: usize) -> Option<String> {
         if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return None;
         }
-        f
+        (f, meta.modified().ok()?)
     };
     #[cfg(not(windows))]
-    let file = {
+    let (file, mtime) = {
         let f = std::fs::File::open(path).ok()?;
         let meta = f.metadata().ok()?;
         if !meta.is_file() {
             return None;
         }
-        f
+        (f, meta.modified().ok()?)
     };
 
     let mut buf = Vec::with_capacity(512);
@@ -1569,7 +1629,48 @@ fn read_bounded_ipc_file(path: &Path, max_bytes: usize) -> Option<String> {
     if buf.len() > max_bytes {
         return None;
     }
-    String::from_utf8(buf).ok()
+    let text = String::from_utf8(buf).ok()?;
+    Some((text, mtime))
+}
+
+fn read_bounded_ipc_file(path: &Path, max_bytes: usize) -> Option<String> {
+    read_bounded_ipc_file_with_mtime(path, max_bytes).map(|(text, _)| text)
+}
+
+fn remove_ipc_file_safe(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    #[cfg(windows)]
+    let is_reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse = false;
+    if !meta.file_type().is_symlink() && !is_reparse && meta.file_type().is_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn claim_and_read_bounded_ipc_file(
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let path = dir.join(filename);
+    if is_symlink_or_reparse_path(&path) {
+        return None;
+    }
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let reading_path = dir.join(format!("{filename}.reading.{}.{seq}", std::process::id()));
+    if std::fs::rename(&path, &reading_path).is_err() {
+        return None;
+    }
+    let text = read_bounded_ipc_file(&reading_path, max_bytes);
+    remove_ipc_file_safe(&reading_path);
+    text
 }
 
 fn write_admin_only_json_atomic(
@@ -2539,6 +2640,680 @@ pub fn take_in_process_approval_ack() -> bool {
     IN_PROCESS_APPROVAL_ACK.swap(false, Ordering::AcqRel)
 }
 
+fn signal_existing_admin_event(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win::signal_existing_admin_event(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn poll_existing_admin_event(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win::poll_existing_admin_event(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn serialize_now_playing_json(state: &velox_core::AetherMediaPlaybackState) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_json_key(&mut out, "is_playing", true);
+    out.push_str(if state.is_playing { "true" } else { "false" });
+    push_json_key(&mut out, "title", false);
+    push_json_str(&mut out, &state.title);
+    push_json_key(&mut out, "artist", false);
+    push_json_str(&mut out, &state.artist);
+    push_json_key(&mut out, "position_ms", false);
+    out.push_str(&state.position_ms.to_string());
+    push_json_key(&mut out, "duration_ms", false);
+    out.push_str(&state.duration_ms.to_string());
+    out.push('}');
+    out
+}
+
+fn parse_now_playing_json(input: &str) -> Option<velox_core::AetherMediaPlaybackState> {
+    let mut parser = JsonParser::new(input);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut is_playing = false;
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut position_ms = 0u64;
+    let mut duration_ms = 0u64;
+    let mut has_is_playing = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+
+        match key.as_str() {
+            "is_playing" => {
+                is_playing = parser.parse_bool()?;
+                has_is_playing = true;
+            }
+            "title" => title = parser.parse_string()?,
+            "artist" => artist = parser.parse_string()?,
+            "position_ms" => position_ms = parser.parse_u64()?,
+            "duration_ms" => duration_ms = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !has_is_playing {
+        return None;
+    }
+
+    let state = velox_core::AetherMediaPlaybackState {
+        is_playing,
+        title,
+        artist,
+        position_ms,
+        duration_ms,
+    };
+    state.validate().ok()?;
+    Some(state)
+}
+
+/// Atomically writes `now_playing.json` (`SYSTEM + Administrators` DACL) or removes it when `None`.
+pub fn write_now_playing_ipc(
+    dir: &Path,
+    state: Option<&velox_core::AetherMediaPlaybackState>,
+) -> Result<(), String> {
+    let Some(st) = state else {
+        remove_ipc_file_safe(&dir.join(NOW_PLAYING_FILENAME));
+        return Ok(());
+    };
+    st.validate()
+        .map_err(|e| format!("invalid now_playing state: {e}"))?;
+    let json = serialize_now_playing_json(st);
+    write_admin_only_file_atomic_bounded(
+        dir,
+        NOW_PLAYING_FILENAME,
+        &json,
+        MAX_NOW_PLAYING_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `now_playing.json`, rejecting files older than 10s (by mtime),
+/// oversized (`> 4 KiB`), symlink/reparse, or malformed.
+pub fn read_now_playing_ipc(dir: &Path) -> Option<velox_core::AetherMediaPlaybackState> {
+    let path = dir.join(NOW_PLAYING_FILENAME);
+    let (text, mtime) = read_bounded_ipc_file_with_mtime(&path, MAX_NOW_PLAYING_IPC_BYTES)?;
+    let max_age = Duration::from_secs(NOW_PLAYING_MAX_AGE_SECS);
+    match SystemTime::now().duration_since(mtime) {
+        Ok(age) if age > max_age => return None,
+        Ok(_) => {}
+        Err(future) if future.duration() > max_age => return None,
+        Err(_) => {}
+    }
+    parse_now_playing_json(&text)
+}
+
+fn serialize_clipboard_history_ipc_json(items: &[IpcClipboardHistoryItem]) -> String {
+    use velox_core::clipboard_history::{
+        sanitize_clipboard_source_device, MAX_CLIPBOARD_HISTORY, MAX_CLIPBOARD_HISTORY_TEXT_BYTES,
+    };
+
+    let mut out = String::with_capacity(512);
+    out.push('[');
+    let mut written = 0usize;
+    for item in items.iter().take(MAX_CLIPBOARD_HISTORY) {
+        if item.text.is_empty()
+            || item.text.trim().is_empty()
+            || item.text.len() > MAX_CLIPBOARD_HISTORY_TEXT_BYTES
+            || item.text.contains('\0')
+        {
+            continue;
+        }
+        let clean_source = item
+            .source_device
+            .as_deref()
+            .map(sanitize_clipboard_source_device)
+            .filter(|s| !s.is_empty());
+
+        let mut entry = String::with_capacity(item.text.len().min(4096) + 96);
+        entry.push('{');
+        push_json_key(&mut entry, "text", true);
+        push_json_str(&mut entry, &item.text);
+        push_json_key(&mut entry, "from_remote", false);
+        entry.push_str(if item.from_remote { "true" } else { "false" });
+        push_json_key(&mut entry, "source_device", false);
+        push_json_opt_str(&mut entry, clean_source.as_deref());
+        push_json_key(&mut entry, "timestamp_unix", false);
+        entry.push_str(&item.timestamp_unix.to_string());
+        entry.push('}');
+
+        let comma_len = usize::from(written > 0);
+        if out.len() + comma_len + entry.len() + 1 > MAX_CLIPBOARD_HISTORY_IPC_BYTES {
+            break;
+        }
+        if written > 0 {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        written += 1;
+    }
+    out.push(']');
+    out
+}
+
+fn parse_clipboard_history_ipc_json(input: &str) -> Option<Vec<IpcClipboardHistoryItem>> {
+    use velox_core::clipboard_history::{
+        sanitize_clipboard_source_device, MAX_CLIPBOARD_HISTORY, MAX_CLIPBOARD_HISTORY_TEXT_BYTES,
+    };
+
+    let mut parser = JsonParser::new(input);
+    parser.skip_ws();
+    parser.expect_byte(b'[')?;
+    parser.skip_ws();
+    let mut out = Vec::new();
+    if parser.peek_byte() == Some(b']') {
+        parser.pos += 1;
+        parser.skip_ws();
+        return (parser.pos == parser.bytes.len()).then_some(out);
+    }
+
+    loop {
+        parser.skip_ws();
+        parser.expect_byte(b'{')?;
+        parser.skip_ws();
+        if parser.peek_byte() == Some(b'}') {
+            return None;
+        }
+
+        let mut text = String::new();
+        let mut from_remote = false;
+        let mut source_device: Option<String> = None;
+        let mut timestamp_unix = 0u64;
+        let mut has_text = false;
+
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_string()?;
+            parser.skip_ws();
+            parser.expect_byte(b':')?;
+            parser.skip_ws();
+
+            match key.as_str() {
+                "text" => {
+                    text = parser.parse_string()?;
+                    has_text = true;
+                }
+                "from_remote" => from_remote = parser.parse_bool()?,
+                "source_device" => {
+                    source_device = parser
+                        .parse_opt_string()?
+                        .map(|s| sanitize_clipboard_source_device(&s))
+                        .filter(|s| !s.is_empty());
+                }
+                "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+                _ => parser.skip_value(0)?,
+            }
+
+            parser.skip_ws();
+            match parser.peek_byte()? {
+                b',' => parser.pos += 1,
+                b'}' => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+
+        if has_text
+            && !text.is_empty()
+            && !text.trim().is_empty()
+            && text.len() <= MAX_CLIPBOARD_HISTORY_TEXT_BYTES
+            && !text.contains('\0')
+            && out.len() < MAX_CLIPBOARD_HISTORY
+        {
+            out.push(IpcClipboardHistoryItem {
+                text,
+                from_remote,
+                source_device,
+                timestamp_unix,
+            });
+        }
+
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b']' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(out)
+}
+
+/// Atomically writes `clipboard_history.json` (capped at 20 items, `SYSTEM + Administrators` DACL).
+pub fn write_clipboard_history_ipc(
+    dir: &Path,
+    items: &[IpcClipboardHistoryItem],
+) -> Result<(), String> {
+    let json = serialize_clipboard_history_ipc_json(items);
+    write_admin_only_file_atomic_bounded(
+        dir,
+        CLIPBOARD_HISTORY_IPC_FILENAME,
+        &json,
+        MAX_CLIPBOARD_HISTORY_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `clipboard_history.json` (bounded, anti-reparse, capped at 20 items).
+pub fn read_clipboard_history_ipc(dir: &Path) -> Vec<IpcClipboardHistoryItem> {
+    let path = dir.join(CLIPBOARD_HISTORY_IPC_FILENAME);
+    let Some(text) = read_bounded_ipc_file(&path, MAX_CLIPBOARD_HISTORY_IPC_BYTES) else {
+        return Vec::new();
+    };
+    parse_clipboard_history_ipc_json(&text).unwrap_or_default()
+}
+
+/// Safely removes `clipboard_history.json` without following symlinks or reparse points.
+pub fn clear_clipboard_history_ipc(dir: &Path) {
+    remove_ipc_file_safe(&dir.join(CLIPBOARD_HISTORY_IPC_FILENAME));
+}
+
+/// Atomically writes `clipboard_push.json` (`SYSTEM + Administrators` DACL) and signals
+/// `CLIPBOARD_PUSH_EVENT` if present.
+pub fn write_clipboard_push_request(
+    dir: &Path,
+    text: &str,
+    source_device: &str,
+) -> Result<(), String> {
+    use velox_core::clipboard_history::{
+        sanitize_clipboard_source_device, MAX_CLIPBOARD_HISTORY_TEXT_BYTES,
+    };
+
+    if text.is_empty()
+        || text.trim().is_empty()
+        || text.len() > MAX_CLIPBOARD_HISTORY_TEXT_BYTES
+        || text.contains('\0')
+    {
+        return Err("invalid clipboard push text".to_owned());
+    }
+    let clean_source = sanitize_clipboard_source_device(source_device);
+    let mut out = String::with_capacity(text.len().min(4096) + 96);
+    out.push('{');
+    push_json_key(&mut out, "text", true);
+    push_json_str(&mut out, text);
+    push_json_key(&mut out, "source_device", false);
+    push_json_str(&mut out, &clean_source);
+    push_json_key(&mut out, "ts", false);
+    out.push_str(&current_unix_secs().to_string());
+    out.push('}');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        CLIPBOARD_PUSH_IPC_FILENAME,
+        &out,
+        MAX_CLIPBOARD_PUSH_IPC_BYTES,
+    )?;
+    IN_PROCESS_CLIPBOARD_PUSH_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(CLIPBOARD_PUSH_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `clipboard_push.json`, returning `(text, source_device)`.
+pub fn take_clipboard_push_request(dir: &Path) -> Option<(String, String)> {
+    use velox_core::clipboard_history::{
+        sanitize_clipboard_source_device, MAX_CLIPBOARD_HISTORY_TEXT_BYTES,
+    };
+
+    let raw = claim_and_read_bounded_ipc_file(
+        dir,
+        CLIPBOARD_PUSH_IPC_FILENAME,
+        MAX_CLIPBOARD_PUSH_IPC_BYTES,
+    )?;
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut text = String::new();
+    let mut source_device = String::new();
+    let mut has_text = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "text" => {
+                text = parser.parse_string()?;
+                has_text = true;
+            }
+            "source_device" => {
+                source_device = sanitize_clipboard_source_device(&parser.parse_string()?);
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len()
+        || !has_text
+        || text.is_empty()
+        || text.trim().is_empty()
+        || text.len() > MAX_CLIPBOARD_HISTORY_TEXT_BYTES
+        || text.contains('\0')
+    {
+        return None;
+    }
+    Some((text, source_device))
+}
+
+pub(crate) fn poll_clipboard_push_event() -> bool {
+    let local = IN_PROCESS_CLIPBOARD_PUSH_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(CLIPBOARD_PUSH_EVENT);
+    local || kernel
+}
+
+fn is_valid_host_file_push_path(p: &str) -> bool {
+    !p.trim().is_empty()
+        && p.len() <= MAX_HOST_FILE_PUSH_PATH_BYTES
+        && !p.chars().any(is_unsafe_ipc_char)
+}
+
+/// Validates (`1..=64` paths), atomically writes `host_file_push.json` (`SYSTEM + Administrators`),
+/// and signals `HOST_FILE_PUSH_EVENT` if present.
+pub fn write_host_file_push_request(dir: &Path, req: &HostFilePushRequest) -> Result<(), String> {
+    if req.paths.is_empty() || req.paths.len() > MAX_HOST_FILE_PUSH_PATHS {
+        return Err(format!(
+            "host file push requires 1..={MAX_HOST_FILE_PUSH_PATHS} paths"
+        ));
+    }
+    for p in &req.paths {
+        if !is_valid_host_file_push_path(p) {
+            return Err("invalid or unsafe path in host file push request".to_owned());
+        }
+    }
+
+    let clean_target = sanitize_ipc_field(&req.target_client_name, 80);
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_json_key(&mut out, "target_client_name", true);
+    push_json_str(&mut out, &clean_target);
+    push_json_key(&mut out, "paths", false);
+    out.push('[');
+    for (idx, p) in req.paths.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, p.trim());
+    }
+    out.push(']');
+    push_json_key(&mut out, "ts", false);
+    out.push_str(&current_unix_secs().to_string());
+    out.push('}');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        HOST_FILE_PUSH_IPC_FILENAME,
+        &out,
+        MAX_HOST_FILE_PUSH_IPC_BYTES,
+    )?;
+    IN_PROCESS_HOST_FILE_PUSH_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(HOST_FILE_PUSH_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `host_file_push.json`.
+pub fn take_host_file_push_request(dir: &Path) -> Option<HostFilePushRequest> {
+    let raw = claim_and_read_bounded_ipc_file(
+        dir,
+        HOST_FILE_PUSH_IPC_FILENAME,
+        MAX_HOST_FILE_PUSH_IPC_BYTES,
+    )?;
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut target_client_name = String::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut has_paths = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "target_client_name" => {
+                target_client_name = sanitize_ipc_field(&parser.parse_string()?, 80);
+            }
+            "paths" => {
+                paths = parser.parse_string_array_strict(MAX_HOST_FILE_PUSH_PATHS)?;
+                has_paths = true;
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len()
+        || !has_paths
+        || paths.is_empty()
+        || paths.len() > MAX_HOST_FILE_PUSH_PATHS
+        || !paths.iter().all(|p| is_valid_host_file_push_path(p))
+    {
+        return None;
+    }
+
+    Some(HostFilePushRequest {
+        target_client_name,
+        paths,
+    })
+}
+
+pub(crate) fn poll_host_file_push_event() -> bool {
+    let local = IN_PROCESS_HOST_FILE_PUSH_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(HOST_FILE_PUSH_EVENT);
+    local || kernel
+}
+
+/// Atomically writes `host_file_push_status.json` (`SYSTEM + Administrators` DACL).
+pub fn write_host_file_push_status(dir: &Path, status: &HostFilePushStatus) -> Result<(), String> {
+    let clean_target = sanitize_ipc_field(&status.target_client_name, 80);
+    let clean_root = sanitize_ipc_field(&status.root_name, 128);
+    let clean_error = status
+        .error
+        .as_deref()
+        .map(|e| sanitize_ipc_field(e, 256))
+        .filter(|e| !e.is_empty());
+
+    let mut out = String::with_capacity(384);
+    out.push('{');
+    push_json_key(&mut out, "active", true);
+    out.push_str(if status.active { "true" } else { "false" });
+    push_json_key(&mut out, "target_client_name", false);
+    push_json_str(&mut out, &clean_target);
+    push_json_key(&mut out, "root_name", false);
+    push_json_str(&mut out, &clean_root);
+    push_json_key(&mut out, "bytes_sent", false);
+    out.push_str(&status.bytes_sent.to_string());
+    push_json_key(&mut out, "total_bytes", false);
+    out.push_str(&status.total_bytes.to_string());
+    push_json_key(&mut out, "files_done", false);
+    out.push_str(&status.files_done.to_string());
+    push_json_key(&mut out, "total_files", false);
+    out.push_str(&status.total_files.to_string());
+    push_json_key(&mut out, "finished", false);
+    out.push_str(if status.finished { "true" } else { "false" });
+    push_json_key(&mut out, "error", false);
+    push_json_opt_str(&mut out, clean_error.as_deref());
+    out.push('}');
+
+    write_admin_only_file_atomic_bounded(
+        dir,
+        HOST_FILE_PUSH_STATUS_FILENAME,
+        &out,
+        MAX_HOST_FILE_PUSH_STATUS_BYTES,
+    )
+}
+
+/// Reads and validates `host_file_push_status.json` (bounded, anti-reparse).
+pub fn read_host_file_push_status(dir: &Path) -> Option<HostFilePushStatus> {
+    let path = dir.join(HOST_FILE_PUSH_STATUS_FILENAME);
+    let raw = read_bounded_ipc_file(&path, MAX_HOST_FILE_PUSH_STATUS_BYTES)?;
+
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut status = HostFilePushStatus::default();
+    let mut has_active = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "active" => {
+                status.active = parser.parse_bool()?;
+                has_active = true;
+            }
+            "target_client_name" => {
+                status.target_client_name = sanitize_ipc_field(&parser.parse_string()?, 80);
+            }
+            "root_name" => {
+                status.root_name = sanitize_ipc_field(&parser.parse_string()?, 128);
+            }
+            "bytes_sent" => status.bytes_sent = parser.parse_u64()?,
+            "total_bytes" => status.total_bytes = parser.parse_u64()?,
+            "files_done" => status.files_done = u32::try_from(parser.parse_u64()?).ok()?,
+            "total_files" => status.total_files = u32::try_from(parser.parse_u64()?).ok()?,
+            "finished" => status.finished = parser.parse_bool()?,
+            "error" => {
+                status.error = parser
+                    .parse_opt_string()?
+                    .map(|e| sanitize_ipc_field(&e, 256))
+                    .filter(|e| !e.is_empty());
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !has_active {
+        return None;
+    }
+    Some(status)
+}
+
+/// Safely removes `host_file_push_status.json` without following symlinks or reparse points.
+pub fn clear_host_file_push_status(dir: &Path) {
+    remove_ipc_file_safe(&dir.join(HOST_FILE_PUSH_STATUS_FILENAME));
+}
+
+/// Safely removes all transient session runtime IPC files (`clipboard_history.json`,
+/// `clipboard_push.json`, `host_file_push.json`, `host_file_push_status.json`, `now_playing.json`)
+/// without following symlinks or NTFS reparse points.
+pub fn clear_pending_session_ipc_files(dir: &Path) {
+    for name in [
+        CLIPBOARD_HISTORY_IPC_FILENAME,
+        CLIPBOARD_PUSH_IPC_FILENAME,
+        HOST_FILE_PUSH_IPC_FILENAME,
+        HOST_FILE_PUSH_STATUS_FILENAME,
+        NOW_PLAYING_FILENAME,
+    ] {
+        remove_ipc_file_safe(&dir.join(name));
+    }
+}
+
+/// Signals cancellation of any active host-to-client file push (in-process + `HOST_FILE_PUSH_CANCEL_EVENT`).
+pub fn signal_host_file_push_cancel() {
+    IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(HOST_FILE_PUSH_CANCEL_EVENT);
+}
+
+pub(crate) fn poll_host_file_push_cancel() -> bool {
+    let local = IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(HOST_FILE_PUSH_CANCEL_EVENT);
+    local || kernel
+}
+
+pub(crate) fn reset_host_file_push_cancel() {
+    let _ = poll_host_file_push_cancel();
+}
+
 struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -2602,6 +3377,36 @@ impl<'a> JsonParser<'a> {
             if out.len() < 16 {
                 out.push(item);
             }
+            self.skip_ws();
+            match self.peek_byte()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn parse_string_array_strict(&mut self, max_items: usize) -> Option<Vec<String>> {
+        self.expect_byte(b'[')?;
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.peek_byte() == Some(b']') {
+            self.pos += 1;
+            return Some(out);
+        }
+        loop {
+            self.skip_ws();
+            if out.len() >= max_items {
+                return None;
+            }
+            let item = self.parse_string()?;
+            out.push(item);
             self.skip_ws();
             match self.peek_byte()? {
                 b',' => {
@@ -2820,12 +3625,15 @@ mod win {
         extract_flag_u16, fill_default_service_args, filter_safe_service_args,
         parse_install_service_options, parse_uninstall_service_options, split_windows_command_line,
         ActiveUserImpersonationGuard, DesktopSyncResult, InstallServiceOptions,
-        UninstallServiceOptions, AUTOSTART_ARG, AUTOSTART_TASK_NAME, CLOUD_OWNER_TOKEN_FILENAME,
-        USER_RUN_VALUE_NAME,
+        UninstallServiceOptions, AUTOSTART_ARG, AUTOSTART_TASK_NAME,
+        CLIPBOARD_HISTORY_IPC_FILENAME, CLIPBOARD_PUSH_EVENT, CLIPBOARD_PUSH_IPC_FILENAME,
+        CLOUD_OWNER_TOKEN_FILENAME, USER_RUN_VALUE_NAME,
         EVENT_APPROVAL_ACK, EVENT_APPROVAL_DECISION, EVENT_APPROVAL_REQUEST,
         FRIEND_RESPONSE_TOAST_FILENAME, FRIENDS_LOCK_MUTEX, HANDLED_FRIEND_REQUESTS_FILENAME,
-        INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT, KICK_AND_BLOCK_CLIENT_EVENT,
-        LIVE_STATUS_FILENAME, PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
+        HOST_FILE_PUSH_CANCEL_EVENT, HOST_FILE_PUSH_EVENT, HOST_FILE_PUSH_IPC_FILENAME,
+        HOST_FILE_PUSH_STATUS_FILENAME, INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT,
+        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, NOW_PLAYING_FILENAME,
+        PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
         PENDING_FRIEND_REQUESTS_FILENAME, SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
         SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
         UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
@@ -3764,6 +4572,40 @@ mod win {
             return unsafe { SetEvent(guard.raw()) }.is_ok();
         }
         false
+    }
+
+    pub(super) fn signal_existing_admin_event(name: &str) -> bool {
+        let wide = to_wide_null(name);
+        // SAFETY: `wide` is null-terminated UTF-16.
+        let Ok(raw) =
+            (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(wide.as_ptr())) })
+        else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(raw) else {
+            return false;
+        };
+        // SAFETY: `guard.raw()` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+        unsafe { SetEvent(guard.raw()) }.is_ok()
+    }
+
+    pub(super) fn poll_existing_admin_event(name: &str) -> bool {
+        let wide = to_wide_null(name);
+        // SAFETY: `wide` is null-terminated UTF-16.
+        let Ok(raw) = (unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR::from_raw(wide.as_ptr()),
+            )
+        }) else {
+            return false;
+        };
+        let Some(guard) = HandleGuard::new(raw) else {
+            return false;
+        };
+        // SAFETY: Auto-reset event; `WaitForSingleObject(..., 0)` consumes signal atomically.
+        unsafe { WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 }
     }
 
     pub(super) fn reset_event_handle(guard: &HandleGuard) -> bool {
@@ -5189,6 +6031,11 @@ mod win {
             SENT_FRIEND_REQUESTS_FILENAME,
             HANDLED_FRIEND_REQUESTS_FILENAME,
             FRIEND_RESPONSE_TOAST_FILENAME,
+            NOW_PLAYING_FILENAME,
+            CLIPBOARD_HISTORY_IPC_FILENAME,
+            CLIPBOARD_PUSH_IPC_FILENAME,
+            HOST_FILE_PUSH_IPC_FILENAME,
+            HOST_FILE_PUSH_STATUS_FILENAME,
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -6180,6 +7027,11 @@ mod win {
                     SENT_FRIEND_REQUESTS_FILENAME,
                     HANDLED_FRIEND_REQUESTS_FILENAME,
                     FRIEND_RESPONSE_TOAST_FILENAME,
+                    NOW_PLAYING_FILENAME,
+                    CLIPBOARD_HISTORY_IPC_FILENAME,
+                    CLIPBOARD_PUSH_IPC_FILENAME,
+                    HOST_FILE_PUSH_IPC_FILENAME,
+                    HOST_FILE_PUSH_STATUS_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
@@ -6833,6 +7685,12 @@ mod win {
             create_named_auto_event(EVENT_APPROVAL_ACK, APPROVAL_EVENT_SDDL).ok();
         let _approval_dec_event =
             create_named_auto_event(EVENT_APPROVAL_DECISION, APPROVAL_EVENT_SDDL).ok();
+        let _clipboard_push_event =
+            create_named_auto_event(CLIPBOARD_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _host_file_push_event =
+            create_named_auto_event(HOST_FILE_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _host_file_push_cancel_event =
+            create_named_auto_event(HOST_FILE_PUSH_CANCEL_EVENT, APPROVAL_EVENT_SDDL).ok();
 
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
@@ -8190,6 +9048,195 @@ mod tests {
         )
         .expect("write expired handled request");
         assert!(!is_cloud_friend_request_handled(&base, "in-req-old"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sprint2_media_clipboard_and_file_push_ipc_roundtrip_and_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-sprint2-ipc-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // 1. Now Playing IPC: roundtrip, stale mtime (>10s), None removal, corrupt & oversized rejection.
+        let playback = velox_core::AetherMediaPlaybackState {
+            is_playing: true,
+            title: "Time".to_owned(),
+            artist: "Pink Floyd".to_owned(),
+            position_ms: 42_000,
+            duration_ms: 413_000,
+        };
+        write_now_playing_ipc(&base, Some(&playback)).expect("write now_playing");
+        assert_eq!(read_now_playing_ipc(&base), Some(playback.clone()));
+
+        // Stale file (>10s old mtime) must be rejected.
+        {
+            let stale_time = SystemTime::now()
+                .checked_sub(Duration::from_secs(NOW_PLAYING_MAX_AGE_SECS + 5))
+                .expect("stale system time");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(base.join(NOW_PLAYING_FILENAME))
+                .expect("open now_playing for set_modified");
+            f.set_modified(stale_time).expect("set stale mtime");
+        }
+        assert!(read_now_playing_ipc(&base).is_none());
+
+        // Oversized & corrupt now_playing rejected cleanly.
+        let big_np = "x".repeat(MAX_NOW_PLAYING_IPC_BYTES + 64);
+        std::fs::write(base.join(NOW_PLAYING_FILENAME), big_np.as_bytes()).expect("write big np");
+        assert!(read_now_playing_ipc(&base).is_none());
+        std::fs::write(base.join(NOW_PLAYING_FILENAME), br#"{"is_playing":"yes"}"#)
+            .expect("write corrupt np");
+        assert!(read_now_playing_ipc(&base).is_none());
+
+        // None removes file cleanly.
+        write_now_playing_ipc(&base, Some(&playback)).expect("rewrite now_playing");
+        write_now_playing_ipc(&base, None).expect("remove now_playing");
+        assert!(!base.join(NOW_PLAYING_FILENAME).exists());
+        assert!(read_now_playing_ipc(&base).is_none());
+
+        // 2. Clipboard History & Push IPC: cap 20, roundtrip, corrupt/oversized rejection, atomic consume.
+        let mut items = Vec::new();
+        for idx in 0..25u64 {
+            items.push(IpcClipboardHistoryItem {
+                text: format!("clip-{idx}\nline2 \"quoted\" \\ slash"),
+                from_remote: idx % 2 == 1,
+                source_device: if idx % 3 == 0 {
+                    None
+                } else {
+                    Some(format!("Device-{idx}"))
+                },
+                timestamp_unix: 1_700_000_000 + idx,
+            });
+        }
+        write_clipboard_history_ipc(&base, &items).expect("write clipboard history");
+        let loaded_hist = read_clipboard_history_ipc(&base);
+        assert_eq!(loaded_hist.len(), 20);
+        assert_eq!(loaded_hist[0], items[0]);
+        assert_eq!(loaded_hist[19], items[19]);
+
+        std::fs::write(base.join(CLIPBOARD_HISTORY_IPC_FILENAME), b"{not-an-array")
+            .expect("write corrupt hist");
+        assert!(read_clipboard_history_ipc(&base).is_empty());
+        clear_clipboard_history_ipc(&base);
+        assert!(!base.join(CLIPBOARD_HISTORY_IPC_FILENAME).exists());
+
+        // Clipboard push request: rejects empty/NUL, succeeds + consumes once.
+        assert!(write_clipboard_push_request(&base, "   ", "PC").is_err());
+        assert!(write_clipboard_push_request(&base, "abc\0def", "PC").is_err());
+        write_clipboard_push_request(&base, "Hello from Dashboard", "Gaming-PC")
+            .expect("write clipboard push");
+        assert_eq!(
+            take_clipboard_push_request(&base),
+            Some(("Hello from Dashboard".to_owned(), "Gaming-PC".to_owned()))
+        );
+        assert!(take_clipboard_push_request(&base).is_none());
+
+        // Oversized clipboard push rejected.
+        let big_push = "a".repeat(MAX_CLIPBOARD_PUSH_IPC_BYTES + 128);
+        std::fs::write(base.join(CLIPBOARD_PUSH_IPC_FILENAME), big_push.as_bytes())
+            .expect("write oversized push");
+        assert!(take_clipboard_push_request(&base).is_none());
+
+        // 3. Host File Push request & status IPC: 1..=64 paths validation, roundtrip, cancel flag.
+        assert!(write_host_file_push_request(
+            &base,
+            &HostFilePushRequest {
+                target_client_name: "Pixel".to_owned(),
+                paths: vec![],
+            },
+        )
+        .is_err());
+        let too_many: Vec<String> = (0..65).map(|i| format!(r"C:\tmp\f{i}.txt")).collect();
+        assert!(write_host_file_push_request(
+            &base,
+            &HostFilePushRequest {
+                target_client_name: "Pixel".to_owned(),
+                paths: too_many,
+            },
+        )
+        .is_err());
+        let req_64 = HostFilePushRequest {
+            target_client_name: "Pixel 9".to_owned(),
+            paths: (0..64).map(|i| format!(r"C:\Users\Alice\Desktop\file_{i}.txt")).collect(),
+        };
+        write_host_file_push_request(&base, &req_64).expect("write 64 paths");
+        assert_eq!(take_host_file_push_request(&base), Some(req_64));
+        assert!(take_host_file_push_request(&base).is_none());
+
+        // Oversized & corrupt host file push status rejected.
+        let status = HostFilePushStatus {
+            active: true,
+            target_client_name: "Pixel 9".to_owned(),
+            root_name: "report.pdf".to_owned(),
+            bytes_sent: 512_000,
+            total_bytes: 1_024_000,
+            files_done: 1,
+            total_files: 2,
+            finished: false,
+            error: None,
+        };
+        write_host_file_push_status(&base, &status).expect("write status");
+        assert_eq!(read_host_file_push_status(&base), Some(status));
+
+        let status_err = HostFilePushStatus {
+            active: false,
+            target_client_name: "Pixel 9".to_owned(),
+            root_name: "report.pdf".to_owned(),
+            bytes_sent: 512_000,
+            total_bytes: 1_024_000,
+            files_done: 1,
+            total_files: 2,
+            finished: true,
+            error: Some("Trasferimento annullato".to_owned()),
+        };
+        write_host_file_push_status(&base, &status_err).expect("write status error");
+        assert_eq!(read_host_file_push_status(&base), Some(status_err.clone()));
+
+        let big_status = "z".repeat(MAX_HOST_FILE_PUSH_STATUS_BYTES + 64);
+        std::fs::write(base.join(HOST_FILE_PUSH_STATUS_FILENAME), big_status.as_bytes())
+            .expect("write big status");
+        assert!(read_host_file_push_status(&base).is_none());
+        clear_host_file_push_status(&base);
+        assert!(!base.join(HOST_FILE_PUSH_STATUS_FILENAME).exists());
+
+        reset_host_file_push_cancel();
+        signal_host_file_push_cancel();
+        assert!(poll_host_file_push_cancel());
+        assert!(!poll_host_file_push_cancel());
+
+        // 4. `clear_pending_session_ipc_files` removes all 5 transient session IPC files cleanly.
+        write_now_playing_ipc(&base, Some(&playback)).expect("reseed now_playing");
+        write_clipboard_history_ipc(&base, &items[..1]).expect("reseed clipboard history");
+        write_clipboard_push_request(&base, "queued clip", "PC").expect("reseed clipboard push");
+        write_host_file_push_request(
+            &base,
+            &HostFilePushRequest {
+                target_client_name: "Pixel".to_owned(),
+                paths: vec![r"C:\Users\Alice\Desktop\a.txt".to_owned()],
+            },
+        )
+        .expect("reseed file push req");
+        write_host_file_push_status(&base, &status_err).expect("reseed file push status");
+        clear_pending_session_ipc_files(&base);
+        for fname in [
+            NOW_PLAYING_FILENAME,
+            CLIPBOARD_HISTORY_IPC_FILENAME,
+            CLIPBOARD_PUSH_IPC_FILENAME,
+            HOST_FILE_PUSH_IPC_FILENAME,
+            HOST_FILE_PUSH_STATUS_FILENAME,
+        ] {
+            assert!(
+                !base.join(fname).exists(),
+                "expected {fname} to be removed by clear_pending_session_ipc_files"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

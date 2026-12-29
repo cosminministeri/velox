@@ -86,6 +86,8 @@ pub const HOME_ACTIVE_BAR_H: f32 = 52.0;
 pub const HOME_ACTIVE_BAR_GAP: f32 = 14.0;
 pub const GRID_CARD_H: f32 = 174.0;
 pub const GRID_GAP: f32 = 18.0;
+pub const CLIPBOARD_CARD_H: f32 = 86.0;
+pub const CLIPBOARD_CARD_GAP: f32 = 12.0;
 
 const TAG_CTA_BANNER_H: f32 = 64.0;
 const TAG_CTA_BANNER_GAP: f32 = 12.0;
@@ -147,10 +149,14 @@ struct SidebarNavSpec {
     label_it: &'static str,
 }
 
-const SIDEBAR_NAV_ITEMS: [SidebarNavSpec; 3] = [
+const SIDEBAR_NAV_ITEMS: [SidebarNavSpec; 4] = [
     SidebarNavSpec {
         view: NavView::Home,
         label_it: "Dispositivi",
+    },
+    SidebarNavSpec {
+        view: NavView::Clipboard,
+        label_it: "Appunti",
     },
     SidebarNavSpec {
         view: NavView::Share,
@@ -191,6 +197,12 @@ pub fn stage_content_bounds(canvas_w: f32) -> (f32, f32) {
 pub fn home_stage_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
     let (sx, sw) = stage_content_bounds(canvas_w);
     DipRect::new(sx, HOME_GRID_TOP, sw, (canvas_h - HOME_GRID_TOP - 28.0).max(280.0))
+}
+
+/// Scrollable viewport for `NavView::Clipboard` stage content (`y: 108..canvas_h - 28`).
+pub fn clipboard_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 28.0).max(280.0))
 }
 
 /// Scrollable viewport for `NavView::Settings` stage content (`y: 108..canvas_h - 16`).
@@ -245,7 +257,7 @@ pub struct SidebarLayout {
     pub brand_title: DipRect,
     pub status_pill: DipRect,
     pub nav_divider_y: f32,
-    pub nav_items: [DipRect; 3],
+    pub nav_items: [DipRect; 4],
     pub update_badge: Option<DipRect>,
     pub footer_rect: DipRect,
 }
@@ -262,6 +274,12 @@ pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarL
     let nav2 = DipRect::new(
         SIDEBAR_PAD_X,
         nav1.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
+        SIDEBAR_INNER_W,
+        SIDEBAR_NAV_H,
+    );
+    let nav3 = DipRect::new(
+        SIDEBAR_PAD_X,
+        nav2.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
         SIDEBAR_INNER_W,
         SIDEBAR_NAV_H,
     );
@@ -283,7 +301,7 @@ pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarL
         brand_title: DipRect::new(56.0, 16.0, 134.0, 32.0),
         status_pill: DipRect::new(SIDEBAR_PAD_X, 58.0, SIDEBAR_INNER_W, 30.0),
         nav_divider_y: 100.0,
-        nav_items: [nav0, nav1, nav2],
+        nav_items: [nav0, nav1, nav2, nav3],
         update_badge,
         footer_rect,
     }
@@ -424,19 +442,7 @@ pub struct HomeScrollMetrics {
     pub has_search_empty_notice: bool,
 }
 
-/// Computes maximum vertical scroll offset in DIPs for the Home Parsec-grid viewport.
-pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
-    let cw = if m.canvas_w > 1.0 {
-        m.canvas_w
-    } else {
-        DASHBOARD_W as f32
-    };
-    let ch = if m.canvas_h > 1.0 {
-        m.canvas_h
-    } else {
-        DASHBOARD_H as f32
-    };
-    let vp = home_stage_viewport(cw, ch);
+fn home_pre_grid_height(m: HomeScrollMetrics) -> f32 {
     let mut total_h = 0.0_f32;
     if m.has_active_session {
         total_h += HOME_ACTIVE_BAR_H + HOME_ACTIVE_BAR_GAP;
@@ -464,6 +470,23 @@ pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
     if m.has_search_empty_notice {
         total_h += 54.0 + 12.0;
     }
+    total_h
+}
+
+/// Computes maximum vertical scroll offset in DIPs for the Home Parsec-grid viewport.
+pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
+    let cw = if m.canvas_w > 1.0 {
+        m.canvas_w
+    } else {
+        DASHBOARD_W as f32
+    };
+    let ch = if m.canvas_h > 1.0 {
+        m.canvas_h
+    } else {
+        DASHBOARD_H as f32
+    };
+    let vp = home_stage_viewport(cw, ch);
+    let mut total_h = home_pre_grid_height(m);
     // Grid tiles = all matching device cards + 1 dashed `+ Aggiungi dispositivo` tile
     let total_tiles = m.card_count.saturating_add(1);
     let cols = compute_grid_cols(vp.w);
@@ -473,6 +496,169 @@ pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
     }
 
     (total_h - vp.h.max(1.0)).max(0.0)
+}
+
+/// Computes the Parsec-grid viewport, top Y of row 0 in DIPs, column count, and card width.
+pub fn home_grid_cards_layout(m: HomeScrollMetrics, grid_scroll_y: f32) -> (DipRect, f32, usize, f32) {
+    let cw = if m.canvas_w > 1.0 {
+        m.canvas_w
+    } else {
+        DASHBOARD_W as f32
+    };
+    let ch = if m.canvas_h > 1.0 {
+        m.canvas_h
+    } else {
+        DASHBOARD_H as f32
+    };
+    let vp = home_stage_viewport(cw, ch);
+    let max_scroll = compute_home_max_scroll(m);
+    let clamped_scroll = grid_scroll_y.clamp(0.0, max_scroll);
+    let grid_y = vp.y - clamped_scroll + home_pre_grid_height(m);
+    let cols = compute_grid_cols(vp.w);
+    let card_w = ((vp.w - GRID_GAP * ((cols.saturating_sub(1)) as f32)) / (cols as f32))
+        .floor()
+        .max(220.0);
+    (vp, grid_y, cols, card_w)
+}
+
+/// Resolves the `DeviceCardVm::index` (combo entry index) located under `(dip_x, dip_y)` inside
+/// the Parsec Home device grid (used by `WM_DROPFILES` drag-and-drop onto a specific card).
+pub fn device_card_index_at_point(
+    m: HomeScrollMetrics,
+    grid_scroll_y: f32,
+    card_indices: &[usize],
+    dip_x: f32,
+    dip_y: f32,
+) -> Option<usize> {
+    let (vp, grid_y, cols, card_w) = home_grid_cards_layout(m, grid_scroll_y);
+    if !vp.contains(dip_x, dip_y) {
+        return None;
+    }
+    for (slot_idx, &card_index) in card_indices.iter().enumerate() {
+        let col = slot_idx % cols;
+        let row = slot_idx / cols;
+        let cx = vp.x + (col as f32) * (card_w + GRID_GAP);
+        let cy = grid_y + (row as f32) * (GRID_CARD_H + GRID_GAP);
+        let card_rc = DipRect::new(cx, cy, card_w, GRID_CARD_H);
+        if let Some(clipped) = intersect_rects(card_rc, vp) {
+            if clipped.contains(dip_x, dip_y) {
+                return Some(card_index);
+            }
+        }
+    }
+    None
+}
+
+/// Computes maximum vertical scroll offset in DIPs for the `NavView::Clipboard` viewport.
+pub fn compute_clipboard_max_scroll(entry_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
+    if entry_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 {
+        canvas_w
+    } else {
+        DASHBOARD_W as f32
+    };
+    let ch = if canvas_h > 1.0 {
+        canvas_h
+    } else {
+        DASHBOARD_H as f32
+    };
+    let total_h = (entry_count as f32) * CLIPBOARD_CARD_H
+        + (entry_count.saturating_sub(1) as f32) * CLIPBOARD_CARD_GAP
+        + 8.0;
+    (total_h - clipboard_viewport(cw, ch).h.max(1.0)).max(0.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CardTransferLayout {
+    filename_rc: DipRect,
+    detail_rc: DipRect,
+    progress_track: DipRect,
+    cancel_btn: Option<DipRect>,
+}
+
+fn compute_card_transfer_layout(card_rc: DipRect, active: bool) -> CardTransferLayout {
+    let div_y = card_rc.y + 108.0;
+    let btn_x = card_rc.x + 18.0;
+    let btn_w = (card_rc.w - 36.0).max(120.0);
+    let (bar_w, cancel_btn) = if active {
+        let cancel_sz = 24.0;
+        let cancel_rc = DipRect::new(
+            btn_x + btn_w - cancel_sz,
+            div_y + 16.0,
+            cancel_sz,
+            cancel_sz,
+        );
+        ((btn_w - cancel_sz - 8.0).max(80.0), Some(cancel_rc))
+    } else {
+        (btn_w, None)
+    };
+    let fname_w = (bar_w * 0.56).floor().max(48.0);
+    let filename_rc = DipRect::new(btn_x, div_y + 10.0, fname_w, 18.0);
+    let detail_rc = DipRect::new(
+        btn_x + fname_w + 4.0,
+        div_y + 10.0,
+        (bar_w - fname_w - 4.0).max(40.0),
+        18.0,
+    );
+    let progress_track = DipRect::new(btn_x, div_y + 34.0, bar_w, 8.0);
+    CardTransferLayout {
+        filename_rc,
+        detail_rc,
+        progress_track,
+        cancel_btn,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipboardCardLayout {
+    content_x: f32,
+    content_w: f32,
+    copy_btn: DipRect,
+    send_btn: Option<DipRect>,
+    open_btn: Option<DipRect>,
+}
+
+fn compute_clipboard_card_layout(
+    card_rc: DipRect,
+    has_active_client: bool,
+    is_safe_url: bool,
+) -> ClipboardCardLayout {
+    let btn_h = 30.0;
+    let btn_y = card_rc.y + (card_rc.h - btn_h) * 0.5;
+    let gap = 8.0;
+    let mut right_cursor = card_rc.x + card_rc.w - 16.0;
+
+    let copy_w = 68.0;
+    right_cursor -= copy_w;
+    let copy_btn = DipRect::new(right_cursor, btn_y, copy_w, btn_h);
+
+    let send_btn = if has_active_client {
+        let send_w = 68.0;
+        right_cursor -= gap + send_w;
+        Some(DipRect::new(right_cursor, btn_y, send_w, btn_h))
+    } else {
+        None
+    };
+
+    let open_btn = if is_safe_url {
+        let open_w = 64.0;
+        right_cursor -= gap + open_w;
+        Some(DipRect::new(right_cursor, btn_y, open_w, btn_h))
+    } else {
+        None
+    };
+
+    let content_x = card_rc.x + 18.0;
+    let content_w = (right_cursor - content_x - 16.0).max(120.0);
+    ClipboardCardLayout {
+        content_x,
+        content_w,
+        copy_btn,
+        send_btn,
+        open_btn,
+    }
 }
 
 /// Computes maximum vertical scroll offset in DIPs for the Settings stage viewport.
@@ -881,6 +1067,7 @@ impl UiAnimState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
     Home,
+    Clipboard,
     Share,
     Settings,
 }
@@ -891,6 +1078,7 @@ pub enum DashboardHit {
     WindowMaximizeRestore,
     WindowClose,
     NavSelect(NavView),
+    NavClipboard,
     RenameThisPc,
     ToggleAcceptingConnections,
     OpenQrModal,
@@ -916,6 +1104,11 @@ pub enum DashboardHit {
     CardWake(usize),
     CardMenu(usize),
     CardRemove(usize),
+    CancelCardTransfer(usize),
+    ClearClipboardHistory,
+    CopyClipboardEntry(u64),
+    SendClipboardEntry(u64),
+    OpenClipboardEntryUrl(u64),
     CheckOrApplyUpdate,
     InstallOrElevateService,
     ToggleAdvancedSettings,
@@ -1036,6 +1229,17 @@ pub enum DeviceIconKind {
     AndroidPhone,
 }
 
+/// Per-card inline file transfer progress/result rendered in the bottom strip of a device card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardTransferVm {
+    pub active: bool,
+    pub filename: String,
+    pub progress_01: f32, // 0.0..=1.0
+    pub detail: String,   // es. "42% · 18 / 42 MB" oppure "✓ Inviato" / errore
+    pub completed: bool,
+    pub failed: bool,
+}
+
 /// Device card view-model for the Parsec-style Home grid.
 #[derive(Debug, Clone)]
 pub struct DeviceCardVm {
@@ -1048,6 +1252,19 @@ pub struct DeviceCardVm {
     pub can_wake: bool,
     /// Optional live RTT latency in milliseconds when known.
     pub latency_ms: Option<u32>,
+    /// Active or recently completed/failed Drag & Drop / 1-click file transfer on this card.
+    pub transfer: Option<CardTransferVm>,
+}
+
+/// Clipboard history entry view-model rendered inside `NavView::Clipboard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntryVm {
+    pub id: u64,
+    pub preview: String,
+    pub source_label: String,
+    pub from_remote: bool,
+    pub time_label: String,
+    pub is_safe_url: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1130,6 +1347,10 @@ pub struct DashboardRenderVm {
     pub grid_scroll_y: f32,
     pub home_feedback: String,
     pub home_feedback_is_err: bool,
+    pub clipboard_entries: Vec<ClipboardEntryVm>,
+    pub clipboard_scroll_y: f32,
+    pub clipboard_feedback: String,
+    pub clipboard_feedback_is_err: bool,
     pub show_advanced_settings: bool,
     pub settings_scroll_y: f32,
     pub selected_quality: usize, // 0 = Fluido, 1 = Bilanciato, 2 = Nitido
@@ -1951,6 +2172,7 @@ impl D2dUiRenderer {
         // 3. Right Main Stage (`x: 204..w`, `28 DIP` padding)
         match vm.active_view {
             NavView::Home => self.draw_home_stage(vm, w, h, hits),
+            NavView::Clipboard => self.draw_clipboard_stage(vm, w, h, hits),
             NavView::Share => self.draw_share_stage(vm, w, h, hits),
             NavView::Settings => self.draw_settings_stage(vm, w, h, hits),
         }
@@ -2281,9 +2503,12 @@ impl D2dUiRenderer {
             );
         }
 
-        // 2. Navigation Items ONLY (`Dispositivi`, `Condividi questo PC`, `Impostazioni`)
+        // 2. Navigation Items ONLY (`Dispositivi`, `Appunti`, `Condividi questo PC`, `Impostazioni`)
         for (spec, nav_rc) in SIDEBAR_NAV_ITEMS.iter().zip(lay.nav_items.iter()) {
-            let hit = DashboardHit::NavSelect(spec.view);
+            let hit = match spec.view {
+                NavView::Clipboard => DashboardHit::NavClipboard,
+                other => DashboardHit::NavSelect(other),
+            };
             let active = vm.active_view == spec.view;
             let hov = vm.hovered == Some(hit);
             let prs = vm.pressed == Some(hit);
@@ -2321,6 +2546,7 @@ impl D2dUiRenderer {
             let icon_cy = nav_rc.y + nav_rc.h * 0.5;
             match spec.view {
                 NavView::Home => self.draw_icon_overview(icon_cx, icon_cy, icon_color),
+                NavView::Clipboard => self.draw_nav_clipboard_icon(icon_cx, icon_cy, icon_color),
                 NavView::Share => self.draw_icon_qr(icon_cx - 7.5, icon_cy - 7.5, icon_color),
                 NavView::Settings => self.draw_icon_gear(icon_cx, icon_cy, icon_color),
             }
@@ -2871,11 +3097,23 @@ impl D2dUiRenderer {
             Some(DashboardHit::CardConnect(i))
                 | Some(DashboardHit::CardWake(i))
                 | Some(DashboardHit::CardMenu(i))
+                | Some(DashboardHit::CancelCardTransfer(i))
                 if i == card.index
         );
 
         self.draw_stage_glass_card(rc, 20.0, card_hov);
-        if is_connected {
+        if let Some(ref tx) = card.transfer {
+            let tint_border = if tx.failed {
+                rgba(0xFF, 0x45, 0x3A, 0.48)
+            } else if tx.completed {
+                rgba(0x32, 0xD7, 0x4B, 0.48)
+            } else {
+                rgba(0x6E, 0xB5, 0xFF, 0.44)
+            };
+            if let Ok(tb) = solid(rt, tint_border) {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &tb, 1.2, None);
+            }
+        } else if is_connected {
             if let Ok(gb) = solid(rt, rgba(0x32, 0xD7, 0x4B, 0.42)) {
                 rt.DrawRoundedRectangle(&rc.rounded(20.0), &gb, 1.2, None);
             }
@@ -3002,13 +3240,98 @@ impl D2dUiRenderer {
             );
         }
 
-        // Bottom CTA row (`y: div_y + 14`, `h: 36 DIP`, full pill `radius: 18`)
+        // Bottom CTA row (`y: div_y + 14`, `h: 36 DIP`, full pill `radius: 18`) OR active/finished transfer bar
         let btn_y = div_y + 14.0;
         let btn_h = 36.0;
         let btn_x = rc.x + 18.0;
         let btn_w = rc.w - 36.0;
 
-        if is_connected {
+        if let Some(ref tx) = card.transfer {
+            let tlay = compute_card_transfer_layout(rc, tx.active);
+            let detail_color = if tx.failed {
+                C_RED_SOFT_TEXT
+            } else if tx.completed {
+                C_GREEN_LIGHT
+            } else {
+                C_ACCENT_PILL
+            };
+            self.draw_text(
+                &tx.filename,
+                &self.formats.small,
+                tlay.filename_rc,
+                C_TEXT_PRIMARY,
+            );
+            self.draw_text(
+                &tx.detail,
+                &self.formats.small_right,
+                tlay.detail_rc,
+                detail_color,
+            );
+
+            // Pill progress track (`h: 8 DIP`, radius `4.0`)
+            let track = tlay.progress_track;
+            self.fill_rrect(track, 4.0, rgba(0xFF, 0xFF, 0xFF, 0.10));
+
+            let clamped_p = if tx.completed {
+                1.0
+            } else {
+                tx.progress_01.clamp(0.0, 1.0)
+            };
+            let fill_w = if tx.failed {
+                (track.w * clamped_p.max(0.14)).min(track.w)
+            } else if tx.completed {
+                track.w
+            } else if clamped_p > 0.0 {
+                (track.w * clamped_p).max(8.0).min(track.w)
+            } else {
+                12.0_f32.min(track.w)
+            };
+            let fill_rc = DipRect::new(track.x, track.y, fill_w, track.h);
+            if tx.failed {
+                self.fill_rrect(fill_rc, 4.0, C_RED_DISCONNECT);
+            } else if tx.completed {
+                self.fill_rrect(fill_rc, 4.0, C_GREEN);
+            } else if let Ok(grad) = linear_gradient(rt, track, C_ACCENT_PILL, C_GREEN) {
+                rt.FillRoundedRectangle(&fill_rc.rounded(4.0), &grad);
+            } else {
+                self.fill_rrect(fill_rc, 4.0, C_ACCENT_PILL);
+            }
+
+            if let Some(cancel_rc) = tlay.cancel_btn {
+                let hit = DashboardHit::CancelCardTransfer(card.index);
+                let hov = vm.hovered == Some(hit);
+                let prs = vm.pressed == Some(hit);
+                self.fill_and_stroke_rrect(
+                    cancel_rc,
+                    cancel_rc.h * 0.5,
+                    if prs {
+                        C_RED_SOFT_BG_HOVER
+                    } else if hov {
+                        C_RED_SOFT_BG
+                    } else {
+                        rgba(0xFF, 0xFF, 0xFF, 0.07)
+                    },
+                    if hov {
+                        C_RED_SOFT_BORDER
+                    } else {
+                        rgba(0xFF, 0xFF, 0xFF, 0.12)
+                    },
+                    1.0,
+                );
+                self.draw_icon_close(
+                    cancel_rc.x + cancel_rc.w * 0.5,
+                    cancel_rc.y + cancel_rc.h * 0.5,
+                    if hov {
+                        C_RED_SOFT_TEXT
+                    } else {
+                        C_TEXT_SECONDARY
+                    },
+                );
+                if let Some(clipped) = intersect_rects(cancel_rc, clip_bounds) {
+                    hits.push(HitRegion { rect: clipped, hit });
+                }
+            }
+        } else if is_connected {
             let disc_rc = DipRect::new(btn_x, btn_y, btn_w, btn_h);
             let dh = vm.hovered == Some(DashboardHit::KickActiveClient);
             let dp = vm.pressed == Some(DashboardHit::KickActiveClient);
@@ -3143,6 +3466,249 @@ impl D2dUiRenderer {
 
         if let Some(clipped) = intersect_rects(rc, clip_bounds) {
             hits.push(HitRegion { rect: clipped, hit });
+        }
+    }
+
+    // ── Main Stage: `NavView::Clipboard` (`Appunti` — Cronologia Aether Glass) ───────────────
+
+    unsafe fn draw_clipboard_stage(
+        &self,
+        vm: &DashboardRenderVm,
+        canvas_w: f32,
+        canvas_h: f32,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        let rt = &self.rt;
+        let (sx, sw) = stage_content_bounds(canvas_w);
+        let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
+
+        // 1. Header (`Appunti` + subtitle + optional `Cancella tutto` pill)
+        let clear_w = 128.0_f32;
+        let title_w = if vm.clipboard_entries.is_empty() {
+            sw
+        } else {
+            (sw - clear_w - 16.0).max(200.0)
+        };
+        self.draw_text(
+            tr("Appunti"),
+            &self.formats.stage_title,
+            DipRect::new(sx, STAGE_HEADER_TOP, title_w, 34.0),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_text(
+            tr("Cronologia sincronizzata · protetta da password manager"),
+            &self.formats.small,
+            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, title_w, 20.0),
+            C_TEXT_SECONDARY,
+        );
+
+        if !vm.clipboard_entries.is_empty() {
+            let clr_rc = DipRect::new(sx + sw - clear_w, STAGE_HEADER_TOP + 8.0, clear_w, 32.0);
+            let hit = DashboardHit::ClearClipboardHistory;
+            let hov = vm.hovered == Some(hit);
+            let prs = vm.pressed == Some(hit);
+            self.fill_and_stroke_rrect(
+                clr_rc,
+                clr_rc.h * 0.5,
+                if prs {
+                    C_RED_SOFT_BG_HOVER
+                } else if hov {
+                    C_RED_SOFT_BG
+                } else {
+                    C_TILE_REST
+                },
+                if hov {
+                    C_RED_SOFT_BORDER
+                } else {
+                    C_TILE_BORDER
+                },
+                1.0,
+            );
+            self.draw_top_rim(clr_rc, clr_rc.h * 0.5, if hov { 0.16 } else { 0.08 });
+            self.draw_text(
+                tr("Cancella tutto"),
+                &self.formats.pill_small,
+                clr_rc,
+                if hov { C_RED_SOFT_TEXT } else { C_TEXT_SECONDARY },
+            );
+            hits.push(HitRegion { rect: clr_rc, hit });
+        }
+
+        // 2. Scrollable Viewport (`y: 108..canvas_h - 28`)
+        let vp = clipboard_viewport(canvas_w, canvas_h);
+        if vm.clipboard_entries.is_empty() {
+            let card_w = vp.w.min(460.0);
+            let card_h = 188.0;
+            let card_x = vp.x + (vp.w - card_w) * 0.5;
+            let card_y = vp.y + ((vp.h - card_h) * 0.38).max(20.0) + slide_y;
+            let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
+            self.draw_stage_glass_card(empty_rc, 20.0, false);
+
+            let badge = DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
+            self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+            self.draw_top_rim(badge, 24.0, 0.22);
+            self.draw_nav_clipboard_icon(
+                badge.x + badge.w * 0.5,
+                badge.y + badge.h * 0.5,
+                C_ACCENT_PILL,
+            );
+
+            self.draw_text(
+                tr("Nessun appunto recente"),
+                &self.formats.hero_device_name,
+                DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
+                C_TEXT_PRIMARY,
+            );
+            self.draw_text(
+                tr("Copia testo su questo PC o su un dispositivo connesso per vederlo qui"),
+                &self.formats.small_center_wrap,
+                DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 44.0),
+                C_TEXT_SECONDARY,
+            );
+        } else {
+            let max_scroll =
+                compute_clipboard_max_scroll(vm.clipboard_entries.len(), canvas_w, canvas_h);
+            let clamped_scroll = vm.clipboard_scroll_y.clamp(0.0, max_scroll);
+            let has_active_client = vm.active_client_name.is_some();
+
+            rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (idx, entry) in vm.clipboard_entries.iter().enumerate() {
+                let cy = vp.y - clamped_scroll
+                    + slide_y
+                    + (idx as f32) * (CLIPBOARD_CARD_H + CLIPBOARD_CARD_GAP);
+                let card_rc = DipRect::new(vp.x, cy, vp.w, CLIPBOARD_CARD_H);
+                if card_rc.y + card_rc.h < vp.y - 4.0 || card_rc.y > vp.y + vp.h + 4.0 {
+                    continue;
+                }
+
+                let copy_hit = DashboardHit::CopyClipboardEntry(entry.id);
+                let send_hit = DashboardHit::SendClipboardEntry(entry.id);
+                let open_hit = DashboardHit::OpenClipboardEntryUrl(entry.id);
+                let card_hov = vm.hovered == Some(copy_hit)
+                    || vm.hovered == Some(send_hit)
+                    || vm.hovered == Some(open_hit);
+
+                self.draw_stage_glass_card(card_rc, 18.0, card_hov);
+
+                let lay = compute_clipboard_card_layout(card_rc, has_active_client, entry.is_safe_url);
+
+                // Source badge pill + relative timestamp
+                let badge_chars = entry.source_label.chars().count().clamp(6, 24) as f32;
+                let badge_w = (badge_chars * 6.8 + 20.0).clamp(74.0, (lay.content_w - 64.0).max(74.0));
+                let badge_rc = DipRect::new(lay.content_x, card_rc.y + 12.0, badge_w, 22.0);
+                if entry.from_remote {
+                    self.fill_and_stroke_rrect(badge_rc, 11.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+                    self.draw_text(
+                        &entry.source_label,
+                        &self.formats.micro_center,
+                        badge_rc,
+                        C_ACCENT_PILL,
+                    );
+                } else {
+                    self.fill_and_stroke_rrect(badge_rc, 11.0, C_TILE_REST, C_TILE_BORDER, 1.0);
+                    self.draw_text(
+                        &entry.source_label,
+                        &self.formats.micro_center,
+                        badge_rc,
+                        C_TEXT_SECONDARY,
+                    );
+                }
+
+                let time_x = badge_rc.x + badge_rc.w + 10.0;
+                let time_w = (lay.content_x + lay.content_w - time_x).max(36.0);
+                self.draw_text(
+                    &entry.time_label,
+                    &self.formats.small,
+                    DipRect::new(time_x, card_rc.y + 13.0, time_w, 20.0),
+                    C_TEXT_MUTED,
+                );
+
+                // Preview text (1–2 wrapped lines, strictly clipped inside card)
+                self.draw_text(
+                    &entry.preview,
+                    &self.formats.small_wrap,
+                    DipRect::new(lay.content_x, card_rc.y + 40.0, lay.content_w, 34.0),
+                    C_TEXT_PRIMARY,
+                );
+
+                // Right-side action pills: [Apri] [Invia] [Copia]
+                if let Some(open_rc) = lay.open_btn {
+                    let oh = vm.hovered == Some(open_hit);
+                    let op = vm.pressed == Some(open_hit);
+                    self.fill_and_stroke_rrect(
+                        open_rc,
+                        open_rc.h * 0.5,
+                        if op {
+                            C_ACCENT_BG_HOVER
+                        } else if oh {
+                            rgba(0x0A, 0x84, 0xFF, 0.28)
+                        } else {
+                            C_ACCENT_BG
+                        },
+                        C_ACCENT_BORDER,
+                        1.0,
+                    );
+                    self.draw_top_rim(open_rc, open_rc.h * 0.5, if oh { 0.20 } else { 0.12 });
+                    self.draw_text(tr("Apri"), &self.formats.pill_small, open_rc, C_ACCENT_PILL);
+                    if let Some(clipped) = intersect_rects(open_rc, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: open_hit,
+                        });
+                    }
+                }
+
+                if let Some(send_rc) = lay.send_btn {
+                    let sh = vm.hovered == Some(send_hit);
+                    let sp = vm.pressed == Some(send_hit);
+                    self.draw_accent_pill_button(send_rc, tr("Invia"), sh, sp, send_rc.h * 0.5);
+                    if let Some(clipped) = intersect_rects(send_rc, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: send_hit,
+                        });
+                    }
+                }
+
+                let ch = vm.hovered == Some(copy_hit);
+                let cp = vm.pressed == Some(copy_hit);
+                self.draw_glass_pill_button(
+                    lay.copy_btn,
+                    tr("Copia"),
+                    ch,
+                    cp,
+                    lay.copy_btn.h * 0.5,
+                );
+                if let Some(clipped) = intersect_rects(lay.copy_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: copy_hit,
+                    });
+                }
+            }
+            rt.PopAxisAlignedClip();
+            self.draw_scrollbar(vp, clamped_scroll, max_scroll);
+        }
+
+        // 3. Subtle Animated Feedback Toast at bottom of stage
+        if !vm.clipboard_feedback.is_empty() {
+            let tt = vm.anim.toast_t.clamp(0.0, 1.0);
+            let toast_slide = (1.0 - tt) * 5.0;
+            let base_c = if vm.clipboard_feedback_is_err {
+                C_RED_SOFT_TEXT
+            } else {
+                C_ACCENT_PILL
+            };
+            let toast_c = D2D1_COLOR_F {
+                a: base_c.a * tt.clamp(0.08, 1.0),
+                ..base_c
+            };
+            self.draw_text(
+                &vm.clipboard_feedback,
+                &self.formats.small,
+                DipRect::new(sx, canvas_h - 24.0 + toast_slide, sw, 20.0),
+                toast_c,
+            );
         }
     }
 
@@ -6086,6 +6652,45 @@ impl D2dUiRenderer {
         }
     }
 
+    /// Clean vector clipboard icon for `NavView::Clipboard` in the Aether Glass sidebar.
+    unsafe fn draw_nav_clipboard_icon(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        let body = DipRect::new(cx - 5.8, cy - 5.4, 11.6, 13.0);
+        self.rt
+            .DrawRoundedRectangle(&body.rounded(2.0), &b, 1.35, None);
+        let clip = DipRect::new(cx - 3.0, cy - 7.4, 6.0, 3.0);
+        self.rt
+            .DrawRoundedRectangle(&clip.rounded(1.2), &b, 1.35, None);
+        self.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.0,
+                y: cy + 0.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 3.0,
+                y: cy + 0.2,
+            },
+            &b,
+            1.25,
+            None,
+        );
+        self.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.0,
+                y: cy + 3.6,
+            },
+            D2D_POINT_2F {
+                x: cx + 1.8,
+                y: cy + 3.6,
+            },
+            &b,
+            1.25,
+            None,
+        );
+    }
+
     /// Subtle vertical kebab menu icon (`⋮`, 3 crisp dots).
     unsafe fn draw_icon_more_vert(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         let Ok(b) = solid(&self.rt, color) else {
@@ -6860,8 +7465,14 @@ mod tests {
                     lay.nav_items[0],
                     lay.nav_items[1],
                     lay.nav_items[2],
+                    lay.nav_items[3],
                     lay.footer_rect,
                 ];
+                assert_eq!(SIDEBAR_NAV_ITEMS.len(), 4);
+                assert_eq!(SIDEBAR_NAV_ITEMS[0].view, NavView::Home);
+                assert_eq!(SIDEBAR_NAV_ITEMS[1].view, NavView::Clipboard);
+                assert_eq!(SIDEBAR_NAV_ITEMS[2].view, NavView::Share);
+                assert_eq!(SIDEBAR_NAV_ITEMS[3].view, NavView::Settings);
                 if let Some(upd) = lay.update_badge {
                     parts.push(upd);
                 }
@@ -7140,5 +7751,108 @@ mod tests {
         assert!(!peer_name_matches_active("PC", "Workstation-PC"));
         assert!(!peer_name_matches_active("", "PC"));
         assert!(!peer_name_matches_active("PC", "   "));
+    }
+
+    #[test]
+    fn device_card_drop_hit_testing_and_transfer_bar_layout_are_accurate() {
+        let card_indices = [10usize, 20, 30, 40];
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+            (1320.0, 760.0),
+        ] {
+            let metrics = HomeScrollMetrics {
+                canvas_w: cw,
+                canvas_h: ch,
+                has_active_session: true,
+                card_count: card_indices.len(),
+                ..HomeScrollMetrics::default()
+            };
+            let (vp, grid_y, cols, card_w) = home_grid_cards_layout(metrics, 0.0);
+            for (slot, &expected_idx) in card_indices.iter().enumerate() {
+                let col = slot % cols;
+                let row = slot / cols;
+                let cx = vp.x + (col as f32) * (card_w + GRID_GAP);
+                let cy = grid_y + (row as f32) * (GRID_CARD_H + GRID_GAP);
+                let card_rc = DipRect::new(cx, cy, card_w, GRID_CARD_H);
+                if let Some(vis) = intersect_rects(card_rc, vp) {
+                    let hit = device_card_index_at_point(
+                        metrics,
+                        0.0,
+                        &card_indices,
+                        vis.x + vis.w * 0.5,
+                        vis.y + vis.h * 0.5,
+                    );
+                    assert_eq!(hit, Some(expected_idx), "card slot {slot} at {cw}x{ch}");
+                }
+
+                // Active & finished CardTransferVm layouts must stay inside the card with zero overlap.
+                for active in [true, false] {
+                    let tlay = compute_card_transfer_layout(card_rc, active);
+                    let mut parts = vec![tlay.filename_rc, tlay.detail_rc, tlay.progress_track];
+                    if let Some(cancel_rc) = tlay.cancel_btn {
+                        parts.push(cancel_rc);
+                    }
+                    assert_eq!(tlay.cancel_btn.is_some(), active);
+                    for i in 0..parts.len() {
+                        assert!(parts[i].x >= card_rc.x && parts[i].x + parts[i].w <= card_rc.x + card_rc.w);
+                        assert!(parts[i].y >= card_rc.y && parts[i].y + parts[i].h <= card_rc.y + card_rc.h);
+                        for j in (i + 1)..parts.len() {
+                            assert!(intersect_rects(parts[i], parts[j]).is_none());
+                        }
+                    }
+                }
+            }
+
+            // Dropping in sidebar or above viewport must never falsely match a device card.
+            assert_eq!(
+                device_card_index_at_point(metrics, 0.0, &card_indices, 60.0, 220.0),
+                None
+            );
+            assert_eq!(
+                device_card_index_at_point(metrics, 0.0, &card_indices, vp.x + 40.0, 60.0),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_stage_scroll_and_action_pills_never_overlap() {
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+            (1440.0, 900.0),
+        ] {
+            assert_eq!(compute_clipboard_max_scroll(0, cw, ch), 0.0);
+            assert!(compute_clipboard_max_scroll(20, cw, ch) > 500.0);
+
+            let vp = clipboard_viewport(cw, ch);
+            let card_rc = DipRect::new(vp.x, vp.y, vp.w, CLIPBOARD_CARD_H);
+            for has_client in [false, true] {
+                for is_url in [false, true] {
+                    let lay = compute_clipboard_card_layout(card_rc, has_client, is_url);
+                    let content_rc = DipRect::new(lay.content_x, card_rc.y + 8.0, lay.content_w, card_rc.h - 16.0);
+                    let mut parts = vec![content_rc, lay.copy_btn];
+                    if let Some(s) = lay.send_btn {
+                        parts.push(s);
+                    }
+                    if let Some(o) = lay.open_btn {
+                        parts.push(o);
+                    }
+                    assert_eq!(lay.send_btn.is_some(), has_client);
+                    assert_eq!(lay.open_btn.is_some(), is_url);
+                    for i in 0..parts.len() {
+                        assert!(parts[i].x >= card_rc.x && parts[i].x + parts[i].w <= card_rc.x + card_rc.w);
+                        assert!(parts[i].y >= card_rc.y && parts[i].y + parts[i].h <= card_rc.y + card_rc.h);
+                        for j in (i + 1)..parts.len() {
+                            assert!(
+                                intersect_rects(parts[i], parts[j]).is_none(),
+                                "clipboard card overlap at {cw}x{ch} client={has_client} url={is_url}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

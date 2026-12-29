@@ -1,5 +1,10 @@
 use sha2::{Digest, Sha256};
 
+use crate::protocol::{
+    AetherClipboardPayload, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_CLIPBOARD_UTF8_BYTES,
+    MAX_AETHER_ID_BYTES,
+};
+
 /// Maximum number of entries retained in the in-memory secure clipboard history ring.
 pub const MAX_CLIPBOARD_HISTORY: usize = 20;
 
@@ -16,7 +21,79 @@ pub struct ClipboardHistoryEntry {
     pub text: String,
     pub preview: String,
     pub from_remote: bool,
+    pub source_device: Option<String>,
     pub timestamp_unix: u64,
+}
+
+/// Sanitizes an optional source device label for clipboard history & `ClipboardV2` payloads
+/// (strips control/Bidi chars, trims whitespace, caps safely to `MAX_AETHER_ID_BYTES` UTF-8 bytes).
+pub fn sanitize_clipboard_source_device(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_AETHER_ID_BYTES));
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let is_ws = matches!(ch, '\n' | '\r' | '\t')
+            || (!ch.is_control() && !is_disallowed_preview_format_char(ch) && ch.is_whitespace());
+        if !is_ws && (ch.is_control() || is_disallowed_preview_format_char(ch)) {
+            continue;
+        }
+        let out_ch = if is_ws {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+            ' '
+        } else {
+            prev_space = false;
+            ch
+        };
+        if cleaned.len() + out_ch.len_utf8() > MAX_AETHER_ID_BYTES {
+            break;
+        }
+        cleaned.push(out_ch);
+    }
+    cleaned.trim().to_owned()
+}
+
+/// Formats a 32-byte SHA-256 digest as lowercase 64-char hex.
+pub fn sha256_hex_for_text(text: &str) -> String {
+    let digest = sha256_bytes(text);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Builds a validated `AetherClipboardPayload` for plain UTF-8 text (`<= 64 KiB`, no NUL).
+/// Returns `None` if text is empty, whitespace-only, contains NUL, or exceeds the protocol cap.
+pub fn build_aether_clipboard_payload(
+    text: &str,
+    source_device: &str,
+    timestamp_ms: u64,
+) -> Option<AetherClipboardPayload> {
+    if text.is_empty()
+        || text.trim().is_empty()
+        || text.len() > MAX_AETHER_CLIPBOARD_UTF8_BYTES
+        || text.contains('\0')
+    {
+        return None;
+    }
+    let sha256_hex = sha256_hex_for_text(text);
+    let entry_id = format!("clip-{}", &sha256_hex[..16]);
+    let clean_source = sanitize_clipboard_source_device(source_device);
+    let payload = AetherClipboardPayload {
+        schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+        entry_id,
+        mime: "text/plain".to_owned(),
+        content_utf8: text.to_owned(),
+        sha256_hex,
+        source_device: clean_source,
+        timestamp_ms,
+        sensitive_redacted: false,
+    };
+    payload.validate().ok()?;
+    Some(payload)
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +198,18 @@ impl ClipboardHistory {
         from_remote: bool,
         timestamp_unix: u64,
     ) -> Option<u64> {
+        self.push_text_with_source(text, from_remote, timestamp_unix, None)
+    }
+
+    /// Like [`Self::push_text`], while optionally tagging the sanitized originating device name
+    /// (e.g. from `AetherClipboardPayload::source_device`).
+    pub fn push_text_with_source(
+        &mut self,
+        text: &str,
+        from_remote: bool,
+        timestamp_unix: u64,
+        source_device: Option<&str>,
+    ) -> Option<u64> {
         if text.is_empty()
             || text.len() > MAX_CLIPBOARD_HISTORY_TEXT_BYTES
             || text.trim().is_empty()
@@ -129,6 +218,9 @@ impl ClipboardHistory {
         }
 
         let hash = sha256_bytes(text);
+        let clean_source = source_device
+            .map(sanitize_clipboard_source_device)
+            .filter(|s| !s.is_empty());
 
         if let Some(existing_idx) = self
             .entries
@@ -138,6 +230,9 @@ impl ClipboardHistory {
             let mut existing = self.entries.remove(existing_idx);
             existing.from_remote = from_remote;
             existing.timestamp_unix = timestamp_unix;
+            if clean_source.is_some() {
+                existing.source_device = clean_source;
+            }
             let id = existing.id;
             self.entries.insert(0, existing);
             return Some(id);
@@ -152,6 +247,7 @@ impl ClipboardHistory {
             text: text.to_owned(),
             preview: build_sanitized_preview(text),
             from_remote,
+            source_device: clean_source,
             timestamp_unix,
         };
         self.entries.insert(0, entry);
@@ -299,5 +395,35 @@ mod tests {
         let preview = &hist.get_by_id(id_long).expect("elong").preview;
         assert_eq!(preview.chars().count(), 96);
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn source_device_and_aether_clipboard_payload_builder_sanitize_and_validate() {
+        let mut hist = ClipboardHistory::new();
+        let id = hist
+            .push_text_with_source(
+                "https://velox.app/demo",
+                true,
+                1_700_000_000,
+                Some("  Pixel\u{202E} 9\tPro  "),
+            )
+            .expect("push with source");
+        let entry = hist.get_by_id(id).expect("entry");
+        assert_eq!(entry.source_device.as_deref(), Some("Pixel 9 Pro"));
+
+        let payload = build_aether_clipboard_payload(
+            "https://velox.app/demo",
+            "Cosmin-Fisso\u{202E}",
+            1_700_000_000_000,
+        )
+        .expect("valid payload");
+        assert!(payload.validate().is_ok());
+        assert_eq!(payload.schema_version, AETHER_CONTROL_SCHEMA_VERSION);
+        assert_eq!(payload.mime, "text/plain");
+        assert_eq!(payload.source_device, "Cosmin-Fisso");
+        assert_eq!(payload.sha256_hex.len(), 64);
+        assert!(!payload.sensitive_redacted);
+        assert!(build_aether_clipboard_payload("bad\0nul", "PC", 1).is_none());
+        assert!(build_aether_clipboard_payload("   ", "PC", 1).is_none());
     }
 }

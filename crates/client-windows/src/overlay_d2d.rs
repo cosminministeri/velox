@@ -429,6 +429,7 @@ pub struct OverlayClipboardItem {
     pub id: u64,
     pub preview: String,
     pub from_remote: bool,
+    pub source_device: Option<String>,
     pub is_safe_url: bool,
 }
 
@@ -438,6 +439,7 @@ impl OverlayClipboardItem {
             id: entry.id,
             preview: entry.preview.clone(),
             from_remote: entry.from_remote,
+            source_device: entry.source_device.clone(),
             is_safe_url: validate_safe_http_url(&entry.text).is_ok(),
         }
     }
@@ -3486,25 +3488,38 @@ mod win_impl {
                         1.0,
                     );
 
-                    // Origin badge (`← Host` / `→ Tu`)
-                    let (origin_txt, origin_color) = if item.from_remote {
-                        ("← Host", C_CYAN)
+                    // Origin badge (`← <source_device>` / `← Host` / `→ Tu`)
+                    let remote_badge = if item.from_remote {
+                        item.source_device
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|dev| format!("← {dev}"))
                     } else {
-                        (tr("→ Tu"), C_EMERALD)
+                        None
                     };
+                    let (origin_txt, origin_color, origin_w): (&str, D2D1_COLOR_F, f32) =
+                        if let Some(ref badge) = remote_badge {
+                            (badge.as_str(), C_CYAN, 86.0)
+                        } else if item.from_remote {
+                            ("← Host", C_CYAN, 44.0)
+                        } else {
+                            (tr("→ Tu"), C_EMERALD, 44.0)
+                        };
                     self.draw_text(
                         origin_txt,
                         &self.formats.small_left,
-                        DipRect::new(row_rect.x + 7.0, row_rect.y, 44.0, row_rect.h),
+                        DipRect::new(row_rect.x + 7.0, row_rect.y, origin_w, row_rect.h),
                         origin_color,
                     );
+                    let preview_offset = origin_w + 10.0;
                     self.draw_text(
                         &item.preview,
                         &self.formats.row_label,
                         DipRect::new(
-                            row_rect.x + 54.0,
+                            row_rect.x + preview_offset,
                             row_rect.y,
-                            (row_rect.w - 62.0).max(20.0),
+                            (row_rect.w - preview_offset - 8.0).max(20.0),
                             row_rect.h,
                         ),
                         C_TEXT_PRIMARY,
@@ -5282,7 +5297,16 @@ mod tests {
                 _ => format!("http://192.168.1.10:8080/doc/{i}"),
             };
             let id = hist
-                .push_text(&text, i % 2 == 0, 1_700_000_000 + i)
+                .push_text_with_source(
+                    &text,
+                    i % 2 == 0,
+                    1_700_000_000 + i,
+                    if i % 2 == 0 {
+                        Some("Cosmin-Fisso")
+                    } else {
+                        None
+                    },
+                )
                 .expect("push history entry");
             ids.push((id, text));
         }
@@ -5292,6 +5316,11 @@ mod tests {
             .iter()
             .map(OverlayClipboardItem::from_entry)
             .collect();
+        assert_eq!(
+            items.iter().find(|it| it.from_remote).and_then(|it| it.source_device.as_deref()),
+            Some("Cosmin-Fisso")
+        );
+        assert!(items.iter().filter(|it| !it.from_remote).all(|it| it.source_device.is_none()));
         vm.clipboard_history = OverlayClipboardList {
             entries: items.clone(),
             scroll_offset: 2,

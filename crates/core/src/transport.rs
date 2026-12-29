@@ -26,9 +26,10 @@ use crate::protocol::{
     decode_gamepad_datagram, decode_message, decode_message_with_limit, decode_mic_datagram,
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
-    validate_safe_http_url, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
-    CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent, MediaKind,
-    PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
+    validate_safe_http_url, AetherClipboardPayload, AetherFileTransferAction,
+    AetherFileTransferControl, AetherMediaControl, ChromaMode, ClipboardPayload, CodecId,
+    ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
+    MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
     ResolutionRequestMode, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN,
     INPUT_DATAGRAM_MAGIC, MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
     MAX_DISCONNECT_REASON_BYTES, MIC_DATAGRAM_MAGIC,
@@ -2160,6 +2161,18 @@ pub enum HostEvent {
         y_norm: u16,
         color_idx: u8,
     },
+    ClipboardV2 {
+        client_id: u64,
+        payload: AetherClipboardPayload,
+    },
+    FileTransferV2 {
+        client_id: u64,
+        control: AetherFileTransferControl,
+    },
+    MediaControlV2 {
+        client_id: u64,
+        control: AetherMediaControl,
+    },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -2945,6 +2958,7 @@ impl QuicHostServer {
 
     /// Opens an outbound [`STREAM_TAG_FILE_TRANSFER`] (`0x05`) bi-stream to the first active
     /// full-control client (e.g. for Host Ctrl+C file auto-push). Writes the `0x05` stream tag byte before returning.
+    /// Opens an outbound file transfer stream (`0x05`) to the first connected `FullControl` client.
     pub async fn open_file_transfer_stream(
         &self,
     ) -> Result<(quinn::SendStream, quinn::RecvStream), TransportError> {
@@ -2960,6 +2974,33 @@ impl QuicHostServer {
                 "file transfer disabled for view-only client".to_owned(),
             ));
         };
+        let (mut send, recv) = active
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        send.write_all(&[STREAM_TAG_FILE_TRANSFER]).await?;
+        Ok((send, recv))
+    }
+
+    /// Opens an outbound file transfer stream (`0x05`) specifically to `client_id`.
+    /// Fails closed if `client_id` is no longer connected or is `ViewOnly`.
+    pub async fn open_file_transfer_stream_to(
+        &self,
+        client_id: u64,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), TransportError> {
+        let active = {
+            let guard = self.active_clients.read().await;
+            guard.iter().find(|c| c.client_id == client_id).cloned()
+        };
+        let Some(active) = active else {
+            return Err(TransportError::NotConnected);
+        };
+        if !active.input_allowed() {
+            return Err(TransportError::Stream(
+                "file transfer disabled for view-only client".to_owned(),
+            ));
+        }
         let (mut send, recv) = active
             .conn
             .open_bi()
@@ -3609,12 +3650,22 @@ impl QuicHostServer {
     }
 
     pub async fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), TransportError> {
+        self.send_clipboard_except(payload, None).await
+    }
+
+    /// Sends a legacy [`ClipboardPayload`] to all connected `FullControl` clients, optionally
+    /// excluding `exclude_client_id` to avoid echoing back to the originating peer in multi-client fan-out.
+    pub async fn send_clipboard_except(
+        &self,
+        payload: ClipboardPayload,
+        exclude_client_id: Option<u64>,
+    ) -> Result<(), TransportError> {
         payload.validate()?;
         let txs: Vec<mpsc::Sender<ClipboardPayload>> = {
             let guard = self.active_clients.read().await;
             guard
                 .iter()
-                .filter(|c| c.input_allowed())
+                .filter(|c| c.input_allowed() && exclude_client_id != Some(c.client_id))
                 .map(|c| c.clipboard_tx.clone())
                 .collect()
         };
@@ -3650,6 +3701,99 @@ impl QuicHostServer {
         } else {
             Err(TransportError::ChannelClosed)
         }
+    }
+
+    /// Sends a validated Aether v2 clipboard metadata/text payload (`ClipboardV2`, tag `25`) to
+    /// all connected `FullControl` clients (`ViewOnly` peers are strictly excluded).
+    pub async fn send_clipboard_v2(
+        &self,
+        payload: AetherClipboardPayload,
+    ) -> Result<usize, TransportError> {
+        self.send_clipboard_v2_except(payload, None).await
+    }
+
+    /// Sends a validated Aether v2 clipboard payload to all connected `FullControl` clients,
+    /// optionally excluding `exclude_client_id` to prevent echo loops during multi-client fan-out.
+    pub async fn send_clipboard_v2_except(
+        &self,
+        payload: AetherClipboardPayload,
+        exclude_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        payload.validate()?;
+        let msg = ControlMessage::ClipboardV2(payload);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed() && exclude_client_id != Some(c.client_id))
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a validated Aether v2 file transfer coordination update (`FileTransferV2`, tag `26`)
+    /// to a specific `FullControl` client (or all `FullControl` clients when `target_client_id`
+    /// is `None`).
+    pub async fn send_file_transfer_v2(
+        &self,
+        control: AetherFileTransferControl,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        control.validate()?;
+        let msg = ControlMessage::FileTransferV2(control);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a validated Aether v2 media/volume state snapshot (`MediaControlV2`, tag `27`) to
+    /// a specific `FullControl` client (or all `FullControl` clients when `target_client_id`
+    /// is `None`). `ViewOnly` clients are excluded to prevent leaking media track metadata.
+    pub async fn send_media_control_v2(
+        &self,
+        control: AetherMediaControl,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        control.validate()?;
+        let msg = ControlMessage::MediaControlV2(control);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
     }
 
     pub async fn has_client(&self) -> bool {
@@ -5055,20 +5199,32 @@ async fn handle_host_connection(
                         }
                     }
                 }
-                ControlMessage::ClipboardV2(_)
-                | ControlMessage::FileTransferV2(_)
-                | ControlMessage::MediaControlV2(_)
-                | ControlMessage::TelemetryV2(_)
+                ControlMessage::ClipboardV2(payload) => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::ClipboardV2 { client_id, payload });
+                    }
+                }
+                ControlMessage::FileTransferV2(control) => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::FileTransferV2 { client_id, control });
+                    }
+                }
+                ControlMessage::MediaControlV2(control) => {
+                    if allow_host_control {
+                        let _ = evt_ctrl.try_send(HostEvent::MediaControlV2 { client_id, control });
+                    }
+                }
+                ControlMessage::TelemetryV2(_)
                 | ControlMessage::RemoteInputV2(_)
                 | ControlMessage::KvmV2(_)
                 | ControlMessage::RezumeV2(_)
                 | ControlMessage::NotificationV2(_) => {
-                    // Validated post-handshake; no privileged action executed until Sprints 2-4
+                    // Validated post-handshake; no privileged action executed until Sprints 3-4
                     // wire dedicated per-feature ACL/ViewOnly handlers.
                     tracing::debug!(
                         client_id,
                         allow_host_control,
-                        "deferred Aether v2 control message received (wired in Sprints 2-4)"
+                        "deferred Aether v2 control message received (wired in Sprints 3-4)"
                     );
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -5378,6 +5534,9 @@ pub enum ClientEvent {
         y_norm: u16,
         color_idx: u8,
     },
+    ClipboardV2(AetherClipboardPayload),
+    FileTransferV2(AetherFileTransferControl),
+    MediaControlV2(AetherMediaControl),
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -6066,16 +6225,47 @@ impl QuicClientSession {
                             color_idx,
                         });
                     }
-                    ControlMessage::ClipboardV2(_)
-                    | ControlMessage::FileTransferV2(_)
-                    | ControlMessage::MediaControlV2(_)
-                    | ControlMessage::TelemetryV2(_)
+                    ControlMessage::ClipboardV2(payload) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::ClipboardV2(payload)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::FileTransferV2(control) => {
+                        let important = !matches!(control.action, AetherFileTransferAction::Progress);
+                        if important {
+                            tokio::select! {
+                                _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                                res = tokio::time::timeout(
+                                    Duration::from_millis(50),
+                                    evt_ctrl.send(ClientEvent::FileTransferV2(control)),
+                                ) => {
+                                    if matches!(res, Ok(Err(_))) {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = evt_ctrl.try_send(ClientEvent::FileTransferV2(control));
+                        }
+                    }
+                    ControlMessage::MediaControlV2(control) => {
+                        let _ = evt_ctrl.try_send(ClientEvent::MediaControlV2(control));
+                    }
+                    ControlMessage::TelemetryV2(_)
                     | ControlMessage::RemoteInputV2(_)
                     | ControlMessage::KvmV2(_)
                     | ControlMessage::RezumeV2(_)
                     | ControlMessage::NotificationV2(_) => {
                         tracing::debug!(
-                            "deferred Aether v2 control message received (wired in Sprints 2-4)"
+                            "deferred Aether v2 control message received (wired in Sprints 3-4)"
                         );
                     }
                     ControlMessage::Disconnect { reason } => {
@@ -7084,6 +7274,54 @@ impl QuicClientSession {
             y_norm,
             color_idx,
         };
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 clipboard sync payload (`ClipboardV2`, tag `25`) to the host.
+    pub async fn send_clipboard_v2(
+        &self,
+        payload: AetherClipboardPayload,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::ClipboardV2(payload);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 file transfer control message (`FileTransferV2`, tag `26`).
+    pub async fn send_file_transfer_v2(
+        &self,
+        control: AetherFileTransferControl,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::FileTransferV2(control);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 media/volume command (`MediaControlV2`, tag `27`) to the host.
+    pub async fn send_media_control_v2(
+        &self,
+        control: AetherMediaControl,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::MediaControlV2(control);
         msg.validate()?;
         self.control_tx
             .send(msg)
@@ -11875,6 +12113,306 @@ mod tests {
         }
 
         drop(c_v4);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sprint2_aether_v2_clipboard_file_media_roundtrip_and_view_only_gate() {
+        use crate::clipboard_history::build_aether_clipboard_payload;
+        use crate::protocol::{AetherMediaPlaybackState, AETHER_CONTROL_SCHEMA_VERSION};
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("generate identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let addr = server.local_addr();
+
+        let (full_client, mut full_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "AdminPeer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("FULL-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect full");
+
+        let (view_client, mut view_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "SpectatorPeer".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("VIEW-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect view-only");
+
+        // Drain two ClientConnected events.
+        let mut connected = 0usize;
+        while connected < 2 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly client tries to send ClipboardV2, FileTransferV2, MediaControlV2 -> MUST be blocked.
+        let view_clip =
+            build_aether_clipboard_payload("blocked secret", "SpectatorPeer", 1000).expect("clip");
+        view_client
+            .send_clipboard_v2(view_clip)
+            .await
+            .expect("send view clip");
+        view_client
+            .send_file_transfer_v2(AetherFileTransferControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                transfer_id: "tx-blocked".to_owned(),
+                action: AetherFileTransferAction::Offer,
+                root_name: "evil.txt".to_owned(),
+                total_files: 1,
+                total_bytes: 12,
+                transferred_bytes: 0,
+                sha256_hex: None,
+            })
+            .await
+            .expect("send view ft");
+        view_client
+            .send_media_control_v2(AetherMediaControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                command: Some(RemoteMediaAction::PlayPause),
+                volume_percent: Some(0),
+                muted: Some(true),
+                playback_state: None,
+            })
+            .await
+            .expect("send view media");
+
+        // 2. FullControl client sends all 3 -> Host MUST receive ONLY FullControl messages!
+        let full_clip =
+            build_aether_clipboard_payload("hello from android", "AdminPeer", 2000).expect("clip");
+        full_client
+            .send_clipboard_v2(full_clip.clone())
+            .await
+            .expect("send full clip");
+        let full_ft = AetherFileTransferControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            transfer_id: "tx-ok-1".to_owned(),
+            action: AetherFileTransferAction::Offer,
+            root_name: "report.pdf".to_owned(),
+            total_files: 1,
+            total_bytes: 4096,
+            transferred_bytes: 1024,
+            sha256_hex: None,
+        };
+        full_client
+            .send_file_transfer_v2(full_ft.clone())
+            .await
+            .expect("send full ft");
+        let full_media = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: Some(RemoteMediaAction::NextTrack),
+            volume_percent: Some(65),
+            muted: Some(false),
+            playback_state: None,
+        };
+        full_client
+            .send_media_control_v2(full_media.clone())
+            .await
+            .expect("send full media");
+
+        let (mut got_clip, mut got_ft, mut got_media) = (false, false, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(got_clip && got_ft && got_media) && Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(500), host_rx.recv()).await
+            {
+                match ev {
+                    HostEvent::ClipboardV2 { payload, .. } => {
+                        assert_eq!(payload, full_clip, "ViewOnly clipboard must never pass");
+                        got_clip = true;
+                    }
+                    HostEvent::FileTransferV2 { control, .. } => {
+                        assert_eq!(control, full_ft, "ViewOnly file transfer must never pass");
+                        got_ft = true;
+                    }
+                    HostEvent::MediaControlV2 { control, .. } => {
+                        assert_eq!(control, full_media, "ViewOnly media control must never pass");
+                        got_media = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_clip && got_ft && got_media, "all 3 FullControl Aether v2 events received");
+
+        // 3. Host broadcasts ClipboardV2, FileTransferV2, MediaControlV2 -> ONLY FullControl receives (sent == 1)!
+        let host_clip =
+            build_aether_clipboard_payload("from pc host", "Cosmin-Fisso", 3000).expect("host clip");
+        assert_eq!(server.send_clipboard_v2(host_clip.clone()).await.expect("host clip send"), 1);
+
+        let host_ft = AetherFileTransferControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            transfer_id: "tx-host-1".to_owned(),
+            action: AetherFileTransferAction::Completed,
+            root_name: "archive.zip".to_owned(),
+            total_files: 3,
+            total_bytes: 9000,
+            transferred_bytes: 9000,
+            sha256_hex: None,
+        };
+        assert_eq!(
+            server
+                .send_file_transfer_v2(host_ft.clone(), None)
+                .await
+                .expect("host ft send"),
+            1
+        );
+
+        let host_media = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: None,
+            volume_percent: Some(72),
+            muted: Some(false),
+            playback_state: Some(AetherMediaPlaybackState {
+                is_playing: true,
+                title: "Daft Punk - Instant Crush".to_owned(),
+                artist: "Daft Punk".to_owned(),
+                position_ms: 42_000,
+                duration_ms: 337_000,
+            }),
+        };
+        assert_eq!(
+            server
+                .send_media_control_v2(host_media.clone(), None)
+                .await
+                .expect("host media send"),
+            1
+        );
+
+        let (mut c_clip, mut c_ft, mut c_media) = (false, false, false);
+        let c_deadline = Instant::now() + Duration::from_secs(3);
+        while !(c_clip && c_ft && c_media) && Instant::now() < c_deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(500), full_rx.recv()).await
+            {
+                match ev {
+                    ClientEvent::ClipboardV2(p) => {
+                        assert_eq!(p, host_clip);
+                        c_clip = true;
+                    }
+                    ClientEvent::FileTransferV2(c) => {
+                        assert_eq!(c, host_ft);
+                        c_ft = true;
+                    }
+                    ClientEvent::MediaControlV2(m) => {
+                        assert_eq!(m, host_media);
+                        c_media = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(c_clip && c_ft && c_media, "FullControl client received all 3 host Aether v2 events");
+
+        // ViewOnly client must NOT have received any of the 3 sensitive host broadcasts.
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(150), view_rx.recv()).await
+        {
+            assert!(
+                !matches!(
+                    ev,
+                    ClientEvent::ClipboardV2(_)
+                        | ClientEvent::FileTransferV2(_)
+                        | ClientEvent::MediaControlV2(_)
+                ),
+                "ViewOnly client must never receive host ClipboardV2/FileTransferV2/MediaControlV2"
+            );
+        }
+
+        // 4. Targeted file transfer stream (`open_file_transfer_stream_to`) enforces exact client_id & FullControl.
+        let clients_snap = server.connected_clients_info().await;
+        let full_id = clients_snap
+            .iter()
+            .find(|c| c.client_name == "AdminPeer")
+            .expect("AdminPeer connected")
+            .client_id;
+        let view_id = clients_snap
+            .iter()
+            .find(|c| c.client_name == "SpectatorPeer")
+            .expect("SpectatorPeer connected")
+            .client_id;
+        assert!(server.open_file_transfer_stream_to(view_id).await.is_err());
+        assert!(server.open_file_transfer_stream_to(u64::MAX).await.is_err());
+        assert!(server.open_file_transfer_stream_to(full_id).await.is_ok());
+
+        // 5. `send_clipboard_except` excludes originating peer (no echo back to AdminPeer).
+        server
+            .send_clipboard_except(
+                ClipboardPayload::Text {
+                    hash: 0x1234,
+                    content: "no-echo-text".to_owned(),
+                },
+                Some(full_id),
+            )
+            .await
+            .expect("send_clipboard_except");
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), full_rx.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::ClipboardReceived(_)),
+                "excluded client must not receive echoed legacy clipboard"
+            );
+        }
+
+        drop(full_client);
+        drop(view_client);
         server.shutdown().await;
     }
 }

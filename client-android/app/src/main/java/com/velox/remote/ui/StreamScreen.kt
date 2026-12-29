@@ -202,8 +202,7 @@ fun StreamScreen(
     val privacyModeEnabled by session.privacyModeEnabled.collectAsState()
     val chromaMode by session.chromaMode.collectAsState()
     val micEnabled by session.micEnabled.collectAsState()
-    val hostVolumePercent by session.hostVolumePercent.collectAsState()
-    val hostVolumeMuted by session.hostVolumeMuted.collectAsState()
+    val hostMediaState by session.hostMediaState.collectAsState()
     val decodeMs by session.decodeMs.collectAsState()
     val fileTransferStatus by session.fileTransferStatus.collectAsState()
     val remoteDirListing by session.remoteDirListing.collectAsState()
@@ -457,6 +456,7 @@ fun StreamScreen(
                         onLocalClipboardImageChanged = { width, height, pngBytes ->
                             session.sendClipboardImageSafe(width, height, pngBytes)
                         },
+                        localDeviceName = session.localDeviceName(),
                     )
                     session.attachClipboardSync(clip)
                 }
@@ -1117,16 +1117,16 @@ fun StreamScreen(
                             onSendClipboardNow = {
                                 session.sendClipboardNow()
                             },
-                            hostVolumePercent = hostVolumePercent,
-                            hostVolumeMuted = hostVolumeMuted,
-                            onSetHostVolume = { level, muted ->
-                                session.setHostVolume(level, muted)
+                            hostMediaState = hostMediaState,
+                            onMediaControlV2 = { command, volumePercent, muted ->
+                                session.sendMediaControlV2(
+                                    command = command,
+                                    volumePercent = volumePercent,
+                                    muted = muted,
+                                )
                             },
                             onSendPowerAction = { action ->
                                 session.sendPowerAction(action)
-                            },
-                            onSendMediaAction = { action ->
-                                session.sendMediaAction(action)
                             },
                             onSendHistoryClip = { text ->
                                 session.sendClipboardTextWithNotice(text)

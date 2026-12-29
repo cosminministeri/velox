@@ -9,9 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use velox_core::abr::QualityProfile;
-use velox_core::clipboard_history::ClipboardHistory;
+use velox_core::clipboard_history::{
+    build_aether_clipboard_payload, sanitize_clipboard_source_device, ClipboardHistory,
+};
 use velox_core::file_sync::{FileTransferProgress, ListDirResp};
-use velox_core::protocol::{ChromaMode, CodecId, DeviceCapabilities, DisplayInfo, PlatformKind};
+use velox_core::protocol::{
+    AetherClipboardPayload, ChromaMode, CodecId, DeviceCapabilities, DisplayInfo, PlatformKind,
+};
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
 use velox_core::{CursorShapeData, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM};
@@ -152,6 +156,7 @@ pub enum FileSyncCommand {
         smart_exclude: bool,
         place_in_clipboard: bool,
         clipboard_limits: bool,
+        from_drop: bool,
     },
     /// Compresses a raw `CF_DIB`/`CF_DIBV5` snapshot to lossless PNG via WIC off the UI thread
     /// and transmits `ClipboardPayload::ImagePng` to the Host without blocking D3D11 frames.
@@ -173,6 +178,9 @@ pub enum FileSyncCommand {
         y_norm: u16,
         color_idx: u8,
     },
+    /// Transmits an Aether v2 metadata-rich clipboard text payload (`ClipboardV2`) alongside
+    /// the legacy `ClipboardPayload::Text` message without blocking the Win32 UI thread.
+    SendClipboardV2(AetherClipboardPayload),
 }
 
 #[derive(Debug, Error)]
@@ -265,7 +273,7 @@ struct SharedWindowState {
     transfer_status: Mutex<TransferStatusSlot>,
     remote_dir: Mutex<RemoteDirListing>,
     remote_dir_loaded_once: AtomicBool,
-    pending_clipboard: Mutex<VecDeque<PreparedRemoteClipboard>>,
+    pending_clipboard: Mutex<VecDeque<(PreparedRemoteClipboard, Option<String>)>>,
     clipboard_history: Mutex<ClipboardHistory>,
     clipboard_scroll_offset: AtomicUsize,
     last_async_sent_clip_hash: AtomicU64,
@@ -284,21 +292,44 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn local_client_device_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "Windows PC".to_owned());
+    let clean = sanitize_clipboard_source_device(&raw);
+    if clean.is_empty() {
+        "Windows PC".to_owned()
+    } else {
+        clean
+    }
+}
+
 impl SharedWindowState {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn record_clipboard_history(&self, text: &str, from_remote: bool) -> Option<u64> {
-        let id = self
-            .clipboard_history
-            .lock()
-            .ok()?
-            .push_text(text, from_remote, now_unix_secs());
+        self.record_clipboard_history_with_source(text, from_remote, None)
+    }
+
+    fn record_clipboard_history_with_source(
+        &self,
+        text: &str,
+        from_remote: bool,
+        source_device: Option<&str>,
+    ) -> Option<u64> {
+        let mut hist = self.clipboard_history.lock().ok()?;
+        let id = hist.push_text_with_source(text, from_remote, now_unix_secs(), source_device);
         if id.is_some() {
             // Keep scroll offset clamped within valid bounds.
-            let len = self
-                .clipboard_history
-                .lock()
-                .map(|h| h.len())
-                .unwrap_or(0);
-            let max_scroll = len.saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
+            let max_scroll = hist.len().saturating_sub(CLIPBOARD_LIST_VISIBLE_ROWS);
             let cur = self.clipboard_scroll_offset.load(Ordering::Acquire);
             if cur > max_scroll {
                 self.clipboard_scroll_offset
@@ -306,6 +337,29 @@ impl SharedWindowState {
             }
         }
         id
+    }
+
+    /// Attaches a sanitized `source_device` label to an already-recorded **remote** clipboard
+    /// history entry with identical text (handles the case where legacy `ClipboardReceived`
+    /// arrived milliseconds before `ClipboardV2` without duplicating or flipping local clips).
+    fn enrich_remote_clipboard_source(&self, text: &str, source_device: &str) -> bool {
+        let clean = sanitize_clipboard_source_device(source_device);
+        if clean.is_empty() {
+            return false;
+        }
+        let Ok(mut hist) = self.clipboard_history.lock() else {
+            return false;
+        };
+        let should_enrich = hist
+            .entries()
+            .iter()
+            .find(|e| e.text == text && e.from_remote)
+            .is_some_and(|e| e.source_device.as_deref() != Some(clean.as_str()));
+        if !should_enrich {
+            return false;
+        }
+        hist.push_text_with_source(text, true, now_unix_secs(), Some(&clean))
+            .is_some()
     }
 
     fn clear_clipboard_history(&self) -> bool {
@@ -953,11 +1007,39 @@ impl WindowHandle {
     /// Enqueues a pre-decoded remote clipboard update to be applied on the UI thread with the
     /// viewer's real owner `HWND`.
     pub fn enqueue_remote_clipboard(&self, item: PreparedRemoteClipboard) {
+        self.enqueue_remote_clipboard_inner(item, None);
+    }
+
+    /// Enqueues an Aether v2 remote clipboard text update (`ClipboardV2`) with optional
+    /// originating device name; hash-deduplicated against legacy `ClipboardReceived`.
+    pub fn enqueue_remote_clipboard_text_v2(
+        &self,
+        text: String,
+        source_device: Option<String>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let hash = velox_core::audio::clipboard_hash(&text);
+        self.enqueue_remote_clipboard_inner(
+            PreparedRemoteClipboard::Text {
+                hash,
+                content: text,
+            },
+            source_device,
+        );
+    }
+
+    fn enqueue_remote_clipboard_inner(
+        &self,
+        item: PreparedRemoteClipboard,
+        source_device: Option<String>,
+    ) {
         if let Ok(mut q) = self.shared.pending_clipboard.lock() {
             while q.len() >= MAX_PENDING_REMOTE_CLIPBOARD {
                 let _ = q.pop_front();
             }
-            q.push_back(item);
+            q.push_back((item, source_device));
         }
         #[cfg(windows)]
         win_impl::post_to_hwnd(
@@ -1039,18 +1121,19 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CallNextHookEx, ClipCursor, CreateIconIndirect, CreateWindowExW,
-        DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, KillTimer,
-        LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-        SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
-        SetWindowsHookExW, ShowCursor, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-        UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-        HCURSOR, HC_ACTION, HHOOK, HMENU, HTCLIENT, HWND_TOP, ICONINFO, IDC_ARROW, IDC_CROSS,
-        KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-        WA_INACTIVE, WH_KEYBOARD_LL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-        WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+        AdjustWindowRectEx, CallNextHookEx, ChangeWindowMessageFilterEx, ClipCursor,
+        CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowLongPtrW, GetWindowPlacement, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
+        SetWindowPlacement, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowCursor,
+        ShowWindow, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, CS_HREDRAW,
+        CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HCURSOR, HC_ACTION, HHOOK, HMENU,
+        HTCLIENT, HWND_TOP, ICONINFO, IDC_ARROW, IDC_CROSS, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+        LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSGFLT_ALLOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
+        WH_KEYBOARD_LL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR,
+        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
         WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
         WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
@@ -1059,11 +1142,11 @@ mod win_impl {
     };
 
     use super::{
-        build_cursor_and_mask_1bpp, convert_rgba_to_bgra, default_client_receive_dir,
-        open_folder_in_explorer, validate_cursor_shape_rgba, FileSyncCommand, LiveClientSession,
-        LocalClipboardChange, OverlayView, PreparedRemoteClipboard, SharedWindowState,
-        ViewerWindowConfig, WindowError, WindowHandle, CLIPBOARD_LIST_VISIBLE_ROWS,
-        REMOTE_LIST_VISIBLE_ROWS,
+        build_aether_clipboard_payload, build_cursor_and_mask_1bpp, convert_rgba_to_bgra,
+        default_client_receive_dir, local_client_device_name, now_unix_ms, open_folder_in_explorer,
+        validate_cursor_shape_rgba, FileSyncCommand, LiveClientSession, LocalClipboardChange,
+        OverlayView, PreparedRemoteClipboard, SharedWindowState, ViewerWindowConfig, WindowError,
+        WindowHandle, CLIPBOARD_LIST_VISIBLE_ROWS, REMOTE_LIST_VISIBLE_ROWS,
     };
     use crate::clipboard::ClipboardSync;
     use crate::decode::mf_hw::DecodedFrame;
@@ -2611,6 +2694,13 @@ mod win_impl {
                     ClipboardFlushOutcome::NoChange
                 } else {
                     if let Some(text) = text_for_history {
+                        if let Some(v2) = build_aether_clipboard_payload(
+                            &text,
+                            &local_client_device_name(),
+                            now_unix_ms(),
+                        ) {
+                            let _ = file_tx.send(FileSyncCommand::SendClipboardV2(v2));
+                        }
                         if shared.record_clipboard_history(&text, false).is_some()
                             && with_state(hwnd, |state| state.overlay_menu_open).unwrap_or(false)
                         {
@@ -2656,6 +2746,7 @@ mod win_impl {
                     smart_exclude: true,
                     place_in_clipboard: true,
                     clipboard_limits: true,
+                    from_drop: false,
                 });
                 sync_overlay(hwnd);
                 ClipboardFlushOutcome::QueuedFilePush
@@ -2754,25 +2845,47 @@ mod win_impl {
             return;
         };
         let mut history_updated = false;
-        for item in items {
+        for (item, source_device) in items {
             if last_async_hash != 0 && item.hash() == last_async_hash {
                 continue;
             }
             match clipboard.apply_prepared_remote(&item) {
                 Ok(true) => {
                     if let PreparedRemoteClipboard::Text { ref content, .. } = item {
-                        if shared.record_clipboard_history(content, true).is_some() {
+                        if shared
+                            .record_clipboard_history_with_source(
+                                content,
+                                true,
+                                source_device.as_deref(),
+                            )
+                            .is_some()
+                        {
                             history_updated = true;
                         }
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if let (PreparedRemoteClipboard::Text { ref content, .. }, Some(ref src)) =
+                        (&item, &source_device)
+                    {
+                        if shared.enrich_remote_clipboard_source(content, src) {
+                            history_updated = true;
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::debug!(error = %err, "failed to apply remote clipboard on UI thread");
                     // `apply_prepared_remote` only errors after confirming the item hash is new;
                     // record text in history so the user can still inspect or re-send it.
                     if let PreparedRemoteClipboard::Text { ref content, .. } = item {
-                        if shared.record_clipboard_history(content, true).is_some() {
+                        if shared
+                            .record_clipboard_history_with_source(
+                                content,
+                                true,
+                                source_device.as_deref(),
+                            )
+                            .is_some()
+                        {
                             history_updated = true;
                         }
                     }
@@ -2817,12 +2930,12 @@ mod win_impl {
         let mut paths = Vec::with_capacity(capped);
         for idx in 0..capped {
             let needed = unsafe { DragQueryFileW(hdrop, idx as u32, None) } as usize;
-            if needed == 0 || needed > 32_768 {
+            if needed == 0 || needed > 4_096 {
                 continue;
             }
             let mut buf = vec![0u16; needed + 1];
             let written = unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize;
-            if written > 0 && written <= buf.len() {
+            if written > 0 && written <= buf.len() && !buf[..written].contains(&0) {
                 let path = PathBuf::from(OsString::from_wide(&buf[..written]));
                 if !path.as_os_str().is_empty() {
                     paths.push(path);
@@ -2851,6 +2964,7 @@ mod win_impl {
                 smart_exclude,
                 place_in_clipboard: false,
                 clipboard_limits: false,
+                from_drop: true,
             });
         }
     }
@@ -2894,6 +3008,7 @@ mod win_impl {
                         smart_exclude,
                         place_in_clipboard: false,
                         clipboard_limits: false,
+                        from_drop: false,
                     });
                 }
             });
@@ -3401,13 +3516,22 @@ mod win_impl {
                         text,
                         state.capabilities.supports_clipboard,
                         state.session.current(),
+                        state.file_sync_tx.clone(),
                         Arc::clone(&state.shared),
                         clipboard,
                     ))
                 })
                 .flatten();
 
-                if let Some((text, supports_clipboard, session, shared, mut clipboard_opt)) = ctx {
+                if let Some((
+                    text,
+                    supports_clipboard,
+                    session,
+                    file_sync_tx,
+                    shared,
+                    mut clipboard_opt,
+                )) = ctx
+                {
                     if !supports_clipboard {
                         if let Some(cb) = clipboard_opt.take() {
                             let _ = with_state_mut(hwnd, |state| {
@@ -3448,6 +3572,13 @@ mod win_impl {
 
                         match send_res {
                             Ok(()) => {
+                                if let Some(v2) = build_aether_clipboard_payload(
+                                    &text,
+                                    &local_client_device_name(),
+                                    now_unix_ms(),
+                                ) {
+                                    let _ = file_sync_tx.send(FileSyncCommand::SendClipboardV2(v2));
+                                }
                                 let _ = shared.record_clipboard_history(&text, false);
                                 shared.set_toast(crate::i18n::tr("Appunto inviato al PC"));
                             }
@@ -5350,8 +5481,21 @@ mod win_impl {
         } else {
             false
         };
-        // Accept Drag & Drop of files and project folders directly onto the viewer window.
+        // Accept Drag & Drop of files and project folders directly onto the viewer window,
+        // including UIPI bypass when Velox runs elevated (Admin) and Explorer runs Medium.
         unsafe { DragAcceptFiles(hwnd, true) };
+        const WM_COPYGLOBALDATA: u32 = 0x0049;
+        for msg in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+            if let Err(err) =
+                unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None) }
+            {
+                tracing::debug!(
+                    msg = format_args!("0x{msg:04X}"),
+                    error = %err,
+                    "ChangeWindowMessageFilterEx(MSGFLT_ALLOW) non-fatal on viewer"
+                );
+            }
+        }
 
         let start_fullscreen = config.start_fullscreen;
         let state_ptr = Box::into_raw(Box::new(RefCell::new(WindowState {
@@ -5725,6 +5869,33 @@ mod tests {
         let empty = wh.shared.clipboard_overlay_list();
         assert!(empty.entries.is_empty());
         assert_eq!(empty.scroll_offset, 0);
+
+        // ClipboardV2 source enrichment deduplicates against legacy ClipboardReceived without
+        // overwriting local clips.
+        wh.shared
+            .record_clipboard_history_with_source("hello from host", true, None)
+            .expect("legacy remote");
+        assert!(wh
+            .shared
+            .enrich_remote_clipboard_source("hello from host", "Cosmin-Fisso"));
+        let enriched = wh.shared.clipboard_overlay_list();
+        assert_eq!(enriched.entries.len(), 1);
+        assert_eq!(
+            enriched.entries[0].source_device.as_deref(),
+            Some("Cosmin-Fisso")
+        );
+
+        // Local entry must never be flipped to remote by enrich_remote_clipboard_source.
+        wh.shared
+            .record_clipboard_history_with_source("local secret", false, None)
+            .expect("local clip");
+        assert!(!wh
+            .shared
+            .enrich_remote_clipboard_source("local secret", "SpoofedHost"));
+        let after_local = wh.shared.clipboard_overlay_list();
+        assert_eq!(after_local.entries.len(), 2);
+        assert!(!after_local.entries[0].from_remote);
+        assert_eq!(after_local.entries[0].source_device, None);
     }
 
     #[test]

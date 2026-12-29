@@ -2,7 +2,7 @@ mod audio;
 mod clipboard;
 pub mod cloud_punch;
 mod decode;
-mod file_dialog;
+pub mod file_dialog;
 mod gamepad;
 mod i18n;
 mod input_map;
@@ -33,11 +33,12 @@ use velox_core::cloud_signaling::{
 };
 use velox_core::i18n::{set_ui_language, UiLanguage};
 use velox_core::file_sync::{
-    generate_transfer_id, handle_incoming_file_sync_stream, request_list_dir, request_pull_stream,
-    request_pull_stream_legacy, scan_paths_for_transfer, send_push_stream, send_push_stream_legacy,
-    FileSyncError, FileTransferCancelToken, FileTransferDirection, FileTransferProgress,
-    IncomingFileSyncConfig, ProgressCallback, PushAck, ReceivedPullResult, ReceivedPushResult,
-    ScannedBundle,
+    generate_transfer_id, handle_incoming_file_sync_stream, is_forbidden_sensitive_transfer_path,
+    request_list_dir, request_pull_stream, request_pull_stream_legacy, scan_paths_for_transfer,
+    scan_paths_for_transfer_with_filter, send_push_stream, send_push_stream_legacy,
+    validate_safe_drop_paths, FileSyncError, FileTransferCancelToken, FileTransferDirection,
+    FileTransferProgress, IncomingFileSyncConfig, PathAllowFilter, ProgressCallback, PushAck,
+    ReceivedPullResult, ReceivedPushResult, ScannedBundle,
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
@@ -3168,6 +3169,17 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     }
                                 });
                             }
+                            FileSyncCommand::SendClipboardV2(payload) => {
+                                let sess = fs_session.current();
+                                tokio::spawn(async move {
+                                    if let Err(err) = sess.send_clipboard_v2(payload).await {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to send ClipboardV2 payload to host"
+                                        );
+                                    }
+                                });
+                            }
                             FileSyncCommand::EncodeAndSendDib { dib_bytes } => {
                                 let seq = latest_dib_seq.fetch_add(1, Ordering::AcqRel) + 1;
                                 let latest_seq = Arc::clone(&latest_dib_seq);
@@ -3233,6 +3245,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 smart_exclude,
                                 place_in_clipboard,
                                 clipboard_limits,
+                                from_drop,
                             } => {
                                 if fs_in_flight
                                     .compare_exchange(
@@ -3266,7 +3279,7 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     };
 
                                     let scan_res = tokio::task::spawn_blocking(move || {
-                                        scan_paths_for_transfer(&paths, smart_exclude)
+                                        scan_client_push_paths(&paths, smart_exclude, from_drop)
                                     })
                                     .await;
                                     let bundle = match scan_res {
@@ -3620,6 +3633,50 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                             pump_window.push_laser_ping(x_norm, y_norm, color_idx);
                             None
                         }
+                        Some(ClientEvent::ClipboardV2(payload)) => {
+                            if supports_clipboard
+                                && !payload.sensitive_redacted
+                                && !payload.content_utf8.is_empty()
+                                && payload.mime.starts_with("text/")
+                            {
+                                let source = (!payload.source_device.trim().is_empty())
+                                    .then_some(payload.source_device);
+                                pump_window.enqueue_remote_clipboard_text_v2(
+                                    payload.content_utf8,
+                                    source,
+                                );
+                            }
+                            None
+                        }
+                        Some(ClientEvent::FileTransferV2(ctrl)) => {
+                            tracing::debug!(
+                                transfer_id = %ctrl.transfer_id,
+                                action = ?ctrl.action,
+                                root = %ctrl.root_name,
+                                transferred = ctrl.transferred_bytes,
+                                total = ctrl.total_bytes,
+                                "received FileTransferV2 control update from host"
+                            );
+                            None
+                        }
+                        Some(ClientEvent::MediaControlV2(ctrl)) => {
+                            if let Some(ref pb) = ctrl.playback_state {
+                                tracing::debug!(
+                                    is_playing = pb.is_playing,
+                                    title = %pb.title,
+                                    artist = %pb.artist,
+                                    "received MediaControlV2 playback state from host"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    command = ?ctrl.command,
+                                    volume_percent = ?ctrl.volume_percent,
+                                    muted = ?ctrl.muted,
+                                    "received MediaControlV2 control update from host"
+                                );
+                            }
+                            None
+                        }
                     }
                 }
             };
@@ -3957,6 +4014,32 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
 
     window_result?;
     Ok(())
+}
+
+/// Scans outbound paths for Ag-Sync upload. When `from_drop` is true (UIPI-allowed `WM_DROPFILES`
+/// into a potentially elevated viewer), enforces strict `validate_safe_drop_paths` +
+/// `is_forbidden_sensitive_transfer_path` filtering to prevent system/credential exfiltration.
+fn scan_client_push_paths(
+    paths: &[PathBuf],
+    smart_exclude: bool,
+    from_drop: bool,
+) -> Result<ScannedBundle, FileSyncError> {
+    if !from_drop {
+        return scan_paths_for_transfer(paths, smart_exclude);
+    }
+    let mut raw_strings = Vec::with_capacity(paths.len());
+    for p in paths {
+        let Some(s) = p.to_str() else {
+            return Err(FileSyncError::InvalidPath {
+                path: p.to_string_lossy().into_owned(),
+                reason: "non-UTF-8 path rejected on drop",
+            });
+        };
+        raw_strings.push(s.to_owned());
+    }
+    let validated = validate_safe_drop_paths(&raw_strings)?;
+    let filter: PathAllowFilter = Arc::new(|p: &Path| !is_forbidden_sensitive_transfer_path(p));
+    scan_paths_for_transfer_with_filter(&validated, smart_exclude, Some(&filter))
 }
 
 pub fn run_cli() -> ExitCode {
@@ -5803,5 +5886,23 @@ mod tests {
         assert!(!is_non_retryable_connect_error(&ClientError::Transport(
             TransportError::Connection("timed out".to_owned())
         )));
+    }
+
+    #[test]
+    fn dropped_paths_from_uipi_reject_sensitive_unc_and_ads_targets() {
+        for bad in [
+            r"\\evil-server\share\payload.txt",
+            r"C:\ProgramData\Velox\friends.json",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Users\Alice\.ssh\id_ed25519",
+            r"C:\Users\Alice\AppData\Roaming\secret.txt",
+            r"C:\Temp\doc.txt:hidden_ads",
+        ] {
+            let err = scan_client_push_paths(&[PathBuf::from(bad)], true, true);
+            assert!(
+                err.is_err(),
+                "from_drop=true must reject unsafe/sensitive path: {bad}"
+            );
+        }
     }
 }

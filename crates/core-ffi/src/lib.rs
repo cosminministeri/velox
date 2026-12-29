@@ -14,6 +14,9 @@ use velox_core::audio::{
     clipboard_hash, OpusAudioDecoder, OpusMonoEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
     MIC_DEFAULT_BITRATE_BPS, MIC_FRAME_PCM_LE_BYTES,
 };
+use velox_core::clipboard_history::{
+    build_aether_clipboard_payload, sanitize_clipboard_source_device,
+};
 use velox_core::cloud_signaling::{
     decrypt_with_inbox_privkey, decrypt_with_shared_secret, decrypt_wol_relay_payload,
     derive_mutual_security_code, encrypt_to_inbox_pubkey, encrypt_with_shared_secret,
@@ -41,9 +44,12 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
-    validate_safe_http_url, AndroidAction, ChromaMode, ClipboardPayload, CodecId, ControlMessage,
-    CursorShapeData, DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton,
-    PlatformKind, RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
+    validate_safe_http_url, AetherClipboardPayload, AetherFileTransferAction,
+    AetherFileTransferControl, AetherMediaControl, AetherMediaPlaybackState, AndroidAction,
+    ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities,
+    GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind, RemoteMediaAction,
+    RemotePowerAction, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
+    HOST_VOLUME_KEEP_LEVEL,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{
@@ -108,7 +114,76 @@ enum ClientCallbackMsg {
     GamepadRumble(FfiGamepadRumble),
     CursorShape(FfiCursorShape),
     LaserPing(FfiLaserPing),
+    ClipboardV2(FfiAetherClipboard),
+    MediaControlV2(FfiAetherMediaControl),
+    FileTransferV2(FfiAetherFileTransferControl),
     Disconnected(String),
+}
+
+struct CallbackSlot<T, C: ?Sized> {
+    callback: Option<Arc<C>>,
+    latest: Option<T>,
+    unseen: bool,
+    dedup_key: Option<(String, u64)>,
+}
+
+impl<T, C: ?Sized> CallbackSlot<T, C> {
+    fn new() -> Self {
+        Self {
+            callback: None,
+            latest: None,
+            unseen: false,
+            dedup_key: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.callback = None;
+        self.latest = None;
+        self.unseen = false;
+        self.dedup_key = None;
+    }
+}
+
+fn merge_media_control_v2(
+    prev: Option<&FfiAetherMediaControl>,
+    next: &FfiAetherMediaControl,
+) -> FfiAetherMediaControl {
+    match prev {
+        Some(p) => {
+            // Authoritative host state snapshots (`command == None`) define the current
+            // playback_state directly: `None` clears any previously playing track when the
+            // media player stops or closes on the PC.
+            let playback_state = if next.command.is_none() {
+                next.playback_state.clone()
+            } else {
+                next.playback_state
+                    .clone()
+                    .or_else(|| p.playback_state.clone())
+            };
+            FfiAetherMediaControl {
+                command: next.command.or(p.command),
+                volume_percent: next.volume_percent.or(p.volume_percent),
+                muted: next.muted.or(p.muted),
+                playback_state,
+            }
+        }
+        None => next.clone(),
+    }
+}
+
+fn send_to_client_cb_blocking_fallback(
+    cb_tx: &SyncSender<ClientCallbackMsg>,
+    msg: ClientCallbackMsg,
+) {
+    if let Err(TrySendError::Full(unsent)) = cb_tx.try_send(msg) {
+        if let Ok(rt) = shared_runtime() {
+            let tx = cb_tx.clone();
+            rt.spawn_blocking(move || {
+                let _ = tx.send(unsent);
+            });
+        }
+    }
 }
 
 fn send_reliable_client_cb(cb_tx: &SyncSender<ClientCallbackMsg>, msg: ClientCallbackMsg) {
@@ -583,6 +658,122 @@ impl From<FfiRemoteMediaAction> for RemoteMediaAction {
     }
 }
 
+impl From<RemoteMediaAction> for FfiRemoteMediaAction {
+    fn from(value: RemoteMediaAction) -> Self {
+        match value {
+            RemoteMediaAction::PlayPause => Self::PlayPause,
+            RemoteMediaAction::NextTrack => Self::NextTrack,
+            RemoteMediaAction::PrevTrack => Self::PrevTrack,
+            RemoteMediaAction::Stop => Self::Stop,
+            RemoteMediaAction::VolumeUp => Self::VolumeUp,
+            RemoteMediaAction::VolumeDown => Self::VolumeDown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherClipboard {
+    pub entry_id: String,
+    pub mime: String,
+    pub content_utf8: String,
+    pub sha256_hex: String,
+    pub source_device: String,
+    pub timestamp_ms: u64,
+    pub sensitive_redacted: bool,
+}
+
+impl From<AetherClipboardPayload> for FfiAetherClipboard {
+    fn from(value: AetherClipboardPayload) -> Self {
+        Self {
+            entry_id: value.entry_id,
+            mime: value.mime,
+            content_utf8: value.content_utf8,
+            sha256_hex: value.sha256_hex,
+            source_device: sanitize_clipboard_source_device(&value.source_device),
+            timestamp_ms: value.timestamp_ms,
+            sensitive_redacted: value.sensitive_redacted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherMediaPlaybackState {
+    pub is_playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+impl From<AetherMediaPlaybackState> for FfiAetherMediaPlaybackState {
+    fn from(value: AetherMediaPlaybackState) -> Self {
+        Self {
+            is_playing: value.is_playing,
+            title: value.title,
+            artist: value.artist,
+            position_ms: value.position_ms,
+            duration_ms: value.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherMediaControl {
+    pub command: Option<FfiRemoteMediaAction>,
+    pub volume_percent: Option<u8>,
+    pub muted: Option<bool>,
+    pub playback_state: Option<FfiAetherMediaPlaybackState>,
+}
+
+impl From<AetherMediaControl> for FfiAetherMediaControl {
+    fn from(value: AetherMediaControl) -> Self {
+        Self {
+            command: value.command.map(Into::into),
+            volume_percent: value.volume_percent,
+            muted: value.muted,
+            playback_state: value.playback_state.map(Into::into),
+        }
+    }
+}
+
+fn aether_file_transfer_action_str(action: AetherFileTransferAction) -> &'static str {
+    match action {
+        AetherFileTransferAction::Offer => "offer",
+        AetherFileTransferAction::Accept => "accept",
+        AetherFileTransferAction::Reject => "reject",
+        AetherFileTransferAction::Pause => "pause",
+        AetherFileTransferAction::Resume => "resume",
+        AetherFileTransferAction::Cancel => "cancel",
+        AetherFileTransferAction::Progress => "progress",
+        AetherFileTransferAction::Completed => "completed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherFileTransferControl {
+    pub transfer_id: String,
+    pub action: String,
+    pub root_name: String,
+    pub total_files: u32,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub sha256_hex: Option<String>,
+}
+
+impl From<AetherFileTransferControl> for FfiAetherFileTransferControl {
+    fn from(value: AetherFileTransferControl) -> Self {
+        Self {
+            transfer_id: value.transfer_id,
+            action: aether_file_transfer_action_str(value.action).to_owned(),
+            root_name: value.root_name,
+            total_files: value.total_files,
+            total_bytes: value.total_bytes,
+            transferred_bytes: value.transferred_bytes,
+            sha256_hex: value.sha256_hex,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInboxKeypair {
     pub private_key_b64: String,
@@ -892,6 +1083,27 @@ pub trait LaserPingCallback: Send + Sync {
     fn on_laser_ping(&self, ping: FfiLaserPing);
 }
 
+/// Optional callback interface for receiving versioned Aether v2 clipboard sync payloads
+/// (`ClipboardV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait ClipboardV2Callback: Send + Sync {
+    fn on_clipboard_v2(&self, payload: FfiAetherClipboard);
+}
+
+/// Optional callback interface for receiving live Aether v2 host media & master volume snapshots
+/// (`MediaControlV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait MediaControlV2Callback: Send + Sync {
+    fn on_media_control_v2(&self, control: FfiAetherMediaControl);
+}
+
+/// Optional callback interface for receiving Aether v2 file transfer control updates
+/// (`FileTransferV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait FileTransferV2Callback: Send + Sync {
+    fn on_file_transfer_v2(&self, control: FfiAetherFileTransferControl);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -1069,6 +1281,11 @@ pub struct VeloxClientHandle {
     cursor_shape_callback: Arc<Mutex<Option<Arc<dyn CursorShapeCallback>>>>,
     latest_laser_ping: Arc<Mutex<Option<FfiLaserPing>>>,
     laser_ping_callback: Arc<Mutex<Option<Arc<dyn LaserPingCallback>>>>,
+    clipboard_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherClipboard, dyn ClipboardV2Callback>>>,
+    media_control_v2_slot:
+        Arc<Mutex<CallbackSlot<FfiAetherMediaControl, dyn MediaControlV2Callback>>>,
+    file_transfer_v2_slot:
+        Arc<Mutex<CallbackSlot<FfiAetherFileTransferControl, dyn FileTransferV2Callback>>>,
     cb_tx: SyncSender<ClientCallbackMsg>,
 }
 
@@ -1201,12 +1418,26 @@ fn finish_client_session(
     let latest_laser_ping: Arc<Mutex<Option<FfiLaserPing>>> = Arc::new(Mutex::new(None));
     let laser_ping_callback: Arc<Mutex<Option<Arc<dyn LaserPingCallback>>>> =
         Arc::new(Mutex::new(None));
+    let clipboard_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherClipboard, dyn ClipboardV2Callback>>> =
+        Arc::new(Mutex::new(CallbackSlot::new()));
+    let media_control_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherMediaControl, dyn MediaControlV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let file_transfer_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherFileTransferControl, dyn FileTransferV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
     let rumble_cb_thread = Arc::clone(&rumble_callback);
     let latest_rumble_evt = Arc::clone(&latest_rumble);
     let cursor_cb_thread = Arc::clone(&cursor_shape_callback);
     let latest_cursor_evt = Arc::clone(&latest_cursor_shape);
     let laser_cb_thread = Arc::clone(&laser_ping_callback);
     let latest_laser_evt = Arc::clone(&latest_laser_ping);
+    let clipboard_v2_cb_thread = Arc::clone(&clipboard_v2_slot);
+    let clipboard_v2_evt = Arc::clone(&clipboard_v2_slot);
+    let media_v2_cb_thread = Arc::clone(&media_control_v2_slot);
+    let media_v2_evt = Arc::clone(&media_control_v2_slot);
+    let file_transfer_v2_cb_thread = Arc::clone(&file_transfer_v2_slot);
+    let file_transfer_v2_evt = Arc::clone(&file_transfer_v2_slot);
     let displays_rx = Arc::clone(&displays);
     let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
@@ -1261,7 +1492,43 @@ fn finish_client_session(
                             lcb.on_laser_ping(ping);
                         }
                     }
+                    ClientCallbackMsg::ClipboardV2(payload) => {
+                        let maybe_cb = clipboard_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(ccb) = maybe_cb {
+                            ccb.on_clipboard_v2(payload);
+                        }
+                    }
+                    ClientCallbackMsg::MediaControlV2(control) => {
+                        let maybe_cb = media_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(mcb) = maybe_cb {
+                            mcb.on_media_control_v2(control);
+                        }
+                    }
+                    ClientCallbackMsg::FileTransferV2(control) => {
+                        let maybe_cb = file_transfer_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(fcb) = maybe_cb {
+                            fcb.on_file_transfer_v2(control);
+                        }
+                    }
                     ClientCallbackMsg::Disconnected(reason) => {
+                        if let Ok(mut g) = clipboard_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = media_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = file_transfer_v2_cb_thread.lock() {
+                            g.clear();
+                        }
                         cb.on_disconnected(reason);
                         break;
                     }
@@ -1452,6 +1719,63 @@ fn finish_client_session(
                     }
                     let _ = cb_tx.try_send(ClientCallbackMsg::LaserPing(ping));
                 }
+                ClientEvent::ClipboardV2(payload) => {
+                    let ffi_clip = FfiAetherClipboard::from(payload);
+                    let dedup_key = (ffi_clip.sha256_hex.clone(), ffi_clip.timestamp_ms);
+                    let should_dispatch = if let Ok(mut guard) = clipboard_v2_evt.lock() {
+                        if guard.dedup_key.as_ref() == Some(&dedup_key) {
+                            false
+                        } else {
+                            guard.dedup_key = Some(dedup_key);
+                            guard.latest = Some(ffi_clip.clone());
+                            let has_cb = guard.callback.is_some();
+                            guard.unseen = !has_cb;
+                            has_cb
+                        }
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(&cb_tx, ClientCallbackMsg::ClipboardV2(ffi_clip));
+                    }
+                }
+                ClientEvent::MediaControlV2(control) => {
+                    let ffi_ctrl = FfiAetherMediaControl::from(control);
+                    let should_dispatch = if let Ok(mut guard) = media_v2_evt.lock() {
+                        guard.latest = Some(merge_media_control_v2(
+                            guard.latest.as_ref(),
+                            &ffi_ctrl,
+                        ));
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::MediaControlV2(ffi_ctrl),
+                        );
+                    }
+                }
+                ClientEvent::FileTransferV2(control) => {
+                    let ffi_ft = FfiAetherFileTransferControl::from(control);
+                    let should_dispatch = if let Ok(mut guard) = file_transfer_v2_evt.lock() {
+                        guard.latest = Some(ffi_ft.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::FileTransferV2(ffi_ft),
+                        );
+                    }
+                }
                 ClientEvent::Disconnected { reason } => {
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
                     break;
@@ -1475,6 +1799,9 @@ fn finish_client_session(
         cursor_shape_callback,
         latest_laser_ping,
         laser_ping_callback,
+        clipboard_v2_slot,
+        media_control_v2_slot,
+        file_transfer_v2_slot,
         cb_tx: cb_tx_handle,
     }))
 }
@@ -2555,6 +2882,141 @@ impl VeloxClientHandle {
             .and_then(|mut g| g.take())
     }
 
+    pub fn set_clipboard_v2_callback(&self, cb: Option<Box<dyn ClipboardV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.clipboard_v2_slot.lock() {
+            let has_cb = cb.is_some();
+            guard.callback = cb.map(Arc::from);
+            if has_cb && guard.unseen {
+                guard.unseen = false;
+                guard.latest.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(&self.cb_tx, ClientCallbackMsg::ClipboardV2(cached));
+        }
+    }
+
+    pub fn set_media_control_v2_callback(&self, cb: Option<Box<dyn MediaControlV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.media_control_v2_slot.lock() {
+            let has_cb = cb.is_some();
+            guard.callback = cb.map(Arc::from);
+            if has_cb && guard.unseen {
+                guard.unseen = false;
+                guard.latest.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::MediaControlV2(cached),
+            );
+        }
+    }
+
+    pub fn set_file_transfer_v2_callback(&self, cb: Option<Box<dyn FileTransferV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.file_transfer_v2_slot.lock() {
+            let has_cb = cb.is_some();
+            guard.callback = cb.map(Arc::from);
+            if has_cb && guard.unseen {
+                guard.unseen = false;
+                guard.latest.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::FileTransferV2(cached),
+            );
+        }
+    }
+
+    pub fn send_clipboard_v2_text(
+        &self,
+        text: String,
+        source_device: String,
+    ) -> Result<(), FfiError> {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = build_aether_clipboard_payload(&text, &source_device, timestamp_ms)
+            .ok_or_else(|| FfiError::ConnectionFailed {
+                detail: "invalid or oversized clipboard text for ClipboardV2".to_owned(),
+            })?;
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_clipboard_v2(payload),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_clipboard_v2_text timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        if let Ok(mut guard) = self.clipboard_v2_slot.lock() {
+            guard.dedup_key = None;
+        }
+        Ok(())
+    }
+
+    pub fn send_media_control_v2(
+        &self,
+        command: Option<FfiRemoteMediaAction>,
+        volume_percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<(), FfiError> {
+        if command.is_none() && volume_percent.is_none() && muted.is_none() {
+            return Err(FfiError::ConnectionFailed {
+                detail: "media_control_v2 requires command, volume_percent, or muted".to_owned(),
+            });
+        }
+        if matches!(volume_percent, Some(v) if v > 100 && v != HOST_VOLUME_KEEP_LEVEL) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "volume_percent must be 0..=100 or 255 (keep level)".to_owned(),
+            });
+        }
+        let control = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: command.map(Into::into),
+            volume_percent,
+            muted,
+            playback_state: None,
+        };
+        control.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_media_control_v2(control),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_media_control_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
     pub fn send_laser_ping(
         &self,
         x_norm: u16,
@@ -2596,6 +3058,15 @@ impl VeloxClientHandle {
     }
 
     pub fn disconnect(&self) {
+        if let Ok(mut guard) = self.clipboard_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.media_control_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.file_transfer_v2_slot.lock() {
+            guard.clear();
+        }
         self.session.disconnect("client disconnected");
     }
 }
@@ -2989,7 +3460,10 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::ChromaModeChanged { .. }
                     | HostEvent::GamepadState(_)
                     | HostEvent::MicAudioPacket { .. }
-                    | HostEvent::LaserPing { .. } => {}
+                    | HostEvent::LaserPing { .. }
+                    | HostEvent::ClipboardV2 { .. }
+                    | HostEvent::FileTransferV2 { .. }
+                    | HostEvent::MediaControlV2 { .. } => {}
                 }
             }
         });
@@ -5992,6 +6466,416 @@ mod tests {
 
         c1.disconnect();
         c2.disconnect();
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn sprint2_aether_ffi_record_conversions_preserve_fields_and_sanitize_source() {
+        let all_media_actions = [
+            (RemoteMediaAction::PlayPause, FfiRemoteMediaAction::PlayPause),
+            (RemoteMediaAction::NextTrack, FfiRemoteMediaAction::NextTrack),
+            (RemoteMediaAction::PrevTrack, FfiRemoteMediaAction::PrevTrack),
+            (RemoteMediaAction::Stop, FfiRemoteMediaAction::Stop),
+            (RemoteMediaAction::VolumeUp, FfiRemoteMediaAction::VolumeUp),
+            (RemoteMediaAction::VolumeDown, FfiRemoteMediaAction::VolumeDown),
+        ];
+        for (core_action, ffi_action) in all_media_actions {
+            assert_eq!(FfiRemoteMediaAction::from(core_action), ffi_action);
+            assert_eq!(RemoteMediaAction::from(ffi_action), core_action);
+        }
+
+        let clip_payload = AetherClipboardPayload {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            entry_id: "clip-1234567890abcdef".to_owned(),
+            mime: "text/plain".to_owned(),
+            content_utf8: "Hello Sprint 2".to_owned(),
+            sha256_hex: "a".repeat(64),
+            source_device: "  Cosmin\u{202E}-PC\t\nLab  ".to_owned(),
+            timestamp_ms: 1_735_000_000_123,
+            sensitive_redacted: false,
+        };
+        let ffi_clip = FfiAetherClipboard::from(clip_payload);
+        assert_eq!(ffi_clip.entry_id, "clip-1234567890abcdef");
+        assert_eq!(ffi_clip.mime, "text/plain");
+        assert_eq!(ffi_clip.content_utf8, "Hello Sprint 2");
+        assert_eq!(ffi_clip.sha256_hex, "a".repeat(64));
+        assert_eq!(ffi_clip.source_device, "Cosmin-PC Lab");
+        assert_eq!(ffi_clip.timestamp_ms, 1_735_000_000_123);
+        assert!(!ffi_clip.sensitive_redacted);
+
+        let media_ctrl = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: Some(RemoteMediaAction::PlayPause),
+            volume_percent: Some(64),
+            muted: Some(false),
+            playback_state: Some(AetherMediaPlaybackState {
+                is_playing: true,
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                position_ms: 42_000,
+                duration_ms: 243_000,
+            }),
+        };
+        let ffi_media = FfiAetherMediaControl::from(media_ctrl);
+        assert_eq!(ffi_media.command, Some(FfiRemoteMediaAction::PlayPause));
+        assert_eq!(ffi_media.volume_percent, Some(64));
+        assert_eq!(ffi_media.muted, Some(false));
+        assert_eq!(
+            ffi_media.playback_state,
+            Some(FfiAetherMediaPlaybackState {
+                is_playing: true,
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                position_ms: 42_000,
+                duration_ms: 243_000,
+            })
+        );
+
+        let all_ft_actions = [
+            (AetherFileTransferAction::Offer, "offer"),
+            (AetherFileTransferAction::Accept, "accept"),
+            (AetherFileTransferAction::Reject, "reject"),
+            (AetherFileTransferAction::Pause, "pause"),
+            (AetherFileTransferAction::Resume, "resume"),
+            (AetherFileTransferAction::Cancel, "cancel"),
+            (AetherFileTransferAction::Progress, "progress"),
+            (AetherFileTransferAction::Completed, "completed"),
+        ];
+        for (core_act, expected_str) in all_ft_actions {
+            let ft = AetherFileTransferControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                transfer_id: "tx-42".to_owned(),
+                action: core_act,
+                root_name: "project".to_owned(),
+                total_files: 7,
+                total_bytes: 4096,
+                transferred_bytes: 2048,
+                sha256_hex: Some("b".repeat(64)),
+            };
+            let ffi_ft = FfiAetherFileTransferControl::from(ft);
+            assert_eq!(ffi_ft.transfer_id, "tx-42");
+            assert_eq!(ffi_ft.action, expected_str);
+            assert_eq!(ffi_ft.root_name, "project");
+            assert_eq!(ffi_ft.total_files, 7);
+            assert_eq!(ffi_ft.total_bytes, 4096);
+            assert_eq!(ffi_ft.transferred_bytes, 2048);
+            assert_eq!(ffi_ft.sha256_hex, Some("b".repeat(64)));
+        }
+
+        // Authoritative host snapshot (`command: None`, `playback_state: None`) MUST clear
+        // previous Now Playing track while preserving volume/mute, whereas a command-only
+        // message keeps previous playback_state.
+        let playing = FfiAetherMediaControl {
+            command: None,
+            volume_percent: Some(64),
+            muted: Some(false),
+            playback_state: Some(FfiAetherMediaPlaybackState {
+                is_playing: true,
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                position_ms: 42_000,
+                duration_ms: 243_000,
+            }),
+        };
+        let cmd_only = FfiAetherMediaControl {
+            command: Some(FfiRemoteMediaAction::PlayPause),
+            volume_percent: None,
+            muted: None,
+            playback_state: None,
+        };
+        let after_cmd = merge_media_control_v2(Some(&playing), &cmd_only);
+        assert_eq!(after_cmd.playback_state, playing.playback_state);
+        assert_eq!(after_cmd.volume_percent, Some(64));
+
+        let stopped_snapshot = FfiAetherMediaControl {
+            command: None,
+            volume_percent: Some(64),
+            muted: Some(true),
+            playback_state: None,
+        };
+        let cleared = merge_media_control_v2(Some(&playing), &stopped_snapshot);
+        assert_eq!(cleared.playback_state, None);
+        assert_eq!(cleared.volume_percent, Some(64));
+        assert_eq!(cleared.muted, Some(true));
+    }
+
+    #[test]
+    fn sprint2_client_handle_clipboard_media_and_file_transfer_v2_roundtrip() {
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(
+                &self,
+                _root_name: String,
+                _saved_path: String,
+                _files_count: u32,
+            ) {
+            }
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, fp, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(fp),
+            Some(pin),
+            "Pixel-9".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        // Wait until host registers the client before pushing initial MediaControlV2 snapshot.
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected(_))) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Validation guards on outbound FFI helpers.
+        assert!(client
+            .send_clipboard_v2_text("   ".to_owned(), "Pixel-9".to_owned())
+            .is_err());
+        assert!(client
+            .send_clipboard_v2_text("bad\0text".to_owned(), "Pixel-9".to_owned())
+            .is_err());
+        assert!(client.send_media_control_v2(None, None, None).is_err());
+        assert!(client.send_media_control_v2(None, Some(101), None).is_err());
+
+        // Host pushes TWO partial MediaControlV2 snapshots (volume first, then playback state)
+        // BEFORE client attaches callback -> unseen replay MUST merge both so neither is lost!
+        let host_media_vol = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: None,
+            volume_percent: Some(73),
+            muted: Some(false),
+            playback_state: None,
+        };
+        let host_media_pb = AetherMediaControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            command: None,
+            volume_percent: None,
+            muted: None,
+            playback_state: Some(AetherMediaPlaybackState {
+                is_playing: true,
+                title: "Starlight".to_owned(),
+                artist: "Muse".to_owned(),
+                position_ms: 12_000,
+                duration_ms: 240_000,
+            }),
+        };
+        let expected_merged_media = FfiAetherMediaControl {
+            command: None,
+            volume_percent: Some(73),
+            muted: Some(false),
+            playback_state: Some(FfiAetherMediaPlaybackState {
+                is_playing: true,
+                title: "Starlight".to_owned(),
+                artist: "Muse".to_owned(),
+                position_ms: 12_000,
+                duration_ms: 240_000,
+            }),
+        };
+        let host_clip =
+            build_aether_clipboard_payload("from-windows-pc", "Cosmin-PC", 1_735_000_111_222)
+                .expect("build host clipboard v2");
+        let host_ft = AetherFileTransferControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            transfer_id: "tx-sprint2-1".to_owned(),
+            action: AetherFileTransferAction::Progress,
+            root_name: "docs".to_owned(),
+            total_files: 3,
+            total_bytes: 10_000,
+            transferred_bytes: 5_000,
+            sha256_hex: None,
+        };
+        rt.block_on(async {
+            server
+                .send_media_control_v2(host_media_vol, None)
+                .await
+                .expect("host send_media_control_v2 vol");
+            server
+                .send_media_control_v2(host_media_pb, None)
+                .await
+                .expect("host send_media_control_v2 pb");
+            server
+                .send_clipboard_v2(host_clip.clone())
+                .await
+                .expect("host send_clipboard_v2");
+            // Duplicate exact clipboard (same sha256 + timestamp) should be deduped.
+            server
+                .send_clipboard_v2(host_clip.clone())
+                .await
+                .expect("host send_clipboard_v2 dup");
+            server
+                .send_file_transfer_v2(host_ft.clone(), None)
+                .await
+                .expect("host send_file_transfer_v2");
+        });
+
+        // Allow events to reach client before attaching callbacks.
+        std::thread::sleep(Duration::from_millis(80));
+
+        let clip_seen: Arc<Mutex<Vec<FfiAetherClipboard>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureClip(Arc<Mutex<Vec<FfiAetherClipboard>>>);
+        impl ClipboardV2Callback for CaptureClip {
+            fn on_clipboard_v2(&self, payload: FfiAetherClipboard) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(payload);
+                }
+            }
+        }
+        let media_seen: Arc<Mutex<Vec<FfiAetherMediaControl>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureMedia(Arc<Mutex<Vec<FfiAetherMediaControl>>>);
+        impl MediaControlV2Callback for CaptureMedia {
+            fn on_media_control_v2(&self, control: FfiAetherMediaControl) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(control);
+                }
+            }
+        }
+        let ft_seen: Arc<Mutex<Vec<FfiAetherFileTransferControl>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        struct CaptureFt(Arc<Mutex<Vec<FfiAetherFileTransferControl>>>);
+        impl FileTransferV2Callback for CaptureFt {
+            fn on_file_transfer_v2(&self, control: FfiAetherFileTransferControl) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(control);
+                }
+            }
+        }
+
+        client.set_clipboard_v2_callback(Some(Box::new(CaptureClip(Arc::clone(&clip_seen)))));
+        client.set_media_control_v2_callback(Some(Box::new(CaptureMedia(Arc::clone(&media_seen)))));
+        client.set_file_transfer_v2_callback(Some(Box::new(CaptureFt(Arc::clone(&ft_seen)))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let have_all = clip_seen.lock().map(|g| !g.is_empty()).unwrap_or(false)
+                && media_seen.lock().map(|g| !g.is_empty()).unwrap_or(false)
+                && ft_seen.lock().map(|g| !g.is_empty()).unwrap_or(false);
+            if have_all {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            clip_seen.lock().expect("clip lock").as_slice(),
+            &[FfiAetherClipboard::from(host_clip)]
+        );
+        assert_eq!(
+            media_seen.lock().expect("media lock").as_slice(),
+            &[expected_merged_media]
+        );
+        assert_eq!(
+            ft_seen.lock().expect("ft lock").as_slice(),
+            &[FfiAetherFileTransferControl::from(host_ft)]
+        );
+
+        // Outbound Android -> Host ClipboardV2 & MediaControlV2.
+        client
+            .send_clipboard_v2_text("hello from phone".to_owned(), "Pixel 9".to_owned())
+            .expect("send_clipboard_v2_text");
+        client
+            .send_media_control_v2(
+                Some(FfiRemoteMediaAction::NextTrack),
+                Some(HOST_VOLUME_KEEP_LEVEL),
+                Some(true),
+            )
+            .expect("send_media_control_v2");
+
+        let (saw_clip_v2, saw_media_v2) = rt.block_on(async {
+            let mut got_clip = false;
+            let mut got_media = false;
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline && !(got_clip && got_media) {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClipboardV2 { payload, .. }))
+                        if payload.content_utf8 == "hello from phone"
+                            && payload.source_device == "Pixel 9" =>
+                    {
+                        got_clip = true;
+                    }
+                    Ok(Some(HostEvent::MediaControlV2 { control, .. }))
+                        if control.command == Some(RemoteMediaAction::NextTrack)
+                            && control.volume_percent == Some(HOST_VOLUME_KEEP_LEVEL)
+                            && control.muted == Some(true) =>
+                    {
+                        got_media = true;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            (got_clip, got_media)
+        });
+        assert!(saw_clip_v2, "host must receive ClipboardV2 from client");
+        assert!(saw_media_v2, "host must receive MediaControlV2 from client");
+
+        client.disconnect();
+        assert!(client
+            .clipboard_v2_slot
+            .lock()
+            .expect("slot")
+            .callback
+            .is_none());
+        assert!(client
+            .media_control_v2_slot
+            .lock()
+            .expect("slot")
+            .callback
+            .is_none());
+        assert!(client
+            .file_transfer_v2_slot
+            .lock()
+            .expect("slot")
+            .callback
+            .is_none());
+
         rt.block_on(async {
             server.shutdown().await;
         });

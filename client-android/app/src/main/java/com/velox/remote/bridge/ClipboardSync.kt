@@ -41,6 +41,7 @@ class ClipboardSync(
     private val onLocalClipboardChanged: (String) -> Unit,
     private val onLocalClipboardImageChanged: (width: Int, height: Int, pngBytes: ByteArray) -> Unit =
         { _, _, _ -> },
+    private val localDeviceName: String? = null,
 ) {
     private val appContext: Context = context.applicationContext ?: context
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -57,6 +58,7 @@ class ClipboardSync(
     private var latestPendingRemoteText: String? = null
     private var lastRemoteHash: Int = 0
     private var lastRemoteText: String? = null
+    private var lastRemoteTextSha256: String? = null
     private var lastLocalSentText: String? = null
 
     private var lastRemoteImageSha256: String? = null
@@ -136,46 +138,70 @@ class ClipboardSync(
     }
 
     /**
-     * Applies clipboard text received from the remote peer while suppressing echo-back.
+     * Applies clipboard text received from the remote peer while suppressing echo-back and
+     * deduplicating legacy + `ClipboardV2` deliveries by SHA-256.
      */
-    fun applyRemoteClipboard(text: String) {
+    fun applyRemoteClipboard(text: String, sourceDevice: String? = null) {
         if (!running.get()) return
         if (text.length > MAX_CLIPBOARD_CHARS || text.indexOf('\u0000') >= 0) return
-        if (text.toByteArray(Charsets.UTF_8).size > MAX_CLIPBOARD_UTF8_BYTES) return
+        val utf8Bytes = text.toByteArray(Charsets.UTF_8)
+        if (utf8Bytes.size > MAX_CLIPBOARD_UTF8_BYTES) return
+        val sha256 = sha256Hex(utf8Bytes)
 
+        var alreadyApplied = false
         val seq = synchronized(stateLock) {
-            if (lastRemoteText == text &&
-                lastRemoteHash == text.hashCode() &&
-                latestPendingRemoteText == null
+            if ((lastRemoteTextSha256 == sha256 &&
+                    lastRemoteText == text &&
+                    latestPendingRemoteText == null) ||
+                latestPendingRemoteText == text
             ) {
-                return
+                alreadyApplied = true
+                0L
+            } else {
+                latestPendingRemoteText = text
+                pendingRemoteSeq.incrementAndGet()
             }
-            if (latestPendingRemoteText == text) {
-                return
+        }
+        if (alreadyApplied) {
+            if (!sourceDevice.isNullOrBlank()) {
+                ClipboardHistoryStore.record(
+                    text = text,
+                    fromRemote = true,
+                    sourceDevice = sourceDevice,
+                )
             }
-            latestPendingRemoteText = text
-            pendingRemoteSeq.incrementAndGet()
+            return
         }
 
-        ClipboardHistoryStore.record(text, fromRemote = true)
+        ClipboardHistoryStore.record(
+            text = text,
+            fromRemote = true,
+            sourceDevice = sourceDevice,
+        )
 
         runOnMain {
             if (!running.get() || seq != pendingRemoteSeq.get()) return@runOnMain
 
             val prevRemoteText: String?
             val prevRemoteHash: Int
+            val prevRemoteSha: String?
             val prevLocalSentText: String?
             synchronized(stateLock) {
                 if (!running.get() || seq != pendingRemoteSeq.get()) return@runOnMain
-                if (lastRemoteText == text && lastRemoteHash == text.hashCode()) {
+                if (lastRemoteTextSha256 == sha256 &&
+                    lastRemoteText == text &&
+                    lastRemoteHash == text.hashCode()
+                ) {
                     latestPendingRemoteText = null
                     return@runOnMain
                 }
                 prevRemoteText = lastRemoteText
                 prevRemoteHash = lastRemoteHash
+                prevRemoteSha = lastRemoteTextSha256
                 prevLocalSentText = lastLocalSentText
                 lastRemoteText = text
                 lastRemoteHash = text.hashCode()
+                lastRemoteTextSha256 = sha256
                 lastLocalSentText = text
                 lastRemoteImageUri = null
                 lastRemoteImageSha256 = null
@@ -198,9 +224,10 @@ class ClipboardSync(
 
             if (!written) {
                 synchronized(stateLock) {
-                    if (seq == pendingRemoteSeq.get() && lastRemoteText == text) {
+                    if (seq == pendingRemoteSeq.get() && lastRemoteTextSha256 == sha256) {
                         lastRemoteText = prevRemoteText
                         lastRemoteHash = prevRemoteHash
+                        lastRemoteTextSha256 = prevRemoteSha
                         lastLocalSentText = prevLocalSentText
                     }
                 }
@@ -263,6 +290,7 @@ class ClipboardSync(
                     lastLocalSentImageSha256 = sha
                     lastRemoteText = null
                     lastRemoteHash = 0
+                    lastRemoteTextSha256 = null
                 }
 
                 val written = try {
@@ -309,6 +337,7 @@ class ClipboardSync(
             latestPendingRemoteText = null
             lastRemoteText = null
             lastRemoteHash = 0
+            lastRemoteTextSha256 = null
             lastLocalSentText = null
             lastRemoteImageSha256 = null
             lastRemoteImageUri = null
@@ -370,15 +399,18 @@ class ClipboardSync(
         ) {
             return false
         }
-        if (rawText.toByteArray(Charsets.UTF_8).size > MAX_CLIPBOARD_UTF8_BYTES) {
+        val utf8Bytes = rawText.toByteArray(Charsets.UTF_8)
+        if (utf8Bytes.size > MAX_CLIPBOARD_UTF8_BYTES) {
             return false
         }
+        val sha256 = sha256Hex(utf8Bytes)
 
         val shouldEmit = synchronized(stateLock) {
             val hash = rawText.hashCode()
             if (!forceEmit &&
                 lastRemoteText != null &&
-                lastRemoteHash == hash &&
+                ((lastRemoteTextSha256 != null && lastRemoteTextSha256 == sha256) ||
+                    lastRemoteHash == hash) &&
                 lastRemoteText == rawText
             ) {
                 false
@@ -387,6 +419,7 @@ class ClipboardSync(
             } else {
                 lastRemoteText = null
                 lastRemoteHash = 0
+                lastRemoteTextSha256 = null
                 lastLocalSentText = rawText
                 true
             }
@@ -396,7 +429,11 @@ class ClipboardSync(
             try {
                 onLocalClipboardChanged(rawText)
                 // Reached only after isSensitiveClip(clip) returned false and dispatch succeeded.
-                ClipboardHistoryStore.record(rawText, fromRemote = false)
+                ClipboardHistoryStore.record(
+                    text = rawText,
+                    fromRemote = false,
+                    sourceDevice = localDeviceName,
+                )
                 return true
             } catch (e: CancellationException) {
                 throw e

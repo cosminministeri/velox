@@ -4,6 +4,18 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
     Some(match italian {
         // ── Home Header, Navigation Rail, Share Stage, Active Dock, Search & Empty States ────
         "Dispositivi" => "Devices",
+        "Appunti" => "Clipboard",
+        "Cronologia sincronizzata · protetta da password manager" => {
+            "Synced history · password manager protected"
+        }
+        "Cancella tutto" => "Clear all",
+        "Nessun appunto recente" => "No recent clips",
+        "Copia testo su questo PC o su un dispositivo connesso per vederlo qui" => {
+            "Copy text on this PC or a connected device to see it here"
+        }
+        "Copia" => "Copy",
+        "Invia" => "Send",
+        "Apri" => "Open",
         "I miei dispositivi" => "My devices",
         "Invisibile" => "Invisible",
         "Aggiungi un PC o un telefono per iniziare" => "Add a PC or phone to get started",
@@ -347,6 +359,20 @@ mod tests {
     fn dashboard_table_translates_core_ui_and_badge_keys() {
         let samples = [
             ("Panoramica", "Overview"),
+            ("Appunti", "Clipboard"),
+            ("Cancella tutto", "Clear all"),
+            ("Nessun appunto recente", "No recent clips"),
+            (
+                "Cronologia sincronizzata · protetta da password manager",
+                "Synced history · password manager protected",
+            ),
+            (
+                "Copia testo su questo PC o su un dispositivo connesso per vederlo qui",
+                "Copy text on this PC or a connected device to see it here",
+            ),
+            ("Copia", "Copy"),
+            ("Invia", "Send"),
+            ("Apri", "Open"),
             ("Pronto · Visibile", "Ready · Visible"),
             ("+ Aggiungi dispositivo", "+ Add device"),
             ("Questo PC", "This PC"),

@@ -21,7 +21,11 @@ import androidx.core.content.FileProvider
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
+import com.velox.remote.ffi.ClipboardV2Callback
 import com.velox.remote.ffi.CursorShapeCallback
+import com.velox.remote.ffi.FfiAetherClipboard
+import com.velox.remote.ffi.FfiAetherFileTransferControl
+import com.velox.remote.ffi.FfiAetherMediaControl
 import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiCursorShape
@@ -41,8 +45,10 @@ import com.velox.remote.ffi.FfiSessionStats
 import com.velox.remote.ffi.FfiUploadEntry
 import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
+import com.velox.remote.ffi.FileTransferV2Callback
 import com.velox.remote.ffi.GamepadRumbleCallback
 import com.velox.remote.ffi.LaserPingCallback
+import com.velox.remote.ffi.MediaControlV2Callback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
@@ -431,6 +437,18 @@ data class ActiveLaserPing(
 )
 
 /**
+ * Live host PC media playback & master volume snapshot synchronized over `MediaControlV2`.
+ */
+data class HostMediaState(
+    val volumePercent: Int = 50,
+    val muted: Boolean = false,
+    val isPlaying: Boolean = false,
+    val title: String = "",
+    val artist: String = "",
+    val hasLiveSync: Boolean = false,
+)
+
+/**
  * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
  * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]) plus Ag-Sync
  * bidirectional file/project transfer and remote PC browsing.
@@ -464,6 +482,10 @@ class ActiveClientSession private constructor(
     private var lastRawPtsUs: Long = -1L
     private var pendingHostVolume: Pair<Int, Boolean>? = null
     private var volumeSendRunning: Boolean = false
+    private var pendingMediaV2Volume: Pair<Int?, Boolean?>? = null
+    private var mediaV2VolumeSendRunning: Boolean = false
+    @Volatile
+    private var localVolumeGraceUntilMs: Long = 0L
     private var laserPingPruneJob: Job? = null
 
     @Volatile
@@ -543,11 +565,18 @@ class ActiveClientSession private constructor(
     private val _micEnabled = MutableStateFlow(false)
     val micEnabled: StateFlow<Boolean> = _micEnabled.asStateFlow()
 
-    private val _hostVolumePercent = MutableStateFlow(80)
+    private val _hostVolumePercent = MutableStateFlow(50)
     val hostVolumePercent: StateFlow<Int> = _hostVolumePercent.asStateFlow()
 
     private val _hostVolumeMuted = MutableStateFlow(false)
     val hostVolumeMuted: StateFlow<Boolean> = _hostVolumeMuted.asStateFlow()
+
+    private val _hostMediaState = MutableStateFlow(HostMediaState())
+    val hostMediaState: StateFlow<HostMediaState> = _hostMediaState.asStateFlow()
+
+    private val _latestFileTransferV2 = MutableStateFlow<FfiAetherFileTransferControl?>(null)
+    val latestFileTransferV2: StateFlow<FfiAetherFileTransferControl?> =
+        _latestFileTransferV2.asStateFlow()
 
     private val _decodeMs = MutableStateFlow(0f)
     val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
@@ -660,6 +689,15 @@ class ActiveClientSession private constructor(
                 !isExplicitOrAuthDisconnectReason(cleaned)
             _lastDisconnectWasNetworkDrop.value = wasNetworkDrop
             _cursorShape.value = null
+            synchronized(hostVolumeLock) {
+                pendingHostVolume = null
+                pendingMediaV2Volume = null
+                localVolumeGraceUntilMs = 0L
+                _hostMediaState.value = HostMediaState()
+                _hostVolumePercent.value = 50
+                _hostVolumeMuted.value = false
+            }
+            _latestFileTransferV2.value = null
             synchronized(laserPingLock) {
                 _laserPings.value = emptyList()
                 laserPingPruneJob?.cancel()
@@ -822,12 +860,51 @@ class ActiveClientSession private constructor(
         }
     }
 
+    fun localDeviceName(): String {
+        val ctx = appContext ?: defaultAppContext
+        if (ctx != null) {
+            val saved = VeloxPrefs.getDeviceName(ctx).trim()
+            if (saved.isNotEmpty()) return saved
+        }
+        val model = Build.MODEL.orEmpty().trim()
+        return if (model.isNotEmpty()) model else "Android"
+    }
+
+    private fun dispatchClipboardV2Async(text: String) {
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
+            return
+        }
+        if (text.isBlank() ||
+            text.indexOf('\u0000') >= 0 ||
+            text.length > MAX_CLIPBOARD_V2_UTF8_BYTES
+        ) {
+            return
+        }
+        if (text.toByteArray(Charsets.UTF_8).size > MAX_CLIPBOARD_V2_UTF8_BYTES) {
+            return
+        }
+        val source = localDeviceName()
+        sessionScope.launch {
+            if (closed.get() || !::handle.isInitialized) return@launch
+            try {
+                handle.sendClipboardV2Text(text, source)
+            } catch (_: FfiException) {
+                // Best-effort alongside legacy clipboard.
+            } catch (_: IllegalStateException) {
+                // Handle already destroyed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+        }
+    }
+
     fun sendClipboardSafe(text: String) {
         if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized || !welcome.supportsClipboard) {
             return
         }
         try {
             handle.sendClipboard(text)
+            dispatchClipboardV2Async(text)
         } catch (_: IllegalStateException) {
             // Handle already destroyed.
         }
@@ -848,7 +925,12 @@ class ActiveClientSession private constructor(
         if (text.isEmpty() || text.indexOf('\u0000') >= 0) return false
         return try {
             handle.sendClipboard(text)
-            ClipboardHistoryStore.record(text, fromRemote = false)
+            dispatchClipboardV2Async(text)
+            ClipboardHistoryStore.record(
+                text = text,
+                fromRemote = false,
+                sourceDevice = localDeviceName(),
+            )
             postTransferNotice(notice)
             true
         } catch (_: IllegalStateException) {
@@ -933,7 +1015,12 @@ class ActiveClientSession private constructor(
         }
         return try {
             handle.sendClipboard(rawText)
-            ClipboardHistoryStore.record(rawText, fromRemote = false)
+            dispatchClipboardV2Async(rawText)
+            ClipboardHistoryStore.record(
+                text = rawText,
+                fromRemote = false,
+                sourceDevice = localDeviceName(),
+            )
             true
         } catch (_: IllegalStateException) {
             false
@@ -1494,10 +1581,17 @@ class ActiveClientSession private constructor(
         val keepLevel = levelPercent == HOST_VOLUME_KEEP_LEVEL
         val wireLevel = if (keepLevel) HOST_VOLUME_KEEP_LEVEL else levelPercent.coerceIn(0, 100)
         val shouldLaunch = synchronized(hostVolumeLock) {
+            val cur = _hostMediaState.value
+            val nextVol = if (keepLevel) cur.volumePercent else wireLevel
             if (!keepLevel) {
                 _hostVolumePercent.value = wireLevel
             }
             _hostVolumeMuted.value = muted
+            _hostMediaState.value = cur.copy(
+                volumePercent = nextVol,
+                muted = muted,
+            )
+            localVolumeGraceUntilMs = SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
             val mergedLevel = if (keepLevel) {
                 pendingHostVolume?.first ?: HOST_VOLUME_KEEP_LEVEL
             } else {
@@ -1557,18 +1651,179 @@ class ActiveClientSession private constructor(
      * off the main thread (`Dispatchers.IO`).
      */
     fun sendMediaAction(action: FfiRemoteMediaAction) {
+        sendMediaControlV2(command = action)
+    }
+
+    /**
+     * Sends an Aether v2 media transport and/or master volume command (`MediaControlV2`) on
+     * `Dispatchers.IO`. Rapid volume slider drags are coalesced automatically with a local
+     * anti-jitter grace window. Falls back to legacy `setHostVolume` / `sendMediaAction` ONLY if
+     * the v2 send itself fails (`!v2Succeeded`), avoiding duplicate execution of toggle commands.
+     */
+    fun sendMediaControlV2(
+        command: FfiRemoteMediaAction? = null,
+        volumePercent: Int? = null,
+        muted: Boolean? = null,
+    ) {
         if (closed.get() || !::handle.isInitialized) return
+        if (command == null && volumePercent == null && muted == null) return
+
+        val keepLevel = volumePercent == HOST_VOLUME_KEEP_LEVEL
+        val normalizedLevel: Int? = when {
+            volumePercent == null || keepLevel -> null
+            else -> volumePercent.coerceIn(0, 100)
+        }
+
+        if (command == null) {
+            val shouldLaunch = synchronized(hostVolumeLock) {
+                val cur = _hostMediaState.value
+                val nextVol = normalizedLevel ?: cur.volumePercent
+                val nextMuted = muted ?: cur.muted
+                _hostMediaState.value = cur.copy(
+                    volumePercent = nextVol,
+                    muted = nextMuted,
+                )
+                _hostVolumePercent.value = nextVol
+                _hostVolumeMuted.value = nextMuted
+                localVolumeGraceUntilMs = SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+                val mergedVol = normalizedLevel ?: pendingMediaV2Volume?.first
+                val mergedMute = muted ?: pendingMediaV2Volume?.second
+                pendingMediaV2Volume = mergedVol to mergedMute
+                if (!mediaV2VolumeSendRunning) {
+                    mediaV2VolumeSendRunning = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!shouldLaunch) return
+            sessionScope.launch {
+                var releasedFlag = false
+                try {
+                    controlMutex.withLock {
+                        while (true) {
+                            val next = synchronized(hostVolumeLock) {
+                                val value = pendingMediaV2Volume
+                                pendingMediaV2Volume = null
+                                if (value == null || closed.get() || !::handle.isInitialized) {
+                                    mediaV2VolumeSendRunning = false
+                                    releasedFlag = true
+                                    null
+                                } else {
+                                    value
+                                }
+                            } ?: break
+                            val wireVol = next.first?.toUByte()
+                            val wireMute = next.second
+                            val useV2 = _hostMediaState.value.hasLiveSync
+                            var v2Succeeded = false
+                            if (useV2) {
+                                try {
+                                    handle.sendMediaControlV2(
+                                        command = null,
+                                        volumePercent = wireVol,
+                                        muted = wireMute,
+                                    )
+                                    v2Succeeded = true
+                                    localVolumeGraceUntilMs =
+                                        SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+                                } catch (_: FfiException) {
+                                    // Fall back to legacy below only when v2 send failed.
+                                } catch (_: IllegalStateException) {
+                                    synchronized(hostVolumeLock) {
+                                        pendingMediaV2Volume = null
+                                        mediaV2VolumeSendRunning = false
+                                        releasedFlag = true
+                                    }
+                                    break
+                                } catch (_: LinkageError) {
+                                    // Native library mismatch; fall back to legacy below.
+                                }
+                            }
+                            if (!v2Succeeded && !closed.get()) {
+                                try {
+                                    val legacyLevel =
+                                        (next.first ?: HOST_VOLUME_KEEP_LEVEL).toUByte()
+                                    val legacyMuted = wireMute ?: _hostMediaState.value.muted
+                                    handle.setHostVolume(legacyLevel, legacyMuted)
+                                    localVolumeGraceUntilMs =
+                                        SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+                                } catch (_: FfiException) {
+                                    // Best-effort legacy fallback.
+                                } catch (_: IllegalStateException) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    if (!releasedFlag) {
+                        synchronized(hostVolumeLock) {
+                            mediaV2VolumeSendRunning = false
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if (normalizedLevel != null || muted != null) {
+            synchronized(hostVolumeLock) {
+                val cur = _hostMediaState.value
+                val nextVol = normalizedLevel ?: cur.volumePercent
+                val nextMuted = muted ?: cur.muted
+                _hostMediaState.value = cur.copy(
+                    volumePercent = nextVol,
+                    muted = nextMuted,
+                )
+                _hostVolumePercent.value = nextVol
+                _hostVolumeMuted.value = nextMuted
+                localVolumeGraceUntilMs = SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+            }
+        }
         sessionScope.launch {
             controlMutex.withLock {
                 if (closed.get() || !::handle.isInitialized) return@withLock
-                try {
-                    handle.sendMediaAction(action)
-                } catch (_: FfiException) {
-                    if (!closed.get()) {
-                        postTransferNotice(tr("Impossibile inviare il comando multimediale"))
+                val useV2 = _hostMediaState.value.hasLiveSync
+                var v2Succeeded = false
+                if (useV2) {
+                    try {
+                        handle.sendMediaControlV2(
+                            command = command,
+                            volumePercent = normalizedLevel?.toUByte(),
+                            muted = muted,
+                        )
+                        v2Succeeded = true
+                        if (normalizedLevel != null || muted != null) {
+                            localVolumeGraceUntilMs =
+                                SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+                        }
+                    } catch (_: FfiException) {
+                        // Fall back to legacy below only when v2 send failed.
+                    } catch (_: IllegalStateException) {
+                        return@withLock
+                    } catch (_: LinkageError) {
+                        // Native library mismatch; fall back to legacy below.
                     }
-                } catch (_: IllegalStateException) {
-                    // Handle already destroyed.
+                }
+                if (!v2Succeeded && !closed.get()) {
+                    try {
+                        handle.sendMediaAction(command)
+                        if (normalizedLevel != null || muted != null) {
+                            val legacyLevel =
+                                (normalizedLevel ?: HOST_VOLUME_KEEP_LEVEL).toUByte()
+                            val legacyMuted = muted ?: _hostMediaState.value.muted
+                            handle.setHostVolume(legacyLevel, legacyMuted)
+                            localVolumeGraceUntilMs =
+                                SystemClock.elapsedRealtime() + LOCAL_VOLUME_GRACE_MS
+                        }
+                    } catch (_: FfiException) {
+                        if (!closed.get()) {
+                            postTransferNotice(tr("Impossibile inviare il comando multimediale"))
+                        }
+                    } catch (_: IllegalStateException) {
+                        // Handle already destroyed.
+                    }
                 }
             }
         }
@@ -1768,6 +2023,163 @@ class ActiveClientSession private constructor(
         } catch (_: LinkageError) {
             // Native library mismatch.
         }
+        try {
+            clientHandle.setClipboardV2Callback(
+                object : ClipboardV2Callback {
+                    override fun onClipboardV2(payload: FfiAetherClipboard) {
+                        if (closed.get()) return
+                        handleIncomingClipboardV2(payload)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setMediaControlV2Callback(
+                object : MediaControlV2Callback {
+                    override fun onMediaControlV2(control: FfiAetherMediaControl) {
+                        if (closed.get()) return
+                        applyIncomingMediaControlV2(control)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setFileTransferV2Callback(
+                object : FileTransferV2Callback {
+                    override fun onFileTransferV2(control: FfiAetherFileTransferControl) {
+                        if (closed.get()) return
+                        _latestFileTransferV2.value = control
+                        if (control.action == "progress" || control.action == "completed") {
+                            refreshTransferStatusSnapshot()
+                        }
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+    }
+
+    private fun handleIncomingClipboardV2(payload: FfiAetherClipboard) {
+        if (closed.get() || payload.sensitiveRedacted) return
+        val text = payload.contentUtf8
+        if (text.isBlank() || text.indexOf('\u0000') >= 0) return
+        val source = payload.sourceDevice.trim().ifBlank { null }
+        val activeSync = synchronized(sinkLock) { clipboardSync }
+        if (activeSync != null) {
+            activeSync.applyRemoteClipboard(text, sourceDevice = source)
+        } else {
+            ClipboardHistoryStore.record(
+                text = text,
+                fromRemote = true,
+                sourceDevice = source,
+            )
+        }
+    }
+
+    private fun applyIncomingMediaControlV2(control: FfiAetherMediaControl) {
+        synchronized(hostVolumeLock) {
+            if (closed.get()) return
+            val prev = _hostMediaState.value
+            val nowMs = SystemClock.elapsedRealtime()
+            val localVolumeInFlight = mediaV2VolumeSendRunning ||
+                pendingMediaV2Volume != null ||
+                volumeSendRunning ||
+                pendingHostVolume != null ||
+                nowMs < localVolumeGraceUntilMs
+            val nextVol = if (localVolumeInFlight) {
+                prev.volumePercent
+            } else {
+                control.volumePercent
+                    ?.toInt()
+                    ?.takeIf { it in 0..100 }
+                    ?: prev.volumePercent
+            }
+            val nextMuted = if (localVolumeInFlight) {
+                prev.muted
+            } else {
+                control.muted ?: prev.muted
+            }
+            val pb = control.playbackState
+            val nextIsPlaying: Boolean
+            val nextTitle: String
+            val nextArtist: String
+            if (pb != null) {
+                nextIsPlaying = pb.isPlaying
+                nextTitle = sanitizeSingleLineMeta(pb.title)
+                nextArtist = sanitizeSingleLineMeta(pb.artist)
+            } else if (control.command == null) {
+                // Authoritative host state snapshot with no active media session clears Now Playing.
+                nextIsPlaying = false
+                nextTitle = ""
+                nextArtist = ""
+            } else {
+                nextIsPlaying = prev.isPlaying
+                nextTitle = prev.title
+                nextArtist = prev.artist
+            }
+            _hostMediaState.value = HostMediaState(
+                volumePercent = nextVol,
+                muted = nextMuted,
+                isPlaying = nextIsPlaying,
+                title = nextTitle,
+                artist = nextArtist,
+                hasLiveSync = true,
+            )
+            _hostVolumePercent.value = nextVol
+            _hostVolumeMuted.value = nextMuted
+        }
+    }
+
+    private fun sanitizeSingleLineMeta(raw: String): String {
+        if (raw.isBlank()) return ""
+        val sb = StringBuilder(minOf(raw.length, MAX_MEDIA_META_CHARS))
+        var pendingSpace = false
+        var i = 0
+        val len = raw.length
+        while (i < len) {
+            val cp = Character.codePointAt(raw, i)
+            val charCount = Character.charCount(cp)
+            i += charCount
+            if (cp == 0x00AD ||
+                cp == 0x061C ||
+                cp in 0x200B..0x200F ||
+                cp in 0x202A..0x202E ||
+                cp in 0x2060..0x2069 ||
+                cp == 0xFEFF
+            ) {
+                continue
+            }
+            if (cp == '\r'.code || cp == '\n'.code || cp == '\t'.code || Character.isWhitespace(cp)) {
+                if (sb.isNotEmpty()) pendingSpace = true
+                continue
+            }
+            val cpType = Character.getType(cp)
+            if (Character.isISOControl(cp) ||
+                cpType == Character.CONTROL.toInt() ||
+                cpType == Character.SURROGATE.toInt()
+            ) {
+                continue
+            }
+            val needed = (if (pendingSpace) 1 else 0) + charCount
+            if (sb.length + needed > MAX_MEDIA_META_CHARS) break
+            if (pendingSpace) {
+                sb.append(' ')
+                pendingSpace = false
+            }
+            sb.appendCodePoint(cp)
+        }
+        return sb.toString().trim()
     }
 
     private fun appendLaserPing(xNorm: Int, yNorm: Int, colorIdx: Int) {
@@ -2296,6 +2708,15 @@ class ActiveClientSession private constructor(
         }
         stopMicCapture()
         _privacyModeEnabled.value = false
+        synchronized(hostVolumeLock) {
+            pendingHostVolume = null
+            pendingMediaV2Volume = null
+            localVolumeGraceUntilMs = 0L
+            _hostMediaState.value = HostMediaState()
+            _hostVolumePercent.value = 50
+            _hostVolumeMuted.value = false
+        }
+        _latestFileTransferV2.value = null
         stagingCancelled.set(true)
         sessionScope.cancel()
         val stageToDelete = synchronized(stageLock) {
@@ -2320,6 +2741,27 @@ class ActiveClientSession private constructor(
             }
             try {
                 handle.setLaserPingCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setClipboardV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setMediaControlV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setFileTransferV2Callback(null)
             } catch (_: IllegalStateException) {
                 // Already closed.
             } catch (_: LinkageError) {
@@ -2396,6 +2838,9 @@ class ActiveClientSession private constructor(
         private const val MAX_STAGED_TOTAL_BYTES = 16L * 1024L * 1024L * 1024L
         private const val MAX_DIRECT_CLIPBOARD_CHARS = 2_097_152
         private const val MAX_DIRECT_CLIPBOARD_UTF8_BYTES = 2_097_152
+        private const val MAX_CLIPBOARD_V2_UTF8_BYTES = 65_536
+        private const val MAX_MEDIA_META_CHARS = 128
+        private const val LOCAL_VOLUME_GRACE_MS = 350L
         private const val LEGACY_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private const val UINT32_MODULO_US = 1L shl 32
         private const val WRAP_THRESHOLD_US = 1L shl 31

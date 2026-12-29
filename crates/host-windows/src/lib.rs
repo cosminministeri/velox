@@ -11,6 +11,7 @@ mod i18n;
 pub mod input;
 pub mod kvm;
 pub mod laser_overlay;
+pub mod media_control;
 pub mod privacy;
 mod probe;
 pub mod service;
@@ -32,6 +33,14 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
+use velox_core::audio::clipboard_hash;
+use velox_core::clipboard_history::{build_aether_clipboard_payload, ClipboardHistory};
+use velox_core::file_sync::{
+    generate_transfer_id, is_forbidden_sensitive_transfer_path,
+    scan_paths_for_transfer_with_filter, send_push_stream_legacy, send_push_stream_with_scope,
+    validate_safe_drop_paths, FileSyncError, FileTransferProgress, FsSecurityScope,
+    PathAllowFilter,
+};
 use velox_core::friends::{
     derive_security_check_code, derive_velox_id, format_user_tag, generate_friend_secret,
     generate_unique_discriminator, sanitize_username, FriendAccess, FriendEntry, FriendsStore,
@@ -41,9 +50,10 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    validate_safe_http_url, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
+    validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl,
+    AetherMediaControl, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
     MediaKind, PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction,
-    ResolutionRequestMode, MAX_DISPLAYS,
+    ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_ROOT_NAME_BYTES, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -3104,130 +3114,637 @@ fn execute_remote_power_action(action: RemotePowerAction) -> Result<&'static str
     }
 }
 
-/// Adjusts the default Windows render audio endpoint master volume (`0..=100%`) and mute flag via
-/// native WASAPI `IMMDeviceEnumerator` + `IAudioEndpointVolume` with zero extra crate dependencies.
-#[cfg(windows)]
-fn apply_host_master_volume(level_percent: u8, muted: bool) -> Result<(), String> {
-    use std::ffi::c_void;
-    use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
-    use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+fn current_unix_secs_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_unix_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn record_host_clipboard_history_entry(
+    history: &Arc<Mutex<ClipboardHistory>>,
+    config_dir: &Path,
+    text: &str,
+    from_remote: bool,
+    source_device: Option<&str>,
+) {
+    let snapshot: Option<Vec<service::IpcClipboardHistoryItem>> = {
+        let Ok(mut guard) = history.lock() else {
+            return;
+        };
+        if guard
+            .push_text_with_source(text, from_remote, current_unix_secs_u64(), source_device)
+            .is_some()
+        {
+            Some(
+                guard
+                    .entries()
+                    .iter()
+                    .map(|e| service::IpcClipboardHistoryItem {
+                        text: e.text.clone(),
+                        from_remote: e.from_remote,
+                        source_device: e.source_device.clone(),
+                        timestamp_unix: e.timestamp_unix,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
     };
-
-    // Official Windows Core Audio `IAudioEndpointVolume` IID & COM vtable layout
-    // (exact match to `endpointvolume.h` / `Win32::Media::Audio::Endpoints`).
-    const IID_IAUDIO_ENDPOINT_VOLUME: GUID =
-        GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a);
-
-    #[repr(C)]
-    #[allow(non_snake_case, dead_code)]
-    struct AudioEndpointVolumeVtbl {
-        base__: IUnknown_Vtbl,
-        RegisterControlChangeNotify:
-            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-        UnregisterControlChangeNotify:
-            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-        GetChannelCount: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-        SetMasterVolumeLevel: unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> HRESULT,
-        SetMasterVolumeLevelScalar:
-            unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> HRESULT,
-        GetMasterVolumeLevel: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT,
-        GetMasterVolumeLevelScalar: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT,
-        SetChannelVolumeLevel:
-            unsafe extern "system" fn(*mut c_void, u32, f32, *const GUID) -> HRESULT,
-        SetChannelVolumeLevelScalar:
-            unsafe extern "system" fn(*mut c_void, u32, f32, *const GUID) -> HRESULT,
-        GetChannelVolumeLevel: unsafe extern "system" fn(*mut c_void, u32, *mut f32) -> HRESULT,
-        GetChannelVolumeLevelScalar:
-            unsafe extern "system" fn(*mut c_void, u32, *mut f32) -> HRESULT,
-        SetMute: unsafe extern "system" fn(*mut c_void, BOOL, *const GUID) -> HRESULT,
-        GetMute: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT,
+    if let Some(items) = snapshot {
+        if let Err(err) = service::write_clipboard_history_ipc(config_dir, &items) {
+            tracing::debug!(error = %err, "failed to update clipboard_history.json IPC");
+        }
     }
+}
 
-    struct ComMtaGuard(bool);
-    impl Drop for ComMtaGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Paired with successful `CoInitializeEx` on this thread.
-                unsafe { CoUninitialize() };
+fn clear_host_clipboard_history(history: &Arc<Mutex<ClipboardHistory>>, config_dir: &Path) {
+    if let Ok(mut guard) = history.lock() {
+        guard.clear();
+    }
+    service::clear_clipboard_history_ipc(config_dir);
+}
+
+fn capture_media_control_snapshot_sync(
+    config_dir: &Path,
+    volume_override: Option<media_control::HostVolumeState>,
+) -> AetherMediaControl {
+    let vol = volume_override.or_else(media_control::read_host_volume_state);
+    let playback =
+        service::read_now_playing_ipc(config_dir).or_else(media_control::read_local_now_playing);
+    media_control::build_media_control_snapshot(vol, playback)
+}
+
+async fn capture_media_control_snapshot_async(
+    config_dir: PathBuf,
+    volume_override: Option<media_control::HostVolumeState>,
+) -> AetherMediaControl {
+    tokio::task::spawn_blocking(move || {
+        capture_media_control_snapshot_sync(&config_dir, volume_override)
+    })
+    .await
+    .unwrap_or_else(|_| media_control::build_media_control_snapshot(volume_override, None))
+}
+
+fn sanitize_aether_root_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_AETHER_ROOT_NAME_BYTES));
+    for ch in raw.trim().chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\'
+                    | ':'
+                    | '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_AETHER_ROOT_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "files".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+struct ScopedHostFilePushImpersonation(
+    #[allow(dead_code)] crate::service::ActiveUserImpersonationGuard,
+);
+
+// SAFETY: Constructed and dropped synchronously on the same `spawn_blocking` OS thread inside
+// `FsSecurityScope::enter` (never sent across `.await` points).
+unsafe impl Send for ScopedHostFilePushImpersonation {}
+
+struct HostFilePushFsScope;
+
+impl FsSecurityScope for HostFilePushFsScope {
+    fn enter(&self) -> Result<Box<dyn Send>, FileSyncError> {
+        let guard = crate::service::impersonate_active_console_user().map_err(|err| {
+            FileSyncError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                err,
+            ))
+        })?;
+        Ok(Box::new(ScopedHostFilePushImpersonation(guard)))
+    }
+}
+
+type ActiveHostFilePushSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
+type PendingHostVolumeSlot = Arc<Mutex<Option<(Option<u8>, Option<bool>)>>>;
+
+struct ActiveHostFilePushSlotGuard {
+    slot: ActiveHostFilePushSlot,
+    transfer_id: String,
+}
+
+impl Drop for ActiveHostFilePushSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|(id, _)| id == &self.transfer_id)
+            {
+                *guard = None;
             }
         }
     }
-
-    // SAFETY: Initializes COM MTA on this blocking worker thread; `RPC_E_CHANGED_MODE` indicates
-    // COM is already initialized on the thread, in which case we must not call `CoUninitialize`.
-    let hr_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let com_needs_uninit = if hr_com == S_OK || hr_com == S_FALSE {
-        true
-    } else if hr_com == RPC_E_CHANGED_MODE {
-        false
-    } else {
-        return Err(format!("CoInitializeEx(MTA) failed: {hr_com:?}"));
-    };
-    let _com_guard = ComMtaGuard(com_needs_uninit);
-
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .map_err(|e| format!("GetDefaultAudioEndpoint(eRender, eConsole): {e}"))?;
-
-    let mut raw_vol: *mut c_void = std::ptr::null_mut();
-    // SAFETY: Calls `IMMDevice::Activate` with `IID_IAUDIO_ENDPOINT_VOLUME`; on `S_OK`,
-    // `raw_vol` receives an owned COM interface pointer (refcount = 1).
-    let hr_act = unsafe {
-        (Interface::vtable(&device).Activate)(
-            Interface::as_raw(&device),
-            &IID_IAUDIO_ENDPOINT_VOLUME,
-            CLSCTX_ALL,
-            std::ptr::null(),
-            &mut raw_vol,
-        )
-    };
-    hr_act
-        .ok()
-        .map_err(|e| format!("IMMDevice::Activate(IAudioEndpointVolume): {e}"))?;
-    if raw_vol.is_null() {
-        return Err("IMMDevice::Activate returned null IAudioEndpointVolume".to_owned());
-    }
-    // SAFETY: Wraps `raw_vol` in an owning `IUnknown` so `Release()` always executes on scope exit.
-    let vol_owner = unsafe { IUnknown::from_raw(raw_vol) };
-
-    // SAFETY: Every COM object's first pointer-sized field is its vtable pointer.
-    let vtbl = unsafe { &*(*(raw_vol as *const *const AudioEndpointVolumeVtbl)) };
-    let apply_scalar = level_percent != velox_core::protocol::HOST_VOLUME_KEEP_LEVEL;
-    let scalar = (f32::from(level_percent.min(100)) / 100.0).clamp(0.0, 1.0);
-    let mute_bool = BOOL::from(muted);
-
-    if muted {
-        unsafe { (vtbl.SetMute)(raw_vol, mute_bool, std::ptr::null()) }
-            .ok()
-            .map_err(|e| format!("IAudioEndpointVolume::SetMute(true): {e}"))?;
-        if apply_scalar {
-            unsafe { (vtbl.SetMasterVolumeLevelScalar)(raw_vol, scalar, std::ptr::null()) }
-                .ok()
-                .map_err(|e| format!("IAudioEndpointVolume::SetMasterVolumeLevelScalar: {e}"))?;
-        }
-    } else {
-        if apply_scalar {
-            unsafe { (vtbl.SetMasterVolumeLevelScalar)(raw_vol, scalar, std::ptr::null()) }
-                .ok()
-                .map_err(|e| format!("IAudioEndpointVolume::SetMasterVolumeLevelScalar: {e}"))?;
-        }
-        unsafe { (vtbl.SetMute)(raw_vol, mute_bool, std::ptr::null()) }
-            .ok()
-            .map_err(|e| format!("IAudioEndpointVolume::SetMute(false): {e}"))?;
-    }
-
-    drop(vol_owner);
-    Ok(())
 }
 
-#[cfg(not(windows))]
-fn apply_host_master_volume(_level_percent: u8, _muted: bool) -> Result<(), String> {
-    Err("WASAPI volume control is only supported on Windows hosts".to_owned())
+async fn execute_host_file_push_request(
+    server: Arc<QuicHostServer>,
+    config_dir: PathBuf,
+    req: service::HostFilePushRequest,
+    active_slot: ActiveHostFilePushSlot,
+    shutdown: Arc<AtomicBool>,
+) {
+    let clients = server.connected_clients_info().await;
+    let requested_lower = req.target_client_name.trim().to_ascii_lowercase();
+    let target_client = if requested_lower.is_empty() {
+        clients
+            .iter()
+            .find(|c| c.access_level == AccessLevel::FullControl)
+            .cloned()
+    } else {
+        clients
+            .iter()
+            .find(|c| {
+                c.access_level == AccessLevel::FullControl
+                    && c.client_name.trim().to_ascii_lowercase() == requested_lower
+            })
+            .cloned()
+    };
+
+    let Some(target_client) = target_client else {
+        let err_msg = if requested_lower.is_empty() {
+            crate::i18n::pick(
+                "Nessun dispositivo connesso disponibile per l'invio file",
+                "No connected full-control device available for file transfer",
+            )
+            .to_owned()
+        } else {
+            crate::i18n::pick(
+                "Dispositivo destinatario non connesso o in sola lettura",
+                "Target device is no longer connected or is view-only",
+            )
+            .to_owned()
+        };
+        let _ = service::write_host_file_push_status(
+            &config_dir,
+            &service::HostFilePushStatus {
+                active: false,
+                target_client_name: req.target_client_name,
+                root_name: String::new(),
+                bytes_sent: 0,
+                total_bytes: 0,
+                files_done: 0,
+                total_files: 0,
+                finished: true,
+                error: Some(err_msg),
+            },
+        );
+        return;
+    };
+
+    let target_name = target_client.client_name.clone();
+    let target_client_id = target_client.client_id;
+    let transfer_id_num = generate_transfer_id();
+    let transfer_id_str = format!("hpush-{transfer_id_num:016x}");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    {
+        let Ok(mut guard) = active_slot.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: String::new(),
+                    bytes_sent: 0,
+                    total_bytes: 0,
+                    files_done: 0,
+                    total_files: 0,
+                    finished: true,
+                    error: Some(
+                        crate::i18n::pick(
+                            "Un altro trasferimento file è già in corso",
+                            "Another file transfer is already in progress",
+                        )
+                        .to_owned(),
+                    ),
+                },
+            );
+            return;
+        }
+        *guard = Some((transfer_id_str.clone(), Arc::clone(&cancel_flag)));
+    }
+    let _slot_guard = ActiveHostFilePushSlotGuard {
+        slot: Arc::clone(&active_slot),
+        transfer_id: transfer_id_str.clone(),
+    };
+
+    // Consume any stale cancel signal before starting the new transfer.
+    service::reset_host_file_push_cancel();
+
+    let fs_scope: Arc<dyn FsSecurityScope> = Arc::new(HostFilePushFsScope);
+    let scan_scope = Arc::clone(&fs_scope);
+    let raw_paths_for_scan = req.paths.clone();
+    let scan_res = tokio::task::spawn_blocking(move || {
+        let _guard = scan_scope.enter()?;
+        let validated_paths = validate_safe_drop_paths(&raw_paths_for_scan)?;
+        for p in &validated_paths {
+            if file_sync_host::is_forbidden_nested_browse_or_pull_path(p)
+                || is_forbidden_sensitive_transfer_path(p)
+            {
+                return Err(FileSyncError::InvalidPath {
+                    path: p.to_string_lossy().into_owned(),
+                    reason: "protected system, Velox, or credential path disallowed",
+                });
+            }
+        }
+        let path_filter: PathAllowFilter = Arc::new(|p: &Path| {
+            !file_sync_host::is_forbidden_nested_browse_or_pull_path(p)
+                && !is_forbidden_sensitive_transfer_path(p)
+        });
+        scan_paths_for_transfer_with_filter(&validated_paths, true, Some(&path_filter))
+    })
+    .await;
+
+    let bundle = match scan_res {
+        Ok(Ok(b)) if !b.files.is_empty() => b,
+        Ok(Ok(_)) => {
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: String::new(),
+                    bytes_sent: 0,
+                    total_bytes: 0,
+                    files_done: 0,
+                    total_files: 0,
+                    finished: true,
+                    error: Some(
+                        crate::i18n::pick(
+                            "Nessun file valido trovato nei percorsi selezionati",
+                            "No valid files found in the selected paths",
+                        )
+                        .to_owned(),
+                    ),
+                },
+            );
+            return;
+        }
+        Ok(Err(err)) => {
+            let err_msg = match err {
+                FileSyncError::InvalidPath { .. } => crate::i18n::pick(
+                    "Percorso non valido o protetto",
+                    "Invalid or protected path",
+                )
+                .to_owned(),
+                other => crate::i18n::pick(
+                    format!("Errore scansione file: {other}"),
+                    format!("File scan error: {other}"),
+                ),
+            };
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: String::new(),
+                    bytes_sent: 0,
+                    total_bytes: 0,
+                    files_done: 0,
+                    total_files: 0,
+                    finished: true,
+                    error: Some(err_msg),
+                },
+            );
+            return;
+        }
+        Err(_) => {
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: String::new(),
+                    bytes_sent: 0,
+                    total_bytes: 0,
+                    files_done: 0,
+                    total_files: 0,
+                    finished: true,
+                    error: Some(
+                        crate::i18n::pick("Scansione file interrotta", "File scan interrupted")
+                            .to_owned(),
+                    ),
+                },
+            );
+            return;
+        }
+    };
+
+    let total_files = u32::try_from(bundle.files.len()).unwrap_or(u32::MAX);
+    let total_bytes = bundle.total_bytes;
+    let safe_root_name = sanitize_aether_root_name(&bundle.root_name);
+
+    let _ = service::write_host_file_push_status(
+        &config_dir,
+        &service::HostFilePushStatus {
+            active: true,
+            target_client_name: target_name.clone(),
+            root_name: bundle.root_name.clone(),
+            bytes_sent: 0,
+            total_bytes,
+            files_done: 0,
+            total_files,
+            finished: false,
+            error: None,
+        },
+    );
+
+    let offer_ctrl = AetherFileTransferControl {
+        schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+        transfer_id: transfer_id_str.clone(),
+        action: AetherFileTransferAction::Offer,
+        root_name: safe_root_name.clone(),
+        total_files,
+        total_bytes,
+        transferred_bytes: 0,
+        sha256_hex: None,
+    };
+    let _ = server
+        .send_file_transfer_v2(offer_ctrl, Some(target_client_id))
+        .await;
+
+    let (send, recv) = match server.open_file_transfer_stream_to(target_client_id).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let cancel_ctrl = AetherFileTransferControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                transfer_id: transfer_id_str.clone(),
+                action: AetherFileTransferAction::Cancel,
+                root_name: safe_root_name,
+                total_files,
+                total_bytes,
+                transferred_bytes: 0,
+                sha256_hex: None,
+            };
+            let _ = server
+                .send_file_transfer_v2(cancel_ctrl, Some(target_client_id))
+                .await;
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: bundle.root_name,
+                    bytes_sent: 0,
+                    total_bytes,
+                    files_done: 0,
+                    total_files,
+                    finished: true,
+                    error: Some(crate::i18n::pick(
+                        format!("Canale file non disponibile: {err}"),
+                        format!("File transfer stream unavailable: {err}"),
+                    )),
+                },
+            );
+            return;
+        }
+    };
+
+    // Lightweight watcher propagating shutdown or Dashboard cancel events into `cancel_flag`.
+    let watcher_cancel = Arc::clone(&cancel_flag);
+    let watcher_shutdown = Arc::clone(&shutdown);
+    let cancel_watcher = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !watcher_cancel.load(Ordering::Acquire) {
+            tick.tick().await;
+            if watcher_shutdown.load(Ordering::Relaxed) || service::poll_host_file_push_cancel() {
+                watcher_cancel.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+
+    let prog_dir = config_dir.clone();
+    let prog_target = target_name.clone();
+    let prog_root = bundle.root_name.clone();
+    let prog_safe_root = safe_root_name.clone();
+    let prog_tid = transfer_id_str.clone();
+    let prog_server = Arc::clone(&server);
+    let prog_rt = tokio::runtime::Handle::current();
+    let last_bytes_sent = Arc::new(AtomicU64::new(0));
+    let last_files_done = Arc::new(AtomicU32::new(0));
+    let cb_bytes_sent = Arc::clone(&last_bytes_sent);
+    let cb_files_done = Arc::clone(&last_files_done);
+    let last_prog_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let progress_cb: velox_core::file_sync::ProgressCallback = Arc::new(
+        move |prog: FileTransferProgress| {
+            let clamped_bytes = if total_bytes > 0 {
+                prog.bytes_done.min(total_bytes)
+            } else {
+                prog.bytes_done
+            };
+            let clamped_files = prog.files_done.min(total_files);
+            cb_bytes_sent.store(clamped_bytes, Ordering::Relaxed);
+            cb_files_done.store(clamped_files, Ordering::Relaxed);
+
+            let should_emit = prog.finished
+                || clamped_files == total_files
+                || last_prog_emit.lock().ok().is_some_and(|mut ts| {
+                    if ts.elapsed() >= Duration::from_millis(150) {
+                        *ts = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !should_emit {
+                return;
+            }
+            let _ = service::write_host_file_push_status(
+                &prog_dir,
+                &service::HostFilePushStatus {
+                    active: !prog.finished,
+                    target_client_name: prog_target.clone(),
+                    root_name: prog_root.clone(),
+                    bytes_sent: clamped_bytes,
+                    total_bytes,
+                    files_done: clamped_files,
+                    total_files,
+                    finished: prog.finished,
+                    error: prog.error.clone(),
+                },
+            );
+            if !prog.finished {
+                let ctrl = AetherFileTransferControl {
+                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                    transfer_id: prog_tid.clone(),
+                    action: AetherFileTransferAction::Progress,
+                    root_name: prog_safe_root.clone(),
+                    total_files,
+                    total_bytes,
+                    transferred_bytes: clamped_bytes,
+                    sha256_hex: None,
+                };
+                let srv = Arc::clone(&prog_server);
+                prog_rt.spawn(async move {
+                    let _ = srv.send_file_transfer_v2(ctrl, Some(target_client_id)).await;
+                });
+            }
+        },
+    );
+
+    let push_res = match send_push_stream_with_scope(
+        send,
+        recv,
+        transfer_id_num,
+        &bundle,
+        true,
+        false,
+        Some(Arc::clone(&cancel_flag)),
+        Some(Arc::clone(&progress_cb)),
+        Some(Arc::clone(&fs_scope)),
+    )
+    .await
+    {
+        Err(FileSyncError::ResumeHandshakeUnsupported)
+            if !cancel_flag.load(Ordering::Acquire) && !shutdown.load(Ordering::Relaxed) =>
+        {
+            match server.open_file_transfer_stream_to(target_client_id).await {
+                Ok((legacy_send, legacy_recv)) => {
+                    send_push_stream_legacy(
+                        legacy_send,
+                        legacy_recv,
+                        transfer_id_num,
+                        &bundle,
+                        true,
+                        false,
+                        Some(Arc::clone(&cancel_flag)),
+                        Some(Arc::clone(&progress_cb)),
+                        Some(Arc::clone(&fs_scope)),
+                    )
+                    .await
+                }
+                Err(stream_err) => Err(FileSyncError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    stream_err.to_string(),
+                ))),
+            }
+        }
+        other => other,
+    };
+
+    cancel_watcher.abort();
+
+    match push_res {
+        Ok(_ack) => {
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: bundle.root_name,
+                    bytes_sent: total_bytes,
+                    total_bytes,
+                    files_done: total_files,
+                    total_files,
+                    finished: true,
+                    error: None,
+                },
+            );
+            let done_ctrl = AetherFileTransferControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                transfer_id: transfer_id_str,
+                action: AetherFileTransferAction::Completed,
+                root_name: safe_root_name,
+                total_files,
+                total_bytes,
+                transferred_bytes: total_bytes,
+                sha256_hex: None,
+            };
+            let _ = server
+                .send_file_transfer_v2(done_ctrl, Some(target_client_id))
+                .await;
+            tracing::info!(
+                transfer_id = transfer_id_num,
+                files = total_files,
+                total_bytes,
+                "Dashboard host-to-client file push completed"
+            );
+        }
+        Err(err) => {
+            let cancelled =
+                matches!(err, FileSyncError::Cancelled) || cancel_flag.load(Ordering::Acquire);
+            let err_text = if cancelled {
+                crate::i18n::pick("Trasferimento annullato", "Transfer cancelled").to_owned()
+            } else {
+                crate::i18n::pick(
+                    format!("Trasferimento fallito: {err}"),
+                    format!("Transfer failed: {err}"),
+                )
+            };
+            let sent_so_far = last_bytes_sent.load(Ordering::Relaxed).min(total_bytes);
+            let files_so_far = last_files_done.load(Ordering::Relaxed).min(total_files);
+            let _ = service::write_host_file_push_status(
+                &config_dir,
+                &service::HostFilePushStatus {
+                    active: false,
+                    target_client_name: target_name,
+                    root_name: bundle.root_name,
+                    bytes_sent: sent_so_far,
+                    total_bytes,
+                    files_done: files_so_far,
+                    total_files,
+                    finished: true,
+                    error: Some(err_text),
+                },
+            );
+            let cancel_ctrl = AetherFileTransferControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                transfer_id: transfer_id_str,
+                action: AetherFileTransferAction::Cancel,
+                root_name: safe_root_name,
+                total_files,
+                total_bytes,
+                transferred_bytes: sent_so_far,
+                sha256_hex: None,
+            };
+            let _ = server
+                .send_file_transfer_v2(cancel_ctrl, Some(target_client_id))
+                .await;
+            tracing::warn!(
+                transfer_id = transfer_id_num,
+                cancelled,
+                error = %err,
+                "Dashboard host-to-client file push ended unsuccessfully"
+            );
+        }
+    }
 }
 
 fn spawn_nat_upnp_thread(cfg: NatUpnpTaskConfig) -> Option<std::thread::JoinHandle<()>> {
@@ -6856,9 +7373,17 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             Arc::clone(&shutdown),
         )));
 
+        let host_clipboard_history: Arc<Mutex<ClipboardHistory>> =
+            Arc::new(Mutex::new(ClipboardHistory::new()));
+        service::clear_clipboard_history_ipc(&id_dir);
+        service::clear_host_file_push_status(&id_dir);
+
         let clip_server = Arc::clone(&server);
         let clip_shutdown = Arc::clone(&shutdown);
         let clip_push_guard = Arc::new(ClipboardFilePushGuard::new());
+        let clip_history_for_task = Arc::clone(&host_clipboard_history);
+        let clip_id_dir = id_dir.clone();
+        let clip_device_name = Arc::clone(&active_device_name);
         let clipboard_task = tokio::spawn(async move {
             let Some(mut rx) = clip_event_rx else {
                 return;
@@ -6872,8 +7397,33 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 }
                 match ev {
                     LocalClipboardEvent::Payload(payload) => {
+                        let text_copy = match &payload {
+                            ClipboardPayload::Text { content, .. } => Some(content.clone()),
+                            _ => None,
+                        };
                         if let Err(err) = clip_server.send_clipboard(payload).await {
                             tracing::warn!(error = %err, "failed to send clipboard payload");
+                        }
+                        if let Some(text) = text_copy {
+                            let source_name = clip_device_name
+                                .read()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|| "Windows PC".to_owned());
+                            if let Some(v2_payload) = build_aether_clipboard_payload(
+                                &text,
+                                &source_name,
+                                current_unix_ms_u64(),
+                            ) {
+                                let _ = clip_server.send_clipboard_v2(v2_payload).await;
+                            }
+                            record_host_clipboard_history_entry(
+                                &clip_history_for_task,
+                                &clip_id_dir,
+                                &text,
+                                false,
+                                Some(&source_name),
+                            );
                         }
                     }
                     LocalClipboardEvent::FilesCopied { paths, hash } => {
@@ -6898,6 +7448,14 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         telemetry_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_live_sync = Instant::now();
         let mut last_settings_poll = Instant::now();
+        let mut last_media_poll = Instant::now();
+        let mut last_ipc_request_poll = Instant::now();
+        let mut last_media_snapshot_reply_at: Option<Instant> = None;
+        let last_media_snapshot: Arc<Mutex<Option<AetherMediaControl>>> =
+            Arc::new(Mutex::new(None));
+        let media_poll_in_flight = Arc::new(AtomicBool::new(false));
+        let media_snapshot_in_flight = Arc::new(AtomicBool::new(false));
+        let active_host_file_push: ActiveHostFilePushSlot = Arc::new(Mutex::new(None));
         let mut live_sync_count: u64 = 0;
         let access_key_path = id_dir.join("access.key");
         let signaling_conf_path = id_dir.join(SIGNALING_CONF_FILENAME);
@@ -6910,7 +7468,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut media_action_limiter = MediaActionRateLimiter::new();
         let mut last_open_url: Option<Instant> = None;
         let open_url_in_flight = Arc::new(AtomicBool::new(false));
-        let pending_host_volume: Arc<Mutex<Option<(u8, bool)>>> = Arc::new(Mutex::new(None));
+        let pending_host_volume: PendingHostVolumeSlot = Arc::new(Mutex::new(None));
         let host_volume_worker_running = Arc::new(AtomicBool::new(false));
         let mut privacy_curtain: Option<PrivacyCurtain> = None;
         let server_for_rumble = Arc::clone(&server);
@@ -6964,6 +7522,111 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     // Clean up Privacy Curtain handle immediately if dismissed locally via Ctrl+Alt+P.
                     if privacy_curtain.as_ref().is_some_and(|c| !c.is_active()) {
                         privacy_curtain = None;
+                    }
+
+                    // Active-session-only (Quiet-When-Idle: 0% CPU and 0 I/O when 0 clients):
+                    // 1) Dashboard clipboard push IPC (`clipboard_push.json` / `CLIPBOARD_PUSH_EVENT`)
+                    // 2) Dashboard host-to-client file push IPC (`host_file_push.json` / cancel event)
+                    // 3) 1.5s diff-based `MediaControlV2` volume + Now Playing push.
+                    if client_active.load(Ordering::Relaxed) {
+                        let periodic_ipc =
+                            last_ipc_request_poll.elapsed() >= Duration::from_millis(300);
+                        if periodic_ipc {
+                            last_ipc_request_poll = Instant::now();
+                        }
+
+                        if service::poll_clipboard_push_event() || periodic_ipc {
+                            if let Some((clip_text, req_source)) =
+                                service::take_clipboard_push_request(&id_dir)
+                            {
+                                let effective_source = if req_source.trim().is_empty() {
+                                    active_device_name
+                                        .read()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_else(|| host_name.clone())
+                                } else {
+                                    req_source
+                                };
+                                let legacy_payload = ClipboardPayload::Text {
+                                    hash: clipboard_hash(&clip_text),
+                                    content: clip_text.clone(),
+                                };
+                                let _ = server.send_clipboard(legacy_payload).await;
+                                if let Some(v2_payload) = build_aether_clipboard_payload(
+                                    &clip_text,
+                                    &effective_source,
+                                    current_unix_ms_u64(),
+                                ) {
+                                    let _ = server.send_clipboard_v2(v2_payload).await;
+                                }
+                                record_host_clipboard_history_entry(
+                                    &host_clipboard_history,
+                                    &id_dir,
+                                    &clip_text,
+                                    false,
+                                    Some(&effective_source),
+                                );
+                            }
+                        }
+
+                        if service::poll_host_file_push_cancel() {
+                            if let Ok(guard) = active_host_file_push.lock() {
+                                if let Some((_, ref flag)) = *guard {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+
+                        if service::poll_host_file_push_event() || periodic_ipc {
+                            if let Some(push_req) = service::take_host_file_push_request(&id_dir) {
+                                let srv = Arc::clone(&server);
+                                let cfg_dir = id_dir.clone();
+                                let slot = Arc::clone(&active_host_file_push);
+                                let sd = Arc::clone(&shutdown);
+                                tokio::spawn(async move {
+                                    execute_host_file_push_request(srv, cfg_dir, push_req, slot, sd)
+                                        .await;
+                                });
+                            }
+                        }
+
+                        if last_media_poll.elapsed() >= Duration::from_millis(1500)
+                            && media_poll_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            last_media_poll = Instant::now();
+                            let srv = Arc::clone(&server);
+                            let cfg_dir = id_dir.clone();
+                            let last_snap = Arc::clone(&last_media_snapshot);
+                            let in_flight = Arc::clone(&media_poll_in_flight);
+                            tokio::spawn(async move {
+                                struct ResetFlag(Arc<AtomicBool>);
+                                impl Drop for ResetFlag {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _reset = ResetFlag(in_flight);
+                                let clients = srv.connected_clients_info().await;
+                                if !has_full_control_client(&clients) {
+                                    return;
+                                }
+                                let snap = capture_media_control_snapshot_async(cfg_dir, None).await;
+                                let changed = last_snap.lock().ok().is_some_and(|mut slot| {
+                                    if slot.as_ref() != Some(&snap) {
+                                        *slot = Some(snap.clone());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if changed {
+                                    let _ = srv.send_media_control_v2(snap, None).await;
+                                }
+                            });
+                        }
                     }
 
                     // Hot-reload `settings.json` every ~2s on mtime change in both GUI and Service mode.
@@ -7474,6 +8137,28 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             if let Some(ref clip) = clipboard_handle {
                                 clip.sync_baseline();
                             }
+                            if !peer.view_only {
+                                let target_cid = connected_clients
+                                    .iter()
+                                    .rev()
+                                    .find(|c| {
+                                        c.access_level == AccessLevel::FullControl
+                                            && c.peer_addr == peer.remote_addr
+                                            && c.client_name == peer.client_name
+                                    })
+                                    .map(|c| c.client_id);
+                                let srv = Arc::clone(&server);
+                                let cfg_dir = id_dir.clone();
+                                let last_snap = Arc::clone(&last_media_snapshot);
+                                tokio::spawn(async move {
+                                    let snap =
+                                        capture_media_control_snapshot_async(cfg_dir, None).await;
+                                    if let Ok(mut slot) = last_snap.lock() {
+                                        *slot = Some(snap.clone());
+                                    }
+                                    let _ = srv.send_media_control_v2(snap, target_cid).await;
+                                });
+                            }
                             let peer_ip = peer.remote_addr.ip();
                             let (peer_ip_str, initial_loc, is_local) =
                                 classify_peer_origin(peer.remote_addr, peer.is_relayed);
@@ -7563,10 +8248,31 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             target_bitrate_kbps.store(clamped, Ordering::Relaxed);
                         }
                         HostEvent::ClipboardReceived(payload) => match payload {
-                            ClipboardPayload::Text { .. } | ClipboardPayload::ImagePng { .. } => {
+                            ClipboardPayload::Text { content, hash } => {
+                                let text_for_hist = content.clone();
                                 if let Some(ref clip) = clipboard_handle {
                                     // Await completion on the dedicated Win32 clipboard thread (bounded 180ms)
                                     // so a subsequent `HostEvent::Input(Ctrl+V)` never races ahead of SetClipboardData.
+                                    let _ = clip
+                                        .apply_remote_sync(
+                                            ClipboardPayload::Text { content, hash },
+                                            Duration::from_millis(180),
+                                        )
+                                        .await;
+                                }
+                                let source_name = active_client_remote
+                                    .as_ref()
+                                    .map(|(_, name, _)| name.as_str());
+                                record_host_clipboard_history_entry(
+                                    &host_clipboard_history,
+                                    &id_dir,
+                                    &text_for_hist,
+                                    true,
+                                    source_name,
+                                );
+                            }
+                            ClipboardPayload::ImagePng { .. } => {
+                                if let Some(ref clip) = clipboard_handle {
                                     let _ = clip
                                         .apply_remote_sync(payload, Duration::from_millis(180))
                                         .await;
@@ -7586,6 +8292,64 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 );
                             }
                         },
+                        HostEvent::ClipboardV2 { client_id, payload } => {
+                            if payload.validate().is_ok()
+                                && !payload.sensitive_redacted
+                                && !payload.content_utf8.is_empty()
+                                && payload.mime.starts_with("text/")
+                            {
+                                let legacy_payload = ClipboardPayload::Text {
+                                    hash: clipboard_hash(&payload.content_utf8),
+                                    content: payload.content_utf8.clone(),
+                                };
+                                if let Some(ref clip) = clipboard_handle {
+                                    let _ = clip
+                                        .apply_remote_sync(
+                                            legacy_payload.clone(),
+                                            Duration::from_millis(180),
+                                        )
+                                        .await;
+                                }
+                                let connected_clients = server.connected_clients_info().await;
+                                let fallback_client_name = connected_clients
+                                    .iter()
+                                    .find(|c| c.client_id == client_id)
+                                    .map(|c| c.client_name.as_str())
+                                    .or_else(|| {
+                                        active_client_remote
+                                            .as_ref()
+                                            .map(|(_, name, _)| name.as_str())
+                                    });
+                                let source_name = if !payload.source_device.trim().is_empty() {
+                                    Some(payload.source_device.as_str())
+                                } else {
+                                    fallback_client_name
+                                };
+                                record_host_clipboard_history_entry(
+                                    &host_clipboard_history,
+                                    &id_dir,
+                                    &payload.content_utf8,
+                                    true,
+                                    source_name,
+                                );
+                                // Multi-client fan-out: forward ClipboardV2 excluding sender + legacy fallback
+                                // to other FullControl peers when more than one client is connected.
+                                let has_other_full_control_peers = connected_clients
+                                    .iter()
+                                    .any(|c| {
+                                        c.access_level == AccessLevel::FullControl
+                                            && c.client_id != client_id
+                                    });
+                                if has_other_full_control_peers {
+                                    let _ = server
+                                        .send_clipboard_v2_except(payload, Some(client_id))
+                                        .await;
+                                    let _ = server
+                                        .send_clipboard_except(legacy_payload, Some(client_id))
+                                        .await;
+                                }
+                            }
+                        }
                         HostEvent::ClientDisconnected { reason } => {
                             tracing::info!(reason = %reason, "client disconnected");
                             release_all_modifiers();
@@ -7605,6 +8369,16 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 }
                             }
                             if remaining_clients.is_empty() {
+                                clear_host_clipboard_history(&host_clipboard_history, &id_dir);
+                                if let Ok(mut snap) = last_media_snapshot.lock() {
+                                    *snap = None;
+                                }
+                                if let Ok(guard) = active_host_file_push.lock() {
+                                    if let Some((_, ref flag)) = *guard {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                service::clear_pending_session_ipc_files(&id_dir);
                                 server.set_live_video_codec(None);
                                 active_chroma.store(
                                     chroma_to_u8(ChromaMode::Standard420),
@@ -7880,25 +8654,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             level_percent,
                             muted,
                         } => {
-                            let normalized_pct = if level_percent
-                                == velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
-                            {
-                                velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
-                            } else {
-                                level_percent.min(100)
-                            };
+                            let req_vol = media_control::normalize_requested_volume_percent(Some(
+                                level_percent,
+                            ));
+                            let req_mute = Some(muted);
                             if let Ok(mut slot) = pending_host_volume.lock() {
-                                let merged_pct = if normalized_pct
-                                    == velox_core::protocol::HOST_VOLUME_KEEP_LEVEL
-                                {
-                                    slot.map_or(
-                                        velox_core::protocol::HOST_VOLUME_KEEP_LEVEL,
-                                        |(prev, _)| prev,
-                                    )
-                                } else {
-                                    normalized_pct
-                                };
-                                *slot = Some((merged_pct, muted));
+                                let (prev_vol, prev_mute) = slot.unwrap_or((None, None));
+                                *slot = Some((req_vol.or(prev_vol), req_mute.or(prev_mute)));
                             }
                             if host_volume_worker_running
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -7906,9 +8668,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             {
                                 let slot_arc = Arc::clone(&pending_host_volume);
                                 let running_arc = Arc::clone(&host_volume_worker_running);
+                                let srv_arc = Arc::clone(&server);
+                                let cfg_dir = id_dir.clone();
+                                let last_snap_arc = Arc::clone(&last_media_snapshot);
+                                let rt_handle = tokio::runtime::Handle::current();
                                 tokio::task::spawn_blocking(move || loop {
                                     let next = slot_arc.lock().ok().and_then(|mut g| g.take());
-                                    let Some((pct, is_muted)) = next else {
+                                    let Some((opt_pct, opt_muted)) = next else {
                                         running_arc.store(false, Ordering::Release);
                                         let has_more =
                                             slot_arc.lock().ok().is_some_and(|g| g.is_some());
@@ -7926,14 +8692,24 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         }
                                         break;
                                     };
-                                    if let Err(err) = apply_host_master_volume(pct, is_muted) {
+                                    let applied_vol =
+                                        media_control::apply_host_volume_state(opt_pct, opt_muted);
+                                    if applied_vol.is_none() {
                                         tracing::debug!(
-                                            level_percent = pct,
-                                            muted = is_muted,
-                                            error = %err,
-                                            "SetHostVolume skipped/failed"
+                                            level_percent = ?opt_pct,
+                                            muted = ?opt_muted,
+                                            "host volume update skipped/failed"
                                         );
                                     }
+                                    let snap =
+                                        capture_media_control_snapshot_sync(&cfg_dir, applied_vol);
+                                    if let Ok(mut slot) = last_snap_arc.lock() {
+                                        *slot = Some(snap.clone());
+                                    }
+                                    let srv = Arc::clone(&srv_arc);
+                                    rt_handle.spawn(async move {
+                                        let _ = srv.send_media_control_v2(snap, None).await;
+                                    });
                                 });
                             }
                         }
@@ -7947,6 +8723,188 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 continue;
                             }
                             let _ = inject_remote_media_action(action);
+                            let allow_snapshot_reply = last_media_snapshot_reply_at.is_none_or(
+                                |prev| now.saturating_duration_since(prev) >= Duration::from_millis(150),
+                            );
+                            if allow_snapshot_reply
+                                && media_snapshot_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                last_media_snapshot_reply_at = Some(now);
+                                let srv = Arc::clone(&server);
+                                let cfg_dir = id_dir.clone();
+                                let last_snap = Arc::clone(&last_media_snapshot);
+                                let in_flight = Arc::clone(&media_snapshot_in_flight);
+                                tokio::spawn(async move {
+                                    struct ResetFlag(Arc<AtomicBool>);
+                                    impl Drop for ResetFlag {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = ResetFlag(in_flight);
+                                    let snap =
+                                        capture_media_control_snapshot_async(cfg_dir, None).await;
+                                    if let Ok(mut slot) = last_snap.lock() {
+                                        *slot = Some(snap.clone());
+                                    }
+                                    let _ = srv.send_media_control_v2(snap, None).await;
+                                });
+                            }
+                        }
+                        HostEvent::MediaControlV2 { client_id, control } => {
+                            if control.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid MediaControlV2");
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let req_vol = media_control::normalize_requested_volume_percent(
+                                control.volume_percent,
+                            );
+                            let req_mute = control.muted;
+                            let mut cmd_rate_limited = false;
+                            if let Some(action) = control.command {
+                                if media_action_limiter.allow(now) {
+                                    let _ = inject_remote_media_action(action);
+                                } else {
+                                    cmd_rate_limited = true;
+                                    tracing::debug!(
+                                        client_id,
+                                        ?action,
+                                        "rate-limited rapid MediaControlV2 command (>12/sec)"
+                                    );
+                                }
+                            }
+                            if cmd_rate_limited && req_vol.is_none() && req_mute.is_none() {
+                                continue;
+                            }
+                            if req_vol.is_some() || req_mute.is_some() {
+                                // Serialize & coalesce rapid volume/mute updates through the same
+                                // single WASAPI worker so rapid slider drags never reorder.
+                                if let Ok(mut slot) = pending_host_volume.lock() {
+                                    let (prev_vol, prev_mute) = slot.unwrap_or((None, None));
+                                    *slot = Some((req_vol.or(prev_vol), req_mute.or(prev_mute)));
+                                }
+                                if host_volume_worker_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let slot_arc = Arc::clone(&pending_host_volume);
+                                    let running_arc = Arc::clone(&host_volume_worker_running);
+                                    let srv_arc = Arc::clone(&server);
+                                    let cfg_dir = id_dir.clone();
+                                    let last_snap_arc = Arc::clone(&last_media_snapshot);
+                                    let rt_handle = tokio::runtime::Handle::current();
+                                    tokio::task::spawn_blocking(move || loop {
+                                        let next =
+                                            slot_arc.lock().ok().and_then(|mut g| g.take());
+                                        let Some((opt_pct, opt_muted)) = next else {
+                                            running_arc.store(false, Ordering::Release);
+                                            let has_more =
+                                                slot_arc.lock().ok().is_some_and(|g| g.is_some());
+                                            if has_more
+                                                && running_arc
+                                                    .compare_exchange(
+                                                        false,
+                                                        true,
+                                                        Ordering::AcqRel,
+                                                        Ordering::Acquire,
+                                                    )
+                                                    .is_ok()
+                                            {
+                                                continue;
+                                            }
+                                            break;
+                                        };
+                                        let applied_vol = media_control::apply_host_volume_state(
+                                            opt_pct, opt_muted,
+                                        );
+                                        let snap = capture_media_control_snapshot_sync(
+                                            &cfg_dir,
+                                            applied_vol,
+                                        );
+                                        if let Ok(mut slot) = last_snap_arc.lock() {
+                                            *slot = Some(snap.clone());
+                                        }
+                                        let srv = Arc::clone(&srv_arc);
+                                        rt_handle.spawn(async move {
+                                            let _ = srv.send_media_control_v2(snap, None).await;
+                                        });
+                                    });
+                                }
+                            } else {
+                                // Anti-DoS guard: rate-limit snapshot-only replies (>= 150ms) and
+                                // allow at most one blocking WASAPI/SMTC query in flight at a time.
+                                let allow_snapshot_reply = last_media_snapshot_reply_at.is_none_or(
+                                    |prev| {
+                                        now.saturating_duration_since(prev)
+                                            >= Duration::from_millis(150)
+                                    },
+                                );
+                                if allow_snapshot_reply
+                                    && media_snapshot_in_flight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    last_media_snapshot_reply_at = Some(now);
+                                    let srv = Arc::clone(&server);
+                                    let cfg_dir = id_dir.clone();
+                                    let last_snap = Arc::clone(&last_media_snapshot);
+                                    let in_flight = Arc::clone(&media_snapshot_in_flight);
+                                    tokio::spawn(async move {
+                                        struct ResetFlag(Arc<AtomicBool>);
+                                        impl Drop for ResetFlag {
+                                            fn drop(&mut self) {
+                                                self.0.store(false, Ordering::Release);
+                                            }
+                                        }
+                                        let _reset = ResetFlag(in_flight);
+                                        let snap =
+                                            capture_media_control_snapshot_async(cfg_dir, None)
+                                                .await;
+                                        if let Ok(mut slot) = last_snap.lock() {
+                                            *slot = Some(snap.clone());
+                                        }
+                                        let _ = srv.send_media_control_v2(snap, None).await;
+                                    });
+                                }
+                            }
+                        }
+                        HostEvent::FileTransferV2 { client_id, control } => {
+                            tracing::info!(
+                                client_id,
+                                transfer_id = %control.transfer_id,
+                                action = ?control.action,
+                                root = %control.root_name,
+                                transferred_bytes = control.transferred_bytes,
+                                total_bytes = control.total_bytes,
+                                "received FileTransferV2 control message"
+                            );
+                            if control.action == AetherFileTransferAction::Cancel {
+                                if let Ok(guard) = active_host_file_push.lock() {
+                                    if let Some((ref active_tid, ref flag)) = *guard {
+                                        if active_tid == &control.transfer_id {
+                                            flag.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         HostEvent::OpenUrl(raw_url) => {
                             let clean_url = match validate_safe_http_url(&raw_url) {
@@ -8143,6 +9101,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         // Graceful shutdown order: unconditionally tear down Privacy Curtain, laser overlay,
         // virtual gamepads, mic renderer, and display resolution BEFORE stopping network & threads.
+        if let Ok(guard) = active_host_file_push.lock() {
+            if let Some((_, ref flag)) = *guard {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        clear_host_clipboard_history(&host_clipboard_history, &id_dir);
+        service::clear_pending_session_ipc_files(&id_dir);
         drop(privacy_curtain);
         drop(laser_overlay);
         vigem_manager.release_all();
@@ -9353,6 +10318,59 @@ mod tests {
             std::fs::metadata(tmp_dir.join(DIAGNOSTIC_LOG_BACKUP)).expect("backup velox.log.1");
         assert!(cur_meta.len() < DIAGNOSTIC_LOG_MAX_BYTES);
         assert!(bak_meta.len() >= 200 * 1024);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sanitize_aether_root_name_strips_separators_bidi_and_dot_traversal() {
+        assert_eq!(sanitize_aether_root_name(".."), "files");
+        assert_eq!(sanitize_aether_root_name("."), "files");
+        assert_eq!(sanitize_aether_root_name("   \u{202E}  "), "files");
+        assert_eq!(
+            sanitize_aether_root_name(r"C:\Users\Alice\report.pdf"),
+            "CUsersAlicereport.pdf"
+        );
+        let long = "📁".repeat(100);
+        let clean = sanitize_aether_root_name(&long);
+        assert!(clean.len() <= MAX_AETHER_ROOT_NAME_BYTES);
+        assert!(!clean.is_empty());
+    }
+
+    #[test]
+    fn host_clipboard_history_ipc_sync_and_clear_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-host-clip-hist-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let hist = Arc::new(Mutex::new(ClipboardHistory::new()));
+
+        record_host_clipboard_history_entry(&hist, &tmp_dir, "local clip", false, Some("Work-PC"));
+        record_host_clipboard_history_entry(
+            &hist,
+            &tmp_dir,
+            "remote clip",
+            true,
+            Some("Pixel 9"),
+        );
+
+        let loaded = service::read_clipboard_history_ipc(&tmp_dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text, "remote clip");
+        assert!(loaded[0].from_remote);
+        assert_eq!(loaded[0].source_device.as_deref(), Some("Pixel 9"));
+        assert_eq!(loaded[1].text, "local clip");
+        assert!(!loaded[1].from_remote);
+        assert_eq!(loaded[1].source_device.as_deref(), Some("Work-PC"));
+
+        clear_host_clipboard_history(&hist, &tmp_dir);
+        assert!(service::read_clipboard_history_ipc(&tmp_dir).is_empty());
+        assert!(hist.lock().expect("lock hist").is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

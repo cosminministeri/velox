@@ -374,6 +374,7 @@ mod platform {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -399,7 +400,7 @@ mod platform {
     use velox_core::settings::{
         sanitize_device_name, GraphicsEngine, KvmEdge, VeloxSettings, SETTINGS_FILENAME,
     };
-    use velox_core::transport::{OutgoingFriendRequest, QuicClientSession};
+    use velox_core::transport::{ClientEvent, OutgoingFriendRequest, QuicClientSession};
     use velox_signaling::client::{
         check_presence_on_socket, punch_and_lookup_by_tag_on_socket, register_peer,
     };
@@ -422,6 +423,9 @@ mod platform {
         DT_VCENTER, FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
         PAINTSTRUCT, TRANSPARENT,
     };
+    use windows::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, MARGINS, WM_MOUSELEAVE};
@@ -433,8 +437,8 @@ mod platform {
         VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, Shell_NotifyIconW, HDROP,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
@@ -455,17 +459,34 @@ mod platform {
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+        WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+        WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
+    use velox_core::abr::QualityProfile;
+    use velox_core::clipboard_history::ClipboardHistory;
+    use velox_core::file_sync::{
+        generate_transfer_id, is_forbidden_sensitive_transfer_path,
+        scan_paths_for_transfer_with_filter, send_push_stream, send_push_stream_legacy,
+        validate_safe_drop_paths, FileSyncError, FileTransferProgress, PathAllowFilter,
+        ScannedBundle,
+    };
+    use velox_core::protocol::{
+        validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl, CodecId,
+        ControlMessage, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION,
+    };
+    use velox_core::PROTOCOL_VERSION;
+
     use super::{TailscalePeer, TrayConfig};
-    use crate::clipboard::{read_clipboard_text, write_clipboard_text};
+    use crate::clipboard::{
+        read_clipboard_text, read_local_clipboard_text_safe, write_clipboard_text,
+        write_local_clipboard_text_safe, write_sensitive_clipboard_text_safe,
+    };
     use crate::i18n::{pick, tr};
     use crate::cloud_signaling::{
         cloud_lookup_connect_code, cloud_presence, cloud_register, cloud_search,
@@ -479,14 +500,15 @@ mod platform {
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
     use crate::service::{
-        ApprovalDecisionKind, PendingApprovalDecision, PendingApprovalRequest,
-        PENDING_FRIEND_REQUESTS_FILENAME,
+        ApprovalDecisionKind, HostFilePushRequest, PendingApprovalDecision, PendingApprovalRequest,
+        CLIPBOARD_HISTORY_IPC_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME,
     };
     use crate::ui_d2d::{
-        compute_home_max_scroll, compute_settings_max_scroll, hit_test, search_box_rect,
-        search_edit_box_dip, window_controls_rect, CloudSearchResultVm, D2dUiRenderer,
-        DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm,
-        HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
+        compute_clipboard_max_scroll, compute_home_max_scroll, compute_settings_max_scroll,
+        device_card_index_at_point, hit_test, search_box_rect, search_edit_box_dip,
+        window_controls_rect, CardTransferVm, ClipboardEntryVm, CloudSearchResultVm,
+        D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
+        GuestInviteVm, HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
         PendingApprovalVm, PendingCloudFriendVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H,
         DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
         MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
@@ -525,6 +547,12 @@ mod platform {
     const WM_VELOX_CLOUD_SEARCH_DONE: u32 = WM_APP + 11;
     const WM_VELOX_CLOUD_FRESP_DONE: u32 = WM_APP + 12;
     const WM_VELOX_CODE_CONNECT_READY: u32 = WM_APP + 13;
+    const WM_VELOX_CARD_TRANSFER_UPDATE: u32 = WM_APP + 14;
+    const WM_VELOX_CARD_FILES_PICKED: u32 = WM_APP + 15;
+    const MAX_CARD_DROP_PATHS: usize = 64;
+    const CARD_TRANSFER_BADGE_CLEAR_SECS: u64 = 4;
+    const NOW_PLAYING_POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const NOW_PLAYING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(6);
 
     const TRAY_ICON_ID: u32 = 1;
     const TIMER_LIVE_STATUS_ID: usize = 1;
@@ -1122,6 +1150,7 @@ mod platform {
                         saved: true,
                         can_wake,
                         latency_ms: None,
+                        transfer: None,
                     });
                 }
                 ComboEntry::LocalInvite { entry } => {
@@ -1160,6 +1189,7 @@ mod platform {
                         saved: false,
                         can_wake: false,
                         latency_ms: None,
+                        transfer: None,
                     });
                 }
                 ComboEntry::TailscalePeer(peer) => {
@@ -1181,6 +1211,7 @@ mod platform {
                         saved: false,
                         can_wake: false,
                         latency_ms: None,
+                        transfer: None,
                     });
                 }
             }
@@ -2676,6 +2707,36 @@ mod platform {
         extra_env: ViewerExtraEnv,
     }
 
+    #[derive(Debug, Clone)]
+    struct CardTransferState {
+        is_ipc_host_push: bool,
+        vm: CardTransferVm,
+        clear_at: Option<Instant>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CardTransferUpdate {
+        target_key: String,
+        vm: CardTransferVm,
+        feedback: Option<(String, bool)>,
+    }
+
+    type CardPickerResultSlot = Arc<Mutex<Option<(ComboEntry, Vec<PathBuf>)>>>;
+    type NowPlayingCacheSlot =
+        Arc<Mutex<(Option<velox_core::AetherMediaPlaybackState>, Option<Instant>)>>;
+
+    /// RAII guard guaranteeing `DragFinish(hdrop)` is always invoked on `WM_DROPFILES`.
+    struct DropHandleGuard(HDROP);
+
+    impl Drop for DropHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Matches Windows `WM_DROPFILES` handle ownership contract.
+                unsafe { DragFinish(self.0) };
+            }
+        }
+    }
+
     struct DashboardState {
         canvas_w: f32,
         canvas_h: f32,
@@ -2705,6 +2766,20 @@ mod platform {
         selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
         optional_drivers_status: String,
         grid_scroll_y: f32,
+        clipboard_history: ClipboardHistory,
+        clipboard_scroll_y: f32,
+        clipboard_feedback: String,
+        clipboard_feedback_is_err: bool,
+        last_clipboard_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        last_self_copied_clip: Option<(String, Instant)>,
+        had_active_clients_for_clipboard: bool,
+        card_transfers: HashMap<String, CardTransferState>,
+        ipc_file_push_active: bool,
+        ipc_file_push_target_key: Option<String>,
+        ipc_file_push_started_at: Option<Instant>,
+        ipc_file_push_cancel_at: Option<Instant>,
+        last_now_playing_poll: Option<Instant>,
+        now_playing_was_active: bool,
         settings_scroll_y: f32,
         show_advanced_settings: bool,
         hovered: Option<DashboardHit>,
@@ -2740,6 +2815,7 @@ mod platform {
         config: TrayConfig,
         dpi: Cell<u32>,
         dwm_backdrop_active: bool,
+        clipboard_listener_registered: Cell<bool>,
         hinstance: HINSTANCE,
         edit_search: HWND,
         hwnd_slot: Arc<AtomicIsize>,
@@ -2762,6 +2838,13 @@ mod platform {
         code_connect_in_flight: Arc<AtomicBool>,
         code_connect_result: Arc<Mutex<Option<Result<CodeConnectLaunch, String>>>>,
         cloud_registered_target: Arc<Mutex<Option<(String, String)>>>,
+        card_transfer_updates: Arc<Mutex<Vec<CardTransferUpdate>>>,
+        card_transfer_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        file_picker_in_flight: Arc<AtomicBool>,
+        card_picker_result: CardPickerResultSlot,
+        now_playing_poll_in_flight: Arc<AtomicBool>,
+        now_playing_enabled: Arc<AtomicBool>,
+        last_published_now_playing: NowPlayingCacheSlot,
         gdi: RefCell<DashboardGdi>,
         d2d: RefCell<Option<D2dUiRenderer>>,
         hits: RefCell<Vec<HitRegion<DashboardHit>>>,
@@ -2916,6 +2999,191 @@ mod platform {
             tr("Non installato")
         };
         format!("Virtual Display: {vdd_label} · ViGEm Gamepad: {vigem_label}")
+    }
+
+    fn current_active_clients(ctx: &DashboardContext) -> (usize, Vec<String>) {
+        if let Ok(guard) = ctx.connected_session.lock() {
+            if let Some(ref info) = *guard {
+                let count = usize::from(info.connected_count).max(info.client_names.len().max(1));
+                let names = if info.client_names.is_empty() {
+                    vec![info.client_name.clone()]
+                } else {
+                    info.client_names.clone()
+                };
+                return (count, names);
+            }
+        }
+        if let Ok(guard) = ctx.connected_client.lock() {
+            if let Some(ref name) = *guard {
+                if !name.trim().is_empty() {
+                    return (1, vec![name.clone()]);
+                }
+            }
+        }
+        if let Ok(st) = ctx.state.try_borrow() {
+            if let Some(ref info) = st.live.active_client {
+                let count = usize::from(info.connected_count).max(info.client_names.len().max(1));
+                let names = if info.client_names.is_empty() {
+                    vec![info.client_name.clone()]
+                } else {
+                    info.client_names.clone()
+                };
+                return (count, names);
+            }
+        }
+        (0, Vec::new())
+    }
+
+    fn find_matching_active_client_name(
+        ctx: &DashboardContext,
+        candidate_title: &str,
+    ) -> Option<String> {
+        let ct = candidate_title.trim();
+        if ct.is_empty() {
+            return None;
+        }
+        let (_, names) = current_active_clients(ctx);
+        names
+            .into_iter()
+            .find(|n| !n.trim().is_empty() && n.trim().eq_ignore_ascii_case(ct))
+    }
+
+    fn card_transfer_key_for_name(name: &str) -> String {
+        format!("name:{}", name.trim().to_ascii_lowercase())
+    }
+
+    fn card_transfer_key_for_combo(entry: &ComboEntry) -> String {
+        match entry {
+            ComboEntry::RemoteFriend { entry, .. } | ComboEntry::LocalInvite { entry } => {
+                format!("id:{}", entry.velox_id.trim().to_ascii_lowercase())
+            }
+            ComboEntry::DiscoveredPeer(peer) => card_transfer_key_for_name(&peer.name),
+            ComboEntry::TailscalePeer(peer) => card_transfer_key_for_name(&peer.name),
+        }
+    }
+
+    fn format_compact_bytes(bytes: u64) -> String {
+        const KB: f64 = 1024.0;
+        const MB: f64 = 1024.0 * 1024.0;
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let b = bytes as f64;
+        if b >= GB {
+            format!("{:.1} GB", b / GB)
+        } else if b >= MB {
+            format!("{:.1} MB", b / MB)
+        } else if b >= KB {
+            format!("{:.0} KB", b / KB)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn format_relative_clipboard_time(ts_unix: u64, now_unix: u64) -> String {
+        if ts_unix == 0 || now_unix <= ts_unix {
+            return tr("ora").to_owned();
+        }
+        let delta = now_unix.saturating_sub(ts_unix);
+        if delta < 45 {
+            tr("ora").to_owned()
+        } else if delta < 3600 {
+            let mins = (delta / 60).max(1);
+            pick(format!("{mins}m fa"), format!("{mins}m ago"))
+        } else if delta < 86_400 {
+            let hours = (delta / 3600).max(1);
+            pick(format!("{hours}h fa"), format!("{hours}h ago"))
+        } else {
+            let days = (delta / 86_400).max(1);
+            pick(format!("{days}g fa"), format!("{days}d ago"))
+        }
+    }
+
+    fn now_unix_secs_u64() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    fn summarize_paths_label(paths: &[PathBuf]) -> String {
+        let first = paths
+            .first()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("File");
+        if paths.len() > 1 {
+            format!("{first} (+{})", paths.len() - 1)
+        } else {
+            first.to_owned()
+        }
+    }
+
+    fn sanitize_transfer_root_name(raw: &str) -> String {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '/' | '\\' | ':' | '\0')
+                    && !matches!(
+                        *c,
+                        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .take(64)
+            .collect();
+        let trimmed = clean.trim().trim_matches('.');
+        if trimmed.is_empty() {
+            "files".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    /// Defense-in-depth check: never store Velox pairing or friend-invite secrets in clipboard history.
+    fn is_sensitive_velox_clipboard_text(text: &str) -> bool {
+        let trimmed = text.trim();
+        starts_with_ignore_ascii_case(trimmed, "velox://pair?")
+            || starts_with_ignore_ascii_case(trimmed, "velox://friend?")
+    }
+
+    /// Drops all `from_remote == true` entries from `history`, retaining only locally copied entries
+    /// in their original chronological order. Returns `true` if at least one remote entry was purged.
+    fn retain_local_clipboard_entries(history: &mut ClipboardHistory) -> bool {
+        let had_remote = history.entries().iter().any(|e| e.from_remote);
+        if !had_remote {
+            return false;
+        }
+        let locals: Vec<(String, Option<String>, u64)> = history
+            .entries()
+            .iter()
+            .filter(|e| !e.from_remote)
+            .map(|e| (e.text.clone(), e.source_device.clone(), e.timestamp_unix))
+            .collect();
+        history.clear();
+        for (text, source, ts) in locals.into_iter().rev() {
+            let _ = history.push_text_with_source(&text, false, ts, source.as_deref());
+        }
+        true
+    }
+
+    /// Validates and scans dropped/selected paths for Case-B headless card file push using strict
+    /// anti-UNC / anti-ADS / anti-reparse / anti-sensitive-path filtering.
+    fn scan_card_drop_paths(paths: &[PathBuf]) -> Result<ScannedBundle, FileSyncError> {
+        let mut raw_strings = Vec::with_capacity(paths.len());
+        for p in paths {
+            let Some(s) = p.to_str() else {
+                return Err(FileSyncError::InvalidPath {
+                    path: p.to_string_lossy().into_owned(),
+                    reason: "non-UTF-8 path rejected on drop",
+                });
+            };
+            raw_strings.push(s.to_owned());
+        }
+        let validated = validate_safe_drop_paths(&raw_strings)?;
+        let filter: PathAllowFilter =
+            Arc::new(|p: &Path| !is_forbidden_sensitive_transfer_path(p));
+        scan_paths_for_transfer_with_filter(&validated, true, Some(&filter))
     }
 
     fn current_active_client_name(ctx: &DashboardContext) -> Option<String> {
@@ -3436,10 +3704,42 @@ mod platform {
         }
     }
 
+    fn set_clipboard_feedback(ctx: &DashboardContext, msg: String, is_err: bool) {
+        let changed = {
+            let mut st = ctx.state.borrow_mut();
+            let ch = !msg.is_empty()
+                && (st.clipboard_feedback != msg || st.clipboard_feedback_is_err != is_err);
+            st.clipboard_feedback = msg;
+            st.clipboard_feedback_is_err = is_err;
+            ch
+        };
+        if changed {
+            let raw = ctx.hwnd_slot.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                if unsafe { is_window_visible_and_active(hwnd) } {
+                    if let Ok(mut st) = ctx.state.try_borrow_mut() {
+                        st.anim.trigger_toast_enter(Instant::now());
+                        if !st.anim_timer_active {
+                            if unsafe { SetTimer(hwnd, TIMER_UI_ANIM_ID, UI_ANIM_FRAME_MS, None) }
+                                != 0
+                            {
+                                st.anim_timer_active = true;
+                            } else {
+                                st.anim.settle_all();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn set_active_view_feedback(ctx: &DashboardContext, msg: String, is_err: bool) {
         let active_view = ctx.state.borrow().active_view;
         match active_view {
             NavView::Home => set_home_feedback(ctx, msg, is_err),
+            NavView::Clipboard => set_clipboard_feedback(ctx, msg, is_err),
             NavView::Share => {
                 let mut st = ctx.state.borrow_mut();
                 st.qr_feedback = msg;
@@ -3451,6 +3751,1046 @@ mod platform {
                 st.settings_feedback_is_err = is_err;
             }
         }
+    }
+
+    /// Merges remote clipboard history written by the host service (`clipboard_history.json`)
+    /// into the Dashboard's in-memory `ClipboardHistory` (SHA-256 deduplicated, 0 disk parse when
+    /// file mtime is unchanged).
+    fn merge_clipboard_history_from_ipc(ctx: &DashboardContext, force: bool) -> bool {
+        let ipc_path = ctx.config.config_dir.join(CLIPBOARD_HISTORY_IPC_FILENAME);
+        let stamp = file_mtime_stamp(&ipc_path);
+        {
+            let st = ctx.state.borrow();
+            if !force && stamp == st.last_clipboard_ipc_stamp {
+                return false;
+            }
+        }
+        let items = crate::service::read_clipboard_history_ipc(&ctx.config.config_dir);
+        let mut st = ctx.state.borrow_mut();
+        st.last_clipboard_ipc_stamp = stamp;
+        if items.is_empty() {
+            return false;
+        }
+        let before_top = st.clipboard_history.entries().first().map(|e| e.hash);
+        let before_len = st.clipboard_history.len();
+        // Push oldest first so the newest IPC item lands at index 0.
+        for item in items.into_iter().rev() {
+            let _ = st.clipboard_history.push_text_with_source(
+                &item.text,
+                item.from_remote,
+                item.timestamp_unix,
+                item.source_device.as_deref(),
+            );
+        }
+        let after_top = st.clipboard_history.entries().first().map(|e| e.hash);
+        let after_len = st.clipboard_history.len();
+        before_top != after_top || before_len != after_len
+    }
+
+    /// Synchronizes remote clipboard entries with session lifecycle:
+    /// - When `active_client_count > 0`: merges `clipboard_history.json` (mtime-gated).
+    /// - When `active_client_count` transitions `> 0 -> 0`: purges `from_remote == true` entries
+    ///   from in-RAM `st.clipboard_history` so remote clips never linger after session disconnect.
+    fn sync_clipboard_session_lifecycle(
+        ctx: &DashboardContext,
+        active_client_count: usize,
+    ) -> bool {
+        if active_client_count > 0 {
+            ctx.state.borrow_mut().had_active_clients_for_clipboard = true;
+            return merge_clipboard_history_from_ipc(ctx, false);
+        }
+        let should_purge = {
+            let mut st = ctx.state.borrow_mut();
+            let was = st.had_active_clients_for_clipboard;
+            st.had_active_clients_for_clipboard = false;
+            was
+        };
+        if !should_purge {
+            return false;
+        }
+        let purged = {
+            let mut st = ctx.state.borrow_mut();
+            st.last_clipboard_ipc_stamp = None;
+            retain_local_clipboard_entries(&mut st.clipboard_history)
+        };
+        if purged {
+            clamp_dashboard_scrolls(ctx);
+        }
+        purged
+    }
+
+    /// Quiet-When-Idle SMTC Now Playing publisher:
+    /// - When `active_client_count == 0`: zero calls to `read_local_now_playing()`, clears
+    ///   `now_playing.json` once on transition `>0 -> 0`.
+    /// - When `active_client_count > 0`: polls off the UI thread every ~2s and writes
+    ///   `now_playing.json` when playback state changes OR as a 6s heartbeat while `Some(state)`
+    ///   is active so paused tracks never expire past the 10s IPC freshness window.
+    fn tick_now_playing_publisher(ctx: &DashboardContext, active_client_count: usize) {
+        if active_client_count == 0 {
+            ctx.now_playing_enabled.store(false, Ordering::Release);
+            let should_clear = {
+                let mut st = ctx.state.borrow_mut();
+                let was = st.now_playing_was_active;
+                st.now_playing_was_active = false;
+                st.last_now_playing_poll = None;
+                was
+            };
+            if should_clear {
+                if let Ok(mut g) = ctx.last_published_now_playing.lock() {
+                    *g = (None, None);
+                }
+                let _ = crate::service::write_now_playing_ipc(&ctx.config.config_dir, None);
+            }
+            return;
+        }
+
+        ctx.now_playing_enabled.store(true, Ordering::Release);
+        let due = {
+            let mut st = ctx.state.borrow_mut();
+            st.now_playing_was_active = true;
+            if st
+                .last_now_playing_poll
+                .is_none_or(|t| t.elapsed() >= NOW_PLAYING_POLL_INTERVAL)
+            {
+                st.last_now_playing_poll = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !due || ctx.now_playing_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let in_flight = Arc::clone(&ctx.now_playing_poll_in_flight);
+        let enabled = Arc::clone(&ctx.now_playing_enabled);
+        let last_published = Arc::clone(&ctx.last_published_now_playing);
+        let config_dir = ctx.config.config_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("velox-smtc-poll".to_owned())
+            .spawn(move || {
+                struct InFlightReset(Arc<AtomicBool>);
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = InFlightReset(in_flight);
+
+                if !enabled.load(Ordering::Acquire) {
+                    return;
+                }
+                let state = crate::media_control::read_local_now_playing();
+                if !enabled.load(Ordering::Acquire) {
+                    return;
+                }
+                let now = Instant::now();
+                let should_write = if let Ok(mut guard) = last_published.lock() {
+                    let changed = guard.0 != state;
+                    let heartbeat_due = state.is_some()
+                        && guard.1.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= NOW_PLAYING_HEARTBEAT_INTERVAL
+                        });
+                    if changed || heartbeat_due {
+                        guard.0 = state.clone();
+                        guard.1 = state.as_ref().map(|_| now);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_write && enabled.load(Ordering::Acquire) {
+                    if let Err(err) =
+                        crate::service::write_now_playing_ipc(&config_dir, state.as_ref())
+                    {
+                        tracing::debug!(error = %err, "write_now_playing_ipc failed");
+                    }
+                }
+            });
+        if spawned.is_err() {
+            ctx.now_playing_poll_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Polls `host_file_push_status.json` ONLY while a Case-A IPC file transfer is active, and
+    /// expires finished card transfer badges after ~4s (zero disk I/O when idle).
+    fn tick_card_transfers_and_ipc_status(ctx: &DashboardContext) -> bool {
+        let mut dirty = false;
+        let now = Instant::now();
+
+        let (ipc_active, ipc_key_opt) = {
+            let st = ctx.state.borrow();
+            (st.ipc_file_push_active, st.ipc_file_push_target_key.clone())
+        };
+        if ipc_active {
+            if let Some(status) = crate::service::read_host_file_push_status(&ctx.config.config_dir)
+            {
+                let key = ipc_key_opt
+                    .unwrap_or_else(|| card_transfer_key_for_name(&status.target_client_name));
+                let progress_01 = if status.finished && status.error.is_none() {
+                    1.0
+                } else if status.total_bytes > 0 {
+                    ((status.bytes_sent as f64) / (status.total_bytes as f64)).clamp(0.0, 1.0)
+                        as f32
+                } else if status.total_files > 0 {
+                    ((status.files_done as f32) / (status.total_files as f32)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pct = (progress_01 * 100.0).round().clamp(0.0, 100.0) as u8;
+                let failed = status.finished && status.error.is_some();
+                let completed = status.finished && status.error.is_none();
+                let detail = if completed {
+                    tr("✓ Inviato").to_owned()
+                } else if let Some(ref err) = status.error {
+                    if err.to_ascii_lowercase().contains("annull")
+                        || err.to_ascii_lowercase().contains("cancel")
+                    {
+                        tr("Invio annullato").to_owned()
+                    } else {
+                        tr("Invio non riuscito").to_owned()
+                    }
+                } else if status.total_bytes > 0 {
+                    format!(
+                        "{pct}% · {} / {}",
+                        format_compact_bytes(status.bytes_sent),
+                        format_compact_bytes(status.total_bytes)
+                    )
+                } else {
+                    format!("{pct}%")
+                };
+                let filename = if status.root_name.trim().is_empty() {
+                    tr("Invio in corso…").to_owned()
+                } else {
+                    status.root_name.clone()
+                };
+                let new_vm = CardTransferVm {
+                    active: status.active && !status.finished,
+                    filename,
+                    progress_01,
+                    detail,
+                    completed,
+                    failed,
+                };
+                let mut st = ctx.state.borrow_mut();
+                let changed = st
+                    .card_transfers
+                    .get(&key)
+                    .is_none_or(|prev| prev.vm != new_vm);
+                let clear_at = if status.finished {
+                    Some(now + Duration::from_secs(CARD_TRANSFER_BADGE_CLEAR_SECS))
+                } else {
+                    None
+                };
+                st.card_transfers.insert(
+                    key,
+                    CardTransferState {
+                        is_ipc_host_push: true,
+                        vm: new_vm,
+                        clear_at,
+                    },
+                );
+                if status.finished {
+                    st.ipc_file_push_active = false;
+                    st.ipc_file_push_target_key = None;
+                    st.ipc_file_push_started_at = None;
+                    st.ipc_file_push_cancel_at = None;
+                    drop(st);
+                    crate::service::clear_host_file_push_status(&ctx.config.config_dir);
+                    if let Some(err) = status.error {
+                        set_home_feedback(ctx, err, true);
+                    }
+                }
+                if changed || status.finished {
+                    dirty = true;
+                }
+            } else {
+                // If active client disconnected mid-push, user cancelled before status appeared,
+                // or service never reported status within 20s, settle cleanly so the card never sticks.
+                let (active_count, _) = current_active_clients(ctx);
+                let mut st = ctx.state.borrow_mut();
+                let cancel_timed_out = st
+                    .ipc_file_push_cancel_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4));
+                let start_timed_out = st
+                    .ipc_file_push_started_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(20));
+                if active_count == 0 || cancel_timed_out || start_timed_out {
+                    st.ipc_file_push_active = false;
+                    st.ipc_file_push_started_at = None;
+                    st.ipc_file_push_cancel_at = None;
+                    if let Some(key) = st.ipc_file_push_target_key.take() {
+                        if let Some(tx) = st.card_transfers.get_mut(&key) {
+                            tx.vm.active = false;
+                            tx.vm.failed = true;
+                            tx.vm.detail = if cancel_timed_out {
+                                tr("Invio annullato").to_owned()
+                            } else if active_count == 0 {
+                                tr("Connessione chiusa.").to_owned()
+                            } else {
+                                tr("Invio non riuscito").to_owned()
+                            };
+                            tx.clear_at =
+                                Some(now + Duration::from_secs(CARD_TRANSFER_BADGE_CLEAR_SECS));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expire completed/failed card transfer badges after ~4s without extra timers.
+        let mut st = ctx.state.borrow_mut();
+        if !st.card_transfers.is_empty() {
+            let before = st.card_transfers.len();
+            st.card_transfers
+                .retain(|_, tx| tx.clear_at.is_none_or(|deadline| now < deadline));
+            if st.card_transfers.len() != before {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    /// Starts a hybrid file send toward either:
+    /// - Case A: a currently connected client on this PC (via `service::write_host_file_push_request`), or
+    /// - Case B: an online saved peer via headless QUIC (`0%` GPU video, `send_push_stream` + `FileTransferV2`).
+    unsafe fn start_card_file_transfer(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target: ComboEntry,
+        paths: Vec<PathBuf>,
+    ) {
+        let clean_paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| {
+                p.to_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0') && s.len() <= 4096)
+            })
+            .take(MAX_CARD_DROP_PATHS)
+            .collect();
+        if clean_paths.is_empty() {
+            set_home_feedback(ctx, tr("File non valido o non accessibile.").to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+
+        let target_key = card_transfer_key_for_combo(&target);
+        let (target_name, is_online, saved_friend_opt) = match &target {
+            ComboEntry::RemoteFriend { entry, online } => {
+                (entry.name.clone(), *online, Some(entry.clone()))
+            }
+            ComboEntry::LocalInvite { entry } => (entry.name.clone(), false, None),
+            ComboEntry::DiscoveredPeer(peer) => (peer.name.clone(), peer.online, None),
+            ComboEntry::TailscalePeer(peer) => (peer.name.clone(), peer.online, None),
+        };
+
+        // Case A: Target is an actively connected client on this PC.
+        if let Some(exact_client_name) = find_matching_active_client_name(ctx, &target_name) {
+            start_ipc_host_file_push(hwnd, ctx, target_key, exact_client_name, clean_paths);
+            return;
+        }
+
+        // Case B: Target is another PC / Phone card.
+        let Some(friend) = saved_friend_opt else {
+            if !is_online {
+                set_home_feedback(
+                    ctx,
+                    tr("Il dispositivo è offline: accendilo o connettiti prima di inviare file.")
+                        .to_owned(),
+                    false,
+                );
+            } else {
+                set_home_feedback(
+                    ctx,
+                    tr("Collega prima questo dispositivo (1 click su Connetti) per inviare file direttamente.")
+                        .to_owned(),
+                    false,
+                );
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        };
+
+        if !is_online {
+            set_home_feedback(
+                ctx,
+                tr("Il dispositivo è offline: accendilo o connettiti prima di inviare file.")
+                    .to_owned(),
+                false,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+
+        spawn_headless_card_file_push(hwnd, ctx, target_key, friend, clean_paths);
+    }
+
+    unsafe fn start_ipc_host_file_push(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_key: String,
+        target_client_name: String,
+        paths: Vec<PathBuf>,
+    ) {
+        {
+            let st = ctx.state.borrow();
+            if st.ipc_file_push_active
+                || st
+                    .card_transfers
+                    .get(&target_key)
+                    .is_some_and(|tx| tx.vm.active)
+            {
+                set_home_feedback(
+                    ctx,
+                    tr("Trasferimento già in corso su questo dispositivo.").to_owned(),
+                    false,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+        }
+        let path_strings: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.to_str().map(ToOwned::to_owned))
+            .collect();
+        if path_strings.is_empty() {
+            set_home_feedback(ctx, tr("File non valido o non accessibile.").to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        let filename_label = summarize_paths_label(&paths);
+        crate::service::clear_host_file_push_status(&ctx.config.config_dir);
+        let req = HostFilePushRequest {
+            target_client_name: target_client_name.clone(),
+            paths: path_strings,
+        };
+        match crate::service::write_host_file_push_request(&ctx.config.config_dir, &req) {
+            Ok(()) => {
+                let mut st = ctx.state.borrow_mut();
+                st.ipc_file_push_active = true;
+                st.ipc_file_push_target_key = Some(target_key.clone());
+                st.ipc_file_push_started_at = Some(Instant::now());
+                st.ipc_file_push_cancel_at = None;
+                st.card_transfers.insert(
+                    target_key,
+                    CardTransferState {
+                        is_ipc_host_push: true,
+                        vm: CardTransferVm {
+                            active: true,
+                            filename: filename_label,
+                            progress_01: 0.0,
+                            detail: tr("Invio in corso…").to_owned(),
+                            completed: false,
+                            failed: false,
+                        },
+                        clear_at: None,
+                    },
+                );
+            }
+            Err(err) => {
+                set_home_feedback(ctx, err, true);
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn spawn_headless_card_file_push(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        target_key: String,
+        friend: FriendEntry,
+        paths: Vec<PathBuf>,
+    ) {
+        {
+            let st = ctx.state.borrow();
+            if st
+                .card_transfers
+                .get(&target_key)
+                .is_some_and(|tx| tx.vm.active)
+            {
+                set_home_feedback(
+                    ctx,
+                    tr("Trasferimento già in corso su questo dispositivo.").to_owned(),
+                    false,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = ctx.card_transfer_cancels.lock() {
+            map.insert(target_key.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let filename_label = summarize_paths_label(&paths);
+        let local_name = ctx.state.borrow().live.device_name.clone();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.card_transfers.insert(
+                target_key.clone(),
+                CardTransferState {
+                    is_ipc_host_push: false,
+                    vm: CardTransferVm {
+                        active: true,
+                        filename: filename_label.clone(),
+                        progress_01: 0.0,
+                        detail: tr("Connessione…").to_owned(),
+                        completed: false,
+                        failed: false,
+                    },
+                    clear_at: None,
+                },
+            );
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let updates = Arc::clone(&ctx.card_transfer_updates);
+        let cancels = Arc::clone(&ctx.card_transfer_cancels);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let global_shutdown = Arc::clone(&ctx.config.shutdown);
+
+        let push_update = move |upd: CardTransferUpdate| {
+            if let Ok(mut list) = updates.lock() {
+                // Coalesce pending non-terminal progress updates for the same card key.
+                if upd.vm.active {
+                    if let Some(existing) = list
+                        .iter_mut()
+                        .rev()
+                        .find(|u| u.target_key == upd.target_key && u.vm.active)
+                    {
+                        *existing = upd;
+                        let _ = post_message_if_alive(
+                            &hwnd_slot,
+                            hwnd_raw,
+                            WM_VELOX_CARD_TRANSFER_UPDATE,
+                        );
+                        return;
+                    }
+                }
+                list.push(upd);
+            }
+            let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_CARD_TRANSFER_UPDATE);
+        };
+
+        let fallback_key = target_key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("velox-card-quic-push".to_owned())
+            .spawn(move || {
+                struct CancelMapGuard {
+                    map: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+                    key: String,
+                }
+                impl Drop for CancelMapGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.map.lock() {
+                            g.remove(&self.key);
+                        }
+                    }
+                }
+                let _cancel_cleanup = CancelMapGuard {
+                    map: cancels,
+                    key: target_key.clone(),
+                };
+
+                let emit_fail = |detail: String, toast: String| {
+                    push_update(CardTransferUpdate {
+                        target_key: target_key.clone(),
+                        vm: CardTransferVm {
+                            active: false,
+                            filename: filename_label.clone(),
+                            progress_01: 0.0,
+                            detail,
+                            completed: false,
+                            failed: true,
+                        },
+                        feedback: Some((toast, true)),
+                    });
+                };
+
+                let bundle = match scan_card_drop_paths(&paths) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        emit_fail(
+                            tr("Invio non riuscito").to_owned(),
+                            format!("{}: {err}", tr("File non valido o non accessibile.")),
+                        );
+                        return;
+                    }
+                };
+                let safe_root = sanitize_transfer_root_name(&bundle.root_name);
+                let total_files = u32::try_from(bundle.files.len()).unwrap_or(u32::MAX);
+                let total_bytes = bundle.total_bytes;
+
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    emit_fail(
+                        tr("Invio non riuscito").to_owned(),
+                        tr("Invio non riuscito").to_owned(),
+                    );
+                    return;
+                };
+
+                let result: Result<(), String> = rt.block_on(async {
+                    let candidates = crate::kvm::ordered_kvm_candidate_addrs(&friend);
+                    if candidates.is_empty() {
+                        return Err(tr("Nessun indirizzo disponibile per questo dispositivo.").to_owned());
+                    }
+
+                    let hello = ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Windows,
+                        client_name: local_name.clone(),
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 30,
+                        pairing_code: Some(friend.friend_secret.clone()),
+                    };
+
+                    let mut connected: Option<(
+                        QuicClientSession,
+                        tokio::sync::mpsc::Receiver<ClientEvent>,
+                    )> = None;
+                    let mut last_err = tr("Dispositivo non raggiungibile: verifica che Velox sia aperto.").to_owned();
+                    for (_, raw_addr) in candidates {
+                        if cancel_flag.load(Ordering::Acquire)
+                            || global_shutdown.load(Ordering::Acquire)
+                        {
+                            return Err(tr("Invio annullato").to_owned());
+                        }
+                        let resolved: Vec<std::net::SocketAddr> =
+                            match raw_addr.parse::<std::net::SocketAddr>() {
+                                Ok(sa) => vec![sa],
+                                Err(_) => match tokio::net::lookup_host(&raw_addr).await {
+                                    Ok(it) => it.collect(),
+                                    Err(e) => {
+                                        last_err = e.to_string();
+                                        continue;
+                                    }
+                                },
+                            };
+                        for addr in resolved {
+                            if cancel_flag.load(Ordering::Acquire)
+                                || global_shutdown.load(Ordering::Acquire)
+                            {
+                                return Err(tr("Invio annullato").to_owned());
+                            }
+                            match QuicClientSession::connect_with_options(
+                                None,
+                                addr,
+                                Some(&friend.cert_sha256),
+                                hello.clone(),
+                                QualityProfile::Balanced,
+                                Duration::from_secs(6),
+                            )
+                            .await
+                            {
+                                Ok((session, events)) => {
+                                    // Headless 0% GPU: disable video capture & audio on remote host immediately.
+                                    let _ = session.set_kvm_only_mode(true);
+                                    let _ = session.set_audio_mute(true);
+                                    connected = Some((session, events));
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_err = summarize_client_failure(&err.to_string());
+                                }
+                            }
+                        }
+                        if connected.is_some() {
+                            break;
+                        }
+                    }
+
+                    let Some((session, mut events)) = connected else {
+                        return Err(last_err);
+                    };
+                    let session = Arc::new(session);
+
+                    // Drain control/events channel cleanly without dropping it, and honor remote
+                    // `FileTransferV2(Cancel)` immediately.
+                    let remote_cancel_flag = Arc::clone(&cancel_flag);
+                    let events_drain_task = tokio::spawn(async move {
+                        while let Some(ev) = events.recv().await {
+                            if let ClientEvent::FileTransferV2(ctrl) = ev {
+                                if ctrl.action == AetherFileTransferAction::Cancel {
+                                    remote_cancel_flag.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                    let transfer_id = generate_transfer_id();
+                    let transfer_id_str = format!("card-{transfer_id:x}");
+
+                    let offer_ctrl = AetherFileTransferControl {
+                        schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                        transfer_id: transfer_id_str.clone(),
+                        action: AetherFileTransferAction::Offer,
+                        root_name: safe_root.clone(),
+                        total_files,
+                        total_bytes,
+                        transferred_bytes: 0,
+                        sha256_hex: None,
+                    };
+                    if offer_ctrl.validate().is_ok() {
+                        let _ = session.send_file_transfer_v2(offer_ctrl).await;
+                    }
+
+                    let last_pct = Arc::new(std::sync::atomic::AtomicU8::new(255));
+                    let last_v2_bucket = Arc::new(std::sync::atomic::AtomicU8::new(0));
+                    let rt_handle = tokio::runtime::Handle::current();
+                    let cb_session = Arc::clone(&session);
+                    let cb_xfer_id = transfer_id_str.clone();
+                    let cb_root = safe_root.clone();
+                    let cb_updates = push_update.clone();
+                    let cb_key = target_key.clone();
+                    let cb_fname = filename_label.clone();
+                    let progress_cb: velox_core::file_sync::ProgressCallback =
+                        Arc::new(move |prog: FileTransferProgress| {
+                            let frac = if prog.total_bytes > 0 {
+                                ((prog.bytes_done as f64) / (prog.total_bytes as f64))
+                                    .clamp(0.0, 1.0) as f32
+                            } else if prog.total_files > 0 {
+                                ((prog.files_done as f32) / (prog.total_files as f32))
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                            if last_pct.swap(pct, Ordering::AcqRel) == pct {
+                                return;
+                            }
+                            let bucket = pct / 10;
+                            if bucket > 0
+                                && bucket < 10
+                                && last_v2_bucket.swap(bucket, Ordering::AcqRel) != bucket
+                            {
+                                let clamped_sent = if total_bytes > 0 {
+                                    prog.bytes_done.min(total_bytes)
+                                } else {
+                                    prog.bytes_done
+                                };
+                                let prog_ctrl = AetherFileTransferControl {
+                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                    transfer_id: cb_xfer_id.clone(),
+                                    action: AetherFileTransferAction::Progress,
+                                    root_name: cb_root.clone(),
+                                    total_files,
+                                    total_bytes,
+                                    transferred_bytes: clamped_sent,
+                                    sha256_hex: None,
+                                };
+                                if prog_ctrl.validate().is_ok() {
+                                    let sess = Arc::clone(&cb_session);
+                                    rt_handle.spawn(async move {
+                                        let _ = sess.send_file_transfer_v2(prog_ctrl).await;
+                                    });
+                                }
+                            }
+                            let detail = if prog.total_bytes > 0 {
+                                format!(
+                                    "{pct}% · {} / {}",
+                                    format_compact_bytes(prog.bytes_done),
+                                    format_compact_bytes(prog.total_bytes)
+                                )
+                            } else {
+                                format!("{pct}%")
+                            };
+                            cb_updates(CardTransferUpdate {
+                                target_key: cb_key.clone(),
+                                vm: CardTransferVm {
+                                    active: true,
+                                    filename: cb_fname.clone(),
+                                    progress_01: frac,
+                                    detail,
+                                    completed: false,
+                                    failed: false,
+                                },
+                                feedback: None,
+                            });
+                        });
+
+                    let (send, recv) = match session.open_file_transfer_stream().await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            events_drain_task.abort();
+                            session.disconnect("card_file_transfer_error");
+                            return Err(summarize_client_failure(&e.to_string()));
+                        }
+                    };
+
+                    let push_res = match send_push_stream(
+                        send,
+                        recv,
+                        transfer_id,
+                        &bundle,
+                        true,
+                        false,
+                        Some(Arc::clone(&cancel_flag)),
+                        Some(Arc::clone(&progress_cb)),
+                    )
+                    .await
+                    {
+                        Err(FileSyncError::ResumeHandshakeUnsupported) => {
+                            let (send2, recv2) = match session.open_file_transfer_stream().await {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    events_drain_task.abort();
+                                    session.disconnect("card_file_transfer_error");
+                                    return Err(summarize_client_failure(&e.to_string()));
+                                }
+                            };
+                            send_push_stream_legacy(
+                                send2,
+                                recv2,
+                                transfer_id,
+                                &bundle,
+                                true,
+                                false,
+                                Some(Arc::clone(&cancel_flag)),
+                                Some(progress_cb),
+                                None,
+                            )
+                            .await
+                        }
+                        other => other,
+                    };
+
+                    match push_res {
+                        Ok(_ack) => {
+                            let done_ctrl = AetherFileTransferControl {
+                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                transfer_id: transfer_id_str,
+                                action: AetherFileTransferAction::Completed,
+                                root_name: safe_root,
+                                total_files,
+                                total_bytes,
+                                transferred_bytes: total_bytes,
+                                sha256_hex: None,
+                            };
+                            if done_ctrl.validate().is_ok() {
+                                let _ = session.send_file_transfer_v2(done_ctrl).await;
+                                tokio::time::sleep(Duration::from_millis(65)).await;
+                            }
+                            events_drain_task.abort();
+                            session.disconnect("card_file_transfer_done");
+                            Ok(())
+                        }
+                        Err(FileSyncError::Cancelled) => {
+                            let cancel_ctrl = AetherFileTransferControl {
+                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                transfer_id: transfer_id_str,
+                                action: AetherFileTransferAction::Cancel,
+                                root_name: safe_root,
+                                total_files,
+                                total_bytes,
+                                transferred_bytes: 0,
+                                sha256_hex: None,
+                            };
+                            if cancel_ctrl.validate().is_ok() {
+                                let _ = session.send_file_transfer_v2(cancel_ctrl).await;
+                                tokio::time::sleep(Duration::from_millis(65)).await;
+                            }
+                            events_drain_task.abort();
+                            session.disconnect("card_file_transfer_cancelled");
+                            Err(tr("Invio annullato").to_owned())
+                        }
+                        Err(err) => {
+                            events_drain_task.abort();
+                            session.disconnect("card_file_transfer_error");
+                            Err(err.to_string())
+                        }
+                    }
+                });
+
+                match result {
+                    Ok(()) => {
+                        push_update(CardTransferUpdate {
+                            target_key,
+                            vm: CardTransferVm {
+                                active: false,
+                                filename: filename_label,
+                                progress_01: 1.0,
+                                detail: tr("✓ Inviato").to_owned(),
+                                completed: true,
+                                failed: false,
+                            },
+                            feedback: None,
+                        });
+                    }
+                    Err(err) => {
+                        let is_cancel = cancel_flag.load(Ordering::Acquire)
+                            || err == tr("Invio annullato");
+                        let detail = if is_cancel {
+                            tr("Invio annullato").to_owned()
+                        } else {
+                            tr("Invio non riuscito").to_owned()
+                        };
+                        emit_fail(detail, err);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut map) = ctx.card_transfer_cancels.lock() {
+                map.remove(&fallback_key);
+            }
+            ctx.state.borrow_mut().card_transfers.remove(&fallback_key);
+            set_home_feedback(ctx, tr("Invio non riuscito").to_owned(), true);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    /// Handles `WM_DROPFILES` on the Dashboard window (UIPI-safe from Explorer).
+    unsafe fn handle_dashboard_drop_files(hwnd: HWND, ctx: &DashboardContext, wparam: WPARAM) {
+        let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+        if hdrop.is_invalid() {
+            return;
+        }
+        let _drop_guard = DropHandleGuard(hdrop);
+
+        // Block drops while any modal dialog or incoming connection approval prompt is active.
+        if ctx.modal_open.get() || ctx.state.borrow().pending_approval.is_some() {
+            return;
+        }
+
+        let mut pt = POINT::default();
+        let _ = DragQueryPoint(hdrop, &mut pt);
+        let dpi = ctx.dpi.get().max(96);
+        let scale = 96.0 / (dpi as f32);
+        let dip_x = (pt.x as f32) * scale;
+        let dip_y = (pt.y as f32) * scale;
+
+        let count = DragQueryFileW(hdrop, u32::MAX, None) as usize;
+        if count == 0 {
+            return;
+        }
+        let capped = count.min(MAX_CARD_DROP_PATHS);
+        let mut paths = Vec::with_capacity(capped);
+        for idx in 0..capped {
+            let needed = DragQueryFileW(hdrop, idx as u32, None) as usize;
+            if needed == 0 || needed > 4096 {
+                continue;
+            }
+            let mut buf = vec![0u16; needed + 1];
+            let written = DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) as usize;
+            if written > 0 && written <= buf.len() && !buf[..written].contains(&0) {
+                let os = std::ffi::OsString::from_wide(&buf[..written]);
+                let path = PathBuf::from(os);
+                if !path.as_os_str().is_empty() {
+                    paths.push(path);
+                }
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+
+        let has_active_session = current_active_client_name(ctx).is_some();
+        let hit_combo_entry: Option<ComboEntry> = {
+            let st = ctx.state.borrow();
+            if st.active_view == NavView::Home
+                && st.pending_approval.is_none()
+                && !ctx.modal_open.get()
+            {
+                let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                let own_tag = st
+                    .live
+                    .user_tag
+                    .clone()
+                    .or_else(|| st.settings.current_user_tag());
+                let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+                let has_tag_cta = !has_universal
+                    && resolve_direct_tag_search_cta(
+                        &st.search_query,
+                        &st.combo_items,
+                        own_tag.as_deref(),
+                    )
+                    .is_some_and(|cand| {
+                        !st.cloud_search_results
+                            .iter()
+                            .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
+                    });
+                let cloud_count = if has_universal {
+                    0
+                } else {
+                    st.cloud_search_results.len()
+                };
+                let cloud_loading = st.cloud_search_loading && !has_universal;
+                let has_search_empty_notice = !st.search_query.trim().is_empty()
+                    && cards.is_empty()
+                    && !has_universal
+                    && cloud_count == 0
+                    && !cloud_loading
+                    && !has_tag_cta;
+                let metrics = HomeScrollMetrics {
+                    canvas_w: st.canvas_w,
+                    canvas_h: st.canvas_h,
+                    has_active_session,
+                    has_universal_cta: has_universal,
+                    pending_friend_count: st.pending_cloud_requests.len(),
+                    cloud_search_count: cloud_count,
+                    cloud_search_loading: cloud_loading,
+                    has_tag_cta,
+                    card_count: cards.len(),
+                    has_search_empty_notice,
+                };
+                let card_indices: Vec<usize> = cards.iter().map(|c| c.index).collect();
+                device_card_index_at_point(metrics, st.grid_scroll_y, &card_indices, dip_x, dip_y)
+                    .and_then(|idx| st.combo_items.get(idx).cloned())
+            } else {
+                None
+            }
+        };
+
+        if let Some(entry) = hit_combo_entry {
+            start_card_file_transfer(hwnd, ctx, entry, paths);
+            return;
+        }
+
+        // Fallback: if dropped outside a card while exactly 1 remote client is connected, send to it!
+        let (active_count, active_names) = current_active_clients(ctx);
+        if active_count == 1 {
+            if let Some(client_name) = active_names.into_iter().next() {
+                let matching_entry = {
+                    let st = ctx.state.borrow();
+                    st.combo_items.iter().find(|item| match item {
+                        ComboEntry::RemoteFriend { entry, .. } => {
+                            entry.name.trim().eq_ignore_ascii_case(client_name.trim())
+                        }
+                        ComboEntry::DiscoveredPeer(p) => {
+                            p.name.trim().eq_ignore_ascii_case(client_name.trim())
+                        }
+                        ComboEntry::TailscalePeer(p) => {
+                            p.name.trim().eq_ignore_ascii_case(client_name.trim())
+                        }
+                        ComboEntry::LocalInvite { .. } => false,
+                    })
+                    .cloned()
+                };
+                let key = matching_entry
+                    .as_ref()
+                    .map(card_transfer_key_for_combo)
+                    .unwrap_or_else(|| card_transfer_key_for_name(&client_name));
+                start_ipc_host_file_push(hwnd, ctx, key, client_name, paths);
+                return;
+            }
+        }
+
+        set_active_view_feedback(
+            ctx,
+            tr("Trascina il file sopra la card di un dispositivo online").to_owned(),
+            false,
+        );
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     fn post_message_if_alive(hwnd_slot: &AtomicIsize, hwnd_raw: isize, msg: u32) -> bool {
@@ -5551,7 +6891,7 @@ mod platform {
                 match generate_friend_secret() {
                     Ok(strong_key) => {
                         set_window_text(mctx.edit_primary, &strong_key);
-                        let copied = write_clipboard_text(&strong_key);
+                        let copied = write_sensitive_clipboard_text_safe(&strong_key);
                         if let Some(cb) = mctx.on_access_key_saved {
                             match cb(Some(strong_key.clone())) {
                                 Ok(true) => {
@@ -5595,7 +6935,7 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             ModalHit::CopyPin => {
-                let ok = write_clipboard_text(&mctx.pairing_pin);
+                let ok = write_sensitive_clipboard_text_safe(&mctx.pairing_pin);
                 mctx.state.borrow_mut().feedback = (
                     if ok {
                         pick(
@@ -5610,7 +6950,7 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             ModalHit::CopyPrimaryLink => {
-                let ok = write_clipboard_text(&mctx.primary_link);
+                let ok = write_sensitive_clipboard_text_safe(&mctx.primary_link);
                 mctx.state.borrow_mut().feedback = (
                     if ok {
                         tr("Link rapido copiato negli appunti!").to_owned()
@@ -6463,8 +7803,16 @@ mod platform {
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow_margins);
             }
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_VELOX_SHOW_DASHBOARD, MSGFLT_ALLOW, None);
+            // UIPI-safe Drag & Drop: allow Medium-integrity Explorer drops into Admin Velox.exe.
+            DragAcceptFiles(hwnd, true);
+            const WM_COPYGLOBALDATA: u32 = 0x0049;
+            for msg in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+            }
             active
         };
+        // Event-driven OS clipboard listener (0% CPU at idle; cleaned up in WM_DESTROY).
+        let clipboard_listener_registered = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let gdi = DashboardGdi::new(dpi);
@@ -6621,6 +7969,7 @@ mod platform {
             config,
             dpi: Cell::new(dpi),
             dwm_backdrop_active,
+            clipboard_listener_registered: Cell::new(clipboard_listener_registered),
             hinstance,
             edit_search,
             hwnd_slot: Arc::clone(&hwnd_slot),
@@ -6643,6 +7992,13 @@ mod platform {
             code_connect_in_flight,
             code_connect_result,
             cloud_registered_target: Arc::new(Mutex::new(None)),
+            card_transfer_updates: Arc::new(Mutex::new(Vec::new())),
+            card_transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
+            file_picker_in_flight: Arc::new(AtomicBool::new(false)),
+            card_picker_result: Arc::new(Mutex::new(None)),
+            now_playing_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            now_playing_enabled: Arc::new(AtomicBool::new(false)),
+            last_published_now_playing: Arc::new(Mutex::new((None, None))),
             gdi: RefCell::new(gdi),
             d2d: RefCell::new(d2d),
             hits: RefCell::new(Vec::new()),
@@ -6680,6 +8036,20 @@ mod platform {
                 )
                 .to_owned(),
                 grid_scroll_y: 0.0,
+                clipboard_history: ClipboardHistory::new(),
+                clipboard_scroll_y: 0.0,
+                clipboard_feedback: String::new(),
+                clipboard_feedback_is_err: false,
+                last_clipboard_ipc_stamp: None,
+                last_self_copied_clip: None,
+                had_active_clients_for_clipboard: false,
+                card_transfers: HashMap::new(),
+                ipc_file_push_active: false,
+                ipc_file_push_target_key: None,
+                ipc_file_push_started_at: None,
+                ipc_file_push_cancel_at: None,
+                last_now_playing_poll: None,
+                now_playing_was_active: false,
                 settings_scroll_y: 0.0,
                 show_advanced_settings: false,
                 hovered: None,
@@ -7033,7 +8403,8 @@ mod platform {
             Some(DashboardHit::CardConnect(i))
             | Some(DashboardHit::CardWake(i))
             | Some(DashboardHit::CardMenu(i))
-            | Some(DashboardHit::CardRemove(i)) => Some(i),
+            | Some(DashboardHit::CardRemove(i))
+            | Some(DashboardHit::CancelCardTransfer(i)) => Some(i),
             _ => None,
         }
     }
@@ -7378,6 +8749,12 @@ mod platform {
             st.canvas_h,
         );
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set);
+        let max_clip = compute_clipboard_max_scroll(
+            st.clipboard_history.len(),
+            st.canvas_w,
+            st.canvas_h,
+        );
+        st.clipboard_scroll_y = st.clipboard_scroll_y.clamp(0.0, max_clip);
     }
 
     unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
@@ -7431,6 +8808,26 @@ mod platform {
             }
         } else if view == NavView::Share {
             refresh_share_qr_state(ctx);
+        } else if view == NavView::Clipboard {
+            let (active_count, _) = current_active_clients(ctx);
+            if active_count > 0 {
+                let _ = merge_clipboard_history_from_ipc(ctx, true);
+            }
+            if ctx.state.borrow().clipboard_history.is_empty() {
+                if let Some(text) = read_local_clipboard_text_safe() {
+                    if !is_sensitive_velox_clipboard_text(&text) {
+                        let mut st = ctx.state.borrow_mut();
+                        let dev = st.live.device_name.clone();
+                        let _ = st.clipboard_history.push_text_with_source(
+                            &text,
+                            false,
+                            now_unix_secs_u64(),
+                            Some(&dev),
+                        );
+                    }
+                }
+            }
+            clamp_dashboard_scrolls(ctx);
         }
         {
             let mut st = ctx.state.borrow_mut();
@@ -7530,8 +8927,23 @@ mod platform {
                 tr("Attiva Admin + UAC").to_owned()
             };
 
-            let (cards, guest_invites) =
+            let (mut cards, guest_invites) =
                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            if !st.card_transfers.is_empty() {
+                for card in &mut cards {
+                    let by_combo = st
+                        .combo_items
+                        .get(card.index)
+                        .map(card_transfer_key_for_combo)
+                        .and_then(|k| st.card_transfers.get(&k));
+                    let tx = by_combo.or_else(|| {
+                        st.card_transfers.get(&card_transfer_key_for_name(&card.title))
+                    });
+                    if let Some(state) = tx {
+                        card.transfer = Some(state.vm.clone());
+                    }
+                }
+            }
 
             let user_tag_display = live
                 .user_tag
@@ -7646,6 +9058,31 @@ mod platform {
             let qr_access_code = normalize_access_code(&live.pairing_code)
                 .unwrap_or_else(|| live.pairing_code.clone());
 
+            let clipboard_entries: Vec<ClipboardEntryVm> = st
+                .clipboard_history
+                .entries()
+                .iter()
+                .map(|entry| {
+                    let source_label = if entry.from_remote {
+                        entry
+                            .source_device
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| tr("Dispositivo remoto").to_owned())
+                    } else {
+                        tr("Questo PC").to_owned()
+                    };
+                    ClipboardEntryVm {
+                        id: entry.id,
+                        preview: entry.preview.clone(),
+                        source_label,
+                        from_remote: entry.from_remote,
+                        time_label: format_relative_clipboard_time(entry.timestamp_unix, now_unix),
+                        is_safe_url: validate_safe_http_url(&entry.text).is_ok(),
+                    }
+                })
+                .collect();
+
             DashboardRenderVm {
                 canvas_w,
                 canvas_h,
@@ -7682,6 +9119,10 @@ mod platform {
                 grid_scroll_y: st.grid_scroll_y,
                 home_feedback: home_fb,
                 home_feedback_is_err: home_fb_err,
+                clipboard_entries,
+                clipboard_scroll_y: st.clipboard_scroll_y,
+                clipboard_feedback: st.clipboard_feedback.clone(),
+                clipboard_feedback_is_err: st.clipboard_feedback_is_err,
                 show_advanced_settings: st.show_advanced_settings,
                 settings_scroll_y: st.settings_scroll_y,
                 selected_quality: st.selected_quality,
@@ -9591,7 +11032,7 @@ mod platform {
                     normalize_access_code(&st.live.pairing_code)
                         .unwrap_or_else(|| st.live.pairing_code.clone())
                 };
-                let ok = !code.trim().is_empty() && write_clipboard_text(&code);
+                let ok = !code.trim().is_empty() && write_sensitive_clipboard_text_safe(&code);
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.qr_feedback = if ok {
@@ -9619,7 +11060,7 @@ mod platform {
                 };
                 match link_res {
                     Ok(uri) => {
-                        let ok = write_clipboard_text(&uri);
+                        let ok = write_sensitive_clipboard_text_safe(&uri);
                         let mut st = ctx.state.borrow_mut();
                         st.qr_feedback = if ok {
                             tr("Link di accesso completo copiato negli appunti!").to_owned()
@@ -9693,6 +11134,177 @@ mod platform {
             }
             DashboardHit::NavSelect(view) => {
                 set_active_view(hwnd, ctx, view);
+            }
+            DashboardHit::NavClipboard => {
+                set_active_view(hwnd, ctx, NavView::Clipboard);
+            }
+            DashboardHit::ClearClipboardHistory => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.clipboard_history.clear();
+                    st.clipboard_scroll_y = 0.0;
+                    st.last_clipboard_ipc_stamp = None;
+                }
+                crate::service::clear_clipboard_history_ipc(&ctx.config.config_dir);
+                set_clipboard_feedback(ctx, tr("Cronologia appunti svuotata").to_owned(), false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::CopyClipboardEntry(id) => {
+                let text_opt = ctx
+                    .state
+                    .borrow()
+                    .clipboard_history
+                    .get_by_id(id)
+                    .map(|e| e.text.clone());
+                if let Some(text) = text_opt {
+                    ctx.state.borrow_mut().last_self_copied_clip =
+                        Some((text.clone(), Instant::now() + Duration::from_secs(2)));
+                    let ok = write_local_clipboard_text_safe(&text);
+                    if !ok {
+                        ctx.state.borrow_mut().last_self_copied_clip = None;
+                    }
+                    set_clipboard_feedback(
+                        ctx,
+                        if ok {
+                            tr("Copiato negli appunti").to_owned()
+                        } else {
+                            tr("Errore copia negli appunti.").to_owned()
+                        },
+                        !ok,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::SendClipboardEntry(id) => {
+                let (active_count, _) = current_active_clients(ctx);
+                if active_count == 0 {
+                    set_clipboard_feedback(
+                        ctx,
+                        tr("Nessun dispositivo connesso a questo PC.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let entry_opt = {
+                    let st = ctx.state.borrow();
+                    st.clipboard_history
+                        .get_by_id(id)
+                        .map(|e| (e.text.clone(), st.live.device_name.clone()))
+                };
+                if let Some((text, device_name)) = entry_opt {
+                    match crate::service::write_clipboard_push_request(
+                        &ctx.config.config_dir,
+                        &text,
+                        &device_name,
+                    ) {
+                        Ok(()) => {
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("Inviato al dispositivo").to_owned(),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "write_clipboard_push_request failed");
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("Impossibile inviare l'appunto al dispositivo.").to_owned(),
+                                true,
+                            );
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::OpenClipboardEntryUrl(id) => {
+                let text_opt = ctx
+                    .state
+                    .borrow()
+                    .clipboard_history
+                    .get_by_id(id)
+                    .map(|e| e.text.clone());
+                if let Some(text) = text_opt {
+                    match validate_safe_http_url(&text) {
+                        Ok(safe_url) => {
+                            let spawned = std::thread::Builder::new()
+                                .name("velox-open-url".to_owned())
+                                .spawn(move || {
+                                    if let Err(err) = crate::execute_remote_open_url(&safe_url) {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "execute_remote_open_url failed"
+                                        );
+                                    }
+                                });
+                            if spawned.is_ok() {
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Link aperto nel browser").to_owned(),
+                                    false,
+                                );
+                            } else {
+                                set_clipboard_feedback(
+                                    ctx,
+                                    tr("Impossibile aprire il link.").to_owned(),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            set_clipboard_feedback(
+                                ctx,
+                                tr("URL non valido o bloccato per sicurezza.").to_owned(),
+                                true,
+                            );
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::CancelCardTransfer(idx) => {
+                let matched_key = {
+                    let st = ctx.state.borrow();
+                    let by_combo = st
+                        .combo_items
+                        .get(idx)
+                        .map(card_transfer_key_for_combo)
+                        .filter(|k| st.card_transfers.contains_key(k));
+                    by_combo.or_else(|| {
+                        let name = match st.combo_items.get(idx) {
+                            Some(ComboEntry::RemoteFriend { entry, .. })
+                            | Some(ComboEntry::LocalInvite { entry }) => Some(entry.name.as_str()),
+                            Some(ComboEntry::DiscoveredPeer(p)) => Some(p.name.as_str()),
+                            Some(ComboEntry::TailscalePeer(p)) => Some(p.name.as_str()),
+                            None => None,
+                        }?;
+                        let k = card_transfer_key_for_name(name);
+                        st.card_transfers.contains_key(&k).then_some(k)
+                    })
+                };
+                if let Some(key) = matched_key {
+                    let is_ipc = {
+                        let mut st = ctx.state.borrow_mut();
+                        let ipc = if let Some(tx) = st.card_transfers.get_mut(&key) {
+                            tx.vm.detail = tr("Annullamento…").to_owned();
+                            tx.is_ipc_host_push
+                        } else {
+                            false
+                        };
+                        if ipc {
+                            st.ipc_file_push_cancel_at = Some(Instant::now());
+                        }
+                        ipc
+                    };
+                    if is_ipc {
+                        crate::service::signal_host_file_push_cancel();
+                    } else if let Ok(map) = ctx.card_transfer_cancels.lock() {
+                        if let Some(flag) = map.get(&key) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             DashboardHit::FocusSearch => {
                 focus_search_edit(hwnd, ctx);
@@ -10475,7 +12087,7 @@ mod platform {
                     });
                     match result {
                         Ok((uri, guest)) => {
-                            let copied = write_clipboard_text(&uri);
+                            let copied = write_sensitive_clipboard_text_safe(&uri);
                             rebuild_combo_from_store(ctx);
                             set_active_view_feedback(
                                 ctx,
@@ -11015,6 +12627,7 @@ mod platform {
         const CMD_CARD_WAKE: usize = 2;
         const CMD_CARD_RENAME: usize = 3;
         const CMD_CARD_REMOVE: usize = 4;
+        const CMD_CARD_SEND_FILES: usize = 5;
 
         let chosen_cmd = {
             let Some(_modal_guard) =
@@ -11040,6 +12653,16 @@ mod platform {
                 CMD_CARD_PRIMARY,
                 PCWSTR::from_raw(lbl_primary.as_ptr()),
             );
+
+            if is_connected || card.online {
+                let lbl_send = encode_wide_null(tr("Invia file…"));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_CARD_SEND_FILES,
+                    PCWSTR::from_raw(lbl_send.as_ptr()),
+                );
+            }
 
             if !is_connected && !card.online && card.can_wake {
                 let lbl_wake = encode_wide_null(tr("Accendi (WoL)"));
@@ -11106,6 +12729,34 @@ mod platform {
                     }
                 } else {
                     connect_combo_entry(hwnd, ctx, combo_snapshot);
+                }
+            }
+            CMD_CARD_SEND_FILES => {
+                if !ctx.file_picker_in_flight.swap(true, Ordering::AcqRel) {
+                    let picker_flag = Arc::clone(&ctx.file_picker_in_flight);
+                    let picker_slot = Arc::clone(&ctx.card_picker_result);
+                    let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let spawned = std::thread::Builder::new()
+                        .name("velox-card-file-picker".to_owned())
+                        .spawn(move || {
+                            let picked =
+                                velox_client_windows::file_dialog::pick_files_to_send(HWND::default());
+                            if !picked.is_empty() {
+                                if let Ok(mut slot) = picker_slot.lock() {
+                                    *slot = Some((combo_snapshot, picked));
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_CARD_FILES_PICKED,
+                                );
+                            }
+                            picker_flag.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        ctx.file_picker_in_flight.store(false, Ordering::Release);
+                    }
                 }
             }
             CMD_CARD_WAKE => {
@@ -11526,6 +13177,106 @@ mod platform {
                 }
                 LRESULT(0)
             }
+            WM_VELOX_CARD_TRANSFER_UPDATE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let batch: Vec<CardTransferUpdate> = ctx
+                        .card_transfer_updates
+                        .lock()
+                        .ok()
+                        .map(|mut list| std::mem::take(&mut *list))
+                        .unwrap_or_default();
+                    let mut last_fb: Option<(String, bool)> = None;
+                    if !batch.is_empty() {
+                        let now = Instant::now();
+                        let mut st = ctx.state.borrow_mut();
+                        for upd in batch {
+                            let clear_at = if !upd.vm.active && (upd.vm.completed || upd.vm.failed)
+                            {
+                                Some(now + Duration::from_secs(CARD_TRANSFER_BADGE_CLEAR_SECS))
+                            } else {
+                                None
+                            };
+                            if let Some(fb) = upd.feedback {
+                                last_fb = Some(fb);
+                            }
+                            st.card_transfers.insert(
+                                upd.target_key,
+                                CardTransferState {
+                                    is_ipc_host_push: false,
+                                    vm: upd.vm,
+                                    clear_at,
+                                },
+                            );
+                        }
+                    }
+                    if let Some((msg, is_err)) = last_fb {
+                        set_home_feedback(ctx, msg, is_err);
+                    }
+                    if is_window_visible_and_active(hwnd) {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_CARD_FILES_PICKED => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some((entry, paths)) = ctx
+                        .card_picker_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        start_card_file_transfer(hwnd, ctx, entry, paths);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                if !ptr.is_null() {
+                    handle_dashboard_drop_files(hwnd, &*ptr, wparam);
+                }
+                LRESULT(0)
+            }
+            WM_CLIPBOARDUPDATE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(text) = read_local_clipboard_text_safe() {
+                        if !is_sensitive_velox_clipboard_text(&text) {
+                            let should_repaint = {
+                                let mut st = ctx.state.borrow_mut();
+                                let is_self_copy_echo = st
+                                    .last_self_copied_clip
+                                    .as_ref()
+                                    .is_some_and(|(copied, until)| {
+                                        Instant::now() <= *until && copied == &text
+                                    });
+                                if is_self_copy_echo {
+                                    st.last_self_copied_clip = None;
+                                    false
+                                } else {
+                                    let dev = st.live.device_name.clone();
+                                    let added = st
+                                        .clipboard_history
+                                        .push_text_with_source(
+                                            &text,
+                                            false,
+                                            now_unix_secs_u64(),
+                                            Some(&dev),
+                                        )
+                                        .is_some();
+                                    added && st.active_view == NavView::Clipboard
+                                }
+                            };
+                            if should_repaint && is_window_visible_and_active(hwnd) {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_UI_ANIM_ID && !ptr.is_null() {
                     let ctx = &*ptr;
@@ -11586,6 +13337,10 @@ mod platform {
                         if do_badge_sync {
                             sync_live_status_from_sources(ctx);
                         }
+                        let (active_client_count, _) = current_active_clients(ctx);
+                        tick_now_playing_publisher(ctx, active_client_count);
+                        let _ = sync_clipboard_session_lifecycle(ctx, active_client_count);
+                        let _ = tick_card_transfers_and_ipc_status(ctx);
                     } else {
                         let (just_restored, due_periodic) = {
                             let mut st = ctx.state.borrow_mut();
@@ -11607,10 +13362,16 @@ mod platform {
                             }
                         };
                         let live_dirty = sync_live_status_from_sources(ctx);
+                        let (active_client_count, _) = current_active_clients(ctx);
+                        tick_now_playing_publisher(ctx, active_client_count);
+                        let clip_dirty = sync_clipboard_session_lifecycle(ctx, active_client_count)
+                            && ctx.state.borrow().active_view == NavView::Clipboard;
+                        let tx_dirty = tick_card_transfers_and_ipc_status(ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         ensure_ui_anim_timer(hwnd, ctx);
                         let has_approval_countdown = ctx.state.borrow().pending_approval.is_some();
-                        if just_restored || live_dirty || has_approval_countdown {
+                        if just_restored || live_dirty || clip_dirty || tx_dirty || has_approval_countdown
+                        {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         if just_restored || due_periodic {
@@ -12039,6 +13800,25 @@ mod platform {
                             } else {
                                 false
                             }
+                        } else if st.active_view == NavView::Clipboard {
+                            let max_scroll = compute_clipboard_max_scroll(
+                                st.clipboard_history.len(),
+                                st.canvas_w,
+                                st.canvas_h,
+                            );
+                            if max_scroll > 0.0 {
+                                let base = st.clipboard_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
+                                let ch = (next - st.clipboard_scroll_y).abs() > 0.5;
+                                st.clipboard_scroll_y = next;
+                                ch
+                            } else if st.clipboard_scroll_y > 0.0 {
+                                st.clipboard_scroll_y = 0.0;
+                                true
+                            } else {
+                                false
+                            }
                         } else if st.active_view == NavView::Settings {
                             let (_, guests) =
                                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
@@ -12142,7 +13922,7 @@ mod platform {
                                     .clone()
                                     .unwrap_or_else(|| st.live.pairing_uri.clone())
                             };
-                            let ok = write_clipboard_text(&uri);
+                            let ok = write_sensitive_clipboard_text_safe(&uri);
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
@@ -12157,7 +13937,7 @@ mod platform {
                         CMD_COPY_LAN_URI => {
                             sync_live_status_from_sources(ctx);
                             let uri = ctx.state.borrow().live.pairing_uri.clone();
-                            let ok = write_clipboard_text(&uri);
+                            let ok = write_sensitive_clipboard_text_safe(&uri);
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
@@ -12172,7 +13952,7 @@ mod platform {
                         CMD_COPY_PIN => {
                             sync_live_status_from_sources(ctx);
                             let pin = ctx.state.borrow().live.pairing_code.clone();
-                            let ok = write_clipboard_text(&pin);
+                            let ok = write_sensitive_clipboard_text_safe(&pin);
                             set_active_view_feedback(
                                 ctx,
                                 if ok {
@@ -12217,8 +13997,24 @@ mod platform {
                 let _ = KillTimer(hwnd, TIMER_LIVE_STATUS_ID);
                 let _ = KillTimer(hwnd, TIMER_CLOUD_SEARCH_ID);
                 let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
+                DragAcceptFiles(hwnd, false);
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    if ctx.clipboard_listener_registered.replace(false) {
+                        let _ = RemoveClipboardFormatListener(hwnd);
+                    }
+                    ctx.now_playing_enabled.store(false, Ordering::Release);
+                    if ctx.state.borrow().now_playing_was_active {
+                        let _ = crate::service::write_now_playing_ipc(&ctx.config.config_dir, None);
+                    }
+                    if ctx.state.borrow().ipc_file_push_active {
+                        crate::service::signal_host_file_push_cancel();
+                    }
+                    if let Ok(map) = ctx.card_transfer_cancels.lock() {
+                        for flag in map.values() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
                     cancel_pending_approval_if_open(ctx);
                     ctx.kvm_controller.borrow_mut().take();
                     ctx.kvm_active_key.borrow_mut().take();
@@ -13509,6 +15305,7 @@ mod platform {
                     saved: true,
                     can_wake: false,
                     latency_ms: None,
+                    transfer: None,
                 },
                 super::DeviceCardVm {
                     index: 3,
@@ -13518,6 +15315,7 @@ mod platform {
                     saved: true,
                     can_wake: false,
                     latency_ms: Some(4),
+                    transfer: None,
                 },
             ];
             assert_eq!(super::select_top_search_card_index(&cards), Some(3));
@@ -13585,6 +15383,114 @@ mod platform {
                 super::resolve_valid_kvm_target_id(Some("VLX-9999-DELETED"), &[]),
                 None
             );
+        }
+
+        #[test]
+        fn sprint2_card_transfer_and_clipboard_format_helpers_are_safe() {
+            assert_eq!(super::format_compact_bytes(512), "512 B");
+            assert_eq!(super::format_compact_bytes(4_096), "4 KB");
+            assert_eq!(super::format_compact_bytes(18 * 1024 * 1024), "18.0 MB");
+            assert_eq!(super::format_compact_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+
+            assert_eq!(super::sanitize_transfer_root_name("../evil\\:name\u{202E}.zip"), "evilname.zip");
+            assert_eq!(super::sanitize_transfer_root_name("   ...  "), "files");
+
+            let one = vec![std::path::PathBuf::from(r"C:\Users\Alice\report.pdf")];
+            assert_eq!(super::summarize_paths_label(&one), "report.pdf");
+            let many = vec![
+                std::path::PathBuf::from(r"C:\Users\Alice\report.pdf"),
+                std::path::PathBuf::from(r"C:\Users\Alice\slides.pptx"),
+                std::path::PathBuf::from(r"C:\Users\Alice\notes.txt"),
+            ];
+            assert_eq!(super::summarize_paths_label(&many), "report.pdf (+2)");
+
+            assert!(matches!(
+                super::format_relative_clipboard_time(1000, 1000).as_str(),
+                "ora" | "now"
+            ));
+            assert!(matches!(
+                super::format_relative_clipboard_time(1000, 1030).as_str(),
+                "ora" | "now"
+            ));
+            assert!(matches!(
+                super::format_relative_clipboard_time(1000, 1180).as_str(),
+                "3m fa" | "3m ago"
+            ));
+            assert!(matches!(
+                super::format_relative_clipboard_time(1000, 8200).as_str(),
+                "2h fa" | "2h ago"
+            ));
+            assert!(matches!(
+                super::format_relative_clipboard_time(1000, 1000 + 172_800).as_str(),
+                "2g fa" | "2d ago"
+            ));
+
+            let f = FriendEntry {
+                velox_id: "VLX-ABCD-1234".to_owned(),
+                user_tag: None,
+                name: "Gaming-PC".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            assert_eq!(
+                super::card_transfer_key_for_combo(&ComboEntry::RemoteFriend {
+                    entry: f,
+                    online: true,
+                }),
+                "id:vlx-abcd-1234"
+            );
+            assert_eq!(
+                super::card_transfer_key_for_name("  Pixel 9  "),
+                "name:pixel 9"
+            );
+
+            // Defense-in-depth sensitive Velox URI clipboard filter.
+            assert!(super::is_sensitive_velox_clipboard_text(
+                "  VELOX://PAIR?host=1.2.3.4&pin=123456 "
+            ));
+            assert!(super::is_sensitive_velox_clipboard_text(
+                "velox://friend?id=VLX-1234-5678&secret=AAAA"
+            ));
+            assert!(!super::is_sensitive_velox_clipboard_text(
+                "https://velox.app/docs"
+            ));
+
+            // Remote clipboard purge on disconnect retains local clips in order.
+            let mut hist = velox_core::clipboard_history::ClipboardHistory::new();
+            hist.push_text_with_source("local-1", false, 100, Some("PC"));
+            hist.push_text_with_source("remote-1", true, 101, Some("Pixel 9"));
+            hist.push_text_with_source("local-2", false, 102, Some("PC"));
+            hist.push_text_with_source("remote-2", true, 103, Some("Pixel 9"));
+            assert!(super::retain_local_clipboard_entries(&mut hist));
+            assert!(!super::retain_local_clipboard_entries(&mut hist));
+            assert_eq!(hist.len(), 2);
+            assert_eq!(hist.entries()[0].text, "local-2");
+            assert_eq!(hist.entries()[1].text, "local-1");
+            assert!(hist.entries().iter().all(|e| !e.from_remote));
+
+            // Case-B headless card drop validation blocks UNC, ADS, and sensitive system/credential paths.
+            for bad in [
+                r"\\evil\share\file.txt",
+                r"C:\ProgramData\Velox\friends.json",
+                r"C:\Windows\System32\drivers\etc\hosts",
+                r"C:\Users\Alice\.ssh\id_ed25519",
+                r"C:\Users\Alice\AppData\Local\secret.db",
+                r"C:\Temp\note.txt:ads",
+            ] {
+                assert!(
+                    super::scan_card_drop_paths(&[std::path::PathBuf::from(bad)]).is_err(),
+                    "scan_card_drop_paths must reject {bad}"
+                );
+            }
         }
     }
 }

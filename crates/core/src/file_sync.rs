@@ -264,6 +264,130 @@ pub fn ensure_no_reparse_or_symlink(path: &Path) -> Result<(), FileSyncError> {
     }
 }
 
+/// Validates every ancestor directory AND leaf in `path` against symlinks and disallowed NTFS
+/// reparse points / junctions (allowing benign Cloud Files / OneDrive / WOF placeholders).
+pub fn ensure_no_reparse_in_path_chain(path: &Path) -> Result<(), FileSyncError> {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp.as_os_str());
+        if matches!(comp, Component::Normal(_)) {
+            ensure_no_reparse_or_symlink(&acc)?;
+        }
+    }
+    Ok(())
+}
+
+const FORBIDDEN_DROP_CREDENTIAL_DOT_ENTRIES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".docker",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".git-credentials",
+    ".pki",
+    ".password-store",
+    ".mozilla",
+    ".thunderbird",
+    ".config",
+    ".local",
+];
+
+/// Returns `true` if `path` targets or traverses a sensitive OS, Velox secret/install, or user
+/// credential directory (`ProgramData`, `Windows`, `AppData`, `Program Files\Velox`, `.ssh`,
+/// `.aws`, `.gnupg`, etc.), while preserving developer project folders (`.git`, `.agent`, `.env`).
+pub fn is_forbidden_sensitive_transfer_path(path: &Path) -> bool {
+    let segs: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os_seg) => Some(os_seg.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        if matches!(
+            seg.as_str(),
+            "programdata"
+                | "systemprofile"
+                | "appdata"
+                | "application data"
+                | "local settings"
+                | "system volume information"
+                | "$recycle.bin"
+        ) {
+            return true;
+        }
+        if (idx == 0 && seg == "windows")
+            || (seg == "windows" && segs.get(idx + 1).is_some_and(|n| n == "system32"))
+        {
+            return true;
+        }
+        if matches!(seg.as_str(), "program files" | "program files (x86)")
+            && segs.get(idx + 1).is_some_and(|n| n == "velox")
+        {
+            return true;
+        }
+        if FORBIDDEN_DROP_CREDENTIAL_DOT_ENTRIES.contains(&seg.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hardened validator for OS-dropped or user-picked paths before elevated/Admin/SYSTEM transfer:
+/// 1. Lexical check (`validate_host_browse_path_lexical` — blocks UNC, `\\.\`, `\\?\`, ADS `:`, `..`)
+/// 2. Full ancestor + leaf anti-reparse/symlink chain check (`ensure_no_reparse_in_path_chain`)
+/// 3. Fail-closed `fs::canonicalize` + canonical ancestor check
+/// 4. Sensitive OS/Velox/credential path rejection (`is_forbidden_sensitive_transfer_path`)
+pub fn validate_safe_drop_paths(raw_paths: &[String]) -> Result<Vec<PathBuf>, FileSyncError> {
+    if raw_paths.is_empty() {
+        return Err(FileSyncError::InvalidPath {
+            path: String::new(),
+            reason: "empty drop path selection",
+        });
+    }
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let validated = validate_host_browse_path_lexical(raw)?;
+        ensure_no_reparse_in_path_chain(&validated)?;
+        if is_forbidden_sensitive_transfer_path(&validated) {
+            return Err(FileSyncError::InvalidPath {
+                path: raw.clone(),
+                reason: "sensitive system or credential path disallowed",
+            });
+        }
+        let canon = fs::canonicalize(&validated)?;
+        // Strip Windows verbatim `\\?\` prefix for segment inspection after canonicalization.
+        let clean_canon = {
+            let s = canon.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if rest.to_ascii_uppercase().starts_with("UNC\\") {
+                    return Err(FileSyncError::InvalidPath {
+                        path: raw.clone(),
+                        reason: "UNC target disallowed after canonicalization",
+                    });
+                }
+                PathBuf::from(rest)
+            } else {
+                canon
+            }
+        };
+        ensure_no_reparse_in_path_chain(&clean_canon)?;
+        if is_forbidden_sensitive_transfer_path(&clean_canon) {
+            return Err(FileSyncError::InvalidPath {
+                path: raw.clone(),
+                reason: "sensitive canonical system or credential path disallowed",
+            });
+        }
+        out.push(clean_canon);
+    }
+    Ok(out)
+}
+
 fn is_cross_device_error(err: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
@@ -5992,5 +6116,37 @@ mod tests {
         assert!(innocent.exists(), "must refuse deleting path outside .velox-resume");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_drop_path_validator_blocks_sensitive_unc_ads_and_allows_dev_projects() {
+        assert!(is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\ProgramData\Velox\friends.json"
+        )));
+        assert!(is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        assert!(is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\Velox\access.key"
+        )));
+        assert!(is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\Users\Alice\.ssh\id_ed25519"
+        )));
+        assert!(is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\Program Files\Velox\Velox.exe"
+        )));
+        assert!(!is_forbidden_sensitive_transfer_path(Path::new(
+            r"C:\Users\Alice\Desktop\MyApp\.git\HEAD"
+        )));
+        assert!(!is_forbidden_sensitive_transfer_path(Path::new(
+            r"D:\Projects\Velox\.env"
+        )));
+
+        assert!(validate_safe_drop_paths(&[]).is_err());
+        assert!(validate_safe_drop_paths(&[r"\\attacker\share\file.txt".to_owned()]).is_err());
+        assert!(validate_safe_drop_paths(&[r"C:\Users\Alice\file.txt:ads".to_owned()]).is_err());
+        assert!(
+            validate_safe_drop_paths(&[r"C:\ProgramData\Velox\access.key".to_owned()]).is_err()
+        );
     }
 }

@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
+import com.velox.remote.bridge.HostMediaState
 import com.velox.remote.ffi.FfiAndroidAction
 import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiDisplayInfo
@@ -155,11 +156,9 @@ fun QuickControlsPanel(
     fileTransferActive: Boolean = false,
     onOpenFileTransfer: () -> Unit = {},
     onSendClipboardNow: () -> Unit = {},
-    hostVolumePercent: Int = 80,
-    hostVolumeMuted: Boolean = false,
-    onSetHostVolume: (Int, Boolean) -> Unit = { _, _ -> },
+    hostMediaState: HostMediaState = HostMediaState(),
+    onMediaControlV2: (FfiRemoteMediaAction?, Int?, Boolean?) -> Unit = { _, _, _ -> },
     onSendPowerAction: (FfiRemotePowerAction) -> Unit = {},
-    onSendMediaAction: (FfiRemoteMediaAction) -> Unit = {},
     onSendHistoryClip: (String) -> Unit = {},
     onOpenUrlOnPc: (String) -> Unit = {},
     laserModeEnabled: Boolean = false,
@@ -176,14 +175,18 @@ fun QuickControlsPanel(
     var advancedExpanded by remember { mutableStateOf(false) }
     val clipboardHistory by ClipboardHistoryStore.items.collectAsState()
 
-    var sliderVolume by remember { mutableFloatStateOf(hostVolumePercent.coerceIn(0, 100).toFloat()) }
+    var sliderVolume by remember {
+        mutableFloatStateOf(hostMediaState.volumePercent.coerceIn(0, 100).toFloat())
+    }
     var isDraggingVolume by remember { mutableStateOf(false) }
-    var lastSentVolumeStep by remember { mutableIntStateOf(hostVolumePercent.coerceIn(0, 100)) }
+    var lastSentVolumeStep by remember {
+        mutableIntStateOf(hostMediaState.volumePercent.coerceIn(0, 100))
+    }
     var lastVolumeSendMs by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(hostVolumePercent) {
+    LaunchedEffect(hostMediaState.volumePercent) {
         if (!isDraggingVolume) {
-            val clamped = hostVolumePercent.coerceIn(0, 100)
+            val clamped = hostMediaState.volumePercent.coerceIn(0, 100)
             sliderVolume = clamped.toFloat()
             lastSentVolumeStep = clamped
         }
@@ -465,6 +468,360 @@ fun QuickControlsPanel(
                 }
             }
 
+            // Dedicated Fluent/Aether Glass Media & Volume PC card (Windows hosts only)
+            if (hostPlatform != FfiPlatform.ANDROID) {
+                val hasTrack = hostMediaState.title.isNotBlank()
+                val hostMuted = hostMediaState.muted
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (hostMediaState.hasLiveSync) {
+                            GlassCardBorderActiveBrush
+                        } else {
+                            GlassCardBorderBrush
+                        },
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FluentGlassElevatedFillBrush)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier.size(36.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hasTrack || hostMediaState.isPlaying) {
+                                    VeloxColors.CyanContainer
+                                } else if (hostMuted) {
+                                    VeloxColors.AmberContainer
+                                } else {
+                                    VeloxColors.SlateContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (hasTrack || hostMediaState.isPlaying) {
+                                        VeloxColors.CyanBorder
+                                    } else if (hostMuted) {
+                                        VeloxColors.AmberBorder
+                                    } else {
+                                        VeloxColors.SlateBorder
+                                    },
+                                ),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = when {
+                                            hasTrack || hostMediaState.isPlaying -> "♪"
+                                            hostMuted -> "🔇"
+                                            else -> "🔊"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (hasTrack || hostMediaState.isPlaying) {
+                                            VeloxColors.Cyan
+                                        } else if (hostMuted) {
+                                            VeloxColors.Amber
+                                        } else {
+                                            VeloxColors.TextPrimary
+                                        },
+                                    )
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = if (hasTrack) {
+                                        hostMediaState.title
+                                    } else {
+                                        tr("Media & Volume PC")
+                                    },
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = VeloxColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val subtitleText = when {
+                                    hasTrack -> hostMediaState.artist.ifBlank {
+                                        tr("In riproduzione sul PC")
+                                    }
+                                    hostMediaState.hasLiveSync -> if (hostMuted) {
+                                        tr("Audio PC silenziato")
+                                    } else {
+                                        trf("Volume PC %d%%", sliderVolume.roundToInt())
+                                    }
+                                    else -> tr("Controllo rapido Windows")
+                                }
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            if (hostMediaState.hasLiveSync) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = VeloxColors.EmeraldContainer,
+                                    border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(
+                                            horizontal = 8.dp,
+                                            vertical = 4.dp,
+                                        ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .background(VeloxColors.Emerald, CircleShape),
+                                        )
+                                        Text(
+                                            text = "Live",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = VeloxColors.EmeraldOnContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val prevTrackDesc = tr("Traccia precedente")
+                        val playPauseDesc = if (hostMediaState.isPlaying) {
+                            tr("Metti in pausa")
+                        } else {
+                            tr("Riproduci")
+                        }
+                        val nextTrackDesc = tr("Traccia successiva")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                onClick = {
+                                    onMediaControlV2(FfiRemoteMediaAction.PREV_TRACK, null, null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = prevTrackDesc },
+                                shape = RoundedCornerShape(12.dp),
+                                color = VeloxColors.SlateContainer,
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⏮",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = {
+                                    onMediaControlV2(FfiRemoteMediaAction.PLAY_PAUSE, null, null)
+                                },
+                                modifier = Modifier
+                                    .weight(2.2f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = playPauseDesc },
+                                shape = RoundedCornerShape(12.dp),
+                                color = VeloxColors.CyanContainer,
+                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (hostMediaState.isPlaying) {
+                                            "⏸ ${tr("Pausa")}"
+                                        } else {
+                                            "▶ ${tr("Riproduci")}"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = VeloxColors.CyanOnContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = {
+                                    onMediaControlV2(FfiRemoteMediaAction.NEXT_TRACK, null, null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = nextTrackDesc },
+                                shape = RoundedCornerShape(12.dp),
+                                color = VeloxColors.SlateContainer,
+                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "⏭",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                        val toggleHostMuteDesc = if (hostMuted) {
+                            tr("Riattiva audio PC")
+                        } else {
+                            tr("Silenzia audio PC")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = tr("Volume PC"),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = VeloxColors.TextSecondary,
+                                )
+                                Text(
+                                    text = if (hostMuted) {
+                                        tr("Muto")
+                                    } else {
+                                        "${sliderVolume.roundToInt()}%"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = if (hostMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                )
+                            }
+
+                            Surface(
+                                onClick = {
+                                    onMediaControlV2(
+                                        null,
+                                        ActiveClientSession.HOST_VOLUME_KEEP_LEVEL,
+                                        !hostMuted,
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = toggleHostMuteDesc },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hostMuted) {
+                                    VeloxColors.AmberContainer
+                                } else {
+                                    VeloxColors.SlateContainer
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (hostMuted) {
+                                        VeloxColors.AmberBorder
+                                    } else {
+                                        VeloxColors.SlateBorder
+                                    },
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (hostMuted) tr("Riattiva") else tr("Muto"),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = if (hostMuted) {
+                                            VeloxColors.Amber
+                                        } else {
+                                            VeloxColors.TextPrimary
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+
+                        Slider(
+                            value = sliderVolume,
+                            onValueChange = { raw ->
+                                isDraggingVolume = true
+                                val level = raw.roundToInt().coerceIn(0, 100)
+                                sliderVolume = level.toFloat()
+                                val now = SystemClock.elapsedRealtime()
+                                if (level != lastSentVolumeStep &&
+                                    now - lastVolumeSendMs >= HOST_VOLUME_THROTTLE_MS
+                                ) {
+                                    lastSentVolumeStep = level
+                                    lastVolumeSendMs = now
+                                    val nextMuted = if (level > 0 && hostMuted) false else hostMuted
+                                    onMediaControlV2(null, level, nextMuted)
+                                }
+                            },
+                            onValueChangeFinished = {
+                                isDraggingVolume = false
+                                val finalLevel = sliderVolume.roundToInt().coerceIn(0, 100)
+                                val nextMuted =
+                                    if (finalLevel > 0 && hostMuted) false else hostMuted
+                                lastSentVolumeStep = finalLevel
+                                lastVolumeSendMs = SystemClock.elapsedRealtime()
+                                onMediaControlV2(null, finalLevel, nextMuted)
+                            },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = if (hostMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                activeTrackColor = if (hostMuted) VeloxColors.Amber else VeloxColors.Cyan,
+                                inactiveTrackColor = VeloxColors.SlateContainer,
+                                activeTickColor = Color.Transparent,
+                                inactiveTickColor = Color.Transparent,
+                            ),
+                        )
+                    }
+                }
+            }
+
             // Collapsible PC / Android quick keys section
             val keysSectionTitle = if (hostPlatform == FfiPlatform.ANDROID) {
                 tr("Tasti Android")
@@ -609,16 +966,11 @@ fun QuickControlsPanel(
                 }
             }
 
-            // Collapsible PC Actions section (Volume PC + Lock / Sleep with inline confirmation)
+            // Collapsible PC Actions section (Lock / Sleep with inline confirmation)
             if (hostPlatform != FfiPlatform.ANDROID) {
-                val pcActionsSummary = if (hostVolumeMuted) {
-                    tr("Muto")
-                } else {
-                    "Vol ${sliderVolume.roundToInt()}%"
-                }
                 PanelSectionToggleRow(
                     title = tr("Azioni PC"),
-                    summary = pcActionsSummary,
+                    summary = tr("Blocca · Sospendi"),
                     expanded = pcActionsExpanded,
                     onClick = {
                         val next = !pcActionsExpanded
@@ -649,195 +1001,6 @@ fun QuickControlsPanel(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                        Text(
-                            text = "Media",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = VeloxColors.TextSecondary,
-                        )
-
-                        val prevTrackDesc = tr("Traccia precedente")
-                        val playPauseDesc = tr("Riproduci o metti in pausa")
-                        val nextTrackDesc = tr("Traccia successiva")
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Surface(
-                                onClick = { onSendMediaAction(FfiRemoteMediaAction.PREV_TRACK) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = prevTrackDesc },
-                                shape = RoundedCornerShape(10.dp),
-                                color = VeloxColors.SlateContainer,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "⏮",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = VeloxColors.TextPrimary,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-
-                            Surface(
-                                onClick = { onSendMediaAction(FfiRemoteMediaAction.PLAY_PAUSE) },
-                                modifier = Modifier
-                                    .weight(2.2f)
-                                    .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = playPauseDesc },
-                                shape = RoundedCornerShape(10.dp),
-                                color = VeloxColors.CyanContainer,
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = tr("⏯ Play/Pausa"),
-                                        style = MaterialTheme.typography.labelLarge.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = VeloxColors.CyanOnContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-
-                            Surface(
-                                onClick = { onSendMediaAction(FfiRemoteMediaAction.NEXT_TRACK) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = nextTrackDesc },
-                                shape = RoundedCornerShape(10.dp),
-                                color = VeloxColors.SlateContainer,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "⏭",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = VeloxColors.TextPrimary,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
-
-                        val toggleHostMuteDesc = if (hostVolumeMuted) {
-                            tr("Riattiva audio PC")
-                        } else {
-                            tr("Silenzia audio PC")
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = tr("Volume PC"),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = VeloxColors.TextSecondary,
-                                )
-                                Text(
-                                    text = if (hostVolumeMuted) tr("Muto") else "${sliderVolume.roundToInt()}%",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
-                                )
-                            }
-
-                            Surface(
-                                onClick = {
-                                    onSetHostVolume(
-                                        ActiveClientSession.HOST_VOLUME_KEEP_LEVEL,
-                                        !hostVolumeMuted,
-                                    )
-                                },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = toggleHostMuteDesc },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (hostVolumeMuted) {
-                                    VeloxColors.AmberContainer
-                                } else {
-                                    VeloxColors.SlateContainer
-                                },
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (hostVolumeMuted) VeloxColors.AmberBorder else VeloxColors.SlateBorder,
-                                ),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = if (hostVolumeMuted) tr("Muto") else tr("Silenzia"),
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.TextPrimary,
-                                    )
-                                }
-                            }
-                        }
-
-                        Slider(
-                            value = sliderVolume,
-                            onValueChange = { raw ->
-                                isDraggingVolume = true
-                                val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 100)
-                                sliderVolume = snapped.toFloat()
-                                val now = SystemClock.elapsedRealtime()
-                                if (snapped != lastSentVolumeStep &&
-                                    now - lastVolumeSendMs >= HOST_VOLUME_THROTTLE_MS
-                                ) {
-                                    lastSentVolumeStep = snapped
-                                    lastVolumeSendMs = now
-                                    val nextMuted = if (snapped > 0) false else hostVolumeMuted
-                                    onSetHostVolume(snapped, nextMuted)
-                                }
-                            },
-                            onValueChangeFinished = {
-                                isDraggingVolume = false
-                                val finalLevel = sliderVolume.roundToInt().coerceIn(0, 100)
-                                val nextMuted = if (finalLevel > 0 && hostVolumeMuted) false else hostVolumeMuted
-                                lastSentVolumeStep = finalLevel
-                                lastVolumeSendMs = SystemClock.elapsedRealtime()
-                                onSetHostVolume(finalLevel, nextMuted)
-                            },
-                            valueRange = 0f..100f,
-                            steps = 19,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = SliderDefaults.colors(
-                                thumbColor = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
-                                activeTrackColor = if (hostVolumeMuted) VeloxColors.Amber else VeloxColors.Cyan,
-                                inactiveTrackColor = VeloxColors.SlateContainer,
-                                activeTickColor = Color.Transparent,
-                                inactiveTickColor = Color.Transparent,
-                            ),
-                        )
-
-                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
-
                         Text(
                             text = tr("Potenza PC"),
                             style = MaterialTheme.typography.labelLarge,
@@ -1026,6 +1189,12 @@ fun QuickControlsPanel(
             val visibleClipboardHistory = remember(clipboardHistory) {
                 clipboardHistory.take(MAX_VISIBLE_CLIPBOARD_HISTORY)
             }
+            var historyNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(clipboardHistoryExpanded, visibleClipboardHistory) {
+                if (clipboardHistoryExpanded) {
+                    historyNowMs = System.currentTimeMillis()
+                }
+            }
             val historySummary = if (visibleClipboardHistory.isEmpty()) {
                 null
             } else {
@@ -1077,6 +1246,12 @@ fun QuickControlsPanel(
                                         null
                                     }
                                 }
+                                val sourceBadge = item.sourceDevice
+                                    ?: if (item.fromRemote) tr("PC") else tr("Telefono")
+                                val relativeTime = formatRelativeClipboardTime(
+                                    timestampMs = item.timestampMs,
+                                    nowMs = historyNowMs,
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1094,41 +1269,57 @@ fun QuickControlsPanel(
                                         color = VeloxColors.SlateContainer,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
                                     ) {
-                                        Row(
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = if (item.fromRemote) {
-                                                    VeloxColors.IndigoContainer
-                                                } else {
-                                                    VeloxColors.SlateElevated
-                                                },
-                                                border = BorderStroke(
-                                                    1.dp,
-                                                    if (item.fromRemote) {
-                                                        VeloxColors.IndigoBorder
-                                                    } else {
-                                                        VeloxColors.SlateBorder
-                                                    },
-                                                ),
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
                                             ) {
-                                                Text(
-                                                    text = if (item.fromRemote) "PC" else tr("Tu"),
-                                                    style = MaterialTheme.typography.labelSmall,
+                                                Surface(
+                                                    modifier = Modifier.widthIn(max = 172.dp),
+                                                    shape = RoundedCornerShape(6.dp),
                                                     color = if (item.fromRemote) {
-                                                        VeloxColors.Indigo
+                                                        VeloxColors.IndigoContainer
                                                     } else {
-                                                        VeloxColors.TextSecondary
+                                                        VeloxColors.SlateElevated
                                                     },
-                                                    modifier = Modifier.padding(
-                                                        horizontal = 6.dp,
-                                                        vertical = 2.dp,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (item.fromRemote) {
+                                                            VeloxColors.IndigoBorder
+                                                        } else {
+                                                            VeloxColors.SlateBorder
+                                                        },
                                                     ),
+                                                ) {
+                                                    Text(
+                                                        text = sourceBadge,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (item.fromRemote) {
+                                                            VeloxColors.Indigo
+                                                        } else {
+                                                            VeloxColors.TextSecondary
+                                                        },
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.padding(
+                                                            horizontal = 6.dp,
+                                                            vertical = 2.dp,
+                                                        ),
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.size(6.dp))
+                                                Text(
+                                                    text = relativeTime,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = VeloxColors.TextMuted,
+                                                    maxLines = 1,
+                                                    softWrap = false,
                                                 )
                                             }
                                             Text(
@@ -1137,7 +1328,6 @@ fun QuickControlsPanel(
                                                 color = VeloxColors.TextPrimary,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
                                             )
                                         }
                                     }
@@ -2607,6 +2797,17 @@ private fun QuickKeyChip(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+private fun formatRelativeClipboardTime(timestampMs: Long, nowMs: Long): String {
+    val deltaSec = ((nowMs - timestampMs) / 1_000L).coerceAtLeast(0L)
+    return when {
+        deltaSec < 10L -> tr("Ora")
+        deltaSec < 60L -> trf("%ds fa", deltaSec.toInt())
+        deltaSec < 3_600L -> trf("%dm fa", (deltaSec / 60L).toInt())
+        deltaSec < 86_400L -> trf("%dh fa", (deltaSec / 3_600L).toInt())
+        else -> trf("%dg fa", (deltaSec / 86_400L).toInt())
     }
 }
 
