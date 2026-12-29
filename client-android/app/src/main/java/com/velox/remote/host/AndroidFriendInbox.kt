@@ -1,6 +1,9 @@
 package com.velox.remote.host
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.SystemClock
 import com.velox.remote.bridge.InboundFriendSecret
 import com.velox.remote.bridge.SavedFriend
@@ -126,6 +129,8 @@ internal class VeloxUdpDiscoveryResponder(
         val lastReplyMsByIp = HashMap<String, Long>()
         var cachedIps: List<String> = emptyList()
         var cachedIpsAtMs = 0L
+        var cachedBattery: Pair<Int?, Boolean> = null to false
+        var cachedBatteryAtMs = 0L
 
         try {
             while (running.get() && isStillActive() && !sock.isClosed) {
@@ -162,6 +167,10 @@ internal class VeloxUdpDiscoveryResponder(
                     cachedIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
                     cachedIpsAtMs = nowMs
                 }
+                if (cachedBatteryAtMs == 0L || nowMs - cachedBatteryAtMs > DISCOVERY_BATTERY_CACHE_TTL_MS) {
+                    cachedBattery = readLocalBatteryStatus(context)
+                    cachedBatteryAtMs = nowMs
+                }
 
                 val tsIp = cachedIps.firstOrNull { isTailscaleCgnatIpv4(it) }
                 val lanIp = cachedIps.firstOrNull { isPrivateLanIpv4(it) }
@@ -178,6 +187,11 @@ internal class VeloxUdpDiscoveryResponder(
                     .put("velox", true)
                     .put("velox_id", hostVeloxId)
                     .put("user_tag", userTag)
+                val (batteryPct, isCharging) = cachedBattery
+                if (batteryPct != null) {
+                    hostJson.put("bat", batteryPct)
+                    hostJson.put("chg", isCharging)
+                }
                 if (primaryIp != null) {
                     hostJson.put("ip", primaryIp)
                 }
@@ -248,8 +262,49 @@ internal class VeloxUdpDiscoveryResponder(
         private const val DISCOVERY_UDP_PORT = 47_986
         private const val DISCOVERY_RATE_LIMIT_MS = 50L
         private const val DISCOVERY_IP_CACHE_TTL_MS = 5_000L
+        private const val DISCOVERY_BATTERY_CACHE_TTL_MS = 15_000L
         private const val MAX_DISCOVERY_RATE_TRACKED_IPS = 128
         private val DISCOVERY_MAGIC_BYTES: ByteArray = "VLXDISC1".toByteArray(Charsets.US_ASCII)
+
+        private fun readLocalBatteryStatus(context: Context): Pair<Int?, Boolean> {
+            val appCtx = context.applicationContext ?: context
+            var pct: Int? = null
+            var charging = false
+            try {
+                val intent = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                if (intent != null) {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                    if (level >= 0 && scale > 0) {
+                        pct = ((level * 100) / scale).coerceIn(0, 100)
+                    }
+                    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                    charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL ||
+                        plugged != 0
+                }
+            } catch (_: RuntimeException) {
+                // Best-effort battery read.
+            }
+            if (pct == null) {
+                try {
+                    val bm = appCtx.getSystemService(BatteryManager::class.java)
+                    if (bm != null) {
+                        val cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                        if (cap in 0..100) {
+                            pct = cap
+                        }
+                        if (!charging && bm.isCharging) {
+                            charging = true
+                        }
+                    }
+                } catch (_: RuntimeException) {
+                    // Best-effort BatteryManager fallback.
+                }
+            }
+            return pct to charging
+        }
 
         private fun isAllowedDiscoverySourceIpv4(ip: String): Boolean {
             val parts = ip.split('.')

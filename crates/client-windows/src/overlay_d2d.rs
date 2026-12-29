@@ -25,15 +25,28 @@ use crate::input_map::{format_overlay_stats_line, HudTelemetry};
 #[cfg(windows)]
 use crate::input_map::VideoRect;
 
-/// Discreet collapsed `V` badge size in DIPs.
+/// Floating Aether Glass collapsed toolbar height in DIPs (`radius: 999px` full capsule).
+pub const TOOLBAR_HEIGHT_DIP: f32 = 38.0;
+/// Top anchor margin for the revealed floating toolbar & expanded overlay menus in DIPs.
+pub const TOOLBAR_TOP_MARGIN_DIP: f32 = 10.0;
+/// Thin translucent auto-hide handle width in DIPs when the floating toolbar is hidden.
+pub const TOOLBAR_HANDLE_WIDTH_DIP: f32 = 48.0;
+/// Thin translucent auto-hide handle visual bar height in DIPs.
+pub const TOOLBAR_HANDLE_HEIGHT_DIP: f32 = 5.0;
+/// Compact hit-test height in DIPs around the centered `48×5` hidden handle.
+pub const TOOLBAR_HANDLE_HIT_HEIGHT_DIP: f32 = 14.0;
+/// Viewer client width breakpoint in DIPs below which secondary toolbar pills hide cleanly.
+pub const TOOLBAR_COMPACT_BREAKPOINT_DIP: f32 = 680.0;
+/// Top edge vertical hotzone height in DIPs that auto-reveals the floating toolbar on hover.
+pub const TOOLBAR_TOP_HOTZONE_Y_DIP: f32 = 18.0;
+/// Extra horizontal margin on each side of the centered toolbar for top-edge reveal detection.
+pub const TOOLBAR_TOP_HOTZONE_MARGIN_X_DIP: f32 = 32.0;
+/// Default viewer width in DIPs used when client bounds are not yet known.
+pub const TOOLBAR_DEFAULT_VIEWER_WIDTH_DIP: f32 = 1280.0;
+/// Discreet collapsed `V` badge size in DIPs (used for toast / transfer compact bars).
 pub const BADGE_SIZE_DIP: f32 = 34.0;
-/// Gap between the collapsed `V` badge and the adjacent quick-access / toast pill in DIPs.
+/// Gap between the collapsed `V` badge and the adjacent toast pill in DIPs.
 pub const BADGE_GAP_DIP: f32 = 6.0;
-/// Compact collapsed `⇄ File` 1-click quick-access pill width in DIPs.
-pub const BADGE_FILES_PILL_WIDTH_DIP: f32 = 62.0;
-/// Total collapsed idle toolbar width (`V` + gap + `⇄ File`) in DIPs (`102.0`).
-pub const BADGE_IDLE_TOTAL_WIDTH_DIP: f32 =
-    BADGE_SIZE_DIP + BADGE_GAP_DIP + BADGE_FILES_PILL_WIDTH_DIP;
 /// Collapsed compact transfer progress pill width when an Ag-Sync transfer is running.
 pub const BADGE_TRANSFER_WIDTH_DIP: f32 = 168.0;
 /// Collapsed compact toast pill width shown next to `V` when a notification toast is active.
@@ -51,8 +64,6 @@ pub const MENU_WIDTH_DIP: f32 = 304.0;
 pub const FILES_MENU_WIDTH_DIP: f32 = 360.0;
 /// Expanded `Cronologia Appunti` panel width in DIPs.
 pub const CLIPBOARD_MENU_WIDTH_DIP: f32 = 360.0;
-/// Anchor inset from viewer client-area top-left in DIPs.
-pub const OVERLAY_MARGIN_DIP: f32 = 12.0;
 /// Visible rows in the scrollable remote host file browser.
 pub const REMOTE_LIST_VISIBLE_ROWS: usize = 8;
 /// Visible rows in the scrollable clipboard history list.
@@ -138,11 +149,60 @@ impl ScalarAnim {
     }
 }
 
-/// Deterministic 150ms cubic ease-out micro-animation state for the Fluent Glass Overlay.
+/// Latency tier for the live `RTT ms · FPS` badge in the Floating Toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarLatencyTier {
+    Unknown,
+    Good,
+    Warn,
+    Bad,
+}
+
+/// Formats the compact live `RTT ms · FPS` badge and computes its latency color tier:
+/// - `< 25 ms` -> [`ToolbarLatencyTier::Good`] (emerald green)
+/// - `25..65 ms` -> [`ToolbarLatencyTier::Warn`] (amber)
+/// - `>= 65 ms` -> [`ToolbarLatencyTier::Bad`] (soft red)
+pub fn format_toolbar_rtt_fps_badge(stats: Option<SessionStats>) -> (String, ToolbarLatencyTier) {
+    let Some(s) = stats else {
+        return ("-- ms".to_owned(), ToolbarLatencyTier::Unknown);
+    };
+    let rtt = s.rtt_ms.max(0.0);
+    let rtt_rounded = rtt.round().min(9_999.0) as u32;
+    let fps_rounded = s.fps.max(0.0).round().min(999.0) as u32;
+    let tier = if rtt < 25.0 {
+        ToolbarLatencyTier::Good
+    } else if rtt < 65.0 {
+        ToolbarLatencyTier::Warn
+    } else {
+        ToolbarLatencyTier::Bad
+    };
+    (format!("{rtt_rounded} ms · {fps_rounded}"), tier)
+}
+
+/// Returns `true` when `(dip_x, dip_y)` lies inside the top-center reveal hotzone
+/// (`y <= 18 DIP` within the centered toolbar width + horizontal margin).
+#[inline]
+pub fn is_in_toolbar_reveal_hotzone(
+    dip_x: f32,
+    dip_y: f32,
+    viewer_width_dip: f32,
+    toolbar_width_dip: f32,
+) -> bool {
+    if dip_y < 0.0 || dip_y > TOOLBAR_TOP_HOTZONE_Y_DIP || viewer_width_dip <= 0.0 {
+        return false;
+    }
+    let center_x = viewer_width_dip * 0.5;
+    let half_zone = toolbar_width_dip.max(TOOLBAR_HANDLE_WIDTH_DIP) * 0.5
+        + TOOLBAR_TOP_HOTZONE_MARGIN_X_DIP;
+    (dip_x - center_x).abs() <= half_zone
+}
+
+/// Deterministic 150ms cubic ease-out micro-animation state for the Aether Glass Overlay.
 ///
 /// Tracks:
 /// - Panel / view / reconnecting banner entrance (`alpha: 0.0 -> 1.0`, vertical slide `-6 -> 0 DIP`)
 /// - Toast appearance (`alpha: 0.0 -> 1.0`, vertical slide `-6 -> 0 DIP`)
+/// - Auto-hide Floating Toolbar reveal (`toolbar_reveal_t: 0.0 = hidden handle .. 1.0 = full bar`)
 /// - Smooth button/row hover (`hover_t: 0.0..=1.0`, including cross-fade out on previous item)
 ///
 /// Guaranteed to settle to `is_animating() == false` within [`OVERLAY_ANIM_DURATION`] (`150ms`)
@@ -151,6 +211,7 @@ impl ScalarAnim {
 pub struct OverlayAnimState {
     panel: ScalarAnim,
     toast: ScalarAnim,
+    toolbar_reveal: ScalarAnim,
     hover_action: Option<OverlayAction>,
     hover_in: ScalarAnim,
     prev_hover_action: Option<OverlayAction>,
@@ -165,11 +226,12 @@ impl Default for OverlayAnimState {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl OverlayAnimState {
-    /// Creates an idle (settled) animation state (`is_animating() == false`).
+    /// Creates an idle (settled) animation state (`is_animating() == false`, toolbar revealed).
     pub const fn new() -> Self {
         Self {
             panel: ScalarAnim::settled(1.0),
             toast: ScalarAnim::settled(1.0),
+            toolbar_reveal: ScalarAnim::settled(1.0),
             hover_action: None,
             hover_in: ScalarAnim::settled(0.0),
             prev_hover_action: None,
@@ -182,8 +244,31 @@ impl OverlayAnimState {
     pub fn is_animating(&self) -> bool {
         self.panel.is_active()
             || self.toast.is_active()
+            || self.toolbar_reveal.is_active()
             || self.hover_in.is_active()
             || self.hover_out.is_active()
+    }
+
+    /// Starts a 150ms ease-out reveal (`0.0 -> 1.0`) or auto-hide (`1.0 -> 0.0`) transition
+    /// for the Floating Toolbar. No-op if already targeting the same state.
+    pub fn set_toolbar_revealed(&mut self, revealed: bool, now: Instant) {
+        let target = if revealed { 1.0 } else { 0.0 };
+        if (self.toolbar_reveal.to - target).abs() < 1e-4 {
+            return;
+        }
+        let _ = self.toolbar_reveal.advance(now);
+        self.toolbar_reveal.start(self.toolbar_reveal.value, target, now);
+    }
+
+    /// Immediately settles `toolbar_reveal_t` to `1.0` (visible) or `0.0` (hidden handle).
+    pub fn settle_toolbar_reveal(&mut self, revealed: bool) {
+        self.toolbar_reveal.settle(if revealed { 1.0 } else { 0.0 });
+    }
+
+    /// Current Floating Toolbar reveal factor (`0.0` = hidden handle, `1.0` = full toolbar).
+    #[inline]
+    pub fn toolbar_reveal_t(&self) -> f32 {
+        self.toolbar_reveal.value.clamp(0.0, 1.0)
     }
 
     /// Starts a 150ms ease-out entrance (`alpha 0.0 -> 1.0`, `slide -6 -> 0 DIP`) for panel
@@ -268,6 +353,8 @@ impl OverlayAnimState {
     pub fn settle_all(&mut self) {
         self.panel.settle(1.0);
         self.toast.settle(1.0);
+        let toolbar_target = self.toolbar_reveal.to;
+        self.toolbar_reveal.settle(toolbar_target);
         self.clear_hover();
     }
 
@@ -277,6 +364,7 @@ impl OverlayAnimState {
         let mut dirty = false;
         dirty |= self.panel.advance(now);
         dirty |= self.toast.advance(now);
+        dirty |= self.toolbar_reveal.advance(now);
         dirty |= self.hover_in.advance(now);
         dirty |= self.hover_out.advance(now);
         if !self.hover_out.is_active() && self.hover_out.value <= 0.001 {
@@ -650,6 +738,8 @@ pub enum OverlayAction {
     // Co-op Laser Pointer & Auto-Reconnect v0.22.0 actions
     ToggleLaserMode,
     CancelReconnect,
+    // Aether Glass Auto-Hide Floating Toolbar actions
+    RevealToolbar,
 }
 
 /// Encodes an [`OverlayAction`] into `(WPARAM, LPARAM)` for lock-free `PostMessageW` delivery.
@@ -697,6 +787,7 @@ pub const fn encode_overlay_action(action: OverlayAction) -> (usize, isize) {
         OverlayAction::ToggleChroma444 => (34, 0),
         OverlayAction::ToggleLaserMode => (35, 0),
         OverlayAction::CancelReconnect => (36, 0),
+        OverlayAction::RevealToolbar => (37, 0),
     }
 }
 
@@ -787,6 +878,7 @@ pub const fn decode_overlay_action(wparam: usize, lparam: isize) -> Option<Overl
         34 => Some(OverlayAction::ToggleChroma444),
         35 => Some(OverlayAction::ToggleLaserMode),
         36 => Some(OverlayAction::CancelReconnect),
+        37 => Some(OverlayAction::RevealToolbar),
         _ => None,
     }
 }
@@ -797,6 +889,8 @@ pub struct OverlayRenderVm {
     pub host_platform: PlatformKind,
     pub show_button: bool,
     pub menu_open: bool,
+    pub toolbar_revealed: bool,
+    pub viewer_width_dip: f32,
     pub view: OverlayView,
     pub profile: QualityProfile,
     pub displays: Vec<DisplayInfo>,
@@ -878,6 +972,9 @@ pub struct OverlayLayout {
     pub width_dip: f32,
     pub height_dip: f32,
     pub stats_rect: DipRect,
+    pub toolbar_stats_rect: DipRect,
+    pub toolbar_hidden: bool,
+    pub toolbar_compact: bool,
     pub quality_label_y: f32,
     pub monitor_label_y: f32,
     pub resolution_label_y: f32,
@@ -887,13 +984,140 @@ pub struct OverlayLayout {
     pub hits: Vec<HitRegion>,
 }
 
+/// Computes the next display index in cyclic order for the 1-click toolbar `M1/2` pill.
+fn next_cycle_display_index(vm: &OverlayRenderVm) -> u8 {
+    if vm.displays.len() >= 2 {
+        let pos = vm
+            .displays
+            .iter()
+            .position(|d| d.index == vm.active_display)
+            .unwrap_or(0);
+        vm.displays[(pos + 1) % vm.displays.len()].index
+    } else {
+        0
+    }
+}
+
+/// Computes the revealed Aether Glass Floating Toolbar layout (wide or compact `< 680 DIP`),
+/// independent of `vm.toolbar_revealed` so slide-out animations retain exact geometry.
+pub fn compute_revealed_toolbar_layout(vm: &OverlayRenderVm) -> OverlayLayout {
+    let viewer_w = if vm.viewer_width_dip > 0.0 {
+        vm.viewer_width_dip
+    } else {
+        TOOLBAR_DEFAULT_VIEWER_WIDTH_DIP
+    };
+    let compact = viewer_w < TOOLBAR_COMPACT_BREAKPOINT_DIP;
+    let pad_x = 6.0f32;
+    let gap = 4.0f32;
+    let pill_h = 28.0f32;
+    let pill_y = (TOOLBAR_HEIGHT_DIP - pill_h) * 0.5;
+    let mut x = pad_x;
+    let mut hits = Vec::with_capacity(10);
+
+    // 1. `V` Menu button
+    let v_w = 30.0f32;
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, v_w, pill_h),
+        action: OverlayAction::ToggleMenu,
+    });
+    x += v_w + gap;
+
+    // 2. Live `RTT ms · FPS` read-only badge (NOT in `hits`)
+    let rtt_w = 76.0f32;
+    let toolbar_stats_rect = DipRect::new(x, pill_y, rtt_w, pill_h);
+    x += rtt_w + gap;
+
+    // 3. `⇄ File` quick button
+    let files_w = 60.0f32;
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, files_w, pill_h),
+        action: OverlayAction::OpenFilesView,
+    });
+    x += files_w + gap;
+
+    // 4. `Appunti` (hidden on narrow `< 680 DIP` windows)
+    if !compact {
+        let clip_w = 70.0f32;
+        hits.push(HitRegion {
+            rect: DipRect::new(x, pill_y, clip_w, pill_h),
+            action: OverlayAction::OpenClipboardView,
+        });
+        x += clip_w + gap;
+    }
+
+    // 5. Audio mute toggle
+    let icon_w = 30.0f32;
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, icon_w, pill_h),
+        action: OverlayAction::ToggleAudioMute,
+    });
+    x += icon_w + gap;
+
+    // 6. Microphone toggle
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, icon_w, pill_h),
+        action: OverlayAction::ToggleMicrophone,
+    });
+    x += icon_w + gap;
+
+    // 7. Co-op Laser toggle (hidden on narrow `< 680 DIP` windows)
+    if !compact {
+        hits.push(HitRegion {
+            rect: DipRect::new(x, pill_y, icon_w, pill_h),
+            action: OverlayAction::ToggleLaserMode,
+        });
+        x += icon_w + gap;
+    }
+
+    // 8. Monitor switcher `M1/2` (shown only when `display_count > 1` and wide)
+    if !compact && vm.displays.len() > 1 {
+        let mon_w = 44.0f32;
+        hits.push(HitRegion {
+            rect: DipRect::new(x, pill_y, mon_w, pill_h),
+            action: OverlayAction::SwitchDisplay(next_cycle_display_index(vm)),
+        });
+        x += mon_w + gap;
+    }
+
+    // 9. Fullscreen toggle (`F11`)
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, icon_w, pill_h),
+        action: OverlayAction::ToggleFullscreen,
+    });
+    x += icon_w + gap;
+
+    // 10. Disconnect (`✕` soft red)
+    hits.push(HitRegion {
+        rect: DipRect::new(x, pill_y, icon_w, pill_h),
+        action: OverlayAction::Disconnect,
+    });
+    x += icon_w + pad_x;
+
+    OverlayLayout {
+        width_dip: x,
+        height_dip: TOOLBAR_HEIGHT_DIP,
+        stats_rect: DipRect::default(),
+        toolbar_stats_rect,
+        toolbar_hidden: false,
+        toolbar_compact: compact,
+        quality_label_y: 0.0,
+        monitor_label_y: 0.0,
+        resolution_label_y: 0.0,
+        toggles_label_y: 0.0,
+        files_layout: FilesViewLayout::default(),
+        clipboard_layout: ClipboardViewLayout::default(),
+        hits,
+    }
+}
+
 /// Computes single-source-of-truth DIP dimensions and hit regions for:
 /// - Floating Obsidian Glass Reconnecting pill (`348×38` DIP) whenever auto-reconnect is active
-/// - Collapsed `102×34` idle bar (`V` `34×34` + `6 DIP` gap + `⇄ File` `62×34`),
-///   `168×34` live progress pill during active transfers, or `296×34` (`V` + toast pill)
-///   while a transient transfer toast is active
+/// - Auto-Hide Aether Glass Floating Toolbar (top-center capsule when revealed, thin `48×5`
+///   centered handle when hidden, `168×34` live progress pill during active transfers, or
+///   `296×34` toast bar while a transient transfer toast is active)
 /// - Expanded `Main` menu (`304 DIP` wide)
-/// - Expanded `Files` (`File & Progetti (Ag-Sync)`) view (`360 DIP` wide).
+/// - Expanded `Files` (`File & Progetti (Ag-Sync)`) view (`360 DIP` wide)
+/// - Expanded `Clipboard` (`Cronologia Appunti`) view (`360 DIP` wide).
 pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
     if vm.reconnecting.is_some() {
         let cancel_btn = DipRect::new(BADGE_RECONNECT_WIDTH_DIP - 30.0, 7.0, 24.0, 24.0);
@@ -901,6 +1125,9 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             width_dip: BADGE_RECONNECT_WIDTH_DIP,
             height_dip: BADGE_RECONNECT_HEIGHT_DIP,
             stats_rect: DipRect::default(),
+            toolbar_stats_rect: DipRect::default(),
+            toolbar_hidden: false,
+            toolbar_compact: false,
             quality_label_y: 0.0,
             monitor_label_y: 0.0,
             resolution_label_y: 0.0,
@@ -921,6 +1148,9 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
                 width_dip: BADGE_TRANSFER_WIDTH_DIP,
                 height_dip: BADGE_SIZE_DIP,
                 stats_rect: DipRect::default(),
+                toolbar_stats_rect: DipRect::default(),
+                toolbar_hidden: false,
+                toolbar_compact: false,
                 quality_label_y: 0.0,
                 monitor_label_y: 0.0,
                 resolution_label_y: 0.0,
@@ -934,35 +1164,63 @@ pub fn compute_overlay_layout(vm: &OverlayRenderVm) -> OverlayLayout {
             };
         }
 
-        let v_badge = DipRect::new(0.0, 0.0, BADGE_SIZE_DIP, BADGE_SIZE_DIP);
-        let right_x = BADGE_SIZE_DIP + BADGE_GAP_DIP;
-        let (right_w, total_w) = if vm.transfer.active_toast().is_some() {
-            (BADGE_TOAST_WIDTH_DIP, BADGE_TOAST_TOTAL_WIDTH_DIP)
-        } else {
-            (BADGE_FILES_PILL_WIDTH_DIP, BADGE_IDLE_TOTAL_WIDTH_DIP)
-        };
-        let right_pill = DipRect::new(right_x, 0.0, right_w, BADGE_SIZE_DIP);
-        return OverlayLayout {
-            width_dip: total_w,
-            height_dip: BADGE_SIZE_DIP,
-            stats_rect: DipRect::default(),
-            quality_label_y: 0.0,
-            monitor_label_y: 0.0,
-            resolution_label_y: 0.0,
-            toggles_label_y: 0.0,
-            files_layout: FilesViewLayout::default(),
-            clipboard_layout: ClipboardViewLayout::default(),
-            hits: vec![
-                HitRegion {
-                    rect: v_badge,
-                    action: OverlayAction::ToggleMenu,
-                },
-                HitRegion {
-                    rect: right_pill,
-                    action: OverlayAction::OpenFilesView,
-                },
-            ],
-        };
+        if vm.transfer.active_toast().is_some() {
+            let v_badge = DipRect::new(0.0, 0.0, BADGE_SIZE_DIP, BADGE_SIZE_DIP);
+            let right_x = BADGE_SIZE_DIP + BADGE_GAP_DIP;
+            let right_pill = DipRect::new(right_x, 0.0, BADGE_TOAST_WIDTH_DIP, BADGE_SIZE_DIP);
+            return OverlayLayout {
+                width_dip: BADGE_TOAST_TOTAL_WIDTH_DIP,
+                height_dip: BADGE_SIZE_DIP,
+                stats_rect: DipRect::default(),
+                toolbar_stats_rect: DipRect::default(),
+                toolbar_hidden: false,
+                toolbar_compact: false,
+                quality_label_y: 0.0,
+                monitor_label_y: 0.0,
+                resolution_label_y: 0.0,
+                toggles_label_y: 0.0,
+                files_layout: FilesViewLayout::default(),
+                clipboard_layout: ClipboardViewLayout::default(),
+                hits: vec![
+                    HitRegion {
+                        rect: v_badge,
+                        action: OverlayAction::ToggleMenu,
+                    },
+                    HitRegion {
+                        rect: right_pill,
+                        action: OverlayAction::OpenFilesView,
+                    },
+                ],
+            };
+        }
+
+        if !vm.toolbar_revealed {
+            return OverlayLayout {
+                width_dip: TOOLBAR_HANDLE_WIDTH_DIP,
+                height_dip: TOOLBAR_HANDLE_HIT_HEIGHT_DIP,
+                stats_rect: DipRect::default(),
+                toolbar_stats_rect: DipRect::default(),
+                toolbar_hidden: true,
+                toolbar_compact: false,
+                quality_label_y: 0.0,
+                monitor_label_y: 0.0,
+                resolution_label_y: 0.0,
+                toggles_label_y: 0.0,
+                files_layout: FilesViewLayout::default(),
+                clipboard_layout: ClipboardViewLayout::default(),
+                hits: vec![HitRegion {
+                    rect: DipRect::new(
+                        0.0,
+                        0.0,
+                        TOOLBAR_HANDLE_WIDTH_DIP,
+                        TOOLBAR_HANDLE_HIT_HEIGHT_DIP,
+                    ),
+                    action: OverlayAction::RevealToolbar,
+                }],
+            };
+        }
+
+        return compute_revealed_toolbar_layout(vm);
     }
 
     match vm.view {
@@ -1113,6 +1371,9 @@ fn compute_main_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         width_dip: MENU_WIDTH_DIP,
         height_dip: y,
         stats_rect,
+        toolbar_stats_rect: DipRect::default(),
+        toolbar_hidden: false,
+        toolbar_compact: false,
         quality_label_y,
         monitor_label_y,
         resolution_label_y,
@@ -1273,6 +1534,9 @@ fn compute_files_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         width_dip: FILES_MENU_WIDTH_DIP,
         height_dip: y,
         stats_rect: DipRect::default(),
+        toolbar_stats_rect: DipRect::default(),
+        toolbar_hidden: false,
+        toolbar_compact: false,
         quality_label_y: 0.0,
         monitor_label_y: 0.0,
         resolution_label_y: 0.0,
@@ -1387,6 +1651,9 @@ fn compute_clipboard_menu_layout(vm: &OverlayRenderVm) -> OverlayLayout {
         width_dip: CLIPBOARD_MENU_WIDTH_DIP,
         height_dip: total_h,
         stats_rect: DipRect::default(),
+        toolbar_stats_rect: DipRect::default(),
+        toolbar_hidden: false,
+        toolbar_compact: false,
         quality_label_y: 0.0,
         monitor_label_y: 0.0,
         resolution_label_y: 0.0,
@@ -1426,8 +1693,9 @@ mod win_impl {
     use windows::Foundation::Numerics::Matrix3x2;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-        D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+        D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+        D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
@@ -1458,7 +1726,7 @@ mod win_impl {
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic,
         IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow, GWLP_USERDATA, HMENU,
         HTCLIENT, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
@@ -1468,17 +1736,19 @@ mod win_impl {
     };
 
     use super::{
-        compute_overlay_layout, encode_overlay_action, format_byte_size, format_transfer_speed,
-        hit_test_overlay, DipRect, LaserPing, OverlayAction, OverlayAnimState, OverlayLayout,
-        OverlayRenderVm, OverlayResolutionChoice, OverlayView, VideoRect,
-        CLIPBOARD_LIST_VISIBLE_ROWS, LASER_PING_TTL, OVERLAY_MARGIN_DIP, REMOTE_LIST_VISIBLE_ROWS,
+        compute_overlay_layout, compute_revealed_toolbar_layout, encode_overlay_action,
+        format_byte_size, format_toolbar_rtt_fps_badge, format_transfer_speed, hit_test_overlay,
+        DipRect, LaserPing, OverlayAction, OverlayAnimState, OverlayLayout, OverlayRenderVm,
+        OverlayResolutionChoice, OverlayView, ToolbarLatencyTier, VideoRect,
+        CLIPBOARD_LIST_VISIBLE_ROWS, LASER_PING_TTL, REMOTE_LIST_VISIBLE_ROWS,
+        TOOLBAR_HANDLE_HEIGHT_DIP, TOOLBAR_HANDLE_WIDTH_DIP, TOOLBAR_TOP_MARGIN_DIP,
     };
     use crate::i18n::{pick, tr};
 
-    /// Transparent surface bleed margins around logical DIP layout so the soft Fluent drop shadow
-    /// and 6 DIP vertical slide-in entrance never clip at any standard Windows DPI (100–200%).
+    /// Transparent surface bleed margins around logical DIP layout so the soft Aether Glass drop
+    /// shadow and vertical slide-in/slide-out transitions never clip at any Windows DPI (100–200%).
     const SURFACE_PAD_X: f32 = 12.0;
-    const SURFACE_PAD_TOP: f32 = 12.0;
+    const SURFACE_PAD_TOP: f32 = 18.0;
     const SURFACE_PAD_BOTTOM: f32 = 16.0;
 
     const IDENTITY_TRANSFORM: Matrix3x2 = Matrix3x2 {
@@ -1549,6 +1819,18 @@ mod win_impl {
     // - Crisp 1px glass border `rgba(255, 255, 255, 0.14)` + top-highlight `rgba(255, 255, 255, 0.22)`
     // - High-contrast typography (WCAG AA+ even over pure-white desktop video).
     const C_TRANSPARENT: D2D1_COLOR_F = rgba(0, 0, 0, 0.0);
+    const C_AETHER_TOOLBAR_BG: D2D1_COLOR_F = rgba(21, 21, 24, 0.86);
+    const C_AETHER_TOOLBAR_RIM: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
+    const C_AETHER_TOOLBAR_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.12);
+    const C_AETHER_STATS_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
+    const C_AETHER_STATS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
+    const C_AETHER_HANDLE_REST: D2D1_COLOR_F = rgba(255, 255, 255, 0.28);
+    const C_AETHER_HANDLE_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.62);
+    const C_AETHER_HANDLE_SHADOW: D2D1_COLOR_F = rgba(0, 0, 0, 0.34);
+    const C_EMERALD_BG: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.18);
+    const C_EMERALD_BG_HOVER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.28);
+    const C_EMERALD_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.56);
+    const C_RED_LATENCY: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 1.0);
     const C_GLASS_BASE: D2D1_COLOR_F = rgba(11, 17, 30, 0.84);
     const C_PANEL_TOP: D2D1_COLOR_F = rgba(18, 27, 45, 0.86);
     const C_PANEL_MID: D2D1_COLOR_F = rgba(13, 20, 35, 0.85);
@@ -2079,6 +2361,17 @@ mod win_impl {
         }
 
         unsafe fn draw_velox_mark(&self, cx: f32, cy: f32, half: f32, accent_gradient: bool) {
+            self.draw_velox_mark_alpha(cx, cy, half, accent_gradient, 1.0);
+        }
+
+        unsafe fn draw_velox_mark_alpha(
+            &self,
+            cx: f32,
+            cy: f32,
+            half: f32,
+            accent_gradient: bool,
+            alpha: f32,
+        ) {
             let Ok(geo) = self.factory.CreatePathGeometry() else {
                 return;
             };
@@ -2114,16 +2407,368 @@ mod win_impl {
                         x: cx + half,
                         y: cy + half,
                     },
-                    C_GRAD_CYAN,
-                    C_GRAD_BLUE,
+                    mul_alpha(C_GRAD_CYAN, alpha),
+                    mul_alpha(C_GRAD_BLUE, alpha),
                 ) {
                     self.rt.DrawGeometry(&geo, &grad, 2.3, None);
                     return;
                 }
             }
-            if let Ok(brush) = self.rt.CreateSolidColorBrush(&C_WHITE, None) {
+            if let Ok(brush) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(C_WHITE, alpha), None)
+            {
                 self.rt.DrawGeometry(&geo, &brush, 2.2, None);
             }
+        }
+
+        unsafe fn draw_toolbar_handle(&self, center_x: f32, top_y: f32, hover_t: f32, alpha: f32) {
+            if alpha <= 0.005 {
+                return;
+            }
+            let bar = DipRect::new(
+                center_x - TOOLBAR_HANDLE_WIDTH_DIP * 0.5,
+                top_y,
+                TOOLBAR_HANDLE_WIDTH_DIP,
+                TOOLBAR_HANDLE_HEIGHT_DIP,
+            );
+            let r = TOOLBAR_HANDLE_HEIGHT_DIP * 0.5;
+            let shadow = DipRect::new(bar.x - 1.0, bar.y - 1.0, bar.w + 2.0, bar.h + 2.0);
+            if let Ok(sb) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(C_AETHER_HANDLE_SHADOW, alpha), None)
+            {
+                self.rt.FillRoundedRectangle(&to_rounded(shadow, r + 1.0), &sb);
+            }
+            let col = mul_alpha(
+                lerp_color(C_AETHER_HANDLE_REST, C_AETHER_HANDLE_HOVER, hover_t),
+                alpha,
+            );
+            if let Ok(fb) = self.rt.CreateSolidColorBrush(&col, None) {
+                self.rt.FillRoundedRectangle(&to_rounded(bar, r), &fb);
+            }
+        }
+
+        unsafe fn draw_icon_speaker(&self, cx: f32, cy: f32, muted: bool, color: D2D1_COLOR_F) {
+            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
+                return;
+            };
+            if let Ok(geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: cx - 5.6,
+                            y: cy - 2.3,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx - 2.8,
+                        y: cy - 2.3,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx + 0.6,
+                        y: cy - 5.0,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx + 0.6,
+                        y: cy + 5.0,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx - 2.8,
+                        y: cy + 2.3,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx - 5.6,
+                        y: cy + 2.3,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        self.rt.FillGeometry(&geo, &brush, None);
+                    }
+                }
+            }
+            if muted {
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 2.4,
+                        y: cy - 2.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 6.4,
+                        y: cy + 2.5,
+                    },
+                    &brush,
+                    1.5,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 2.4,
+                        y: cy + 2.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 6.4,
+                        y: cy - 2.5,
+                    },
+                    &brush,
+                    1.5,
+                    None,
+                );
+            } else {
+                // Two crisp acoustic wave strokes on the right
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 2.8,
+                        y: cy - 2.2,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 3.6,
+                        y: cy,
+                    },
+                    &brush,
+                    1.3,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 3.6,
+                        y: cy,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 2.8,
+                        y: cy + 2.2,
+                    },
+                    &brush,
+                    1.3,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 4.9,
+                        y: cy - 4.0,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 6.1,
+                        y: cy,
+                    },
+                    &brush,
+                    1.3,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 6.1,
+                        y: cy,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 4.9,
+                        y: cy + 4.0,
+                    },
+                    &brush,
+                    1.3,
+                    None,
+                );
+            }
+        }
+
+        unsafe fn draw_icon_mic(&self, cx: f32, cy: f32, active: bool, color: D2D1_COLOR_F) {
+            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
+                return;
+            };
+            let capsule = DipRect::new(cx - 2.2, cy - 5.6, 4.4, 7.0);
+            let rr = to_rounded(capsule, 2.2);
+            if active {
+                self.rt.FillRoundedRectangle(&rr, &brush);
+            } else {
+                self.rt.DrawRoundedRectangle(&rr, &brush, 1.35, None);
+            }
+            // U-cradle
+            if let Ok(geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: cx - 4.2,
+                            y: cy - 0.8,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx - 4.2,
+                        y: cy + 1.2,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx - 2.2,
+                        y: cy + 3.2,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx + 2.2,
+                        y: cy + 3.2,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx + 4.2,
+                        y: cy + 1.2,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: cx + 4.2,
+                        y: cy - 0.8,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        self.rt.DrawGeometry(&geo, &brush, 1.3, None);
+                    }
+                }
+            }
+            // Stem + base
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 3.2,
+                },
+                D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 5.6,
+                },
+                &brush,
+                1.3,
+                None,
+            );
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 2.5,
+                    y: cy + 5.6,
+                },
+                D2D_POINT_2F {
+                    x: cx + 2.5,
+                    y: cy + 5.6,
+                },
+                &brush,
+                1.3,
+                None,
+            );
+        }
+
+        unsafe fn draw_icon_laser(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
+                return;
+            };
+            self.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 5.2,
+                    radiusY: 5.2,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &brush,
+            );
+        }
+
+        unsafe fn draw_icon_fullscreen(
+            &self,
+            cx: f32,
+            cy: f32,
+            is_fullscreen: bool,
+            color: D2D1_COLOR_F,
+        ) {
+            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
+                return;
+            };
+            let d = 4.8f32;
+            let l = 2.8f32;
+            let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+            for (sx, sy) in corners {
+                if !is_fullscreen {
+                    // Outward expand brackets
+                    let px = cx + sx * d;
+                    let py = cy + sy * d;
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: px, y: py },
+                        D2D_POINT_2F {
+                            x: px - sx * l,
+                            y: py,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: px, y: py },
+                        D2D_POINT_2F {
+                            x: px,
+                            y: py - sy * l,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                } else {
+                    // Inward exit-fullscreen brackets
+                    let px = cx + sx * (d - l);
+                    let py = cy + sy * (d - l);
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: px, y: py },
+                        D2D_POINT_2F {
+                            x: px + sx * l,
+                            y: py,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: px, y: py },
+                        D2D_POINT_2F {
+                            x: px,
+                            y: py + sy * l,
+                        },
+                        &brush,
+                        1.4,
+                        None,
+                    );
+                }
+            }
+        }
+
+        unsafe fn draw_icon_close(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
+                return;
+            };
+            let d = 3.7f32;
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - d,
+                    y: cy - d,
+                },
+                D2D_POINT_2F {
+                    x: cx + d,
+                    y: cy + d,
+                },
+                &brush,
+                1.55,
+                None,
+            );
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - d,
+                    y: cy + d,
+                },
+                D2D_POINT_2F {
+                    x: cx + d,
+                    y: cy - d,
+                },
+                &brush,
+                1.55,
+                None,
+            );
         }
 
         unsafe fn fill_and_stroke_rounded(
@@ -2345,98 +2990,432 @@ mod win_impl {
                 return;
             }
 
+            if vm.transfer.active_toast().is_some() {
+                for region in &layout.hits {
+                    let ht = effective_hover_t(anim, region.action, pressed);
+                    let pill = DipRect::new(
+                        region.rect.x + 0.5,
+                        region.rect.y + 0.5,
+                        region.rect.w - 1.0,
+                        region.rect.h - 1.0,
+                    );
+                    match region.action {
+                        OverlayAction::ToggleMenu => {
+                            let laser_glow = vm.laser_mode_enabled;
+                            if laser_glow {
+                                self.draw_soft_shadow_pill(pill, 10.0, 1.0);
+                                self.fill_cyan_blue_gradient_pill(pill, 10.0, ht);
+                            } else {
+                                self.draw_glass_pill_surface(
+                                    pill,
+                                    10.0,
+                                    ht,
+                                    C_CYAN_BORDER_HOVER,
+                                    1.0,
+                                );
+                            }
+                            self.draw_velox_mark(
+                                region.rect.x + region.rect.w * 0.5,
+                                region.rect.y + region.rect.h * 0.5,
+                                8.0,
+                                !laser_glow,
+                            );
+                        }
+                        OverlayAction::OpenFilesView => {
+                            if let Some(toast) = vm.transfer.active_toast() {
+                                let toast_alpha = anim.toast_alpha();
+                                let toast_dy = anim.toast_slide_y_dip();
+                                let anim_pill =
+                                    DipRect::new(pill.x, pill.y + toast_dy, pill.w, pill.h);
+                                let is_ok = (vm.transfer.finished && vm.transfer.success)
+                                    || toast.starts_with('✓')
+                                    || toast == tr("Appunto inviato al PC")
+                                    || toast == tr("Link aperto sul PC");
+                                self.draw_soft_shadow_pill(anim_pill, 10.0, toast_alpha);
+                                let rr = to_rounded(anim_pill, 10.0);
+                                if let Ok(base_b) = self.rt.CreateSolidColorBrush(
+                                    &mul_alpha(C_AETHER_TOOLBAR_BG, toast_alpha),
+                                    None,
+                                ) {
+                                    self.rt.FillRoundedRectangle(&rr, &base_b);
+                                }
+                                let (veil, border, fg) = if is_ok {
+                                    (
+                                        lerp_color(C_TOAST_OK_VEIL, C_TOAST_OK_HOVER_VEIL, ht),
+                                        lerp_color(C_TOAST_OK_BORDER, C_EMERALD, ht),
+                                        C_EMERALD,
+                                    )
+                                } else {
+                                    (
+                                        lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht),
+                                        lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht),
+                                        C_TEXT_PRIMARY,
+                                    )
+                                };
+                                if let Ok(veil_b) = self
+                                    .rt
+                                    .CreateSolidColorBrush(&mul_alpha(veil, toast_alpha), None)
+                                {
+                                    self.rt.FillRoundedRectangle(&rr, &veil_b);
+                                }
+                                self.draw_top_rim(
+                                    anim_pill,
+                                    10.0,
+                                    mul_alpha(C_AETHER_TOOLBAR_RIM, toast_alpha),
+                                );
+                                if let Ok(border_b) = self
+                                    .rt
+                                    .CreateSolidColorBrush(&mul_alpha(border, toast_alpha), None)
+                                {
+                                    self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
+                                }
+                                self.draw_text(
+                                    toast,
+                                    &self.formats.small_left,
+                                    DipRect::new(
+                                        anim_pill.x + 10.0,
+                                        anim_pill.y + 1.0,
+                                        anim_pill.w - 20.0,
+                                        anim_pill.h - 2.0,
+                                    ),
+                                    mul_alpha(fg, toast_alpha),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+
+            // Hidden settled handle-only state (`48×5 DIP` centered translucent pill).
+            let reveal_t = anim.toolbar_reveal_t();
+            if layout.toolbar_hidden && reveal_t <= 0.001 {
+                let ht = effective_hover_t(anim, OverlayAction::RevealToolbar, pressed);
+                self.draw_toolbar_handle(layout.width_dip * 0.5, 4.0, ht, 1.0);
+                return;
+            }
+
+            // Cross-fade the thin `48×5` handle while sliding between hidden and revealed.
+            if reveal_t < 0.995 {
+                let handle_alpha = (1.0 - reveal_t).clamp(0.0, 1.0);
+                self.draw_toolbar_handle(layout.width_dip * 0.5, 4.0, 0.0, handle_alpha);
+            }
+            if reveal_t <= 0.005 {
+                return;
+            }
+
+            // Revealed Aether Glass Floating Toolbar (`radius: 999px`, `rgba(21,21,24,0.86)`,
+            // `1px` specular top rim `rgba(255,255,255,0.14)`, soft drop shadow).
+            let slide_dy = -(1.0 - reveal_t) * 14.0;
+            let capsule = DipRect::new(
+                0.5,
+                0.5 + slide_dy,
+                layout.width_dip - 1.0,
+                layout.height_dip - 1.0,
+            );
+            let cap_r = capsule.h * 0.5;
+            self.draw_soft_shadow_pill(capsule, cap_r, reveal_t);
+            let cap_rr = to_rounded(capsule, cap_r);
+            if let Ok(bg_b) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(C_AETHER_TOOLBAR_BG, reveal_t), None)
+            {
+                self.rt.FillRoundedRectangle(&cap_rr, &bg_b);
+            }
+            self.draw_top_rim(capsule, cap_r, mul_alpha(C_AETHER_TOOLBAR_RIM, reveal_t));
+            if let Ok(border_b) = self
+                .rt
+                .CreateSolidColorBrush(&mul_alpha(C_AETHER_TOOLBAR_BORDER, reveal_t), None)
+            {
+                self.rt.DrawRoundedRectangle(&cap_rr, &border_b, 1.0, None);
+            }
+
+            // Read-only live `RTT ms · FPS` badge
+            if layout.toolbar_stats_rect.w > 1.0 {
+                let sr = DipRect::new(
+                    layout.toolbar_stats_rect.x,
+                    layout.toolbar_stats_rect.y + slide_dy,
+                    layout.toolbar_stats_rect.w,
+                    layout.toolbar_stats_rect.h,
+                );
+                let sr_r = sr.h * 0.5;
+                self.fill_and_stroke_rounded(
+                    sr,
+                    sr_r,
+                    mul_alpha(C_AETHER_STATS_BG, reveal_t),
+                    mul_alpha(C_AETHER_STATS_BORDER, reveal_t),
+                    1.0,
+                );
+                let (badge_text, tier) = format_toolbar_rtt_fps_badge(vm.stats);
+                let tier_col = match tier {
+                    ToolbarLatencyTier::Good => C_EMERALD,
+                    ToolbarLatencyTier::Warn => C_AMBER,
+                    ToolbarLatencyTier::Bad => C_RED_LATENCY,
+                    ToolbarLatencyTier::Unknown => C_TEXT_MUTED,
+                };
+                if let Ok(dot_b) = self
+                    .rt
+                    .CreateSolidColorBrush(&mul_alpha(tier_col, reveal_t), None)
+                {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: sr.x + 10.0,
+                                y: sr.y + sr.h * 0.5,
+                            },
+                            radiusX: 2.8,
+                            radiusY: 2.8,
+                        },
+                        &dot_b,
+                    );
+                }
+                let txt_col = if tier == ToolbarLatencyTier::Unknown {
+                    C_TEXT_MUTED
+                } else {
+                    lerp_color(C_TEXT_PRIMARY, tier_col, 0.32)
+                };
+                self.draw_text(
+                    &badge_text,
+                    &self.formats.small_left,
+                    DipRect::new(sr.x + 16.5, sr.y, sr.w - 20.0, sr.h),
+                    mul_alpha(txt_col, reveal_t),
+                );
+            }
+
+            // Interactive 1-click toolbar pills
             for region in &layout.hits {
                 let ht = effective_hover_t(anim, region.action, pressed);
-                let pill = DipRect::new(
-                    region.rect.x + 0.5,
-                    region.rect.y + 0.5,
-                    region.rect.w - 1.0,
-                    region.rect.h - 1.0,
+                let is_press = pressed == Some(region.action);
+                let r = DipRect::new(
+                    region.rect.x,
+                    region.rect.y + slide_dy,
+                    region.rect.w,
+                    region.rect.h,
                 );
+                let pr = r.h * 0.5;
+                let cx = r.x + r.w * 0.5;
+                let cy = r.y + r.h * 0.5;
+
                 match region.action {
                     OverlayAction::ToggleMenu => {
-                        let laser_glow = vm.laser_mode_enabled;
-                        if laser_glow {
-                            self.draw_soft_shadow_pill(pill, 10.0, 1.0);
-                            self.fill_cyan_blue_gradient_pill(pill, 10.0, ht);
+                        let bg = if is_press {
+                            C_VEIL_PRESS
                         } else {
-                            self.draw_glass_pill_surface(pill, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
-                        }
-                        self.draw_velox_mark(
-                            region.rect.x + region.rect.w * 0.5,
-                            region.rect.y + region.rect.h * 0.5,
-                            8.0,
-                            !laser_glow,
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                        };
+                        let border = lerp_color(C_AETHER_STATS_BORDER, C_CYAN_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
                         );
+                        self.draw_velox_mark_alpha(cx, cy, 6.2, true, reveal_t);
                     }
                     OverlayAction::OpenFilesView => {
-                        if let Some(toast) = vm.transfer.active_toast() {
-                            let toast_alpha = anim.toast_alpha();
-                            let toast_dy = anim.toast_slide_y_dip();
-                            let anim_pill =
-                                DipRect::new(pill.x, pill.y + toast_dy, pill.w, pill.h);
-                            let is_ok = (vm.transfer.finished && vm.transfer.success)
-                                || toast.starts_with('✓')
-                                || toast == tr("Appunto inviato al PC")
-                                || toast == tr("Link aperto sul PC");
-                            self.draw_soft_shadow_pill(anim_pill, 10.0, toast_alpha);
-                            let rr = to_rounded(anim_pill, 10.0);
-                            if let Ok(base_b) = self
-                                .rt
-                                .CreateSolidColorBrush(&mul_alpha(C_GLASS_BASE, toast_alpha), None)
-                            {
-                                self.rt.FillRoundedRectangle(&rr, &base_b);
-                            }
-                            let (veil, border, fg) = if is_ok {
-                                (
-                                    lerp_color(C_TOAST_OK_VEIL, C_TOAST_OK_HOVER_VEIL, ht),
-                                    lerp_color(C_TOAST_OK_BORDER, C_EMERALD, ht),
-                                    C_EMERALD,
-                                )
-                            } else {
-                                (
-                                    lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht),
-                                    lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht),
-                                    C_TEXT_PRIMARY,
-                                )
-                            };
-                            if let Ok(veil_b) = self
-                                .rt
-                                .CreateSolidColorBrush(&mul_alpha(veil, toast_alpha), None)
-                            {
-                                self.rt.FillRoundedRectangle(&rr, &veil_b);
-                            }
-                            self.draw_top_rim(
-                                anim_pill,
-                                10.0,
-                                mul_alpha(C_TOP_HIGHLIGHT, toast_alpha),
-                            );
-                            if let Ok(border_b) = self
-                                .rt
-                                .CreateSolidColorBrush(&mul_alpha(border, toast_alpha), None)
-                            {
-                                self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
-                            }
-                            self.draw_text(
-                                toast,
-                                &self.formats.small_left,
-                                DipRect::new(
-                                    anim_pill.x + 10.0,
-                                    anim_pill.y + 1.0,
-                                    anim_pill.w - 20.0,
-                                    anim_pill.h - 2.0,
-                                ),
-                                mul_alpha(fg, toast_alpha),
-                            );
+                        let bg = if is_press {
+                            C_VEIL_PRESS
                         } else {
-                            self.draw_glass_pill_surface(pill, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
-                            self.draw_text(
-                                tr("⇄ File"),
-                                &self.formats.pill,
-                                pill,
-                                lerp_color(C_TEXT_PRIMARY, C_CYAN, ht),
-                            );
-                        }
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                        };
+                        let border = lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_text(
+                            tr("⇄ File"),
+                            &self.formats.pill,
+                            r,
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                        );
+                    }
+                    OverlayAction::OpenClipboardView => {
+                        let bg = if is_press {
+                            C_VEIL_PRESS
+                        } else {
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                        };
+                        let border = lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_text(
+                            tr("Appunti"),
+                            &self.formats.pill,
+                            r,
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                        );
+                    }
+                    OverlayAction::ToggleAudioMute => {
+                        let (bg, border, icon_col) = if vm.audio_muted {
+                            (
+                                lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
+                                lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
+                                C_ROSE,
+                            )
+                        } else {
+                            (
+                                if is_press {
+                                    C_VEIL_PRESS
+                                } else {
+                                    lerp_color(C_TRANSPARENT, C_VEIL_HOVER, ht)
+                                },
+                                lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht),
+                                lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, ht),
+                            )
+                        };
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_icon_speaker(
+                            cx,
+                            cy,
+                            vm.audio_muted,
+                            mul_alpha(icon_col, reveal_t),
+                        );
+                    }
+                    OverlayAction::ToggleMicrophone => {
+                        let (bg, border, icon_col) = if vm.mic_enabled {
+                            (
+                                lerp_color(C_EMERALD_BG, C_EMERALD_BG_HOVER, ht),
+                                lerp_color(C_EMERALD_BORDER, C_EMERALD, ht),
+                                C_EMERALD,
+                            )
+                        } else {
+                            (
+                                if is_press {
+                                    C_VEIL_PRESS
+                                } else {
+                                    lerp_color(C_TRANSPARENT, C_VEIL_HOVER, ht)
+                                },
+                                lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht),
+                                lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, ht),
+                            )
+                        };
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_icon_mic(cx, cy, vm.mic_enabled, mul_alpha(icon_col, reveal_t));
+                    }
+                    OverlayAction::ToggleLaserMode => {
+                        let (bg, border, icon_col) = if vm.laser_mode_enabled {
+                            (
+                                lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, ht),
+                                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, ht),
+                                C_CYAN,
+                            )
+                        } else {
+                            (
+                                if is_press {
+                                    C_VEIL_PRESS
+                                } else {
+                                    lerp_color(C_TRANSPARENT, C_VEIL_HOVER, ht)
+                                },
+                                lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht),
+                                lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, ht),
+                            )
+                        };
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_icon_laser(cx, cy, mul_alpha(icon_col, reveal_t));
+                    }
+                    OverlayAction::SwitchDisplay(_) => {
+                        let bg = if is_press {
+                            C_VEIL_PRESS
+                        } else {
+                            lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
+                        };
+                        let border = lerp_color(C_TRANSPARENT, C_CYAN_BORDER, ht);
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        let active_slot = vm
+                            .displays
+                            .iter()
+                            .position(|d| d.index == vm.active_display)
+                            .map_or(usize::from(vm.active_display) + 1, |p| p + 1);
+                        let label = format!("M{active_slot}/{}", vm.displays.len().max(1));
+                        self.draw_text(
+                            &label,
+                            &self.formats.pill,
+                            r,
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                        );
+                    }
+                    OverlayAction::ToggleFullscreen => {
+                        let (bg, border, icon_col) = if vm.is_fullscreen {
+                            (
+                                lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, ht),
+                                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, ht),
+                                C_CYAN,
+                            )
+                        } else {
+                            (
+                                if is_press {
+                                    C_VEIL_PRESS
+                                } else {
+                                    lerp_color(C_TRANSPARENT, C_VEIL_HOVER, ht)
+                                },
+                                lerp_color(C_TRANSPARENT, C_GLASS_BORDER_HOVER, ht),
+                                lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, ht),
+                            )
+                        };
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_icon_fullscreen(
+                            cx,
+                            cy,
+                            vm.is_fullscreen,
+                            mul_alpha(icon_col, reveal_t),
+                        );
+                    }
+                    OverlayAction::Disconnect => {
+                        let bg = if is_press {
+                            C_ROSE_HOVER
+                        } else {
+                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht)
+                        };
+                        let border = lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(
+                            r,
+                            pr,
+                            mul_alpha(bg, reveal_t),
+                            mul_alpha(border, reveal_t),
+                            1.0,
+                        );
+                        self.draw_icon_close(cx, cy, mul_alpha(C_ROSE, reveal_t));
                     }
                     _ => {}
                 }
@@ -3831,6 +4810,7 @@ mod win_impl {
         owner_hwnd: HWND,
         action_msg: u32,
         anim_wake_msg: u32,
+        hover_msg: u32,
         dpi: u32,
         renderer: OverlayD2dRenderer,
         vm: OverlayRenderVm,
@@ -3839,8 +4819,39 @@ mod win_impl {
         hovered: Option<OverlayAction>,
         pressed: Option<OverlayAction>,
         tracking_mouse: bool,
+        hover_notified: bool,
         last_surface_origin: POINT,
         visible: bool,
+    }
+
+    #[inline]
+    fn is_overlay_point_interactive(st: &OverlayPopupState, dip_x: f32, dip_y: f32) -> bool {
+        if st.vm.menu_open || st.vm.reconnecting.is_some() {
+            return DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
+                .contains(dip_x, dip_y);
+        }
+        // While sliding away to hidden state, pass clicks outside the tiny top handle straight
+        // through to the remote PC so users are never blocked by a fading bar.
+        if !st.vm.toolbar_revealed
+            && !st.layout.toolbar_hidden
+            && !st.vm.transfer.active
+            && st.vm.transfer.active_toast().is_none()
+        {
+            let hx = (st.layout.width_dip - TOOLBAR_HANDLE_WIDTH_DIP) * 0.5;
+            return DipRect::new(hx, 0.0, TOOLBAR_HANDLE_WIDTH_DIP, 14.0).contains(dip_x, dip_y);
+        }
+        // Revealed floating toolbar capsule captures hover/clicks across its entire pill body
+        // (including the read-only RTT·FPS badge and 4px gaps) so hover never flickers and clicks
+        // on the badge never click through to the remote PC.
+        if st.vm.toolbar_revealed
+            && !st.layout.toolbar_hidden
+            && !st.vm.transfer.active
+            && st.vm.transfer.active_toast().is_none()
+        {
+            return DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
+                .contains(dip_x, dip_y);
+        }
+        hit_test_overlay(&st.layout.hits, dip_x, dip_y).is_some()
     }
 
     #[inline]
@@ -3887,12 +4898,7 @@ mod win_impl {
                     let scale = (st.dpi as f32) / 96.0;
                     let dip_x = (pt.x as f32) / scale - SURFACE_PAD_X;
                     let dip_y = (pt.y as f32) / scale - SURFACE_PAD_TOP;
-                    if st.vm.menu_open || st.vm.reconnecting.is_some() {
-                        DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
-                            .contains(dip_x, dip_y)
-                    } else {
-                        hit_test_overlay(&st.layout.hits, dip_x, dip_y).is_some()
-                    }
+                    is_overlay_point_interactive(st, dip_x, dip_y)
                 })
                 .unwrap_or(false);
                 if in_content {
@@ -3941,7 +4947,7 @@ mod win_impl {
             }
             WM_MOUSEMOVE => {
                 let (px, py) = extract_lparam_xy(lparam);
-                let (need_track, wake_anim) = with_overlay_mut(hwnd, |st| {
+                let (need_track, wake_anim, hover_notify) = with_overlay_mut(hwnd, |st| {
                     let scale = (st.dpi as f32) / 96.0;
                     let dip_x = px / scale - SURFACE_PAD_X;
                     let dip_y = py / scale - SURFACE_PAD_TOP;
@@ -3965,12 +4971,21 @@ mod win_impl {
                             wake = Some((st.owner_hwnd, st.anim_wake_msg));
                         }
                     }
+                    let notify = if !st.hover_notified {
+                        st.hover_notified = true;
+                        Some((st.owner_hwnd, st.hover_msg))
+                    } else {
+                        None
+                    };
                     let should_arm = !st.tracking_mouse;
                     st.tracking_mouse = true;
-                    (should_arm, wake)
+                    (should_arm, wake, notify)
                 })
-                .unwrap_or((false, None));
+                .unwrap_or((false, None, None));
 
+                if let Some((owner, hover_msg)) = hover_notify {
+                    let _ = unsafe { PostMessageW(owner, hover_msg, WPARAM(1), LPARAM(0)) };
+                }
                 if let Some((owner, wake_msg)) = wake_anim {
                     let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
                 }
@@ -3986,8 +5001,15 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                let wake_anim = with_overlay_mut(hwnd, |st| {
+                let (wake_anim, hover_notify) = with_overlay_mut(hwnd, |st| {
                     st.tracking_mouse = false;
+                    let notify = if st.hover_notified {
+                        st.hover_notified = false;
+                        Some((st.owner_hwnd, st.hover_msg))
+                    } else {
+                        None
+                    };
+                    let mut wake = None;
                     if st.hovered.is_some() || st.pressed.is_some() {
                         st.hovered = None;
                         st.pressed = None;
@@ -4003,12 +5025,15 @@ mod win_impl {
                             );
                         }
                         if st.anim.is_animating() {
-                            return Some((st.owner_hwnd, st.anim_wake_msg));
+                            wake = Some((st.owner_hwnd, st.anim_wake_msg));
                         }
                     }
-                    None
+                    (wake, notify)
                 })
-                .flatten();
+                .unwrap_or((None, None));
+                if let Some((owner, hover_msg)) = hover_notify {
+                    let _ = unsafe { PostMessageW(owner, hover_msg, WPARAM(0), LPARAM(0)) };
+                }
                 if let Some((owner, wake_msg)) = wake_anim {
                     let _ = unsafe { PostMessageW(owner, wake_msg, WPARAM(0), LPARAM(0)) };
                 }
@@ -4112,6 +5137,7 @@ mod win_impl {
             hinstance: HINSTANCE,
             action_msg: u32,
             anim_wake_msg: u32,
+            hover_msg: u32,
             initial_vm: OverlayRenderVm,
         ) -> Result<Self, String> {
             let dpi = unsafe { GetDpiForWindow(owner_hwnd) }.clamp(96, 384);
@@ -4175,18 +5201,22 @@ mod win_impl {
             };
 
             let layout = compute_overlay_layout(&initial_vm);
+            let mut initial_anim = OverlayAnimState::new();
+            initial_anim.settle_toolbar_reveal(initial_vm.toolbar_revealed);
             let state_ptr = Box::into_raw(Box::new(RefCell::new(OverlayPopupState {
                 owner_hwnd,
                 action_msg,
                 anim_wake_msg,
+                hover_msg,
                 dpi,
                 renderer,
                 vm: initial_vm,
                 layout,
-                anim: OverlayAnimState::new(),
+                anim: initial_anim,
                 hovered: None,
                 pressed: None,
                 tracking_mouse: false,
+                hover_notified: false,
                 last_surface_origin: POINT { x: 0, y: 0 },
                 visible: false,
             })));
@@ -4202,14 +5232,29 @@ mod win_impl {
             Ok(overlay)
         }
 
-        fn compute_surface_origin(&self, dpi: u32) -> POINT {
+        /// Computes top-center screen coordinates for `layout` anchored inside `owner_hwnd`'s
+        /// client area at `dpi` (subtracting transparent shadow/slide bleed padding).
+        fn compute_surface_origin_for_layout(&self, dpi: u32, layout: &OverlayLayout) -> POINT {
             let scale = (dpi as f32) / 96.0;
-            let margin_px = (OVERLAY_MARGIN_DIP * scale).round() as i32;
+            let mut rc = RECT::default();
+            let client_w_px = if unsafe { GetClientRect(self.owner_hwnd, &mut rc) }.is_ok() {
+                (rc.right - rc.left).max(1)
+            } else {
+                (layout.width_dip * scale).round() as i32
+            };
+            let layout_w_px = (layout.width_dip * scale).round() as i32;
+            let left_client_px = ((client_w_px - layout_w_px) / 2).max(0);
+            let top_margin_dip = if layout.toolbar_hidden {
+                4.0
+            } else {
+                TOOLBAR_TOP_MARGIN_DIP
+            };
+            let top_client_px = (top_margin_dip * scale).round() as i32;
             let pad_x_px = (SURFACE_PAD_X * scale).round() as i32;
             let pad_top_px = (SURFACE_PAD_TOP * scale).round() as i32;
             let mut pt = POINT {
-                x: margin_px,
-                y: margin_px,
+                x: left_client_px,
+                y: top_client_px,
             };
             let _ = unsafe { ClientToScreen(self.owner_hwnd, &mut pt) };
             POINT {
@@ -4235,14 +5280,18 @@ mod win_impl {
                 let scale = (st.dpi as f32) / 96.0;
                 let dip_x = (pt.x as f32) / scale - SURFACE_PAD_X;
                 let dip_y = (pt.y as f32) / scale - SURFACE_PAD_TOP;
-                if st.vm.menu_open || st.vm.reconnecting.is_some() {
-                    DipRect::new(0.0, 0.0, st.layout.width_dip, st.layout.height_dip)
-                        .contains(dip_x, dip_y)
-                } else {
-                    hit_test_overlay(&st.layout.hits, dip_x, dip_y).is_some()
-                }
+                is_overlay_point_interactive(st, dip_x, dip_y)
             })
             .unwrap_or(false)
+        }
+
+        /// Returns the current revealed Floating Toolbar width in DIPs (used by top-edge hotzone).
+        pub fn revealed_toolbar_width_dip(&self) -> f32 {
+            if self.hwnd.is_invalid() {
+                return 430.0;
+            }
+            with_overlay_mut(self.hwnd, |st| compute_revealed_toolbar_layout(&st.vm).width_dip)
+                .unwrap_or(430.0)
         }
 
         /// Returns `true` ONLY while the overlay is visible and has an active micro-animation
@@ -4254,7 +5303,7 @@ mod win_impl {
             with_overlay_mut(self.hwnd, |st| st.visible && st.anim.is_animating()).unwrap_or(false)
         }
 
-        /// Advances active 150ms Fluent micro-animations and repaints via `UpdateLayeredWindow`.
+        /// Advances active 150ms Aether Glass micro-animations and repaints via `UpdateLayeredWindow`.
         /// Returns `true` while further animation frames remain, or `false` once settled / hidden
         /// so the caller immediately calls `KillTimer` (Quiet-When-Idle).
         pub fn tick_animation(&mut self, now: Instant) -> bool {
@@ -4269,6 +5318,8 @@ mod win_impl {
                     st.anim.settle_all();
                     st.hovered = None;
                     st.pressed = None;
+                    st.tracking_mouse = false;
+                    st.hover_notified = false;
                     let prev = st.visible;
                     st.visible = false;
                     prev
@@ -4286,6 +5337,25 @@ mod win_impl {
                     return false;
                 }
                 if st.anim.tick(now) {
+                    // Once a toolbar hide transition finishes (`toolbar_reveal_t == 0.0`), shrink
+                    // the layered popup down to the compact `48×14` centered handle so the rest of
+                    // the screen stays 100% unobstructed.
+                    let in_toolbar_mode = !st.vm.menu_open
+                        && st.vm.reconnecting.is_none()
+                        && !st.vm.transfer.active
+                        && st.vm.transfer.active_toast().is_none();
+                    if in_toolbar_mode
+                        && !st.vm.toolbar_revealed
+                        && !st.anim.is_animating()
+                        && st.anim.toolbar_reveal_t() <= 0.001
+                        && !st.layout.toolbar_hidden
+                    {
+                        st.layout = compute_overlay_layout(&st.vm);
+                        st.last_surface_origin =
+                            self.compute_surface_origin_for_layout(st.dpi, &st.layout);
+                        st.hovered = None;
+                        st.pressed = None;
+                    }
                     unsafe {
                         let _ = st.renderer.paint_and_commit(
                             self.hwnd,
@@ -4302,15 +5372,15 @@ mod win_impl {
             .unwrap_or(false)
         }
 
-        /// Repositions the overlay cleanly without repainting Direct2D (fast path on `WM_MOVE`).
-        /// Settles animations immediately when the owner window minimizes or hides.
+        /// Repositions the overlay cleanly without repainting Direct2D (fast path on `WM_MOVE`
+        /// and non-breakpoint `WM_SIZE`). Settles animations immediately when owner hides.
         pub fn reposition(&self) {
             let owner_hidden = unsafe {
                 IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
             };
             let dpi = unsafe { GetDpiForWindow(self.owner_hwnd) }.clamp(96, 384);
-            let surface_origin = self.compute_surface_origin(dpi);
             let should_show = with_overlay_mut(self.hwnd, |st| {
+                let surface_origin = self.compute_surface_origin_for_layout(dpi, &st.layout);
                 st.last_surface_origin = surface_origin;
                 let want_visible = !owner_hidden
                     && (st.vm.reconnecting.is_some()
@@ -4322,13 +5392,15 @@ mod win_impl {
                     st.anim.settle_all();
                     st.hovered = None;
                     st.pressed = None;
+                    st.tracking_mouse = false;
+                    st.hover_notified = false;
                 }
                 let prev = st.visible;
                 st.visible = want_visible;
-                (want_visible, prev)
+                (want_visible, prev, surface_origin)
             });
 
-            if let Some((want_visible, was_visible)) = should_show {
+            if let Some((want_visible, was_visible, surface_origin)) = should_show {
                 if !want_visible {
                     if was_visible {
                         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -4353,7 +5425,7 @@ mod win_impl {
         }
 
         /// Updates the overlay view-model, repaints Direct2D via `UpdateLayeredWindow`, and
-        /// syncs visibility & screen anchor position.
+        /// syncs visibility & top-center screen anchor position.
         pub fn update(&mut self, vm: OverlayRenderVm) {
             self.sync_position_and_render(Some(vm));
         }
@@ -4363,7 +5435,6 @@ mod win_impl {
                 IsIconic(self.owner_hwnd).as_bool() || !IsWindowVisible(self.owner_hwnd).as_bool()
             };
             let dpi = unsafe { GetDpiForWindow(self.owner_hwnd) }.clamp(96, 384);
-            let surface_origin = self.compute_surface_origin(dpi);
             let now = Instant::now();
 
             let visibility_action = with_overlay_mut(self.hwnd, |st| {
@@ -4374,9 +5445,10 @@ mod win_impl {
                     needs_repaint = true;
                 }
                 if let Some(vm) = new_vm {
-                    // Skip repainting the collapsed toolbar on periodic stats ticks when nothing
-                    // visible changed (0% CPU/GPU overhead during streaming!), while always
-                    // repainting when menu/view/toast changes or an active transfer ticks.
+                    // Skip repainting the hidden `48×5` handle on periodic stats ticks when nothing
+                    // visible changed (0% CPU/GPU overhead during streaming!). While the floating
+                    // toolbar is revealed, repaint only when its badge text/tier or pill states
+                    // actually change.
                     let prev_toast = st.vm.transfer.active_toast();
                     let next_toast = vm.transfer.active_toast();
                     let prev_ok = st.vm.transfer.finished && st.vm.transfer.success;
@@ -4392,7 +5464,31 @@ mod win_impl {
                         || vm.reconnecting.is_some() != st.vm.reconnecting.is_some()
                         || vm.transfer.active != st.vm.transfer.active
                         || prev_toast.is_some() != next_toast.is_some();
+
+                    let next_in_toolbar_mode = !vm.menu_open
+                        && vm.reconnecting.is_none()
+                        && !vm.transfer.active
+                        && next_toast.is_none();
+                    let reveal_changed =
+                        next_in_toolbar_mode && vm.toolbar_revealed != st.vm.toolbar_revealed;
+
+                    let next_compact = vm.viewer_width_dip > 0.0
+                        && vm.viewer_width_dip < super::TOOLBAR_COMPACT_BREAKPOINT_DIP;
+                    let toolbar_visible_changed = next_in_toolbar_mode
+                        && (vm.toolbar_revealed || st.anim.toolbar_reveal_t() > 0.001)
+                        && (st.layout.toolbar_compact != next_compact
+                            || vm.audio_muted != st.vm.audio_muted
+                            || vm.mic_enabled != st.vm.mic_enabled
+                            || vm.laser_mode_enabled != st.vm.laser_mode_enabled
+                            || vm.is_fullscreen != st.vm.is_fullscreen
+                            || vm.active_display != st.vm.active_display
+                            || vm.displays.len() != st.vm.displays.len()
+                            || format_toolbar_rtt_fps_badge(vm.stats)
+                                != format_toolbar_rtt_fps_badge(st.vm.stats));
+
                     let menu_or_view_changed = structure_changed
+                        || reveal_changed
+                        || toolbar_visible_changed
                         || vm.show_button != st.vm.show_button
                         || vm.laser_mode_enabled != st.vm.laser_mode_enabled
                         || vm.reconnecting != st.vm.reconnecting
@@ -4403,28 +5499,48 @@ mod win_impl {
                         && vm.transfer != st.vm.transfer;
 
                     if menu_or_view_changed || vm.menu_open || collapsed_transfer_tick {
-                        if structure_changed {
+                        if structure_changed || reveal_changed {
                             st.hovered = None;
                             st.pressed = None;
                             st.anim.clear_hover();
+                            if structure_changed {
+                                st.tracking_mouse = false;
+                                st.hover_notified = false;
+                            }
                         }
                         if panel_entered {
                             st.anim.trigger_panel_entrance(now);
-                        } else if collapsed_back {
+                        } else if collapsed_back || (structure_changed && next_in_toolbar_mode) {
                             st.anim.settle_panel();
+                            if next_in_toolbar_mode {
+                                st.anim.settle_toolbar_reveal(vm.toolbar_revealed);
+                            }
+                        } else if reveal_changed {
+                            st.anim.set_toolbar_revealed(vm.toolbar_revealed, now);
                         }
                         if toast_appeared {
                             st.anim.trigger_toast_entrance(now);
                         }
                         if vm != st.vm || menu_or_view_changed {
                             st.vm = vm;
-                            st.layout = compute_overlay_layout(&st.vm);
+                            // Keep full revealed toolbar geometry while sliding out (`1.0 -> 0.0`)
+                            // so the capsule glides upward smoothly instead of snapping to `48×5`.
+                            st.layout = if next_in_toolbar_mode
+                                && !st.vm.toolbar_revealed
+                                && st.anim.toolbar_reveal_t() > 0.001
+                            {
+                                compute_revealed_toolbar_layout(&st.vm)
+                            } else {
+                                compute_overlay_layout(&st.vm)
+                            };
                             needs_repaint = true;
                         }
                     } else {
                         st.vm = vm;
                     }
                 }
+
+                let surface_origin = self.compute_surface_origin_for_layout(st.dpi, &st.layout);
                 st.last_surface_origin = surface_origin;
 
                 let want_visible = !owner_hidden
@@ -4437,9 +5553,11 @@ mod win_impl {
                     st.anim.settle_all();
                     st.hovered = None;
                     st.pressed = None;
+                    st.tracking_mouse = false;
+                    st.hover_notified = false;
                     let was_visible = st.visible;
                     st.visible = false;
-                    return (false, was_visible);
+                    return (false, was_visible, surface_origin);
                 }
 
                 if st.anim.is_animating() && st.anim.tick(now) {
@@ -4459,10 +5577,10 @@ mod win_impl {
                 }
                 let was_visible = st.visible;
                 st.visible = true;
-                (true, was_visible)
+                (true, was_visible, surface_origin)
             });
 
-            if let Some((want_visible, was_visible)) = visibility_action {
+            if let Some((want_visible, was_visible, surface_origin)) = visibility_action {
                 if !want_visible {
                     if was_visible {
                         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -4878,6 +5996,8 @@ mod tests {
             host_platform: PlatformKind::Windows,
             show_button: true,
             menu_open,
+            toolbar_revealed: true,
+            viewer_width_dip: TOOLBAR_DEFAULT_VIEWER_WIDTH_DIP,
             view: OverlayView::Main,
             profile: QualityProfile::LanUltra,
             displays,
@@ -4999,6 +6119,7 @@ mod tests {
             OverlayAction::ToggleChroma444,
             OverlayAction::ToggleLaserMode,
             OverlayAction::CancelReconnect,
+            OverlayAction::RevealToolbar,
         ];
         for action in actions {
             let (wp, lp) = encode_overlay_action(action);
@@ -5017,23 +6138,140 @@ mod tests {
     }
 
     #[test]
-    fn overlay_layout_produces_compact_badge_and_complete_menu_hit_regions() {
+    fn overlay_layout_produces_floating_toolbar_and_complete_menu_hit_regions() {
+        // 1. Wide (1280 DIP) revealed Floating Toolbar with 2 monitors: all 9 clickable pills +
+        //    read-only RTT·FPS badge (`toolbar_stats_rect`) with zero overlap.
         let collapsed = compute_overlay_layout(&sample_vm(false, 2));
-        assert_eq!(collapsed.width_dip, BADGE_IDLE_TOTAL_WIDTH_DIP);
-        assert_eq!(collapsed.width_dip, 102.0);
-        assert_eq!(collapsed.height_dip, BADGE_SIZE_DIP);
+        assert!(!collapsed.toolbar_hidden);
+        assert!(!collapsed.toolbar_compact);
+        assert_eq!(collapsed.height_dip, TOOLBAR_HEIGHT_DIP);
+        assert!(collapsed.toolbar_stats_rect.w >= 70.0 && collapsed.toolbar_stats_rect.h >= 24.0);
+        assert!(collapsed.width_dip < 680.0);
         assert_all_hit_regions_in_bounds_and_non_overlapping(&collapsed);
+        for r in &collapsed.hits {
+            assert!(
+                !r.rect.intersects(&collapsed.toolbar_stats_rect),
+                "pill {:?} overlapped read-only RTT·FPS badge",
+                r.action
+            );
+        }
+        for required in [
+            OverlayAction::ToggleMenu,
+            OverlayAction::OpenFilesView,
+            OverlayAction::OpenClipboardView,
+            OverlayAction::ToggleAudioMute,
+            OverlayAction::ToggleMicrophone,
+            OverlayAction::ToggleLaserMode,
+            OverlayAction::SwitchDisplay(1),
+            OverlayAction::ToggleFullscreen,
+            OverlayAction::Disconnect,
+        ] {
+            assert!(
+                collapsed.hits.iter().any(|r| r.action == required),
+                "missing wide Floating Toolbar hit region for {required:?}"
+            );
+        }
+
+        // 1b. Wide Floating Toolbar with 1 monitor omits `SwitchDisplay`.
+        let single_mon = compute_overlay_layout(&sample_vm(false, 1));
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&single_mon);
+        assert!(!single_mon
+            .hits
+            .iter()
+            .any(|r| matches!(r.action, OverlayAction::SwitchDisplay(_))));
+        assert!(single_mon.width_dip < collapsed.width_dip);
+
+        // 1c. Narrow (560 DIP < 680 DIP) Floating Toolbar cleanly hides secondary pills
+        //     (`Appunti`, `Laser`, `Monitor`) while keeping primary pills + RTT badge with zero overlap.
+        let mut narrow_vm = sample_vm(false, 2);
+        narrow_vm.viewer_width_dip = 560.0;
+        let narrow = compute_overlay_layout(&narrow_vm);
+        assert!(!narrow.toolbar_hidden);
+        assert!(narrow.toolbar_compact);
+        assert_eq!(narrow.height_dip, TOOLBAR_HEIGHT_DIP);
+        assert!(narrow.width_dip <= 560.0);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&narrow);
+        for r in &narrow.hits {
+            assert!(
+                !r.rect.intersects(&narrow.toolbar_stats_rect),
+                "compact pill {:?} overlapped read-only RTT·FPS badge",
+                r.action
+            );
+        }
+        for kept in [
+            OverlayAction::ToggleMenu,
+            OverlayAction::OpenFilesView,
+            OverlayAction::ToggleAudioMute,
+            OverlayAction::ToggleMicrophone,
+            OverlayAction::ToggleFullscreen,
+            OverlayAction::Disconnect,
+        ] {
+            assert!(
+                narrow.hits.iter().any(|r| r.action == kept),
+                "narrow Floating Toolbar must keep {kept:?}"
+            );
+        }
+        for hidden in [
+            OverlayAction::OpenClipboardView,
+            OverlayAction::ToggleLaserMode,
+            OverlayAction::SwitchDisplay(1),
+        ] {
+            assert!(
+                !narrow.hits.iter().any(|r| r.action == hidden),
+                "narrow Floating Toolbar must hide secondary pill {hidden:?}"
+            );
+        }
+
+        // 1d. Hidden auto-hide state shrinks to the tiny centered `48×14` handle (`48×5` bar).
+        let mut hidden_vm = sample_vm(false, 2);
+        hidden_vm.toolbar_revealed = false;
+        let hidden = compute_overlay_layout(&hidden_vm);
+        assert!(hidden.toolbar_hidden);
+        assert_eq!(hidden.width_dip, TOOLBAR_HANDLE_WIDTH_DIP);
+        assert_eq!(hidden.height_dip, TOOLBAR_HANDLE_HIT_HEIGHT_DIP);
+        assert_all_hit_regions_in_bounds_and_non_overlapping(&hidden);
         assert_eq!(
-            hit_test_overlay(&collapsed.hits, 17.0, 17.0),
-            Some(OverlayAction::ToggleMenu)
+            hit_test_overlay(&hidden.hits, 24.0, 7.0),
+            Some(OverlayAction::RevealToolbar)
         );
-        // 6 DIP transparent gap between `V` (0..34) and `⇄ File` (40..102).
-        assert_eq!(hit_test_overlay(&collapsed.hits, 37.0, 17.0), None);
+        assert_eq!(hit_test_overlay(&hidden.hits, 60.0, 7.0), None);
+
+        // 1e. Top-center reveal hotzone (`y <= 18 DIP` centered) & latency tier formatting.
+        assert!(is_in_toolbar_reveal_hotzone(640.0, 4.0, 1280.0, collapsed.width_dip));
+        assert!(is_in_toolbar_reveal_hotzone(640.0, 18.0, 1280.0, collapsed.width_dip));
+        assert!(!is_in_toolbar_reveal_hotzone(640.0, 19.0, 1280.0, collapsed.width_dip));
+        assert!(!is_in_toolbar_reveal_hotzone(10.0, 4.0, 1280.0, collapsed.width_dip));
         assert_eq!(
-            hit_test_overlay(&collapsed.hits, 70.0, 17.0),
-            Some(OverlayAction::OpenFilesView)
+            format_toolbar_rtt_fps_badge(None),
+            ("-- ms".to_owned(), ToolbarLatencyTier::Unknown)
         );
-        assert_eq!(hit_test_overlay(&collapsed.hits, 110.0, 17.0), None);
+        assert_eq!(
+            format_toolbar_rtt_fps_badge(Some(SessionStats {
+                rtt_ms: 12.0,
+                fps: 60.0,
+                bitrate_kbps: 20_000,
+                packet_loss_pct: 0.0,
+            })),
+            ("12 ms · 60".to_owned(), ToolbarLatencyTier::Good)
+        );
+        assert_eq!(
+            format_toolbar_rtt_fps_badge(Some(SessionStats {
+                rtt_ms: 42.0,
+                fps: 60.0,
+                bitrate_kbps: 20_000,
+                packet_loss_pct: 0.0,
+            })),
+            ("42 ms · 60".to_owned(), ToolbarLatencyTier::Warn)
+        );
+        assert_eq!(
+            format_toolbar_rtt_fps_badge(Some(SessionStats {
+                rtt_ms: 85.0,
+                fps: 58.0,
+                bitrate_kbps: 15_000,
+                packet_loss_pct: 0.2,
+            })),
+            ("85 ms · 58".to_owned(), ToolbarLatencyTier::Bad)
+        );
 
         // Collapsed bar shows `V` + readable toast pill when a transfer toast is active.
         let mut toast_collapsed_vm = sample_vm(false, 2);
@@ -5513,5 +6751,29 @@ mod tests {
         assert_eq!(anim.toast_alpha(), 1.0);
         assert_eq!(anim.toast_slide_y_dip(), 0.0);
         assert!(!anim.tick(toast_t + Duration::from_millis(16)));
+
+        // 4. Floating Toolbar auto-hide (`1.0 -> 0.0`) and reveal (`0.0 -> 1.0`) settle <= 180ms.
+        let tb0 = toast_t + Duration::from_millis(50);
+        assert_eq!(anim.toolbar_reveal_t(), 1.0);
+        anim.set_toolbar_revealed(false, tb0);
+        assert!(anim.is_animating());
+        assert!(anim.tick(tb0 + Duration::from_millis(75)));
+        let mid_hide = anim.toolbar_reveal_t();
+        assert!(
+            mid_hide > 0.0 && mid_hide < 0.25,
+            "ease-out cubic hide at 75ms should be ~0.125, got {mid_hide}"
+        );
+        assert!(anim.tick(tb0 + Duration::from_millis(180)));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.toolbar_reveal_t(), 0.0);
+
+        let tb1 = tb0 + Duration::from_millis(220);
+        anim.set_toolbar_revealed(true, tb1);
+        assert!(anim.is_animating());
+        assert!(anim.tick(tb1 + Duration::from_millis(75)));
+        assert!((anim.toolbar_reveal_t() - 0.875).abs() < 0.01);
+        assert!(anim.tick(tb1 + Duration::from_millis(180)));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.toolbar_reveal_t(), 1.0);
     }
 }

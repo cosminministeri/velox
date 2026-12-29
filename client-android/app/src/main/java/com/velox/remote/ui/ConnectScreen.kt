@@ -141,6 +141,7 @@ import com.velox.remote.bridge.SavedHostEndpoint
 import com.velox.remote.bridge.SelfTestResult
 import com.velox.remote.bridge.VeloxBridge
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiException
 import com.velox.remote.ffi.FfiFriendInfo
@@ -1444,6 +1445,7 @@ fun ConnectScreen(
         cloudPunchPinOpt: String? = null,
         fallbackAccessCodeOnNetworkFailure: String? = null,
         onFallbackAccessCode: ((String) -> Unit)? = null,
+        initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting) return
         if (activeFriend == null && manualEndpoint == null && extraDirectCandidates.isEmpty()) return
@@ -1482,6 +1484,9 @@ fun ConnectScreen(
             phoneCertSha256 = phoneCertSnapshot,
         )
         val deliverConnected: (ActiveClientSession) -> Unit = { connectedSession ->
+            if (initialRemoteMode != FfiAetherRemoteInputMode.FULL_STREAM) {
+                connectedSession.setRemoteInputMode(initialRemoteMode)
+            }
             onRegisterReconnectFactory?.invoke {
                 reconnectFriendOrManualSession(
                     appContext = appContext,
@@ -2051,6 +2056,7 @@ fun ConnectScreen(
         fallbackTailscaleIp: String?,
         fallbackUserTag: String?,
         fallbackMacAddress: String? = null,
+        initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
         val distinctEndpoints = endpoints
@@ -2191,6 +2197,7 @@ fun ConnectScreen(
                         explicitPin = persisted.friendSecret,
                         deviceKey = "friend:${persisted.veloxId}",
                         preferredHost = connectedIp,
+                        initialRemoteMode = initialRemoteMode,
                     )
                 } else {
                     pendingPairing = null
@@ -3061,7 +3068,10 @@ fun ConnectScreen(
         }
     }
 
-    fun handlePeerConnectTap(peer: DiscoveredPeer) {
+    fun handlePeerConnectTap(
+        peer: DiscoveredPeer,
+        initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
+    ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
         val endpoints = buildList {
             if (peer.ip.isNotBlank()) add(peer.ip.trim() to peer.port)
@@ -3079,6 +3089,7 @@ fun ConnectScreen(
             fallbackTailscaleIp = tsIp,
             fallbackUserTag = peer.userTag,
             fallbackMacAddress = peer.macAddress,
+            initialRemoteMode = initialRemoteMode,
         )
     }
 
@@ -4197,12 +4208,24 @@ fun ConnectScreen(
                                 for (item in filteredSavedDevices) {
                                     key("saved_${item.friend.veloxId}") {
                                         val itemKey = "friend:${item.friend.veloxId}"
+                                        val isMobileDevice = isMobileOs(item.friend.os)
                                         val canWakeOffline = !item.isOnline &&
                                             VeloxPrefs.normalizeMacAddress(item.friend.macAddress) != null
+                                        val livePeer = item.livePeer
+                                        val netBadge = when {
+                                            livePeer != null && isPrivateLanIp(livePeer.ip) -> "LAN"
+                                            livePeer != null && isTailscaleCgnatIp(livePeer.ip) -> "TS"
+                                            livePeer?.lanIp?.let { isPrivateLanIp(it) } == true -> "LAN"
+                                            else -> null
+                                        }
                                         DeviceHomeCard(
                                             name = item.displayName,
-                                            isMobile = isMobileOs(item.friend.os),
+                                            isMobile = isMobileDevice,
                                             isOnline = item.isOnline,
+                                            rttMs = livePeer?.rttMs,
+                                            networkBadge = netBadge,
+                                            batteryPct = livePeer?.batteryPct,
+                                            charging = livePeer?.charging == true,
                                             isConnectingThis = isConnecting && connectingDeviceKey == itemKey,
                                             isWakingThis = wakingDeviceKey == itemKey,
                                             connectEnabled = canInitiateAction,
@@ -4213,8 +4236,23 @@ fun ConnectScreen(
                                                     targetCertPin = item.friend.certSha256,
                                                     explicitPin = item.friend.friendSecret,
                                                     deviceKey = itemKey,
-                                                    extraLivePeer = item.livePeer,
+                                                    extraLivePeer = livePeer,
                                                 )
+                                            },
+                                            onControllerClick = if (item.isOnline && !isMobileDevice) {
+                                                {
+                                                    launchConnection(
+                                                        activeFriend = item.friend,
+                                                        manualEndpoint = null,
+                                                        targetCertPin = item.friend.certSha256,
+                                                        explicitPin = item.friend.friendSecret,
+                                                        deviceKey = itemKey,
+                                                        extraLivePeer = livePeer,
+                                                        initialRemoteMode = FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                                    )
+                                                }
+                                            } else {
+                                                null
                                             },
                                             onWakeClick = if (canWakeOffline) {
                                                 { triggerWakeOnLan(item.friend) }
@@ -4240,13 +4278,35 @@ fun ConnectScreen(
                                     for (peer in visibleNetworkPeers) {
                                         key("peer_${peer.veloxId ?: peer.ip}") {
                                             val peerKey = "peer:${peer.ip}"
+                                            val isPeerMobile = isMobileOs(peer.os)
+                                            val isPeerOnline = peer.veloxActive || peer.online
+                                            val peerNetBadge = when {
+                                                isPrivateLanIp(peer.ip) -> "LAN"
+                                                isTailscaleCgnatIp(peer.ip) -> "TS"
+                                                peer.lanIp?.let { isPrivateLanIp(it) } == true -> "LAN"
+                                                else -> null
+                                            }
                                             DeviceHomeCard(
                                                 name = peer.name,
-                                                isMobile = isMobileOs(peer.os),
-                                                isOnline = peer.veloxActive || peer.online,
+                                                isMobile = isPeerMobile,
+                                                isOnline = isPeerOnline,
+                                                rttMs = peer.rttMs,
+                                                networkBadge = peerNetBadge,
+                                                batteryPct = peer.batteryPct,
+                                                charging = peer.charging,
                                                 isConnectingThis = isConnecting && connectingDeviceKey == peerKey,
                                                 connectEnabled = canInitiateAction,
                                                 onConnectClick = { handlePeerConnectTap(peer) },
+                                                onControllerClick = if (isPeerOnline && !isPeerMobile) {
+                                                    {
+                                                        handlePeerConnectTap(
+                                                            peer = peer,
+                                                            initialRemoteMode = FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                                        )
+                                                    }
+                                                } else {
+                                                    null
+                                                },
                                                 onRemoveClick = null,
                                             )
                                         }
@@ -6097,6 +6157,11 @@ private fun DeviceHomeCard(
     connectEnabled: Boolean,
     onConnectClick: () -> Unit,
     onRemoveClick: (() -> Unit)?,
+    rttMs: Int? = null,
+    networkBadge: String? = null,
+    batteryPct: Int? = null,
+    charging: Boolean = false,
+    onControllerClick: (() -> Unit)? = null,
     isWakingThis: Boolean = false,
     onWakeClick: (() -> Unit)? = null,
 ) {
@@ -6182,7 +6247,7 @@ private fun DeviceHomeCard(
                     )
                 }
 
-                // Elements 2 & 3: Large crisp device name + simple Online/Offline status (zero IP/tag/tech badges)
+                // Elements 2 & 3: Large crisp device name + compact live telemetry badges (zero raw IPs)
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -6204,13 +6269,54 @@ private fun DeviceHomeCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         StatusDot(isOnline = isOnline)
+                        val statusSummary = if (!isOnline) {
+                            tr("Offline")
+                        } else {
+                            when {
+                                rttMs != null && networkBadge != null ->
+                                    trf("Online · %d ms · %s", rttMs, networkBadge)
+                                rttMs != null ->
+                                    trf("Online · %d ms", rttMs)
+                                networkBadge != null ->
+                                    trf("Online · %s", networkBadge)
+                                else ->
+                                    tr("Online")
+                            }
+                        }
                         Text(
-                            text = if (isOnline) tr("Online") else tr("Offline"),
+                            text = statusSummary,
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                             color = statusTextColor,
                             maxLines = 1,
-                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (isOnline && batteryPct != null) {
+                            val clampedBat = batteryPct.coerceIn(0, 100)
+                            val batColor = when {
+                                charging -> VeloxColors.Emerald
+                                clampedBat <= 20 -> VeloxColors.Rose
+                                clampedBat <= 40 -> VeloxColors.Amber
+                                else -> VeloxColors.CyanOnContainer
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = VeloxColors.SlateContainer.copy(alpha = 0.90f),
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
+                            ) {
+                                Text(
+                                    text = if (charging) "${clampedBat}%⚡" else "${clampedBat}%",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = batColor,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -6238,8 +6344,51 @@ private fun DeviceHomeCard(
                 }
             }
 
-            // Element 4: 1 SINGLE unmistakable CTA button (minHeight >= 48dp)
+            // Element 4: Primary CTA (+ compact Controller pill on Online Windows PC cards)
             when {
+                isOnline && !isMobile && onControllerClick != null -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        VeloxGradientCtaButton(
+                            label = if (isConnectingThis) tr("Connessione in corso...") else tr("Connetti"),
+                            loading = isConnectingThis,
+                            enabled = connectEnabled && !isConnectingThis,
+                            onClick = onConnectClick,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val controllerDesc = tr("Modalità Controller (senza video)")
+                        OutlinedButton(
+                            onClick = onControllerClick,
+                            enabled = connectEnabled && !isConnectingThis,
+                            modifier = Modifier
+                                .heightIn(min = 52.dp)
+                                .semantics { contentDescription = controllerDesc },
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = VeloxColors.CyanContainer.copy(alpha = 0.72f),
+                                contentColor = VeloxColors.CyanOnContainer,
+                                disabledContainerColor = VeloxColors.GlassBase.copy(alpha = 0.45f),
+                                disabledContentColor = VeloxColors.TextMuted,
+                            ),
+                        ) {
+                            Text(
+                                text = tr("Controller"),
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                    }
+                }
+
                 isOnline -> {
                     VeloxGradientCtaButton(
                         label = if (isConnectingThis) tr("Connessione in corso...") else tr("Connetti"),

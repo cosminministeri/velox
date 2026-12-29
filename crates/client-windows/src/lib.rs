@@ -42,9 +42,9 @@ use velox_core::file_sync::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    decode_message, encode_message, AndroidAction, ChromaMode, ClipboardPayload, CodecId,
-    ControlMessage, InputEvent, MediaKind, PlatformKind, ProtocolError, ResolutionRequestMode,
-    SystemCommand, TouchPhase,
+    decode_message, encode_message, AetherDeviceTelemetry, AetherNetworkKind, AndroidAction,
+    ChromaMode, ClipboardPayload, CodecId, ControlMessage, InputEvent, MediaKind, PlatformKind,
+    ProtocolError, ResolutionRequestMode, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
 };
 use velox_core::security::{normalize_fingerprint, parse_extended_pairing_uri, SecurityError};
 use velox_core::settings::GraphicsEngine;
@@ -134,6 +134,93 @@ OPTIONS:
     --no-audio                    Disable WASAPI remote audio playback
     --dry-run                     Validate target/options and probe locally without connecting
     -h, --help                    Print this help message and exit";
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinSystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemPowerStatus(lp_system_power_status: *mut WinSystemPowerStatus) -> i32;
+}
+
+/// Reads laptop battery percentage & charging flag via `kernel32!GetSystemPowerStatus`.
+/// Returns `(None, false)` on desktop PCs without a system battery or on non-Windows targets.
+fn read_local_power_telemetry() -> (Option<u8>, bool) {
+    #[cfg(windows)]
+    {
+        let mut status = WinSystemPowerStatus {
+            ac_line_status: 255,
+            battery_flag: 255,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: u32::MAX,
+            battery_full_life_time: u32::MAX,
+        };
+        // SAFETY: `status` is a properly initialized `SYSTEM_POWER_STATUS` output buffer.
+        if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+            return (None, false);
+        }
+        let no_battery = (status.battery_flag & 0x80) != 0 || status.battery_flag == 0xFF;
+        if no_battery || status.battery_life_percent > 100 {
+            return (None, false);
+        }
+        let charging = (status.battery_flag & 0x08) != 0 || status.ac_line_status == 1;
+        (Some(status.battery_life_percent), charging)
+    }
+    #[cfg(not(windows))]
+    {
+        (None, false)
+    }
+}
+
+/// Classifies an optional target host literal into an [`AetherNetworkKind`] hint (`Lan`,
+/// `Tailscale`, or `Unknown` for WAN/hostname) for periodic `TelemetryV2` snapshots.
+fn classify_client_network_kind_host(host: Option<&str>) -> AetherNetworkKind {
+    let Some(raw) = host else {
+        return AetherNetworkKind::Unknown;
+    };
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return AetherNetworkKind::Unknown;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            if a == 100 && (64..=127).contains(&b) {
+                AetherNetworkKind::Tailscale
+            } else if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                AetherNetworkKind::Lan
+            } else {
+                AetherNetworkKind::Unknown
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, ..] = v4.octets();
+                if a == 100 && (64..=127).contains(&b) {
+                    AetherNetworkKind::Tailscale
+                } else if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                    AetherNetworkKind::Lan
+                } else {
+                    AetherNetworkKind::Unknown
+                }
+            } else if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
+                AetherNetworkKind::Lan
+            } else {
+                AetherNetworkKind::Unknown
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolutionCliMode {
@@ -3528,6 +3615,18 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
         let cancel_notify = pump_window.reconnect_cancel_notify();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
+        let client_net_kind = classify_client_network_kind_host(
+            reconnect_opts
+                .endpoint
+                .as_ref()
+                .or_else(|| reconnect_opts.endpoints.first())
+                .map(|ep| ep.host.as_str()),
+        );
+        let mut telemetry_v2_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            Duration::from_secs(15),
+        );
+        telemetry_v2_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let disconnect_reason: Option<String> = tokio::select! {
@@ -3543,6 +3642,24 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                     pump_live_session.current().disconnect("ctrl-c");
                     pump_window.request_close();
                     break;
+                }
+                _ = telemetry_v2_tick.tick() => {
+                    let sess = pump_live_session.current();
+                    let (battery_pct, charging) = read_local_power_telemetry();
+                    let snapshot = AetherDeviceTelemetry {
+                        schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                        battery_pct,
+                        charging,
+                        rtt_ms: Some(sess.current_rtt_ms()),
+                        network_kind: client_net_kind,
+                        cpu_pct: None,
+                        gpu_pct: None,
+                        wol_capable: false,
+                    };
+                    tokio::spawn(async move {
+                        let _ = sess.send_telemetry_v2(snapshot).await;
+                    });
+                    None
                 }
                 maybe_event = client_events.recv() => {
                     match maybe_event {
@@ -3675,6 +3792,26 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                     "received MediaControlV2 control update from host"
                                 );
                             }
+                            None
+                        }
+                        Some(ClientEvent::TelemetryV2(tel)) => {
+                            tracing::debug!(
+                                battery_pct = ?tel.battery_pct,
+                                charging = tel.charging,
+                                rtt_ms = ?tel.rtt_ms,
+                                network_kind = ?tel.network_kind,
+                                "received TelemetryV2 snapshot from host"
+                            );
+                            pump_window.update_host_device_telemetry(tel);
+                            None
+                        }
+                        Some(ClientEvent::RemoteInputV2(ctrl)) => {
+                            tracing::debug!(
+                                mode = ?ctrl.mode,
+                                video_enabled = ctrl.video_enabled,
+                                haptics_enabled = ctrl.haptics_enabled,
+                                "received RemoteInputV2 acknowledgement from host"
+                            );
                             None
                         }
                     }

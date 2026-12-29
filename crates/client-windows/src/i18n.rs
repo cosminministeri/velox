@@ -31,6 +31,8 @@ fn lookup(italian: &str) -> Option<&'static str> {
 
         // Overlay collapsed bar & main menu
         "⇄ File" => "⇄ Files",
+        "Appunti" => "Clipboard",
+        "Schermo intero" => "Fullscreen",
         "QUALITÀ" => "QUALITY",
         "MONITOR" => "DISPLAY",
         "RISOLUZIONE HOST" => "HOST RESOLUTION",
@@ -199,6 +201,8 @@ mod tests {
         {
             let _en = TestLanguageGuard::set(UiLanguage::English);
             assert_eq!(tr("Disconnetti"), "Disconnect");
+            assert_eq!(tr("Appunti"), "Clipboard");
+            assert_eq!(tr("Schermo intero"), "Fullscreen");
             assert_eq!(tr("QUALITÀ"), "QUALITY");
             assert_eq!(tr("Microfono"), "Microphone");
             assert_eq!(

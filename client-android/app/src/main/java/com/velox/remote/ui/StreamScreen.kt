@@ -22,19 +22,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,17 +47,19 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -72,7 +74,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -90,8 +91,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -101,7 +100,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -143,6 +141,7 @@ import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.TouchControllerState
 import com.velox.remote.input.VideoViewportGeometry
 import com.velox.remote.input.veloxTouchInput
+import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
@@ -157,7 +156,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -179,6 +177,7 @@ fun StreamScreen(
     onExitStream: () -> Unit,
     modifier: Modifier = Modifier,
     gamepadController: GamepadController? = null,
+    onOpenRemoteController: () -> Unit = {},
     onReconnectAttempt: (suspend () -> Result<ActiveClientSession>)? = null,
     onReconnectSucceeded: (ActiveClientSession) -> Unit = {},
     onReconnectExitWithMessage: (String) -> Unit = { onExitStream() },
@@ -244,8 +243,8 @@ fun StreamScreen(
     var laserModeEnabled by remember(session) { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
-    var handleDockedRight by remember(session) { mutableStateOf(true) }
-    var handleVerticalFraction by remember(session) { mutableFloatStateOf(0.10f) }
+    var toolbarExpanded by remember(session) { mutableStateOf(true) }
+    var toolbarInteractionTick by remember(session) { mutableIntStateOf(0) }
 
     // Transparent Wi-Fi <-> 5G Roaming Auto-Reconnect state
     var userInitiatedDisconnect by remember(session) { mutableStateOf(false) }
@@ -953,9 +952,15 @@ fun StreamScreen(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                        WindowInsets.displayCutout
+                            .union(WindowInsets.safeDrawing)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                     )
-                    .padding(top = 8.dp, start = 8.dp, end = 8.dp),
+                    .padding(
+                        top = if (toolbarExpanded) 62.dp else 28.dp,
+                        start = 8.dp,
+                        end = 8.dp,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 StatsHudBadge(
@@ -969,21 +974,59 @@ fun StreamScreen(
             }
         }
 
-        // Single discreet draggable Velox floating button (+ inline Reset Zoom chip only when zoomed)
-        if (disconnectReason == null) {
-            FloatingVeloxHandleLayer(
-                dockedRight = handleDockedRight,
-                verticalFraction = handleVerticalFraction,
-                panelOpen = effectiveShowControlsPanel,
+        // Auto-hide Floating Toolbar after 3.5s of inactivity, leaving only a discreet 52x6dp top handle
+        LaunchedEffect(
+            toolbarExpanded,
+            toolbarInteractionTick,
+            effectiveShowControlsPanel,
+            effectiveShowImeBar,
+            showFileTransferSheet,
+            isReconnectingOverlay,
+        ) {
+            if (effectiveShowControlsPanel || showFileTransferSheet || isReconnectingOverlay) {
+                toolbarExpanded = false
+                return@LaunchedEffect
+            }
+            if (!toolbarExpanded) return@LaunchedEffect
+            delay(3_500L)
+            toolbarExpanded = false
+        }
+
+        // Aether / Fluent Glass auto-hiding Floating Toolbar anchored at TopCenter (safe-area & cutout aware)
+        if (disconnectReason == null && !isReconnectingOverlay) {
+            FloatingAetherToolbarLayer(
+                expanded = toolbarExpanded && !effectiveShowControlsPanel,
+                imeOpen = effectiveShowImeBar,
+                showControllerPill = welcome.hostPlatform != FfiPlatform.ANDROID,
                 hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled || laserModeEnabled,
                 micActive = micEnabled,
-                isZoomed = touchState.isZoomed,
+                isZoomed = touchState.isZoomed && !effectiveShowControlsPanel,
                 zoomScale = touchState.scale,
-                onDockChanged = { right, fraction ->
-                    handleDockedRight = right
-                    handleVerticalFraction = fraction
+                onReveal = {
+                    toolbarExpanded = true
+                    toolbarInteractionTick += 1
                 },
-                onTogglePanel = { showControlsPanel = !showControlsPanel },
+                onToggleIme = {
+                    toolbarInteractionTick += 1
+                    showImeBar = !showImeBar
+                },
+                onOpenRemoteController = {
+                    toolbarExpanded = false
+                    showImeBar = false
+                    showControlsPanel = false
+                    latestReleaseStickyModifiers()
+                    onOpenRemoteController()
+                },
+                onOpenControlsPanel = {
+                    toolbarExpanded = false
+                    showControlsPanel = true
+                },
+                onDisconnectClick = {
+                    toolbarExpanded = false
+                    showImeBar = false
+                    showFileTransferSheet = false
+                    showDisconnectConfirm = true
+                },
                 onResetZoom = { touchState.resetZoom() },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1056,7 +1099,7 @@ fun StreamScreen(
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(12.dp),
-                    contentAlignment = if (handleDockedRight) Alignment.TopEnd else Alignment.TopStart,
+                    contentAlignment = Alignment.TopCenter,
                 ) {
                     Box(
                         modifier = Modifier.clickable(
@@ -1335,237 +1378,230 @@ fun StreamScreen(
 }
 
 @Composable
-private fun FloatingVeloxHandleLayer(
-    dockedRight: Boolean,
-    verticalFraction: Float,
-    panelOpen: Boolean,
+private fun FloatingAetherToolbarLayer(
+    expanded: Boolean,
+    imeOpen: Boolean,
+    showControllerPill: Boolean,
     hasActiveBadge: Boolean,
     micActive: Boolean,
     isZoomed: Boolean,
     zoomScale: Float,
-    onDockChanged: (dockedRight: Boolean, verticalFraction: Float) -> Unit,
-    onTogglePanel: () -> Unit,
+    onReveal: () -> Unit,
+    onToggleIme: () -> Unit,
+    onOpenRemoteController: () -> Unit,
+    onOpenControlsPanel: () -> Unit,
+    onDisconnectClick: () -> Unit,
     onResetZoom: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val coroutineScope = rememberCoroutineScope()
+    val topSafeInsets = WindowInsets.displayCutout
+        .union(WindowInsets.safeDrawing)
+        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(10.dp),
+            .windowInsetsPadding(topSafeInsets)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
-        val handleSizeDp = 48.dp
-        val containerW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val containerH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-        val handleSizePx = with(density) { handleSizeDp.toPx() }
-        val maxX = (containerW - handleSizePx).coerceAtLeast(0f)
-        val maxY = (containerH - handleSizePx).coerceAtLeast(0f)
-
-        var isDragging by remember { mutableStateOf(false) }
-        var liveX by remember { mutableFloatStateOf(if (dockedRight) maxX else 0f) }
-        var liveY by remember { mutableFloatStateOf((verticalFraction * maxY).coerceIn(0f, maxY)) }
-        val snapOffsetX = remember { Animatable(0f) }
-        val placedOffset = remember { floatArrayOf(0f, 0f) }
-
-        val latestContainerW by rememberUpdatedState(containerW)
-        val latestMaxX by rememberUpdatedState(maxX)
-        val latestMaxY by rememberUpdatedState(maxY)
-        val latestDockedRight by rememberUpdatedState(dockedRight)
-        val latestVerticalFraction by rememberUpdatedState(verticalFraction)
-        val latestOnDockChanged by rememberUpdatedState(onDockChanged)
-        val latestOnTogglePanel by rememberUpdatedState(onTogglePanel)
-
-        val displayX = if (isDragging) {
-            liveX.coerceIn(0f, maxX)
-        } else {
-            ((if (dockedRight) maxX else 0f) + snapOffsetX.value).coerceIn(0f, maxX)
-        }
-        val displayY = if (isDragging) {
-            liveY.coerceIn(0f, maxY)
-        } else {
-            (verticalFraction * maxY).coerceIn(0f, maxY)
-        }
-
-        // Discreet inline Zoom Reset chip beside the floating handle when zoomed in (> 1.05x)
+        // Collapsed state: ultra-discreet 52x6dp translucent glass handle at TopCenter
         AnimatedVisibility(
-            visible = isZoomed && !panelOpen && !isDragging,
+            visible = !expanded,
+            enter = fadeIn(animationSpec = tween(180)),
+            exit = fadeOut(animationSpec = tween(140)),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            val revealToolbarDesc = tr("Mostra barra rapida Velox")
+            Box(
+                modifier = Modifier
+                    .width(84.dp)
+                    .height(28.dp)
+                    .semantics {
+                        contentDescription = revealToolbarDesc
+                        role = Role.Button
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onReveal,
+                    ),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Row(
+                    modifier = Modifier.padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(52.dp)
+                            .height(6.dp)
+                            .background(
+                                color = if (hasActiveBadge) {
+                                    VeloxColors.Cyan.copy(alpha = 0.72f)
+                                } else {
+                                    VeloxColors.TextPrimary.copy(alpha = 0.44f)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                            ),
+                    )
+                    if (hasActiveBadge) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(
+                                    color = if (micActive) VeloxColors.Rose else VeloxColors.Cyan,
+                                    shape = CircleShape,
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Expanded state: Aether / Fluent Glass quick-action pill toolbar
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(animationSpec = tween(180)) +
+                slideInVertically(animationSpec = tween(180)) { -it / 2 },
+            exit = fadeOut(animationSpec = tween(200)) +
+                slideOutVertically(animationSpec = tween(200)) { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 2.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+                shadowElevation = 10.dp,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ToolbarQuickPill(
+                        label = tr("Tastiera"),
+                        highlighted = imeOpen,
+                        onClick = onToggleIme,
+                    )
+                    if (showControllerPill) {
+                        ToolbarQuickPill(
+                            label = tr("Controller"),
+                            highlighted = false,
+                            accentCyan = true,
+                            onClick = onOpenRemoteController,
+                        )
+                    }
+                    ToolbarQuickPill(
+                        label = tr("Controlli"),
+                        highlighted = false,
+                        badgeDotColor = if (hasActiveBadge) {
+                            if (micActive) VeloxColors.Rose else VeloxColors.Cyan
+                        } else {
+                            null
+                        },
+                        onClick = onOpenControlsPanel,
+                    )
+                    ToolbarQuickPill(
+                        label = tr("Disconnetti"),
+                        danger = true,
+                        onClick = onDisconnectClick,
+                    )
+                }
+            }
+        }
+
+        // Discreet Zoom Reset chip at TopEnd when zoomed (> 1.05x)
+        AnimatedVisibility(
+            visible = isZoomed,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
-                .align(if (dockedRight) Alignment.TopEnd else Alignment.TopStart)
-                .offset { IntOffset(0, displayY.roundToInt()) }
-                .padding(
-                    end = if (dockedRight) handleSizeDp + 8.dp else 0.dp,
-                    start = if (!dockedRight) handleSizeDp + 8.dp else 0.dp,
-                ),
+                .align(Alignment.TopEnd)
+                .padding(top = if (expanded) 54.dp else 4.dp),
         ) {
             val resetZoomDesc = trf("Reimposta zoom da %.1f per", zoomScale)
             Surface(
                 onClick = onResetZoom,
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .semantics {
-                        contentDescription = resetZoomDesc
-                    },
-                shape = RoundedCornerShape(24.dp),
+                    .heightIn(min = 40.dp)
+                    .semantics { contentDescription = resetZoomDesc },
+                shape = RoundedCornerShape(20.dp),
                 color = VeloxColors.GlassCard.copy(alpha = 0.90f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = String.format(Locale.US, "Reset %.1f×", zoomScale),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = VeloxColors.CyanOnContainer,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false,
                     )
                 }
             }
         }
+    }
+}
 
-        // Single discreet draggable floating handle with automatic left/right edge snap
-        val borderColor = when {
-            panelOpen || isDragging || hasActiveBadge -> VeloxColors.Cyan
-            else -> VeloxColors.Cyan.copy(alpha = 0.62f)
-        }
-        val bgAlpha = if (panelOpen || isDragging) 0.92f else 0.72f
+@Composable
+private fun ToolbarQuickPill(
+    label: String,
+    onClick: () -> Unit,
+    highlighted: Boolean = false,
+    accentCyan: Boolean = false,
+    danger: Boolean = false,
+    badgeDotColor: Color? = null,
+) {
+    val containerColor = when {
+        danger -> VeloxColors.RoseContainer.copy(alpha = 0.90f)
+        highlighted || accentCyan -> VeloxColors.CyanContainer.copy(alpha = 0.90f)
+        else -> VeloxColors.GlassBase.copy(alpha = 0.78f)
+    }
+    val textColor = when {
+        danger -> VeloxColors.RoseOnContainer
+        highlighted || accentCyan -> VeloxColors.CyanOnContainer
+        else -> VeloxColors.TextPrimary
+    }
+    val borderStroke = when {
+        danger -> BorderStroke(1.dp, VeloxColors.RoseBorder)
+        highlighted || accentCyan -> BorderStroke(1.dp, VeloxColors.CyanBorder)
+        else -> BorderStroke(1.dp, GlassCardBorderBrush)
+    }
 
-        val toggleControlsDesc = if (panelOpen) {
-            tr("Chiudi controlli Velox")
-        } else {
-            tr("Apri controlli Velox")
-        }
-        Surface(
-            modifier = Modifier
-                .offset {
-                    val ox = displayX.roundToInt()
-                    val oy = displayY.roundToInt()
-                    placedOffset[0] = ox.toFloat()
-                    placedOffset[1] = oy.toFloat()
-                    IntOffset(ox, oy)
-                }
-                .size(handleSizeDp)
-                .semantics {
-                    contentDescription = toggleControlsDesc
-                    role = Role.Button
-                    onClick {
-                        latestOnTogglePanel()
-                        true
-                    }
-                }
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val pointerId = down.id
-                        val startHandleX = (
-                            (if (latestDockedRight) latestMaxX else 0f) + snapOffsetX.value
-                            ).coerceIn(0f, latestMaxX)
-                        val startHandleY =
-                            (latestVerticalFraction * latestMaxY).coerceIn(0f, latestMaxY)
-                        val startParentX = placedOffset[0] + down.position.x
-                        val startParentY = placedOffset[1] + down.position.y
-                        var currentX = startHandleX
-                        var currentY = startHandleY
-                        var dragged = false
-                        val touchSlop = viewConfiguration.touchSlop
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                            if (!change.pressed) {
-                                change.consume()
-                                break
-                            }
-                            val parentX = placedOffset[0] + change.position.x
-                            val parentY = placedOffset[1] + change.position.y
-                            val totalDx = parentX - startParentX
-                            val totalDy = parentY - startParentY
-
-                            if (!dragged && hypot(totalDx, totalDy) > touchSlop) {
-                                dragged = true
-                                isDragging = true
-                            }
-                            if (dragged) {
-                                currentX = (startHandleX + totalDx).coerceIn(0f, latestMaxX)
-                                currentY = (startHandleY + totalDy).coerceIn(0f, latestMaxY)
-                                liveX = currentX
-                                liveY = currentY
-                                change.consume()
-                            }
-                        }
-
-                        if (!dragged) {
-                            latestOnTogglePanel()
-                        } else {
-                            val targetRight =
-                                (currentX + handleSizePx * 0.5f) >= latestContainerW * 0.5f
-                            val targetFraction = if (latestMaxY > 0f) {
-                                (currentY / latestMaxY).coerceIn(0f, 1f)
-                            } else {
-                                0f
-                            }
-                            val edgeX = if (targetRight) latestMaxX else 0f
-                            val deltaFromEdge = currentX - edgeX
-                            latestOnDockChanged(targetRight, targetFraction)
-                            isDragging = false
-                            coroutineScope.launch {
-                                snapOffsetX.snapTo(deltaFromEdge)
-                                snapOffsetX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.82f,
-                                        stiffness = 520f,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                },
-            shape = CircleShape,
-            color = VeloxColors.GlassCard.copy(alpha = bgAlpha),
-            border = if (panelOpen || isDragging || hasActiveBadge) {
-                BorderStroke(1.25.dp, GlassCardBorderActiveBrush)
-            } else {
-                BorderStroke(1.25.dp, borderColor)
-            },
-            shadowElevation = 6.dp,
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 38.dp),
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        border = borderStroke,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Canvas(modifier = Modifier.size(20.dp)) {
-                    val vPath = Path().apply {
-                        moveTo(size.width * 0.16f, size.height * 0.22f)
-                        lineTo(size.width * 0.50f, size.height * 0.80f)
-                        lineTo(size.width * 0.84f, size.height * 0.22f)
-                    }
-                    drawPath(
-                        path = vPath,
-                        color = if (panelOpen) VeloxColors.Cyan else VeloxColors.TextPrimary,
-                        style = Stroke(
-                            width = 2.6.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                        ),
-                    )
-                }
-
-                if (hasActiveBadge) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .size(7.dp)
-                            .background(if (micActive) VeloxColors.Rose else VeloxColors.Cyan, CircleShape),
-                    )
-                }
+            if (badgeDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(badgeDotColor, CircleShape),
+                )
             }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = textColor,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

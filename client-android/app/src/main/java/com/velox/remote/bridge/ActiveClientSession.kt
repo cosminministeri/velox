@@ -8,8 +8,12 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
@@ -24,8 +28,12 @@ import com.velox.remote.ffi.ClientSessionCallback
 import com.velox.remote.ffi.ClipboardV2Callback
 import com.velox.remote.ffi.CursorShapeCallback
 import com.velox.remote.ffi.FfiAetherClipboard
+import com.velox.remote.ffi.FfiAetherDeviceTelemetry
 import com.velox.remote.ffi.FfiAetherFileTransferControl
 import com.velox.remote.ffi.FfiAetherMediaControl
+import com.velox.remote.ffi.FfiAetherNetworkKind
+import com.velox.remote.ffi.FfiAetherRemoteInputControl
+import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiChromaMode
 import com.velox.remote.ffi.FfiCodec
 import com.velox.remote.ffi.FfiCursorShape
@@ -36,6 +44,7 @@ import com.velox.remote.ffi.FfiGamepadRumble
 import com.velox.remote.ffi.FfiGamepadState
 import com.velox.remote.ffi.FfiHostTelemetry
 import com.velox.remote.ffi.FfiLaserPing
+import com.velox.remote.ffi.FfiMouseButton
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.ffi.FfiQualityProfile
 import com.velox.remote.ffi.FfiRemoteDirListing
@@ -49,6 +58,8 @@ import com.velox.remote.ffi.FileTransferV2Callback
 import com.velox.remote.ffi.GamepadRumbleCallback
 import com.velox.remote.ffi.LaserPingCallback
 import com.velox.remote.ffi.MediaControlV2Callback
+import com.velox.remote.ffi.RemoteInputV2Callback
+import com.velox.remote.ffi.TelemetryV2Callback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
@@ -449,6 +460,19 @@ data class HostMediaState(
 )
 
 /**
+ * Live Aether v2 device health & network telemetry received from the remote host (`TelemetryV2`).
+ */
+data class HostTelemetryState(
+    val batteryPct: Int? = null,
+    val charging: Boolean = false,
+    val rttMs: Int? = null,
+    val networkKind: FfiAetherNetworkKind = FfiAetherNetworkKind.UNKNOWN,
+    val cpuPct: Int? = null,
+    val gpuPct: Int? = null,
+    val wolCapable: Boolean = false,
+)
+
+/**
  * Thread-safe bridge between the UniFFI [VeloxClientHandle] / [ClientSessionCallback] and
  * Android UI / media sinks ([HardwareDecoder], [AudioPlayer], [ClipboardSync]) plus Ag-Sync
  * bidirectional file/project transfer and remote PC browsing.
@@ -459,6 +483,7 @@ data class HostMediaState(
 class ActiveClientSession private constructor(
     val hostLabel: String,
     initialProfile: FfiQualityProfile,
+    private val isRelayedSession: Boolean = false,
 ) {
     internal val sessionId: Long = nextSessionId.incrementAndGet()
     private val closed = AtomicBoolean(false)
@@ -484,6 +509,7 @@ class ActiveClientSession private constructor(
     private var volumeSendRunning: Boolean = false
     private var pendingMediaV2Volume: Pair<Int?, Boolean?>? = null
     private var mediaV2VolumeSendRunning: Boolean = false
+    private var audioMutedBeforeVideoLess: Boolean? = null
     @Volatile
     private var localVolumeGraceUntilMs: Long = 0L
     private var laserPingPruneJob: Job? = null
@@ -552,6 +578,15 @@ class ActiveClientSession private constructor(
 
     private val _hostTelemetry = MutableStateFlow<FfiHostTelemetry?>(null)
     val hostTelemetry: StateFlow<FfiHostTelemetry?> = _hostTelemetry.asStateFlow()
+
+    private val _hostDeviceTelemetry = MutableStateFlow<HostTelemetryState?>(null)
+    val hostDeviceTelemetry: StateFlow<HostTelemetryState?> = _hostDeviceTelemetry.asStateFlow()
+
+    private val _remoteInputMode = MutableStateFlow(FfiAetherRemoteInputMode.FULL_STREAM)
+    val remoteInputMode: StateFlow<FfiAetherRemoteInputMode> = _remoteInputMode.asStateFlow()
+
+    private val _currentRttMs = MutableStateFlow(0)
+    val currentRttMs: StateFlow<Int> = _currentRttMs.asStateFlow()
 
     private val _audioMuted = MutableStateFlow(false)
     val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
@@ -698,6 +733,14 @@ class ActiveClientSession private constructor(
                 _hostVolumeMuted.value = false
             }
             _latestFileTransferV2.value = null
+            _hostDeviceTelemetry.value = null
+            _currentRttMs.value = 0
+            synchronized(muteLock) {
+                audioMutedBeforeVideoLess = null
+                if (!wasNetworkDrop) {
+                    _remoteInputMode.value = FfiAetherRemoteInputMode.FULL_STREAM
+                }
+            }
             synchronized(laserPingLock) {
                 _laserPings.value = emptyList()
                 laserPingPruneJob?.cancel()
@@ -1879,6 +1922,121 @@ class ActiveClientSession private constructor(
     }
 
     /**
+     * Switches between full video streaming (`FULL_STREAM`) and video-less remote controller
+     * modes (`TOUCHPAD_ONLY`, `REMOTE_MEDIA`, `GAMEPAD_ONLY`) without dropping QUIC.
+     *
+     * In video-less modes: sends `RemoteInputV2(videoEnabled = false)` + idempotent
+     * `setKvmOnlyMode(true)` for legacy host compatibility, and mutes the audio stream so the
+     * PC runs at 0% GPU encoding and the phone saves battery & bandwidth.
+     * Returning to `FULL_STREAM` restores video, audio mute preference, and requests an IDR frame.
+     */
+    fun setRemoteInputMode(mode: FfiAetherRemoteInputMode) {
+        if (closed.get() || !::handle.isInitialized) return
+        val videoEnabled = (mode == FfiAetherRemoteInputMode.FULL_STREAM)
+        val targetMuted: Boolean = synchronized(muteLock) {
+            _remoteInputMode.value = mode
+            if (!videoEnabled) {
+                if (audioMutedBeforeVideoLess == null) {
+                    audioMutedBeforeVideoLess = _audioMuted.value
+                }
+                _audioMuted.value = true
+                true
+            } else {
+                val restored = audioMutedBeforeVideoLess ?: _audioMuted.value
+                audioMutedBeforeVideoLess = null
+                _audioMuted.value = restored
+                restored
+            }
+        }
+        synchronized(sinkLock) { audioPlayer }?.setMuted(targetMuted)
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                val latestMode = _remoteInputMode.value
+                val latestVideoEnabled = (latestMode == FfiAetherRemoteInputMode.FULL_STREAM)
+                val latestMuted = _audioMuted.value
+                synchronized(sinkLock) { audioPlayer }?.setMuted(latestMuted)
+                try {
+                    handle.sendRemoteInputV2(
+                        FfiAetherRemoteInputControl(
+                            mode = latestMode,
+                            videoEnabled = latestVideoEnabled,
+                            hapticsEnabled = true,
+                        ),
+                    )
+                } catch (_: FfiException) {
+                    // Best-effort: host may be legacy; setKvmOnlyMode below covers video pause.
+                } catch (_: IllegalStateException) {
+                    return@withLock
+                } catch (_: LinkageError) {
+                    // Native library mismatch.
+                }
+                try {
+                    handle.setKvmOnlyMode(!latestVideoEnabled)
+                } catch (_: FfiException) {
+                    // Best-effort legacy fallback (idempotent on v2 hosts).
+                } catch (_: IllegalStateException) {
+                    return@withLock
+                }
+                try {
+                    handle.setAudioMute(latestMuted)
+                } catch (_: FfiException) {
+                    // Local AudioPlayer stays synced.
+                } catch (_: IllegalStateException) {
+                    return@withLock
+                }
+                if (latestVideoEnabled) {
+                    requestKeyframeSafe(force = true)
+                }
+            }
+        }
+    }
+
+    fun sendMouseRelSafe(dx: Int, dy: Int) {
+        if (closed.get() || !::handle.isInitialized) return
+        if (dx == 0 && dy == 0) return
+        val clampedDx = dx.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        val clampedDy = dy.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        try {
+            handle.sendMouseRel(clampedDx, clampedDy)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    fun sendMouseButtonSafe(button: FfiMouseButton, pressed: Boolean) {
+        if (closed.get() || !::handle.isInitialized) return
+        try {
+            handle.sendMouseButton(button, pressed)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    fun sendMouseScrollSafe(dx: Int, dy: Int) {
+        if (closed.get() || !::handle.isInitialized) return
+        if (dx == 0 && dy == 0) return
+        val clampedDx = dx.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        val clampedDy = dy.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        try {
+            handle.sendMouseScroll(clampedDx, clampedDy)
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        }
+    }
+
+    fun getCurrentRttMsSafe(): Int {
+        if (closed.get() || !::handle.isInitialized) return 0
+        return try {
+            handle.getCurrentRttMs().toInt()
+        } catch (_: IllegalStateException) {
+            0
+        } catch (_: LinkageError) {
+            0
+        }
+    }
+
+    /**
      * Toggles Host Privacy Mode ("Schermo Nero PC") off the main thread (`Dispatchers.IO`).
      */
     fun setPrivacyMode(enabled: Boolean) {
@@ -2059,6 +2217,44 @@ class ActiveClientSession private constructor(
                         _latestFileTransferV2.value = control
                         if (control.action == "progress" || control.action == "completed") {
                             refreshTransferStatusSnapshot()
+                        }
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setTelemetryV2Callback(
+                object : TelemetryV2Callback {
+                    override fun onTelemetryV2(telemetry: FfiAetherDeviceTelemetry) {
+                        if (closed.get()) return
+                        _hostDeviceTelemetry.value = HostTelemetryState(
+                            batteryPct = telemetry.batteryPct?.toInt()?.takeIf { it in 0..100 },
+                            charging = telemetry.charging,
+                            rttMs = telemetry.rttMs?.toInt(),
+                            networkKind = telemetry.networkKind,
+                            cpuPct = telemetry.cpuPct?.toInt()?.takeIf { it in 0..100 },
+                            gpuPct = telemetry.gpuPct?.toInt()?.takeIf { it in 0..100 },
+                            wolCapable = telemetry.wolCapable,
+                        )
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setRemoteInputV2Callback(
+                object : RemoteInputV2Callback {
+                    override fun onRemoteInputV2(control: FfiAetherRemoteInputControl) {
+                        if (closed.get()) return
+                        synchronized(muteLock) {
+                            _remoteInputMode.value = control.mode
                         }
                     }
                 },
@@ -2355,6 +2551,119 @@ class ActiveClientSession private constructor(
                 delay(TELEMETRY_POLL_INTERVAL_MS)
             }
         }
+        // Push live Android device telemetry (battery, charging, network kind, QUIC RTT)
+        // on connect and every 15s strictly while this session is active.
+        sessionScope.launch {
+            while (isActive && !closed.get() && _disconnectReason.value == null) {
+                sendLocalAndroidTelemetryV2Once()
+                delay(ANDROID_TELEMETRY_V2_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun sendLocalAndroidTelemetryV2Once() {
+        if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) return
+        val ctx = appContext ?: defaultAppContext
+        val (batteryPct, charging) = if (ctx != null) {
+            readAndroidBatterySnapshot(ctx)
+        } else {
+            null to false
+        }
+        val netKind = detectAndroidNetworkKind(ctx)
+        val liveRtt = getCurrentRttMsSafe()
+        _currentRttMs.value = liveRtt
+        val payload = FfiAetherDeviceTelemetry(
+            batteryPct = batteryPct?.coerceIn(0, 100)?.toUByte(),
+            charging = charging,
+            rttMs = liveRtt.takeIf { it > 0 }?.coerceAtMost(UShort.MAX_VALUE.toInt())?.toUShort(),
+            networkKind = netKind,
+            cpuPct = null,
+            gpuPct = null,
+            wolCapable = false,
+        )
+        try {
+            handle.sendTelemetryV2(payload)
+        } catch (_: FfiException) {
+            // Best-effort telemetry push; host may be legacy or closing.
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+    }
+
+    private fun readAndroidBatterySnapshot(context: Context): Pair<Int?, Boolean> {
+        val appCtx = context.applicationContext ?: context
+        var pct: Int? = null
+        var charging = false
+        try {
+            val intent = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) {
+                    pct = ((level * 100) / scale).coerceIn(0, 100)
+                }
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL ||
+                    plugged != 0
+            }
+        } catch (_: RuntimeException) {
+            // Best-effort sticky battery intent read.
+        }
+        if (pct == null) {
+            try {
+                val bm = appCtx.getSystemService(BatteryManager::class.java)
+                if (bm != null) {
+                    val cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                    if (cap in 0..100) {
+                        pct = cap
+                    }
+                    if (!charging && bm.isCharging) {
+                        charging = true
+                    }
+                }
+            } catch (_: RuntimeException) {
+                // Best-effort BatteryManager fallback.
+            }
+        }
+        return pct to charging
+    }
+
+    private fun detectAndroidNetworkKind(context: Context?): FfiAetherNetworkKind {
+        if (isRelayedSession) return FfiAetherNetworkKind.RELAY
+        val hostIp = hostLabel.substringBeforeLast(':').trim().trimStart('[').trimEnd(']')
+        if (isTailscaleCgnatHost(hostIp)) {
+            return FfiAetherNetworkKind.TAILSCALE
+        }
+        val appCtx = context?.applicationContext ?: context ?: return FfiAetherNetworkKind.UNKNOWN
+        return try {
+            val cm = appCtx.getSystemService(ConnectivityManager::class.java)
+                ?: return FfiAetherNetworkKind.UNKNOWN
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                ?: return FfiAetherNetworkKind.UNKNOWN
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> FfiAetherNetworkKind.TAILSCALE
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> FfiAetherNetworkKind.LAN
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> FfiAetherNetworkKind.WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> FfiAetherNetworkKind.CELLULAR
+                else -> FfiAetherNetworkKind.UNKNOWN
+            }
+        } catch (_: SecurityException) {
+            FfiAetherNetworkKind.UNKNOWN
+        } catch (_: RuntimeException) {
+            FfiAetherNetworkKind.UNKNOWN
+        }
+    }
+
+    private fun isTailscaleCgnatHost(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val b0 = parts[0].toIntOrNull() ?: return false
+        val b1 = parts[1].toIntOrNull() ?: return false
+        return b0 == 100 && b1 in 64..127
     }
 
     private fun pollHostStateOnce() {
@@ -2379,6 +2688,10 @@ class ActiveClientSession private constructor(
                 telemetry.fecActive
             if (hasTelemetry) {
                 _hostTelemetry.value = telemetry
+            }
+            val liveRtt = getCurrentRttMsSafe()
+            if (liveRtt != _currentRttMs.value) {
+                _currentRttMs.value = liveRtt
             }
             if (!transferOpActive.get()) {
                 val transferStatus = handle.getFileTransferStatus()
@@ -2717,6 +3030,12 @@ class ActiveClientSession private constructor(
             _hostVolumeMuted.value = false
         }
         _latestFileTransferV2.value = null
+        _hostDeviceTelemetry.value = null
+        _currentRttMs.value = 0
+        synchronized(muteLock) {
+            audioMutedBeforeVideoLess = null
+            _remoteInputMode.value = FfiAetherRemoteInputMode.FULL_STREAM
+        }
         stagingCancelled.set(true)
         sessionScope.cancel()
         val stageToDelete = synchronized(stageLock) {
@@ -2762,6 +3081,20 @@ class ActiveClientSession private constructor(
             }
             try {
                 handle.setFileTransferV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setTelemetryV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setRemoteInputV2Callback(null)
             } catch (_: IllegalStateException) {
                 // Already closed.
             } catch (_: LinkageError) {
@@ -2830,6 +3163,7 @@ class ActiveClientSession private constructor(
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
         private const val INITIAL_TELEMETRY_POLL_DELAY_MS = 250L
         private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L
+        private const val ANDROID_TELEMETRY_V2_INTERVAL_MS = 15_000L
         private const val TRANSFER_POLL_INTERVAL_MS = 200L
         private const val DISPLAY_SWITCH_SETTLE_MS = 1_500L
         private const val NOTICE_AUTO_DISMISS_MS = 3_600L
@@ -3004,6 +3338,7 @@ class ActiveClientSession private constructor(
             val session = ActiveClientSession(
                 hostLabel = label,
                 initialProfile = profile,
+                isRelayedSession = true,
             )
             val clientHandle = VeloxClientHandle.connectViaRelay(
                 relayAddr = cleanRelay,

@@ -295,5 +295,9 @@ internal object I18nConnectTable {
         "Nome#12345" to "Name#12345",
         "Pronto da salvare nei tuoi dispositivi" to "Ready to save to your devices",
         "Attesa..." to "Waiting...",
+        "Modalità Controller (senza video)" to "Controller mode (video-less)",
+        "Online · %d ms · %s" to "Online · %d ms · %s",
+        "Online · %d ms" to "Online · %d ms",
+        "Online · %s" to "Online · %s",
     )
 }

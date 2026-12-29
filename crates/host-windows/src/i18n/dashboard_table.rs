@@ -85,6 +85,7 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         }
         "Online · In rete" => "Online · On network",
         "Offline · In rete" => "Offline · On network",
+        "Offline · WoL pronto" => "Offline · WoL ready",
         "Connetti" => "Connect",
         "Accendi" => "Wake",
         "Nessun dispositivo corrisponde alla ricerca" => "No devices match your search",
@@ -380,6 +381,7 @@ mod tests {
             ("Nessun dispositivo selezionato", "No device selected"),
             ("+ Aggiungi con QR", "+ Add with QR"),
             ("Accendi (WoL)", "Wake (WoL)"),
+            ("Offline · WoL pronto", "Offline · WoL ready"),
             ("Rimuovi", "Remove"),
             ("Visibilità PC", "PC Visibility"),
             (

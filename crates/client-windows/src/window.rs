@@ -14,7 +14,8 @@ use velox_core::clipboard_history::{
 };
 use velox_core::file_sync::{FileTransferProgress, ListDirResp};
 use velox_core::protocol::{
-    AetherClipboardPayload, ChromaMode, CodecId, DeviceCapabilities, DisplayInfo, PlatformKind,
+    AetherClipboardPayload, AetherDeviceTelemetry, ChromaMode, CodecId, DeviceCapabilities,
+    DisplayInfo, PlatformKind,
 };
 use velox_core::stats::SessionStats;
 use velox_core::transport::QuicClientSession;
@@ -278,6 +279,7 @@ struct SharedWindowState {
     clipboard_scroll_offset: AtomicUsize,
     last_async_sent_clip_hash: AtomicU64,
     pending_cursor_shape: Mutex<Option<CursorShapeData>>,
+    host_device_telemetry: Mutex<Option<AetherDeviceTelemetry>>,
     laser_pings: Mutex<LaserPingStore>,
     mic_control: Mutex<Option<MicControlBinding>>,
     #[cfg(windows)]
@@ -547,6 +549,7 @@ impl WindowHandle {
                 clipboard_scroll_offset: AtomicUsize::new(0),
                 last_async_sent_clip_hash: AtomicU64::new(0),
                 pending_cursor_shape: Mutex::new(None),
+                host_device_telemetry: Mutex::new(None),
                 laser_pings: Mutex::new(LaserPingStore::default()),
                 mic_control: Mutex::new(None),
                 #[cfg(windows)]
@@ -688,6 +691,14 @@ impl WindowHandle {
             self.shared.hwnd_raw.load(Ordering::SeqCst),
             win_impl::WM_APP_UPDATE_TITLE,
         );
+    }
+
+    /// Stores the latest host-side Aether v2 device telemetry (`ClientEvent::TelemetryV2`)
+    /// without panicking or waking unnecessary repaints.
+    pub fn update_host_device_telemetry(&self, telemetry: AetherDeviceTelemetry) {
+        if let Ok(mut slot) = self.shared.host_device_telemetry.lock() {
+            *slot = Some(telemetry);
+        }
     }
 
     /// Updates the live HUD window title and Overlay telemetry from `ClientEvent::Stats`.
@@ -1109,6 +1120,7 @@ mod win_impl {
         AddClipboardFormatListener, RemoveClipboardFormatListener,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_END, VK_ESCAPE,
         VK_F11, VK_F4, VK_G, VK_K, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_Q, VK_RCONTROL,
@@ -1163,8 +1175,8 @@ mod win_impl {
         VK_I_CODE, VK_L_CODE, VK_M_CODE, VK_Q_CODE, VK_R_CODE, VK_V_CODE,
     };
     use crate::overlay_d2d::{
-        decode_overlay_action, LaserOverlayLayer, NativeOverlay, OverlayAction, OverlayRenderVm,
-        OverlayResolutionChoice,
+        decode_overlay_action, is_in_toolbar_reveal_hotzone, LaserOverlayLayer, NativeOverlay,
+        OverlayAction, OverlayRenderVm, OverlayResolutionChoice, TOOLBAR_COMPACT_BREAKPOINT_DIP,
     };
     use crate::render_d3d12::VideoRenderer;
 
@@ -1187,6 +1199,7 @@ mod win_impl {
     pub const WM_APP_LASER_PING: u32 = WM_USER + 17;
     const WM_APP_TOGGLE_LASER: u32 = WM_USER + 18;
     const WM_APP_OVERLAY_ANIM_WAKE: u32 = WM_USER + 19;
+    const WM_APP_OVERLAY_HOVER: u32 = WM_USER + 20;
 
     const SHORTCUT_BIT_CAD: u16 = 1 << 0;
     const SHORTCUT_BIT_CLOSE: u16 = 1 << 1;
@@ -1216,6 +1229,10 @@ mod win_impl {
     /// ~60 fps Fluent Glass micro-animation tick enabled ONLY while `overlay.is_animating()` is
     /// true, and killed immediately on settle/minimize/destroy (0.0% CPU when idle).
     const TIMER_OVERLAY_ANIM_MS: u32 = 16;
+    const TIMER_TOOLBAR_AUTOHIDE_ID: usize = 4;
+    /// One-shot 3.0s auto-hide timer for the top-center Floating Toolbar (killed immediately on
+    /// trigger, hover, menu open, minimize, or destroy -> 0% CPU when idle).
+    const TOOLBAR_AUTOHIDE_MS: u32 = 3_000;
 
     /// RAII wrapper for a Win32 `HCURSOR` built via `CreateIconIndirect` (ZERO GDI handle leaks).
     struct OwnedHcursor(HCURSOR);
@@ -1931,6 +1948,7 @@ mod win_impl {
         video_h: u16,
         client_w: i32,
         client_h: i32,
+        client_dpi: u32,
         screen_w: i32,
         screen_h: i32,
         video_rect: VideoRect,
@@ -1944,6 +1962,9 @@ mod win_impl {
         vsync_enabled: bool,
         show_overlay_button: bool,
         overlay_menu_open: bool,
+        toolbar_revealed: bool,
+        toolbar_hovered: bool,
+        toolbar_autohide_timer_active: bool,
         overlay_view: OverlayView,
         relative_mouse_requested: bool,
         relative_mouse_captured: bool,
@@ -2188,6 +2209,7 @@ mod win_impl {
                 let _ = unsafe { SetWindowTextW(hwnd, PCWSTR::from_raw(wide.as_ptr())) };
             }
             if !was_captured {
+                disarm_toolbar_autohide_timer(hwnd);
                 sync_overlay(hwnd);
             }
         } else {
@@ -2227,6 +2249,7 @@ mod win_impl {
             }
             if was_captured {
                 sync_overlay(hwnd);
+                sync_toolbar_autohide_timer(hwnd, true);
             }
         }
     }
@@ -2259,13 +2282,21 @@ mod win_impl {
             .map(|g| g.clone())
             .unwrap_or_default();
         let clipboard_history = state.shared.clipboard_overlay_list();
+        let scale = (state.client_dpi.clamp(96, 384) as f32) / 96.0;
+        let viewer_width_dip = if state.client_w > 0 {
+            (state.client_w as f32) / scale
+        } else {
+            1280.0
+        };
         OverlayRenderVm {
             host_platform: state.host_platform,
-            // Hide the clickable floating badge while Relative Mouse is captured inside
+            // Hide the clickable floating toolbar/handle while Relative Mouse is captured inside
             // `ClipCursor` so 3D/FPS mouse clicks never accidentally trigger the Overlay menu.
             // `Ctrl+Shift+M` / `Ctrl+Shift+F` remain active at all times.
             show_button: state.show_overlay_button && !state.relative_mouse_captured,
             menu_open: state.overlay_menu_open,
+            toolbar_revealed: state.toolbar_revealed,
+            viewer_width_dip,
             view: state.overlay_view,
             profile,
             displays,
@@ -2375,6 +2406,129 @@ mod win_impl {
         }
     }
 
+    fn toolbar_can_autohide(state: &WindowState) -> bool {
+        if !state.toolbar_revealed
+            || state.overlay_menu_open
+            || state.toolbar_hovered
+            || state.relative_mouse_captured
+            || !state.show_overlay_button
+            || state.shared.is_reconnecting()
+        {
+            return false;
+        }
+        let has_transfer_or_toast = state
+            .shared
+            .transfer_status
+            .lock()
+            .ok()
+            .is_some_and(|g| g.status.active || g.status.active_toast().is_some());
+        !has_transfer_or_toast
+    }
+
+    fn disarm_toolbar_autohide_timer(hwnd: HWND) {
+        let was_active = with_state_mut(hwnd, |state| {
+            let prev = state.toolbar_autohide_timer_active;
+            state.toolbar_autohide_timer_active = false;
+            prev
+        })
+        .unwrap_or(false);
+        if was_active {
+            let _ = unsafe { KillTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID) };
+        }
+    }
+
+    /// Arms or disarms the one-shot 3.0s Floating Toolbar auto-hide timer (Quiet-When-Idle).
+    fn sync_toolbar_autohide_timer(hwnd: HWND, reset_if_active: bool) {
+        let decision = with_state(hwnd, |state| {
+            (
+                toolbar_can_autohide(state),
+                state.toolbar_autohide_timer_active,
+            )
+        });
+        let Some((should_arm, was_active)) = decision else {
+            return;
+        };
+        if should_arm && (!was_active || reset_if_active) {
+            let _ = unsafe { SetTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID, TOOLBAR_AUTOHIDE_MS, None) };
+            let _ = with_state_mut(hwnd, |state| {
+                state.toolbar_autohide_timer_active = true;
+            });
+        } else if !should_arm && was_active {
+            let _ = unsafe { KillTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID) };
+            let _ = with_state_mut(hwnd, |state| {
+                state.toolbar_autohide_timer_active = false;
+            });
+        }
+    }
+
+    /// Handles the one-shot 3.0s Floating Toolbar auto-hide timeout: kills the timer immediately
+    /// and slides the toolbar up to the thin `48×5` handle unless the pointer is back in the top
+    /// hotzone or hovering the toolbar.
+    fn handle_toolbar_autohide_timeout(hwnd: HWND) {
+        let _ = unsafe { KillTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID) };
+        let _ = with_state_mut(hwnd, |state| {
+            state.toolbar_autohide_timer_active = false;
+        });
+
+        let mut cursor_in_hotzone = false;
+        let mut screen_pt = POINT::default();
+        if unsafe { GetCursorPos(&mut screen_pt) }.is_ok() {
+            let mut client_pt = screen_pt;
+            if unsafe { ScreenToClient(hwnd, &mut client_pt) }.as_bool() {
+                cursor_in_hotzone = with_state(hwnd, |state| {
+                    let scale = (state.client_dpi.clamp(96, 384) as f32) / 96.0;
+                    let dip_x = (client_pt.x as f32) / scale;
+                    let dip_y = (client_pt.y as f32) / scale;
+                    let viewer_w_dip = (state.client_w.max(1) as f32) / scale;
+                    let toolbar_w_dip = state
+                        .overlay
+                        .as_ref()
+                        .map_or(430.0, NativeOverlay::revealed_toolbar_width_dip);
+                    is_in_toolbar_reveal_hotzone(dip_x, dip_y, viewer_w_dip, toolbar_w_dip)
+                })
+                .unwrap_or(false);
+            }
+        }
+        if cursor_in_hotzone {
+            return;
+        }
+
+        let should_hide = with_state_mut(hwnd, |state| {
+            if toolbar_can_autohide(state) {
+                state.toolbar_revealed = false;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+
+        if should_hide {
+            sync_overlay(hwnd);
+        }
+    }
+
+    /// Re-verifies `state.toolbar_hovered` against the live Win32 cursor position so moving or
+    /// resizing the overlay (e.g. fullscreen toggle, toast dismissal, menu close) can never leave
+    /// `toolbar_hovered` stuck `true` without a `WM_MOUSELEAVE`.
+    fn refresh_toolbar_hovered_from_cursor(hwnd: HWND) {
+        let mut screen_pt = POINT::default();
+        let over_overlay = if unsafe { GetCursorPos(&mut screen_pt) }.is_ok() {
+            with_state(hwnd, |state| {
+                state
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|ov| ov.contains_screen_point(screen_pt.x, screen_pt.y))
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let _ = with_state_mut(hwnd, |state| {
+            state.toolbar_hovered = over_overlay;
+        });
+    }
+
     /// Checks whether the collapsed Ag-Sync toast has passed its 6-second TTL and repaints the
     /// overlay only on the tick where it actually expires (zero work otherwise).
     fn maybe_expire_overlay_toast(hwnd: HWND) {
@@ -2389,6 +2543,8 @@ mod win_impl {
         .unwrap_or(false);
         if expired {
             sync_overlay(hwnd);
+            refresh_toolbar_hovered_from_cursor(hwnd);
+            sync_toolbar_autohide_timer(hwnd, true);
         }
     }
 
@@ -2472,6 +2628,9 @@ mod win_impl {
             let changed = state.overlay_menu_open != open || state.overlay_view != next_view;
             state.overlay_menu_open = open;
             state.overlay_view = next_view;
+            // Opening menu (e.g. `Ctrl+Shift+M`) or closing back to stream keeps the toolbar
+            // revealed immediately (and arms the 3.0s auto-hide countdown once closed).
+            state.toolbar_revealed = true;
             let preload = open
                 && next_view == OverlayView::Files
                 && !state.shared.remote_dir_loaded_once.load(Ordering::Acquire);
@@ -2485,10 +2644,17 @@ mod win_impl {
             });
         }
         if changed {
+            if open {
+                disarm_toolbar_autohide_timer(hwnd);
+            }
             // Opening overlay immediately releases ClipCursor + restores cursor; closing re-engages
             // relative mouse if it was active and viewer has focus.
             sync_relative_mouse(hwnd);
             sync_overlay(hwnd);
+            if !open {
+                refresh_toolbar_hovered_from_cursor(hwnd);
+                sync_toolbar_autohide_timer(hwnd, true);
+            }
             refresh_client_cursor_now(hwnd, true);
         }
     }
@@ -3301,8 +3467,27 @@ mod win_impl {
             OverlayAction::ToggleChroma444 => toggle_chroma_444(hwnd),
             OverlayAction::ToggleLaserMode => toggle_laser_mode(hwnd),
             OverlayAction::CancelReconnect => cancel_reconnect_and_close(hwnd),
+            OverlayAction::RevealToolbar => {
+                let revealed = with_state_mut(hwnd, |state| {
+                    if !state.relative_mouse_captured && !state.toolbar_revealed {
+                        state.toolbar_revealed = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if revealed {
+                    sync_overlay(hwnd);
+                }
+                sync_toolbar_autohide_timer(hwnd, true);
+            }
             OverlayAction::TogglePrivacyMode => toggle_privacy_mode(hwnd),
-            OverlayAction::ToggleFullscreen => toggle_fullscreen(hwnd),
+            OverlayAction::ToggleFullscreen => {
+                toggle_fullscreen(hwnd);
+                refresh_toolbar_hovered_from_cursor(hwnd);
+                sync_toolbar_autohide_timer(hwnd, true);
+            }
             OverlayAction::SendCtrlAltDel => {
                 let _ = unsafe {
                     PostMessageW(hwnd, WM_APP_SEND_CTRL_ALT_DEL, WPARAM(0), LPARAM(0))
@@ -4332,6 +4517,10 @@ mod win_impl {
                         )
                     };
                 }
+                let new_dpi = unsafe { GetDpiForWindow(hwnd) }.clamp(96, 384);
+                let _ = with_state_mut(hwnd, |state| {
+                    state.client_dpi = new_dpi;
+                });
                 sync_overlay(hwnd);
                 if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
                     render_laser_overlay(hwnd);
@@ -4341,10 +4530,17 @@ mod win_impl {
             }
             WM_SIZE => {
                 let mut rc = RECT::default();
+                let mut crossed_toolbar_breakpoint = false;
                 if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
                     let cw = rc.right - rc.left;
                     let ch = rc.bottom - rc.top;
                     let _ = with_state_mut(hwnd, |state| {
+                        let scale = (state.client_dpi.clamp(96, 384) as f32) / 96.0;
+                        let prev_compact = state.client_w > 0
+                            && (state.client_w as f32) / scale < TOOLBAR_COMPACT_BREAKPOINT_DIP;
+                        let next_compact =
+                            cw > 0 && (cw as f32) / scale < TOOLBAR_COMPACT_BREAKPOINT_DIP;
+                        crossed_toolbar_breakpoint = prev_compact != next_compact;
                         state.client_w = cw;
                         state.client_h = ch;
                         state.recompute_video_rect();
@@ -4353,7 +4549,11 @@ mod win_impl {
                         let _ = unsafe { InvalidateRect(hwnd, None, BOOL(0)) };
                     }
                 }
-                reposition_overlay_only(hwnd);
+                if crossed_toolbar_breakpoint {
+                    sync_overlay(hwnd);
+                } else {
+                    reposition_overlay_only(hwnd);
+                }
                 if with_state(hwnd, |s| s.laser_timer_active).unwrap_or(false) {
                     render_laser_overlay(hwnd);
                 }
@@ -4497,6 +4697,32 @@ mod win_impl {
                 sync_overlay_anim_timer(hwnd);
                 LRESULT(0)
             }
+            WM_APP_OVERLAY_HOVER => {
+                let entered = wparam.0 != 0;
+                let reveal_now = with_state_mut(hwnd, |state| {
+                    state.toolbar_hovered = entered;
+                    if entered
+                        && !state.relative_mouse_captured
+                        && !state.overlay_menu_open
+                        && !state.toolbar_revealed
+                    {
+                        state.toolbar_revealed = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if entered {
+                    disarm_toolbar_autohide_timer(hwnd);
+                    if reveal_now {
+                        sync_overlay(hwnd);
+                    }
+                } else {
+                    sync_toolbar_autohide_timer(hwnd, true);
+                }
+                LRESULT(0)
+            }
             WM_APP_SHUTDOWN => {
                 let _ = with_state_mut(hwnd, |state| {
                     state.has_focus = false;
@@ -4637,9 +4863,41 @@ mod win_impl {
             }
             WM_MOUSEMOVE => {
                 let (px, py) = extract_lparam_point(lparam);
-                let _ = with_state(hwnd, |state| {
+                let mut hotzone_action: Option<i8> = None; // 1=reveal+disarm, 2=disarm, -1=arm
+                let _ = with_state_mut(hwnd, |state| {
                     if state.relative_mouse_captured {
                         return;
+                    }
+                    // If `viewer_hwnd` receives `WM_MOUSEMOVE`, the cursor is over the viewer
+                    // surface (not the overlay popup), so clear any stale `toolbar_hovered` flag.
+                    if state.toolbar_hovered {
+                        state.toolbar_hovered = false;
+                    }
+                    if !state.overlay_menu_open
+                        && state.show_overlay_button
+                        && !state.shared.is_reconnecting()
+                    {
+                        let scale = (state.client_dpi.clamp(96, 384) as f32) / 96.0;
+                        let dip_x = (px as f32) / scale;
+                        let dip_y = (py as f32) / scale;
+                        let viewer_w_dip = (state.client_w.max(1) as f32) / scale;
+                        let toolbar_w_dip = state
+                            .overlay
+                            .as_ref()
+                            .map_or(430.0, NativeOverlay::revealed_toolbar_width_dip);
+                        if is_in_toolbar_reveal_hotzone(dip_x, dip_y, viewer_w_dip, toolbar_w_dip) {
+                            if !state.toolbar_revealed {
+                                state.toolbar_revealed = true;
+                                hotzone_action = Some(1);
+                            } else if state.toolbar_autohide_timer_active {
+                                hotzone_action = Some(2);
+                            }
+                        } else if state.toolbar_revealed
+                            && !state.toolbar_hovered
+                            && !state.toolbar_autohide_timer_active
+                        {
+                            hotzone_action = Some(-1);
+                        }
                     }
                     let events = translate_win32_pointer_for_platform(
                         state.host_platform,
@@ -4652,6 +4910,15 @@ mod win_impl {
                     );
                     state.send_events(events);
                 });
+                match hotzone_action {
+                    Some(1) => {
+                        disarm_toolbar_autohide_timer(hwnd);
+                        sync_overlay(hwnd);
+                    }
+                    Some(2) => disarm_toolbar_autohide_timer(hwnd),
+                    Some(-1) => sync_toolbar_autohide_timer(hwnd, false),
+                    _ => {}
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -5026,6 +5293,9 @@ mod win_impl {
                         let _ = release_held_modifiers(state);
                     }
                 });
+                if minimized {
+                    disarm_toolbar_autohide_timer(hwnd);
+                }
                 sync_relative_mouse(hwnd);
                 sync_keyboard_hook(hwnd);
                 reposition_overlay_only(hwnd);
@@ -5092,6 +5362,8 @@ mod win_impl {
                     render_laser_overlay(hwnd);
                 } else if wparam.0 == TIMER_OVERLAY_ANIM_ID {
                     tick_overlay_animation(hwnd);
+                } else if wparam.0 == TIMER_TOOLBAR_AUTOHIDE_ID {
+                    handle_toolbar_autohide_timeout(hwnd);
                 }
                 LRESULT(0)
             }
@@ -5130,6 +5402,7 @@ mod win_impl {
                 let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
                 let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
                 let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
+                let _ = unsafe { KillTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID) };
                 unsafe { DragAcceptFiles(hwnd, false) };
                 if !owned_ptr.is_null() {
                     let resources = unsafe { &*owned_ptr }
@@ -5145,6 +5418,7 @@ mod win_impl {
                             state.relative_mouse_captured = false;
                             state.laser_timer_active = false;
                             state.overlay_anim_timer_active = false;
+                            state.toolbar_autohide_timer_active = false;
                             (
                                 hidden,
                                 raw_reg,
@@ -5400,10 +5674,18 @@ mod win_impl {
             .ok()
             .and_then(|g| g.as_ref().map(|(f, _)| f.load(Ordering::Acquire)))
             .unwrap_or(false);
+        let init_dpi = unsafe { GetDpiForWindow(hwnd) }.clamp(96, 384);
+        let init_viewer_width_dip = if init_cw > 0 {
+            (init_cw as f32) / ((init_dpi as f32) / 96.0)
+        } else {
+            1280.0
+        };
         let initial_overlay_vm = OverlayRenderVm {
             host_platform: config.host_platform,
             show_button: config.show_overlay_button,
             menu_open: false,
+            toolbar_revealed: true,
+            viewer_width_dip: init_viewer_width_dip,
             view: OverlayView::Main,
             profile: config.initial_profile,
             displays: handle
@@ -5456,6 +5738,7 @@ mod win_impl {
             hinstance,
             WM_APP_OVERLAY_ACTION,
             WM_APP_OVERLAY_ANIM_WAKE,
+            WM_APP_OVERLAY_HOVER,
             initial_overlay_vm,
         ) {
             Ok(ov) => Some(ov),
@@ -5516,6 +5799,7 @@ mod win_impl {
             video_h: config.initial_video_height,
             client_w: init_cw,
             client_h: init_ch,
+            client_dpi: init_dpi,
             screen_w: config.screen_width,
             screen_h: config.screen_height,
             video_rect: initial_rect,
@@ -5529,6 +5813,9 @@ mod win_impl {
             vsync_enabled: config.initial_vsync,
             show_overlay_button: config.show_overlay_button,
             overlay_menu_open: false,
+            toolbar_revealed: true,
+            toolbar_hovered: false,
+            toolbar_autohide_timer_active: false,
             overlay_view: OverlayView::Main,
             relative_mouse_requested: config.initial_relative_mouse,
             relative_mouse_captured: false,
@@ -5574,6 +5861,8 @@ mod win_impl {
             toggle_fullscreen(hwnd);
         }
         sync_overlay(hwnd);
+        // Show the Floating Toolbar cleanly for 3.0s at session start, then auto-hide.
+        sync_toolbar_autohide_timer(hwnd, true);
 
         if unsafe { GetForegroundWindow() } == hwnd {
             let _ = with_state_mut(hwnd, |state| {
@@ -5649,6 +5938,7 @@ mod win_impl {
             let _ = unsafe { KillTimer(hwnd, TIMER_CLIPBOARD_ID) };
             let _ = unsafe { KillTimer(hwnd, TIMER_LASER_ANIM_ID) };
             let _ = unsafe { KillTimer(hwnd, TIMER_OVERLAY_ANIM_ID) };
+            let _ = unsafe { KillTimer(hwnd, TIMER_TOOLBAR_AUTOHIDE_ID) };
             unsafe { DragAcceptFiles(hwnd, false) };
             let leftover_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut RefCell<WindowState>;
@@ -5665,6 +5955,7 @@ mod win_impl {
                         state.clipboard_listener_registered = false;
                         state.laser_timer_active = false;
                         state.overlay_anim_timer_active = false;
+                        state.toolbar_autohide_timer_active = false;
                         (
                             hidden,
                             raw_reg,

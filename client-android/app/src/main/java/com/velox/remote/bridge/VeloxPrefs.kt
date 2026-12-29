@@ -96,6 +96,9 @@ data class DiscoveredPeer(
     val userTag: String? = null,
     val veloxId: String? = null,
     val macAddress: String? = null,
+    val batteryPct: Int? = null,
+    val charging: Boolean = false,
+    val rttMs: Int? = null,
 )
 
 /**
@@ -1886,6 +1889,9 @@ object VeloxPrefs {
             userTag = sanitizeUserTag(peer.userTag),
             veloxId = sanitizeVeloxId(peer.veloxId),
             macAddress = normalizeMacAddress(peer.macAddress),
+            batteryPct = peer.batteryPct?.takeIf { it in 0..100 },
+            charging = peer.batteryPct?.let { it in 0..100 } == true && peer.charging,
+            rttMs = peer.rttMs?.takeIf { it in 0..9_999 },
         )
     }
 

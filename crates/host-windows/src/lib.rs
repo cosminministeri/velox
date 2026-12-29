@@ -16,11 +16,13 @@ pub mod privacy;
 mod probe;
 pub mod service;
 mod session_badge;
+pub mod telemetry;
 mod tray;
 #[cfg(windows)]
 mod ui_d2d;
 pub mod updater;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -50,10 +52,11 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl,
-    AetherMediaControl, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
-    MediaKind, PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction,
-    ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_ROOT_NAME_BYTES, MAX_DISPLAYS,
+    validate_safe_http_url, AetherDeviceTelemetry, AetherFileTransferAction,
+    AetherFileTransferControl, AetherMediaControl, ChromaMode, ClipboardPayload, CodecId,
+    DeviceCapabilities, DisplayInfo, MediaKind, PairingPayload, PlatformKind, RemoteMediaAction,
+    RemotePowerAction, ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION,
+    MAX_AETHER_ROOT_NAME_BYTES, MAX_DISPLAYS,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -1592,6 +1595,58 @@ fn build_multi_client_badge_info(
         connected_count: u8::try_from(clients.len().min(u8::MAX as usize)).unwrap_or(1),
         client_names,
     })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ActiveClientTelemetryState {
+    rtt_ms: Option<u16>,
+    battery_pct: Option<u8>,
+    charging: bool,
+    network_kind: Option<String>,
+}
+
+fn compute_active_client_telemetry(
+    primary: &ConnectedClientInfo,
+    reported: Option<AetherDeviceTelemetry>,
+    server_rtt_ms: Option<u16>,
+    prefer_server_rtt: bool,
+) -> ActiveClientTelemetryState {
+    let rtt_ms = if prefer_server_rtt {
+        server_rtt_ms.or_else(|| reported.and_then(|t| t.rtt_ms))
+    } else {
+        reported.and_then(|t| t.rtt_ms).or(server_rtt_ms)
+    };
+    let battery_pct = reported.and_then(|t| t.battery_pct).filter(|&b| b <= 100);
+    let charging = reported.is_some_and(|t| t.charging);
+    let network_kind = reported
+        .and_then(|t| telemetry::network_kind_badge_label(t.network_kind))
+        .or_else(|| {
+            let fallback_kind =
+                telemetry::classify_peer_network_kind(primary.peer_addr.ip(), primary.is_relayed);
+            telemetry::network_kind_badge_label(fallback_kind)
+        })
+        .map(str::to_owned);
+    ActiveClientTelemetryState {
+        rtt_ms,
+        battery_pct,
+        charging,
+        network_kind,
+    }
+}
+
+fn active_client_telemetry_changed(
+    prev: &ActiveClientTelemetryState,
+    next: &ActiveClientTelemetryState,
+) -> bool {
+    let rtt_changed = match (prev.rtt_ms, next.rtt_ms) {
+        (Some(a), Some(b)) => a.abs_diff(b) >= 2,
+        (None, None) => false,
+        _ => true,
+    };
+    rtt_changed
+        || prev.battery_pct != next.battery_pct
+        || prev.charging != next.charging
+        || prev.network_kind != next.network_kind
 }
 
 struct EncodedVideoOut {
@@ -7044,6 +7099,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
         let active_client_info: Arc<Mutex<Option<(session_badge::RemoteSessionBadgeInfo, u64)>>> =
             Arc::new(Mutex::new(None));
+        let active_client_telemetry: Arc<Mutex<ActiveClientTelemetryState>> =
+            Arc::new(Mutex::new(ActiveClientTelemetryState::default()));
+        let mut local_mac = discovery::discover_primary_lan_mac(&primary_lan_ip).unwrap_or_default();
 
         let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
@@ -7175,6 +7233,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone());
+            let active_tel_snap = active_client_telemetry
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             let (
                 active_client_name,
                 active_client_ip,
@@ -7184,6 +7246,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 active_client_since_unix,
                 active_client_count,
                 active_client_names,
+                active_client_rtt_ms,
+                active_client_battery_pct,
+                active_client_charging,
+                active_client_network_kind,
             ) = match active_client_snap {
                 Some((info, since)) => (
                     Some(info.client_name),
@@ -7194,8 +7260,25 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     Some(since),
                     info.connected_count.max(1),
                     info.client_names,
+                    active_tel_snap.rtt_ms,
+                    active_tel_snap.battery_pct,
+                    active_tel_snap.charging,
+                    active_tel_snap.network_kind,
                 ),
-                None => (None, None, None, false, None, None, 0, Vec::new()),
+                None => (
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    0,
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                    None,
+                ),
             };
             let status = ServiceLiveStatus {
                 pid: std::process::id(),
@@ -7224,6 +7307,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 active_client_since_unix,
                 active_client_count,
                 active_client_names,
+                active_client_rtt_ms,
+                active_client_battery_pct,
+                active_client_charging,
+                active_client_network_kind,
             };
             service::write_live_status(&id_dir, &status);
         };
@@ -7449,7 +7536,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut last_live_sync = Instant::now();
         let mut last_settings_poll = Instant::now();
         let mut last_media_poll = Instant::now();
+        let mut last_telemetry_v2_broadcast = Instant::now();
         let mut last_ipc_request_poll = Instant::now();
+        let mut peer_telemetry: HashMap<u64, AetherDeviceTelemetry> = HashMap::new();
         let mut last_media_snapshot_reply_at: Option<Instant> = None;
         let last_media_snapshot: Arc<Mutex<Option<AetherMediaControl>>> =
             Arc::new(Mutex::new(None));
@@ -7626,6 +7715,65 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     let _ = srv.send_media_control_v2(snap, None).await;
                                 }
                             });
+                        }
+
+                        // 3.0s Quiet-When-Idle TelemetryV2 broadcast (0% CPU/polling with 0 clients).
+                        if last_telemetry_v2_broadcast.elapsed() >= Duration::from_secs(3) {
+                            last_telemetry_v2_broadcast = Instant::now();
+                            let connected_clients = server.connected_clients_info().await;
+                            if !connected_clients.is_empty() {
+                                let rtt_snapshot = server.client_rtts_snapshot().await;
+                                let wol_capable = !local_mac.is_empty();
+                                for client in &connected_clients {
+                                    if client.access_level != AccessLevel::FullControl {
+                                        continue;
+                                    }
+                                    let rtt_ms = rtt_snapshot
+                                        .iter()
+                                        .find(|(id, _, _, _)| *id == client.client_id)
+                                        .map(|(_, _, rtt, _)| *rtt);
+                                    let net_kind = telemetry::classify_peer_network_kind(
+                                        client.peer_addr.ip(),
+                                        client.is_relayed,
+                                    );
+                                    let host_snap = telemetry::build_host_telemetry_snapshot(
+                                        rtt_ms,
+                                        net_kind,
+                                        wol_capable,
+                                    );
+                                    let _ = server
+                                        .send_telemetry_v2(host_snap, Some(client.client_id))
+                                        .await;
+                                }
+                                peer_telemetry.retain(|id, _| {
+                                    connected_clients.iter().any(|c| c.client_id == *id)
+                                });
+                                if let Some(primary) = connected_clients.first() {
+                                    let live_rtt_ms = rtt_snapshot
+                                        .iter()
+                                        .find(|(id, _, _, _)| *id == primary.client_id)
+                                        .map(|(_, _, rtt, _)| *rtt);
+                                    let reported = peer_telemetry.get(&primary.client_id).copied();
+                                    let next = compute_active_client_telemetry(
+                                        primary,
+                                        reported,
+                                        live_rtt_ms,
+                                        true,
+                                    );
+                                    let changed =
+                                        active_client_telemetry.lock().ok().is_some_and(|mut guard| {
+                                            if active_client_telemetry_changed(&guard, &next) {
+                                                *guard = next;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                    if changed {
+                                        live_status_dirty.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -7932,6 +8080,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     .next()
                                     .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
                                 let fresh_ts = discover_tailscale_ipv4();
+                                if local_mac.is_empty() {
+                                    if let Some(mac) =
+                                        discovery::discover_primary_lan_mac(&fresh_lan)
+                                    {
+                                        local_mac = mac;
+                                    }
+                                }
                                 if let Ok(mut snap) = network_snapshot.lock() {
                                     snap.lan_ip = fresh_lan;
                                     snap.tailscale_ip = fresh_ts;
@@ -8147,6 +8302,19 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             && c.client_name == peer.client_name
                                     })
                                     .map(|c| c.client_id);
+                                if let Some(cid) = target_cid {
+                                    let initial_rtt = server.client_rtt_ms(cid).await;
+                                    let initial_net_kind = telemetry::classify_peer_network_kind(
+                                        peer.remote_addr.ip(),
+                                        peer.is_relayed,
+                                    );
+                                    let host_tel = telemetry::build_host_telemetry_snapshot(
+                                        initial_rtt,
+                                        initial_net_kind,
+                                        !local_mac.is_empty(),
+                                    );
+                                    let _ = server.send_telemetry_v2(host_tel, Some(cid)).await;
+                                }
                                 let srv = Arc::clone(&server);
                                 let cfg_dir = id_dir.clone();
                                 let last_snap = Arc::clone(&last_media_snapshot);
@@ -8158,6 +8326,34 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     }
                                     let _ = srv.send_media_control_v2(snap, target_cid).await;
                                 });
+                            }
+                            if is_first_client {
+                                last_telemetry_v2_broadcast = Instant::now();
+                            }
+                            peer_telemetry.retain(|id, _| {
+                                connected_clients.iter().any(|c| c.client_id == *id)
+                            });
+                            let initial_active_tel = if let Some(primary) = connected_clients.first()
+                            {
+                                let primary_rtt = server.client_rtt_ms(primary.client_id).await;
+                                let reported = peer_telemetry.get(&primary.client_id).copied();
+                                compute_active_client_telemetry(primary, reported, primary_rtt, false)
+                            } else {
+                                ActiveClientTelemetryState {
+                                    rtt_ms: None,
+                                    battery_pct: None,
+                                    charging: false,
+                                    network_kind: telemetry::network_kind_badge_label(
+                                        telemetry::classify_peer_network_kind(
+                                            peer.remote_addr.ip(),
+                                            peer.is_relayed,
+                                        ),
+                                    )
+                                    .map(str::to_owned),
+                                }
+                            };
+                            if let Ok(mut guard) = active_client_telemetry.lock() {
+                                *guard = initial_active_tel;
                             }
                             let peer_ip = peer.remote_addr.ip();
                             let (peer_ip_str, initial_loc, is_local) =
@@ -8369,6 +8565,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 }
                             }
                             if remaining_clients.is_empty() {
+                                peer_telemetry.clear();
+                                if let Ok(mut guard) = active_client_telemetry.lock() {
+                                    *guard = ActiveClientTelemetryState::default();
+                                }
                                 clear_host_clipboard_history(&host_clipboard_history, &id_dir);
                                 if let Ok(mut snap) = last_media_snapshot.lock() {
                                     *snap = None;
@@ -8417,6 +8617,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     tray.set_connected_session(None);
                                 }
                             } else {
+                                peer_telemetry.retain(|id, _| {
+                                    remaining_clients.iter().any(|c| c.client_id == *id)
+                                });
+                                if let Some(primary) = remaining_clients.first() {
+                                    let primary_rtt = server.client_rtt_ms(primary.client_id).await;
+                                    let reported = peer_telemetry.get(&primary.client_id).copied();
+                                    let next_tel = compute_active_client_telemetry(
+                                        primary,
+                                        reported,
+                                        primary_rtt,
+                                        false,
+                                    );
+                                    if let Ok(mut guard) = active_client_telemetry.lock() {
+                                        *guard = next_tel;
+                                    }
+                                }
                                 let prev_badge = active_client_info
                                     .lock()
                                     .ok()
@@ -8904,6 +9120,94 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        HostEvent::TelemetryV2 {
+                            client_id,
+                            client_name,
+                            telemetry,
+                        } => {
+                            if telemetry.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid TelemetryV2");
+                                continue;
+                            }
+                            tracing::trace!(
+                                client_id,
+                                client = %client_name,
+                                battery_pct = ?telemetry.battery_pct,
+                                charging = telemetry.charging,
+                                rtt_ms = ?telemetry.rtt_ms,
+                                network = ?telemetry.network_kind,
+                                "received client TelemetryV2"
+                            );
+                            let connected_clients = server.connected_clients_info().await;
+                            peer_telemetry.retain(|id, _| {
+                                connected_clients.iter().any(|c| c.client_id == *id)
+                            });
+                            if connected_clients.iter().any(|c| c.client_id == client_id) {
+                                peer_telemetry.insert(client_id, telemetry);
+                            }
+                            if let Some(primary) = connected_clients.first() {
+                                let reported = peer_telemetry.get(&primary.client_id).copied();
+                                let fallback_rtt = if reported.and_then(|t| t.rtt_ms).is_none() {
+                                    server.client_rtt_ms(primary.client_id).await
+                                } else {
+                                    None
+                                };
+                                let next = compute_active_client_telemetry(
+                                    primary,
+                                    reported,
+                                    fallback_rtt,
+                                    false,
+                                );
+                                let changed =
+                                    active_client_telemetry.lock().ok().is_some_and(|mut guard| {
+                                        if active_client_telemetry_changed(&guard, &next) {
+                                            *guard = next;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                if changed {
+                                    live_status_dirty.store(true, Ordering::Release);
+                                    if opts.system_host_mode {
+                                        publish_live_status();
+                                        live_status_dirty.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        HostEvent::RemoteInputV2 {
+                            client_id,
+                            control,
+                            all_video_paused,
+                        } => {
+                            if control.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid RemoteInputV2");
+                                continue;
+                            }
+                            let prev = kvm_only_mode.swap(all_video_paused, Ordering::AcqRel);
+                            if prev && !all_video_paused {
+                                force_keyframe.store(true, Ordering::Release);
+                            }
+                            tracing::info!(
+                                client_id,
+                                mode = ?control.mode,
+                                video_enabled = control.video_enabled,
+                                haptics_enabled = control.haptics_enabled,
+                                all_video_paused,
+                                prev,
+                                "updated host RemoteInputV2 mode"
+                            );
+                            if let Err(err) =
+                                server.send_remote_input_v2(control, Some(client_id)).await
+                            {
+                                tracing::debug!(
+                                    client_id,
+                                    error = %err,
+                                    "failed to send RemoteInputV2 acknowledgement"
+                                );
                             }
                         }
                         HostEvent::OpenUrl(raw_url) => {
@@ -10373,5 +10677,64 @@ mod tests {
         assert!(hist.lock().expect("lock hist").is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn active_client_telemetry_hysteresis_and_network_fallback() {
+        let primary = ConnectedClientInfo {
+            client_id: 7,
+            client_name: "Pixel-9".to_owned(),
+            peer_addr: SocketAddr::from(([100, 64, 1, 20], 54321)),
+            platform: PlatformKind::Android,
+            access_level: AccessLevel::FullControl,
+            is_relayed: false,
+        };
+
+        // 1. Unknown network_kind + None rtt_ms fall back to classify_peer_network_kind ("TS") + server RTT.
+        let reported = AetherDeviceTelemetry {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: Some(62),
+            charging: true,
+            rtt_ms: None,
+            network_kind: velox_core::AetherNetworkKind::Unknown,
+            cpu_pct: None,
+            gpu_pct: None,
+            wol_capable: false,
+        };
+        let s1 = compute_active_client_telemetry(&primary, Some(reported), Some(14), false);
+        assert_eq!(s1.rtt_ms, Some(14));
+        assert_eq!(s1.battery_pct, Some(62));
+        assert!(s1.charging);
+        assert_eq!(s1.network_kind.as_deref(), Some("TS"));
+
+        // 2. +/-1ms jitter must NOT trigger live_status dirty writes; >= 2ms delta MUST.
+        let s_jitter = ActiveClientTelemetryState {
+            rtt_ms: Some(15),
+            ..s1.clone()
+        };
+        assert!(!active_client_telemetry_changed(&s1, &s_jitter));
+
+        let s_delta = ActiveClientTelemetryState {
+            rtt_ms: Some(16),
+            ..s1.clone()
+        };
+        assert!(active_client_telemetry_changed(&s1, &s_delta));
+
+        // 3. Explicit Cellular label overrides peer IP classification; live server RTT preferred on 3s tick.
+        let reported_5g = AetherDeviceTelemetry {
+            rtt_ms: Some(50),
+            network_kind: velox_core::AetherNetworkKind::Cellular,
+            ..reported
+        };
+        let s_from_event =
+            compute_active_client_telemetry(&primary, Some(reported_5g), Some(28), false);
+        assert_eq!(s_from_event.rtt_ms, Some(50));
+        assert_eq!(s_from_event.network_kind.as_deref(), Some("5G"));
+
+        let s_from_tick =
+            compute_active_client_telemetry(&primary, Some(reported_5g), Some(28), true);
+        assert_eq!(s_from_tick.rtt_ms, Some(28));
+        assert_eq!(s_from_tick.network_kind.as_deref(), Some("5G"));
+        assert!(active_client_telemetry_changed(&s1, &s_from_tick));
     }
 }

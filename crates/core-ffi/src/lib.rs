@@ -44,11 +44,12 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
-    validate_safe_http_url, AetherClipboardPayload, AetherFileTransferAction,
-    AetherFileTransferControl, AetherMediaControl, AetherMediaPlaybackState, AndroidAction,
-    ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities,
-    GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind, RemoteMediaAction,
-    RemotePowerAction, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
+    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
+    AetherFileTransferAction, AetherFileTransferControl, AetherMediaControl,
+    AetherMediaPlaybackState, AetherNetworkKind, AetherRemoteInputControl, AetherRemoteInputMode,
+    AndroidAction, ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData,
+    DeviceCapabilities, GamepadState, InputEvent, MediaKind, MouseButton, PlatformKind,
+    RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
     HOST_VOLUME_KEEP_LEVEL,
 };
 use velox_core::qr::parse_velox_qr_uri;
@@ -117,6 +118,8 @@ enum ClientCallbackMsg {
     ClipboardV2(FfiAetherClipboard),
     MediaControlV2(FfiAetherMediaControl),
     FileTransferV2(FfiAetherFileTransferControl),
+    TelemetryV2(FfiAetherDeviceTelemetry),
+    RemoteInputV2(FfiAetherRemoteInputControl),
     Disconnected(String),
 }
 
@@ -774,6 +777,140 @@ impl From<AetherFileTransferControl> for FfiAetherFileTransferControl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherNetworkKind {
+    Unknown,
+    Lan,
+    Wifi,
+    Cellular,
+    Tailscale,
+    Relay,
+}
+
+impl From<AetherNetworkKind> for FfiAetherNetworkKind {
+    fn from(value: AetherNetworkKind) -> Self {
+        match value {
+            AetherNetworkKind::Unknown => Self::Unknown,
+            AetherNetworkKind::Lan => Self::Lan,
+            AetherNetworkKind::Wifi => Self::Wifi,
+            AetherNetworkKind::Cellular => Self::Cellular,
+            AetherNetworkKind::Tailscale => Self::Tailscale,
+            AetherNetworkKind::Relay => Self::Relay,
+        }
+    }
+}
+
+impl From<FfiAetherNetworkKind> for AetherNetworkKind {
+    fn from(value: FfiAetherNetworkKind) -> Self {
+        match value {
+            FfiAetherNetworkKind::Unknown => Self::Unknown,
+            FfiAetherNetworkKind::Lan => Self::Lan,
+            FfiAetherNetworkKind::Wifi => Self::Wifi,
+            FfiAetherNetworkKind::Cellular => Self::Cellular,
+            FfiAetherNetworkKind::Tailscale => Self::Tailscale,
+            FfiAetherNetworkKind::Relay => Self::Relay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherDeviceTelemetry {
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub rtt_ms: Option<u16>,
+    pub network_kind: FfiAetherNetworkKind,
+    pub cpu_pct: Option<u8>,
+    pub gpu_pct: Option<u8>,
+    pub wol_capable: bool,
+}
+
+impl From<AetherDeviceTelemetry> for FfiAetherDeviceTelemetry {
+    fn from(value: AetherDeviceTelemetry) -> Self {
+        Self {
+            battery_pct: value.battery_pct,
+            charging: value.charging,
+            rtt_ms: value.rtt_ms,
+            network_kind: value.network_kind.into(),
+            cpu_pct: value.cpu_pct,
+            gpu_pct: value.gpu_pct,
+            wol_capable: value.wol_capable,
+        }
+    }
+}
+
+impl From<FfiAetherDeviceTelemetry> for AetherDeviceTelemetry {
+    fn from(value: FfiAetherDeviceTelemetry) -> Self {
+        Self {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: value.battery_pct,
+            charging: value.charging,
+            rtt_ms: value.rtt_ms,
+            network_kind: value.network_kind.into(),
+            cpu_pct: value.cpu_pct,
+            gpu_pct: value.gpu_pct,
+            wol_capable: value.wol_capable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherRemoteInputMode {
+    FullStream,
+    TouchpadOnly,
+    RemoteMedia,
+    GamepadOnly,
+}
+
+impl From<AetherRemoteInputMode> for FfiAetherRemoteInputMode {
+    fn from(value: AetherRemoteInputMode) -> Self {
+        match value {
+            AetherRemoteInputMode::FullStream => Self::FullStream,
+            AetherRemoteInputMode::TouchpadOnly => Self::TouchpadOnly,
+            AetherRemoteInputMode::RemoteMedia => Self::RemoteMedia,
+            AetherRemoteInputMode::GamepadOnly => Self::GamepadOnly,
+        }
+    }
+}
+
+impl From<FfiAetherRemoteInputMode> for AetherRemoteInputMode {
+    fn from(value: FfiAetherRemoteInputMode) -> Self {
+        match value {
+            FfiAetherRemoteInputMode::FullStream => Self::FullStream,
+            FfiAetherRemoteInputMode::TouchpadOnly => Self::TouchpadOnly,
+            FfiAetherRemoteInputMode::RemoteMedia => Self::RemoteMedia,
+            FfiAetherRemoteInputMode::GamepadOnly => Self::GamepadOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherRemoteInputControl {
+    pub mode: FfiAetherRemoteInputMode,
+    pub video_enabled: bool,
+    pub haptics_enabled: bool,
+}
+
+impl From<AetherRemoteInputControl> for FfiAetherRemoteInputControl {
+    fn from(value: AetherRemoteInputControl) -> Self {
+        Self {
+            mode: value.mode.into(),
+            video_enabled: value.video_enabled,
+            haptics_enabled: value.haptics_enabled,
+        }
+    }
+}
+
+impl From<FfiAetherRemoteInputControl> for AetherRemoteInputControl {
+    fn from(value: FfiAetherRemoteInputControl) -> Self {
+        Self {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            mode: value.mode.into(),
+            video_enabled: value.video_enabled,
+            haptics_enabled: value.haptics_enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInboxKeypair {
     pub private_key_b64: String,
@@ -1104,6 +1241,20 @@ pub trait FileTransferV2Callback: Send + Sync {
     fn on_file_transfer_v2(&self, control: FfiAetherFileTransferControl);
 }
 
+/// Optional callback interface for receiving live Aether v2 host device telemetry snapshots
+/// (`TelemetryV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait TelemetryV2Callback: Send + Sync {
+    fn on_telemetry_v2(&self, telemetry: FfiAetherDeviceTelemetry);
+}
+
+/// Optional callback interface for receiving Aether v2 remote input mode updates
+/// (`RemoteInputV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait RemoteInputV2Callback: Send + Sync {
+    fn on_remote_input_v2(&self, control: FfiAetherRemoteInputControl);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -1286,6 +1437,10 @@ pub struct VeloxClientHandle {
         Arc<Mutex<CallbackSlot<FfiAetherMediaControl, dyn MediaControlV2Callback>>>,
     file_transfer_v2_slot:
         Arc<Mutex<CallbackSlot<FfiAetherFileTransferControl, dyn FileTransferV2Callback>>>,
+    telemetry_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherDeviceTelemetry, dyn TelemetryV2Callback>>>,
+    remote_input_v2_slot:
+        Arc<Mutex<CallbackSlot<FfiAetherRemoteInputControl, dyn RemoteInputV2Callback>>>,
+    disconnected: Arc<AtomicBool>,
     cb_tx: SyncSender<ClientCallbackMsg>,
 }
 
@@ -1426,6 +1581,13 @@ fn finish_client_session(
     let file_transfer_v2_slot: Arc<
         Mutex<CallbackSlot<FfiAetherFileTransferControl, dyn FileTransferV2Callback>>,
     > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let telemetry_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherDeviceTelemetry, dyn TelemetryV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let remote_input_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherRemoteInputControl, dyn RemoteInputV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let disconnected = Arc::new(AtomicBool::new(false));
     let rumble_cb_thread = Arc::clone(&rumble_callback);
     let latest_rumble_evt = Arc::clone(&latest_rumble);
     let cursor_cb_thread = Arc::clone(&cursor_shape_callback);
@@ -1438,6 +1600,12 @@ fn finish_client_session(
     let media_v2_evt = Arc::clone(&media_control_v2_slot);
     let file_transfer_v2_cb_thread = Arc::clone(&file_transfer_v2_slot);
     let file_transfer_v2_evt = Arc::clone(&file_transfer_v2_slot);
+    let telemetry_v2_cb_thread = Arc::clone(&telemetry_v2_slot);
+    let telemetry_v2_evt = Arc::clone(&telemetry_v2_slot);
+    let remote_input_v2_cb_thread = Arc::clone(&remote_input_v2_slot);
+    let remote_input_v2_evt = Arc::clone(&remote_input_v2_slot);
+    let disconnected_cb = Arc::clone(&disconnected);
+    let disconnected_evt = Arc::clone(&disconnected);
     let displays_rx = Arc::clone(&displays);
     let telemetry_rx = Arc::clone(&host_telemetry);
     let cb: Arc<dyn ClientSessionCallback> = Arc::from(callback);
@@ -1519,7 +1687,26 @@ fn finish_client_session(
                             fcb.on_file_transfer_v2(control);
                         }
                     }
+                    ClientCallbackMsg::TelemetryV2(telemetry) => {
+                        let maybe_cb = telemetry_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(tcb) = maybe_cb {
+                            tcb.on_telemetry_v2(telemetry);
+                        }
+                    }
+                    ClientCallbackMsg::RemoteInputV2(control) => {
+                        let maybe_cb = remote_input_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(rcb) = maybe_cb {
+                            rcb.on_remote_input_v2(control);
+                        }
+                    }
                     ClientCallbackMsg::Disconnected(reason) => {
+                        disconnected_cb.store(true, Ordering::SeqCst);
                         if let Ok(mut g) = clipboard_v2_cb_thread.lock() {
                             g.clear();
                         }
@@ -1527,6 +1714,12 @@ fn finish_client_session(
                             g.clear();
                         }
                         if let Ok(mut g) = file_transfer_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = telemetry_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = remote_input_v2_cb_thread.lock() {
                             g.clear();
                         }
                         cb.on_disconnected(reason);
@@ -1776,7 +1969,42 @@ fn finish_client_session(
                         );
                     }
                 }
+                ClientEvent::TelemetryV2(telemetry) => {
+                    let ffi_tel = FfiAetherDeviceTelemetry::from(telemetry);
+                    let should_dispatch = if let Ok(mut guard) = telemetry_v2_evt.lock() {
+                        guard.latest = Some(ffi_tel);
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::TelemetryV2(ffi_tel),
+                        );
+                    }
+                }
+                ClientEvent::RemoteInputV2(control) => {
+                    let ffi_ri = FfiAetherRemoteInputControl::from(control);
+                    let should_dispatch = if let Ok(mut guard) = remote_input_v2_evt.lock() {
+                        guard.latest = Some(ffi_ri);
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::RemoteInputV2(ffi_ri),
+                        );
+                    }
+                }
                 ClientEvent::Disconnected { reason } => {
+                    disconnected_evt.store(true, Ordering::SeqCst);
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
                     break;
                 }
@@ -1802,6 +2030,9 @@ fn finish_client_session(
         clipboard_v2_slot,
         media_control_v2_slot,
         file_transfer_v2_slot,
+        telemetry_v2_slot,
+        remote_input_v2_slot,
+        disconnected,
         cb_tx: cb_tx_handle,
     }))
 }
@@ -2942,6 +3173,100 @@ impl VeloxClientHandle {
         }
     }
 
+    pub fn set_telemetry_v2_callback(&self, cb: Option<Box<dyn TelemetryV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.telemetry_v2_slot.lock() {
+            let has_cb = cb.is_some();
+            guard.callback = cb.map(Arc::from);
+            if has_cb && guard.unseen {
+                guard.unseen = false;
+                guard.latest
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::TelemetryV2(cached),
+            );
+        }
+    }
+
+    pub fn set_remote_input_v2_callback(&self, cb: Option<Box<dyn RemoteInputV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.remote_input_v2_slot.lock() {
+            let has_cb = cb.is_some();
+            guard.callback = cb.map(Arc::from);
+            if has_cb && guard.unseen {
+                guard.unseen = false;
+                guard.latest
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::RemoteInputV2(cached),
+            );
+        }
+    }
+
+    pub fn send_telemetry_v2(&self, telemetry: FfiAetherDeviceTelemetry) -> Result<(), FfiError> {
+        let core_tel: AetherDeviceTelemetry = telemetry.into();
+        core_tel.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_telemetry_v2(core_tel),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_telemetry_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn send_remote_input_v2(
+        &self,
+        control: FfiAetherRemoteInputControl,
+    ) -> Result<(), FfiError> {
+        let core_ctrl: AetherRemoteInputControl = control.into();
+        core_ctrl.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_remote_input_v2(core_ctrl),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_remote_input_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn get_current_rtt_ms(&self) -> u16 {
+        if self.disconnected.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.session.current_rtt_ms()
+    }
+
     pub fn send_clipboard_v2_text(
         &self,
         text: String,
@@ -3058,6 +3383,7 @@ impl VeloxClientHandle {
     }
 
     pub fn disconnect(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.clipboard_v2_slot.lock() {
             guard.clear();
         }
@@ -3065,6 +3391,12 @@ impl VeloxClientHandle {
             guard.clear();
         }
         if let Ok(mut guard) = self.file_transfer_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.telemetry_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.remote_input_v2_slot.lock() {
             guard.clear();
         }
         self.session.disconnect("client disconnected");
@@ -3463,7 +3795,9 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::LaserPing { .. }
                     | HostEvent::ClipboardV2 { .. }
                     | HostEvent::FileTransferV2 { .. }
-                    | HostEvent::MediaControlV2 { .. } => {}
+                    | HostEvent::MediaControlV2 { .. }
+                    | HostEvent::TelemetryV2 { .. }
+                    | HostEvent::RemoteInputV2 { .. } => {}
                 }
             }
         });
@@ -6875,6 +7209,303 @@ mod tests {
             .expect("slot")
             .callback
             .is_none());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn ffi_aether_telemetry_and_remote_input_conversions() {
+        let net_pairs = [
+            (FfiAetherNetworkKind::Unknown, AetherNetworkKind::Unknown),
+            (FfiAetherNetworkKind::Lan, AetherNetworkKind::Lan),
+            (FfiAetherNetworkKind::Wifi, AetherNetworkKind::Wifi),
+            (FfiAetherNetworkKind::Cellular, AetherNetworkKind::Cellular),
+            (FfiAetherNetworkKind::Tailscale, AetherNetworkKind::Tailscale),
+            (FfiAetherNetworkKind::Relay, AetherNetworkKind::Relay),
+        ];
+        for (ffi_k, core_k) in net_pairs {
+            assert_eq!(AetherNetworkKind::from(ffi_k), core_k);
+            assert_eq!(FfiAetherNetworkKind::from(core_k), ffi_k);
+        }
+
+        let mode_pairs = [
+            (
+                FfiAetherRemoteInputMode::FullStream,
+                AetherRemoteInputMode::FullStream,
+            ),
+            (
+                FfiAetherRemoteInputMode::TouchpadOnly,
+                AetherRemoteInputMode::TouchpadOnly,
+            ),
+            (
+                FfiAetherRemoteInputMode::RemoteMedia,
+                AetherRemoteInputMode::RemoteMedia,
+            ),
+            (
+                FfiAetherRemoteInputMode::GamepadOnly,
+                AetherRemoteInputMode::GamepadOnly,
+            ),
+        ];
+        for (ffi_m, core_m) in mode_pairs {
+            assert_eq!(AetherRemoteInputMode::from(ffi_m), core_m);
+            assert_eq!(FfiAetherRemoteInputMode::from(core_m), ffi_m);
+        }
+
+        let ffi_tel = FfiAetherDeviceTelemetry {
+            battery_pct: Some(84),
+            charging: true,
+            rtt_ms: Some(4),
+            network_kind: FfiAetherNetworkKind::Tailscale,
+            cpu_pct: Some(19),
+            gpu_pct: Some(0),
+            wol_capable: true,
+        };
+        let core_tel: AetherDeviceTelemetry = ffi_tel.into();
+        assert_eq!(core_tel.schema_version, AETHER_CONTROL_SCHEMA_VERSION);
+        assert!(core_tel.validate().is_ok());
+        assert_eq!(FfiAetherDeviceTelemetry::from(core_tel), ffi_tel);
+
+        let ffi_ctrl = FfiAetherRemoteInputControl {
+            mode: FfiAetherRemoteInputMode::GamepadOnly,
+            video_enabled: false,
+            haptics_enabled: true,
+        };
+        let core_ctrl: AetherRemoteInputControl = ffi_ctrl.into();
+        assert_eq!(core_ctrl.schema_version, AETHER_CONTROL_SCHEMA_VERSION);
+        assert!(core_ctrl.validate().is_ok());
+        assert_eq!(FfiAetherRemoteInputControl::from(core_ctrl), ffi_ctrl);
+    }
+
+    #[test]
+    fn aether_telemetry_v2_and_remote_input_v2_ffi_roundtrip_and_replay() {
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let rt = shared_runtime().expect("runtime");
+        let (server, mut host_events, addr, fp, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(fp),
+            Some(pin),
+            "Pixel-9-Remote".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected(_))) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Validation guards on outbound telemetry fields (> 100%).
+        assert!(client
+            .send_telemetry_v2(FfiAetherDeviceTelemetry {
+                battery_pct: Some(101),
+                charging: false,
+                rtt_ms: Some(5),
+                network_kind: FfiAetherNetworkKind::Wifi,
+                cpu_pct: None,
+                gpu_pct: None,
+                wol_capable: false,
+            })
+            .is_err());
+        assert!(client
+            .send_telemetry_v2(FfiAetherDeviceTelemetry {
+                battery_pct: Some(80),
+                charging: false,
+                rtt_ms: None,
+                network_kind: FfiAetherNetworkKind::Lan,
+                cpu_pct: Some(120),
+                gpu_pct: None,
+                wol_capable: false,
+            })
+            .is_err());
+
+        // Host sends TelemetryV2 & RemoteInputV2 BEFORE client attaches callbacks -> unseen replay.
+        let host_tel = AetherDeviceTelemetry {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: None,
+            charging: true,
+            rtt_ms: Some(3),
+            network_kind: AetherNetworkKind::Lan,
+            cpu_pct: Some(14),
+            gpu_pct: Some(0),
+            wol_capable: true,
+        };
+        let host_ri = AetherRemoteInputControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            mode: AetherRemoteInputMode::TouchpadOnly,
+            video_enabled: false,
+            haptics_enabled: true,
+        };
+        rt.block_on(async {
+            server
+                .send_telemetry_v2(host_tel, None)
+                .await
+                .expect("host send_telemetry_v2");
+            server
+                .send_remote_input_v2(host_ri, None)
+                .await
+                .expect("host send_remote_input_v2");
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let tel_seen: Arc<Mutex<Vec<FfiAetherDeviceTelemetry>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureTel(Arc<Mutex<Vec<FfiAetherDeviceTelemetry>>>);
+        impl TelemetryV2Callback for CaptureTel {
+            fn on_telemetry_v2(&self, telemetry: FfiAetherDeviceTelemetry) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(telemetry);
+                }
+            }
+        }
+        let ri_seen: Arc<Mutex<Vec<FfiAetherRemoteInputControl>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        struct CaptureRi(Arc<Mutex<Vec<FfiAetherRemoteInputControl>>>);
+        impl RemoteInputV2Callback for CaptureRi {
+            fn on_remote_input_v2(&self, control: FfiAetherRemoteInputControl) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(control);
+                }
+            }
+        }
+
+        client.set_telemetry_v2_callback(Some(Box::new(CaptureTel(Arc::clone(&tel_seen)))));
+        client.set_remote_input_v2_callback(Some(Box::new(CaptureRi(Arc::clone(&ri_seen)))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let have_all = tel_seen.lock().map(|g| !g.is_empty()).unwrap_or(false)
+                && ri_seen.lock().map(|g| !g.is_empty()).unwrap_or(false);
+            if have_all {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tel_seen.lock().expect("tel lock").as_slice(),
+            &[FfiAetherDeviceTelemetry::from(host_tel)]
+        );
+        assert_eq!(
+            ri_seen.lock().expect("ri lock").as_slice(),
+            &[FfiAetherRemoteInputControl::from(host_ri)]
+        );
+
+        // Live RTT query must succeed (bounded u16).
+        let live_rtt = client.get_current_rtt_ms();
+        assert!(live_rtt < 5_000, "loopback RTT must be sane: {live_rtt}ms");
+
+        // Outbound Android -> Host TelemetryV2 & RemoteInputV2.
+        let phone_tel = FfiAetherDeviceTelemetry {
+            battery_pct: Some(88),
+            charging: true,
+            rtt_ms: Some(live_rtt),
+            network_kind: FfiAetherNetworkKind::Wifi,
+            cpu_pct: None,
+            gpu_pct: None,
+            wol_capable: false,
+        };
+        let phone_ri = FfiAetherRemoteInputControl {
+            mode: FfiAetherRemoteInputMode::RemoteMedia,
+            video_enabled: false,
+            haptics_enabled: true,
+        };
+        client.send_telemetry_v2(phone_tel).expect("send_telemetry_v2");
+        client
+            .send_remote_input_v2(phone_ri)
+            .expect("send_remote_input_v2");
+
+        let (saw_tel, saw_ri) = rt.block_on(async {
+            let mut got_tel = false;
+            let mut got_ri = false;
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline && !(got_tel && got_ri) {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::TelemetryV2 { telemetry, .. }))
+                        if FfiAetherDeviceTelemetry::from(telemetry) == phone_tel =>
+                    {
+                        got_tel = true;
+                    }
+                    Ok(Some(HostEvent::RemoteInputV2 { control, .. }))
+                        if FfiAetherRemoteInputControl::from(control) == phone_ri =>
+                    {
+                        got_ri = true;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            (got_tel, got_ri)
+        });
+        assert!(saw_tel, "host must receive TelemetryV2 from client");
+        assert!(saw_ri, "host must receive RemoteInputV2 from client");
+
+        client.disconnect();
+        assert_eq!(client.get_current_rtt_ms(), 0);
+        assert!(client
+            .telemetry_v2_slot
+            .lock()
+            .expect("tel slot")
+            .callback
+            .is_none());
+        assert!(client
+            .remote_input_v2_slot
+            .lock()
+            .expect("ri slot")
+            .callback
+            .is_none());
+        assert!(client
+            .send_telemetry_v2(phone_tel)
+            .is_err());
 
         rt.block_on(async {
             server.shutdown().await;

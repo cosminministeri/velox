@@ -8,7 +8,7 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
 |---|---|---|
 | **Sprint 1** | **UI Windows "Griglia Parsec × Aether Glass" (`ui_d2d.rs` + `tray.rs`) + Estensione Schema Protocollo Condiviso** (varianti tipizzate e versionate backward-compatible per `Clipboard`, `FileTransfer`, `MediaControl`, `Telemetry`, `RemoteInput`, `Kvm`, `Rezume`, `Notification` + unit test) | `DONE` |
 | **Sprint 2** | **Fase 1:** Clipboard Sync bidirezionale + cronologia, Drag & Drop File sulle card con progress bar, Media & Volume Control da telefono | `DONE` |
-| **Sprint 3** | **Fase 2:** Floating Toolbar a scomparsa sullo streaming, Telemetria live (batteria/ping/rete + WoL), modalità Android Touchpad / Telecomando / Gamepad senza video | `PENDING` |
+| **Sprint 3** | **Fase 2:** Floating Toolbar a scomparsa sullo streaming, Telemetria live (batteria/ping/rete + WoL), modalità Android Touchpad / Telecomando / Gamepad senza video | `DONE` |
 | **Sprint 4** | **Fase 3:** KVM multi-monitor (edge switching), ReZume (handoff link/contenuti), bridge Notifiche Android → Windows | `PENDING` |
 | **Sprint 5** | **Parità UI Android Aether Glass (Jetpack Compose)** + fix completo CI GitHub Actions (Rust/Android) | `PENDING` |
 
@@ -58,3 +58,23 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
   - Scheda dedicata **Media & Volume PC** in `QuickControlsPanel` (Now Playing live con clear su stop, `⏮ ⏯ ⏭`, slider volume `0–100%` sincronizzato con finestra grazia `350ms` anti-jitter, `Muto`/`Riattiva`, ramo mutuamente esclusivo `useV2 = hasLiveSync` per retrocompatibilità `v0.22.0` senza doppi toggle).
   - Cronologia Appunti Android arricchita con badge dispositivo di origine e timestamp relativo IT/EN.
 - **Audit Chiusura Sprint 2 (`PASS`):** `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace` (`428/428` PASS), Gradle `:app:assembleDebug :app:lintDebug` (0 errori), Audit Ostile Indipendente 3 round (`VERDETTO: PASS`, chiusi 2 `[BLOCCANTE]`, 6 `[ALTO]`, 5 `[MEDIO]`, 2 `[BASSO]`), verifica visiva live di tutte e 4 le schermate (`1020×650`, `IdleCpuDelta3s = 15.62ms`).
+
+---
+
+## Dettaglio Sprint 3 (Completato & Auditato)
+
+- **Core Transport & Multi-Client Video-Less Pause (`crates/core/src/transport.rs`):**
+  - Cablati `TelemetryV2` (tag `28`) e `RemoteInputV2` (tag `29`) bidirezionali con gate `ViewOnly` (nessun client `ViewOnly` può pausare/riprendere il video o leggere telemetria host), `ActiveClient::video_paused` per-client (un client `TouchpadOnly`/`RemoteMedia`/`GamepadOnly` riceve `0` byte video mentre altri peer possono continuare a vedere lo stream; `all_clients_video_paused()` mette in pausa DXGI+NVENC a `0%` GPU su disconnect, eviction e `kick_client_with_reason`), `client_rtt_ms`, `client_rtts_snapshot`, `current_rtt_ms`, e rate-limit `>= 1s` su `TelemetryV2` inbound.
+- **Host Windows Telemetry & Discovery (`crates/host-windows/src/{telemetry.rs, discovery.rs, service.rs, lib.rs}`):**
+  - Nuovo `telemetry.rs`: `read_host_power_telemetry()` via `GetSystemPowerStatus` (desktop senza batteria -> `None`), `classify_peer_network_kind`, `network_kind_badge_label` (`LAN`/`Wi-Fi`/`5G`/`TS`/`Relay`), `build_host_telemetry_snapshot`.
+  - `discovery.rs`: `VLXDISC1` annuncia `"bat"`/`"chg"` (cachato `10s`, omesso sui fissi) e misura RTT UDP reale (`DiscoveredNamePeer::{battery_pct, charging, rtt_ms}`).
+  - `service.rs` & `lib.rs`: esteso `ServiceLiveStatus` con `active_client_{rtt_ms, battery_pct, charging, network_kind}`; broadcast `TelemetryV2` ogni `3.0s` solo con client connessi (`0%` CPU a riposo); gestione `HostEvent::RemoteInputV2` (`kvm_only_mode = all_video_paused`, `force_keyframe` su ripresa video, ack `send_remote_input_v2`).
+- **Floating Toolbar a Scomparsa & Telemetria Card Windows (`crates/client-windows/{overlay_d2d.rs,window.rs,lib.rs,i18n.rs}`, `crates/host-windows/{ui_d2d.rs,tray.rs,i18n/*}`):**
+  - Viewer Windows: Floating Toolbar Aether Glass top-center a scomparsa (`3.0s` auto-hide one-shot → handle `48×5 DIP`, reveal fluido `150ms` su hotzone alta `y <= 18 DIP` o `Ctrl+Shift+M`, bloccato in Relative Mouse `Ctrl+Shift+R`, `0%` CPU a riposo), pillole 1-click (`V`, `RTT · FPS`, `File`, `Appunti`, `Audio`, `Mic`, `Laser`, `Monitor`, `F11`, `Disconnetti`) con breakpoint compatto `< 680 DIP`.
+  - Dashboard Windows: card dispositivi con telemetria ariosa `● Online · X ms · LAN/TS` (zero IP grezzi), mini-pill batteria vettoriale `XX%⚡` solo su dispositivi con batteria, e stato `Offline · WoL pronto` con pulsante `Accendi`.
+- **UniFFI & Android Sprint 3 (`crates/core-ffi`, `client-android`):**
+  - Esposti `FfiAetherNetworkKind`, `FfiAetherDeviceTelemetry`, `FfiAetherRemoteInputMode`, `FfiAetherRemoteInputControl`, callback & metodi `sendTelemetryV2`/`sendRemoteInputV2`/`getCurrentRttMs`; `.so` ARM64 e `velox_core_ffi.kt` rigenerati.
+  - Discovery & Card Android (`VeloxScreenHostService`/`AndroidFriendInbox`/`TailscalePeerDiscovery`/`ConnectScreen`): annuncio batteria, ping RTT reale, badge telemetria sulle card e pulsante rapido **`Controller`** sulle card PC Windows per avviare direttamente senza video (`0% GPU` PC).
+  - `StreamScreen.kt`: Floating Toolbar Aether/Fluent Glass top-center a scomparsa (`3.5s` → handle `52×6.dp`, `displayCutout` + `safeDrawing`) con switch 1-tap verso `Controller`.
+  - Nuovo `RemoteControllerScreen.kt` + `MainActivity.kt` + `ActiveClientSession.kt`: switch istantaneo senza disconnessione QUIC (preservato anche durante roaming auto-reconnect), 3 modalità native **Touchpad** (multi-touch + `Click SX`/`DX` con rilascio su `ON_PAUSE`/`ON_STOP`), **Telecomando** (D-Pad circolare + `OK`, Media & Volume PC live con throttling/snap, 2-tap `Blocca`/`Sospendi PC`), **Gamepad** (Xbox 360 virtuale multi-touch `0x47` con stick LS/RS + D-Pad + ABXY + LT/LB/RT/RB + rumble reale + neutralizzazione garantita su `ON_PAUSE`/`ON_STOP`/dispose).
+- **Audit Chiusura Sprint 3 (`PASS`):** `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace` (`438/438` PASS), `scripts/build-android-ffi.ps1` + Gradle `:app:assembleDebug :app:lintDebug` (`BUILD SUCCESSFUL`, 0 errori), Audit Ostile (chiusi 2 `[ALTO]` + 1 `[MEDIO]`), deploy live `Velox.exe` + verifica visiva Dashboard (`● Online · 56 ms · TS`, `[::]:47984` e `0.0.0.0:47986` attivi).

@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
+import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.VeloxScreenHostService
@@ -33,6 +34,7 @@ import com.velox.remote.ui.ConnectScreen
 import com.velox.remote.ui.IncomingConnectionApprovalDialog
 import com.velox.remote.ui.IncomingFriendRequestDialog
 import com.velox.remote.ui.LanguagePickerScreen
+import com.velox.remote.ui.RemoteControllerScreen
 import com.velox.remote.ui.StreamScreen
 import com.velox.remote.ui.theme.VeloxTheme
 import com.velox.remote.update.AppUpdater
@@ -186,47 +188,77 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     key(currentSession) {
-                        StreamScreen(
-                            session = currentSession,
-                            gamepadController = gamepadController,
-                            onReconnectAttempt = lastReconnectFactory,
-                            onReconnectSucceeded = { reconnectedSession ->
-                                pendingHomeMessage = null
-                                reconnectedSession.initializeContext(applicationContext)
-                                val previous = activeSession
-                                activeSession = reconnectedSession
-                                liveSessionRef = reconnectedSession
-                                syncQuickSettingsTile(reconnectedSession)
-                                if (previous != null && previous !== reconnectedSession) {
-                                    closeSessionAsync(previous, clearTileAndHistory = false)
-                                }
-                            },
-                            onReconnectExitWithMessage = { exitMessage ->
-                                lastReconnectFactory = null
-                                retainedReconnectFactory = null
-                                if (exitMessage.isNotBlank()) {
-                                    pendingHomeMessage = exitMessage
-                                }
-                                if (activeSession === currentSession) {
-                                    activeSession = null
-                                }
-                                if (liveSessionRef === currentSession) {
-                                    liveSessionRef = null
-                                }
-                                closeSessionAsync(currentSession)
-                            },
-                            onExitStream = {
-                                lastReconnectFactory = null
-                                retainedReconnectFactory = null
-                                if (activeSession === currentSession) {
-                                    activeSession = null
-                                }
-                                if (liveSessionRef === currentSession) {
-                                    liveSessionRef = null
-                                }
-                                closeSessionAsync(currentSession)
-                            },
-                        )
+                        val remoteMode by currentSession.remoteInputMode.collectAsState()
+                        val handleExitSession: () -> Unit = {
+                            lastReconnectFactory = null
+                            retainedReconnectFactory = null
+                            if (activeSession === currentSession) {
+                                activeSession = null
+                            }
+                            if (liveSessionRef === currentSession) {
+                                liveSessionRef = null
+                            }
+                            closeSessionAsync(currentSession)
+                        }
+                        val handleReconnectExit: (String) -> Unit = { exitMessage ->
+                            lastReconnectFactory = null
+                            retainedReconnectFactory = null
+                            if (exitMessage.isNotBlank()) {
+                                pendingHomeMessage = exitMessage
+                            }
+                            if (activeSession === currentSession) {
+                                activeSession = null
+                            }
+                            if (liveSessionRef === currentSession) {
+                                liveSessionRef = null
+                            }
+                            closeSessionAsync(currentSession)
+                        }
+                        val handleReconnected: (ActiveClientSession) -> Unit = { reconnectedSession ->
+                            pendingHomeMessage = null
+                            reconnectedSession.initializeContext(applicationContext)
+                            val desiredMode = currentSession.remoteInputMode.value
+                            if (desiredMode != FfiAetherRemoteInputMode.FULL_STREAM) {
+                                reconnectedSession.setRemoteInputMode(desiredMode)
+                            }
+                            val previous = activeSession
+                            activeSession = reconnectedSession
+                            liveSessionRef = reconnectedSession
+                            syncQuickSettingsTile(reconnectedSession)
+                            if (previous != null && previous !== reconnectedSession) {
+                                closeSessionAsync(previous, clearTileAndHistory = false)
+                            }
+                        }
+
+                        if (remoteMode == FfiAetherRemoteInputMode.FULL_STREAM) {
+                            StreamScreen(
+                                session = currentSession,
+                                gamepadController = gamepadController,
+                                onOpenRemoteController = {
+                                    currentSession.setRemoteInputMode(
+                                        FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                    )
+                                },
+                                onReconnectAttempt = lastReconnectFactory,
+                                onReconnectSucceeded = handleReconnected,
+                                onReconnectExitWithMessage = handleReconnectExit,
+                                onExitStream = handleExitSession,
+                            )
+                        } else {
+                            RemoteControllerScreen(
+                                session = currentSession,
+                                gamepadController = gamepadController,
+                                onSwitchToFullStream = {
+                                    currentSession.setRemoteInputMode(
+                                        FfiAetherRemoteInputMode.FULL_STREAM,
+                                    )
+                                },
+                                onReconnectAttempt = lastReconnectFactory,
+                                onReconnectSucceeded = handleReconnected,
+                                onReconnectExitWithMessage = handleReconnectExit,
+                                onExitSession = handleExitSession,
+                            )
+                        }
                     }
                 }
 

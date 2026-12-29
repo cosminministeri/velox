@@ -1250,10 +1250,141 @@ pub struct DeviceCardVm {
     pub saved: bool,
     /// `true` ONLY when this saved device is currently Offline and has a stored LAN MAC for 1-tap WoL.
     pub can_wake: bool,
-    /// Optional live RTT latency in milliseconds when known.
+    /// Optional live RTT latency in milliseconds when known (legacy field, superseded by `rtt_ms`).
     pub latency_ms: Option<u32>,
+    /// Live RTT latency in milliseconds (from UDP discovery or `TelemetryV2` / QUIC RTT).
+    pub rtt_ms: Option<u16>,
+    /// Short human network badge (`"LAN"`, `"Wi-Fi"`, `"5G"`, `"TS"`, `"Relay"` — never raw IPs).
+    pub network_badge: Option<String>,
+    /// Remote device battery percentage (`0..=100`); `None` for desktop PCs (hides battery pill).
+    pub battery_pct: Option<u8>,
+    /// `true` when the remote device is plugged into AC / charging.
+    pub battery_charging: bool,
     /// Active or recently completed/failed Drag & Drop / 1-click file transfer on this card.
     pub transfer: Option<CardTransferVm>,
+}
+
+/// Visual latency tier for a Device Card status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardLatencyTone {
+    /// No latency measured or mid-range (`20..65 ms`): subtle muted `#98989D` (or green for online without latency).
+    Neutral,
+    /// Snappy low latency (`< 20 ms`): soft emerald green.
+    Fast,
+    /// Elevated latency (`>= 65 ms`): warm amber warning.
+    Slow,
+}
+
+/// Visual battery level tier for the mini Aether Glass battery pill on Device Cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardBatteryTier {
+    /// `> 25%` — emerald green.
+    Good,
+    /// `15..=25%` — warm amber.
+    Warn,
+    /// `< 15%` — soft red alert.
+    Critical,
+}
+
+/// Classifies a battery percentage (`0..=100`) into its visual color tier.
+#[inline]
+pub fn classify_battery_tier(pct: u8) -> CardBatteryTier {
+    if pct > 25 {
+        CardBatteryTier::Good
+    } else if pct >= 15 {
+        CardBatteryTier::Warn
+    } else {
+        CardBatteryTier::Critical
+    }
+}
+
+/// Formats the airy Aether Glass Device Card status line (`● Online  ·  3 ms  ·  LAN`,
+/// `● Connesso  ·  12 ms  ·  5G`, `Offline · WoL pronto`, or `Offline`) without ever
+/// exposing raw IP addresses.
+pub fn format_device_card_status(
+    is_online: bool,
+    is_connected: bool,
+    can_wake: bool,
+    rtt_ms: Option<u32>,
+    network_badge: Option<&str>,
+) -> (String, CardLatencyTone) {
+    if !is_online {
+        let label = if can_wake {
+            tr("Offline · WoL pronto").to_owned()
+        } else {
+            "Offline".to_owned()
+        };
+        return (label, CardLatencyTone::Neutral);
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    parts.push(if is_connected {
+        tr("Connesso").to_owned()
+    } else {
+        "Online".to_owned()
+    });
+    if let Some(ms) = rtt_ms {
+        parts.push(format!("{ms} ms"));
+    }
+    if let Some(badge) = network_badge.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(badge.to_owned());
+    }
+    let tone = match rtt_ms {
+        Some(ms) if ms < 20 => CardLatencyTone::Fast,
+        Some(ms) if ms >= 65 => CardLatencyTone::Slow,
+        _ => CardLatencyTone::Neutral,
+    };
+    (parts.join("  ·  "), tone)
+}
+
+/// Single-source-of-truth DIP layout for the top header area of a Device Card (title, optional
+/// mini Aether Glass battery pill aligned left of `⋮`, `⋮` menu button, and status row).
+#[derive(Debug, Clone, Copy)]
+pub struct CardHeaderLayout {
+    pub menu_rc: DipRect,
+    pub battery_pill_rc: Option<DipRect>,
+    pub title_rc: DipRect,
+    pub status_dot_cx: f32,
+    pub status_dot_cy: f32,
+    pub status_rc: DipRect,
+}
+
+/// Computes non-overlapping DIP geometry for a Device Card header (including the optional
+/// battery pill positioned cleanly to the left of `⋮`).
+pub fn compute_device_card_header_layout(
+    rc: DipRect,
+    has_battery: bool,
+    battery_charging: bool,
+) -> CardHeaderLayout {
+    let menu_rc = DipRect::new(rc.x + rc.w - 44.0, rc.y + 16.0, 28.0, 28.0);
+    let text_x = rc.x + 94.0;
+    let battery_pill_rc = if has_battery {
+        let batt_w = if battery_charging { 66.0 } else { 58.0 };
+        let batt_h = 22.0;
+        let batt_x = (menu_rc.x - 6.0 - batt_w).max(text_x + 56.0);
+        Some(DipRect::new(batt_x, rc.y + 19.0, batt_w, batt_h))
+    } else {
+        None
+    };
+    let title_right = battery_pill_rc.map_or(menu_rc.x - 8.0, |b| b.x - 8.0);
+    let title_w = (title_right - text_x).max(48.0);
+    let title_rc = DipRect::new(text_x, rc.y + 24.0, title_w, 26.0);
+
+    let st_y = rc.y + 57.0;
+    let status_dot_cx = text_x + 5.0;
+    let status_dot_cy = st_y + 10.0;
+    let status_x = text_x + 15.0;
+    let status_w = (rc.x + rc.w - 18.0 - status_x).max(80.0);
+    let status_rc = DipRect::new(status_x, st_y, status_w, 20.0);
+
+    CardHeaderLayout {
+        menu_rc,
+        battery_pill_rc,
+        title_rc,
+        status_dot_cx,
+        status_dot_cy,
+        status_rc,
+    }
 }
 
 /// Clipboard history entry view-model rendered inside `NavView::Clipboard`.
@@ -3131,9 +3262,14 @@ impl D2dUiRenderer {
             }
         }
 
-        // Top-right: Subtle circular `⋮` menu pill (`28 × 28`, `radius: 14`)
+        // Top-right: Subtle circular `⋮` menu pill (`28 × 28`, `radius: 14`) + optional battery pill
+        let hdr = compute_device_card_header_layout(
+            rc,
+            card.battery_pct.is_some(),
+            card.battery_charging,
+        );
         let menu_hit = DashboardHit::CardMenu(card.index);
-        let menu_rc = DipRect::new(rc.x + rc.w - 44.0, rc.y + 16.0, 28.0, 28.0);
+        let menu_rc = hdr.menu_rc;
         let menu_hov = vm.hovered == Some(menu_hit);
         let menu_prs = vm.pressed == Some(menu_hit);
         if menu_hov || menu_prs {
@@ -3165,46 +3301,56 @@ impl D2dUiRenderer {
             });
         }
 
-        // Center-right of silhouette: Bold Device Name + clean Online/Offline status dot
-        let text_x = rc.x + 94.0;
-        let text_w = (menu_rc.x - text_x - 8.0).max(80.0);
+        // Optional Aether Glass mini battery pill aligned cleanly to the left of `⋮`
+        if let (Some(pct), Some(batt_rc)) = (card.battery_pct, hdr.battery_pill_rc) {
+            self.draw_card_battery_pill(batt_rc, pct.min(100), card.battery_charging);
+        }
+
+        // Center-right of silhouette: Bold Device Name + airy telemetry status line
         self.draw_text(
             &card.title,
             &self.formats.tile_name,
-            DipRect::new(text_x, rc.y + 28.0, text_w, 26.0),
+            hdr.title_rc,
             C_TEXT_PRIMARY,
         );
 
-        let st_y = rc.y + 57.0;
-        let dot_cy = st_y + 10.0;
-        let latency = card
-            .latency_ms
-            .or(if is_connected { vm.active_session_rtt_ms } else { None });
-        if is_online {
-            self.draw_glow_dot(text_x + 5.0, dot_cy, 3.6, C_GREEN);
-            let status_txt = if is_connected {
-                match latency {
-                    Some(ms) => pick(format!("Connesso · {ms} ms"), format!("Connected · {ms} ms")),
-                    None => tr("Connesso").to_owned(),
-                }
-            } else if let Some(ms) = latency {
-                format!("Online · {ms} ms")
+        let rtt = card
+            .rtt_ms
+            .map(u32::from)
+            .or(card.latency_ms)
+            .or(if is_connected {
+                vm.active_session_rtt_ms
             } else {
-                "Online".to_owned()
+                None
+            });
+        let (status_txt, tone) = format_device_card_status(
+            is_online,
+            is_connected,
+            card.can_wake,
+            rtt,
+            card.network_badge.as_deref(),
+        );
+        if is_online {
+            self.draw_glow_dot(hdr.status_dot_cx, hdr.status_dot_cy, 3.6, C_GREEN);
+            let status_color = match tone {
+                CardLatencyTone::Fast => C_GREEN_LIGHT,
+                CardLatencyTone::Slow => C_AMBER_WARM,
+                CardLatencyTone::Neutral => {
+                    if rtt.is_some() || card.network_badge.is_some() {
+                        C_TEXT_SECONDARY
+                    } else {
+                        C_GREEN_LIGHT
+                    }
+                }
             };
-            self.draw_text(
-                &status_txt,
-                &self.formats.small,
-                DipRect::new(text_x + 15.0, st_y, text_w - 15.0, 20.0),
-                C_GREEN_LIGHT,
-            );
+            self.draw_text(&status_txt, &self.formats.small, hdr.status_rc, status_color);
         } else {
             if let Ok(b) = solid(rt, C_TEXT_MUTED) {
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
-                            x: text_x + 5.0,
-                            y: dot_cy,
+                            x: hdr.status_dot_cx,
+                            y: hdr.status_dot_cy,
                         },
                         radiusX: 3.3,
                         radiusY: 3.3,
@@ -3215,10 +3361,14 @@ impl D2dUiRenderer {
                 );
             }
             self.draw_text(
-                "Offline",
+                &status_txt,
                 &self.formats.small,
-                DipRect::new(text_x + 15.0, st_y, text_w - 15.0, 20.0),
-                C_TEXT_MUTED,
+                hdr.status_rc,
+                if card.can_wake {
+                    C_TEXT_SECONDARY
+                } else {
+                    C_TEXT_MUTED
+                },
             );
         }
 
@@ -3399,6 +3549,111 @@ impl D2dUiRenderer {
                 hits.push(HitRegion { rect: clipped, hit });
             }
         }
+    }
+
+    // ── Aether Glass Mini Battery Pill (Device Card Top-Right) ───────────────────────────────
+
+    unsafe fn draw_card_battery_pill(&self, rc: DipRect, pct: u8, charging: bool) {
+        let rt = &self.rt;
+        let clamped = pct.min(100);
+        let tier = classify_battery_tier(clamped);
+        let (fill_col, border_col, text_col) = match tier {
+            CardBatteryTier::Good => (
+                C_GREEN,
+                rgba(0xFF, 0xFF, 0xFF, 0.12),
+                C_TEXT_PRIMARY,
+            ),
+            CardBatteryTier::Warn => (
+                C_AMBER_WARM,
+                rgba(0xFF, 0x9F, 0x0A, 0.34),
+                C_AMBER,
+            ),
+            CardBatteryTier::Critical => (
+                C_RED_DISCONNECT,
+                rgba(0xFF, 0x45, 0x3A, 0.44),
+                C_RED_SOFT_TEXT,
+            ),
+        };
+
+        let pill_r = rc.h * 0.5;
+        self.fill_and_stroke_rrect(rc, pill_r, rgba(0xFF, 0xFF, 0xFF, 0.065), border_col, 1.0);
+        self.draw_top_rim(rc, pill_r, 0.14);
+
+        // Micro vector battery outline (`14 × 9 DIP`) + terminal nub (`1.8 × 4 DIP`)
+        let bx = rc.x + 6.5;
+        let by = rc.y + (rc.h - 9.0) * 0.5;
+        let body = DipRect::new(bx, by, 14.0, 9.0);
+        let shell_col = match tier {
+            CardBatteryTier::Critical => rgba(0xFF, 0x82, 0x7A, 0.80),
+            CardBatteryTier::Warn => rgba(0xFF, 0xD6, 0x0A, 0.72),
+            CardBatteryTier::Good => rgba(0xFF, 0xFF, 0xFF, 0.56),
+        };
+        if let Ok(sb) = solid(rt, shell_col) {
+            rt.DrawRoundedRectangle(&body.rounded(2.0), &sb, 1.05, None);
+            let nub = DipRect::new(body.x + body.w + 0.8, body.y + 2.5, 1.8, 4.0);
+            rt.FillRoundedRectangle(&nub.rounded(0.8), &sb);
+        }
+
+        // Proportional battery charge fill bar
+        if clamped > 0 {
+            let max_inner_w = 10.6f32;
+            let fill_w = (max_inner_w * (f32::from(clamped) / 100.0)).clamp(1.6, max_inner_w);
+            let inner = DipRect::new(body.x + 1.7, body.y + 1.7, fill_w, 5.6);
+            self.fill_rrect(inner, 1.0, fill_col);
+        }
+
+        // Optional mini lightning bolt when charging
+        let text_left = if charging {
+            let lx = body.x + body.w + 4.0;
+            let ly = rc.y + rc.h * 0.5;
+            if let (Ok(geo), Ok(lb)) = (self.d2d_factory.CreatePathGeometry(), solid(rt, C_AMBER)) {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: lx + 3.2,
+                            y: ly - 4.4,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(D2D_POINT_2F {
+                        x: lx + 0.2,
+                        y: ly + 0.4,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: lx + 2.4,
+                        y: ly + 0.4,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: lx + 1.4,
+                        y: ly + 4.4,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: lx + 4.8,
+                        y: ly - 0.6,
+                    });
+                    sink.AddLine(D2D_POINT_2F {
+                        x: lx + 2.6,
+                        y: ly - 0.6,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        rt.FillGeometry(&geo, &lb, None);
+                    }
+                }
+            }
+            lx + 5.5
+        } else {
+            body.x + body.w + 3.5
+        };
+
+        let label = format!("{clamped}%");
+        let text_rc = DipRect::new(
+            text_left,
+            rc.y,
+            (rc.x + rc.w - 5.5 - text_left).max(16.0),
+            rc.h,
+        );
+        self.draw_text(&label, &self.formats.small_right, text_rc, text_col);
     }
 
     // ── Dashed `+ Aggiungi dispositivo` Grid Card (`radius: 20px`) ───────────────────────────
@@ -7383,7 +7638,7 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
     })
 }
 
-fn peer_name_matches_active(active: &str, title: &str) -> bool {
+pub fn peer_name_matches_active(active: &str, title: &str) -> bool {
     let a = active.trim();
     let t = title.trim();
     !a.is_empty() && !t.is_empty() && a.eq_ignore_ascii_case(t)
@@ -7814,6 +8069,123 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn device_card_telemetry_header_layout_and_status_formatting_never_overlap() {
+        // 1. Header geometry across all supported window widths (min, default, wide):
+        //    title, optional battery pill (charging & non-charging), `⋮` menu, and status row
+        //    must stay inside the card with zero overlap.
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+            (1320.0, 760.0),
+        ] {
+            let metrics = HomeScrollMetrics {
+                canvas_w: cw,
+                canvas_h: ch,
+                has_active_session: false,
+                card_count: 3,
+                ..HomeScrollMetrics::default()
+            };
+            let (vp, grid_y, _, card_w) = home_grid_cards_layout(metrics, 0.0);
+            let card_rc = DipRect::new(vp.x, grid_y, card_w, GRID_CARD_H);
+
+            for (has_batt, charging) in [(false, false), (true, false), (true, true)] {
+                let hdr = compute_device_card_header_layout(card_rc, has_batt, charging);
+                assert_eq!(hdr.battery_pill_rc.is_some(), has_batt);
+                let mut rects = vec![hdr.title_rc, hdr.menu_rc, hdr.status_rc];
+                if let Some(batt_rc) = hdr.battery_pill_rc {
+                    assert!(
+                        batt_rc.x + batt_rc.w < hdr.menu_rc.x,
+                        "battery pill must sit cleanly left of `⋮` at {cw}x{ch}"
+                    );
+                    assert!(
+                        hdr.title_rc.x + hdr.title_rc.w < batt_rc.x,
+                        "title must never overlap battery pill at {cw}x{ch}"
+                    );
+                    rects.push(batt_rc);
+                }
+                for i in 0..rects.len() {
+                    assert!(
+                        rects[i].x >= card_rc.x
+                            && rects[i].y >= card_rc.y
+                            && rects[i].x + rects[i].w <= card_rc.x + card_rc.w
+                            && rects[i].y + rects[i].h <= card_rc.y + card_rc.h,
+                        "card header rect out of bounds at {cw}x{ch}: {:?}",
+                        rects[i]
+                    );
+                    for j in (i + 1)..rects.len() {
+                        assert!(
+                            intersect_rects(rects[i], rects[j]).is_none(),
+                            "card header rects overlapped at {cw}x{ch}: {:?} vs {:?}",
+                            rects[i],
+                            rects[j]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Status line formatting & latency color tiers (zero raw IPs!).
+        assert_eq!(
+            format_device_card_status(true, false, false, Some(3), Some("LAN")),
+            ("Online  ·  3 ms  ·  LAN".to_owned(), CardLatencyTone::Fast)
+        );
+        assert_eq!(
+            format_device_card_status(true, false, false, Some(34), Some("TS")),
+            ("Online  ·  34 ms  ·  TS".to_owned(), CardLatencyTone::Neutral)
+        );
+        assert_eq!(
+            format_device_card_status(true, false, false, Some(78), Some("Relay")),
+            (
+                "Online  ·  78 ms  ·  Relay".to_owned(),
+                CardLatencyTone::Slow
+            )
+        );
+        assert_eq!(
+            format_device_card_status(true, false, false, None, Some("LAN")),
+            ("Online  ·  LAN".to_owned(), CardLatencyTone::Neutral)
+        );
+        assert_eq!(
+            format_device_card_status(true, false, false, None, None),
+            ("Online".to_owned(), CardLatencyTone::Neutral)
+        );
+        let (wol_txt, wol_tone) = format_device_card_status(false, false, true, None, None);
+        assert_eq!(wol_tone, CardLatencyTone::Neutral);
+        assert!(wol_txt.contains("WoL"));
+        assert_eq!(
+            format_device_card_status(false, false, false, None, None),
+            ("Offline".to_owned(), CardLatencyTone::Neutral)
+        );
+
+        // 3. Battery color tier boundaries (>25% green, 15..=25% amber, <15% red).
+        assert_eq!(classify_battery_tier(84), CardBatteryTier::Good);
+        assert_eq!(classify_battery_tier(26), CardBatteryTier::Good);
+        assert_eq!(classify_battery_tier(25), CardBatteryTier::Warn);
+        assert_eq!(classify_battery_tier(15), CardBatteryTier::Warn);
+        assert_eq!(classify_battery_tier(14), CardBatteryTier::Critical);
+        assert_eq!(classify_battery_tier(0), CardBatteryTier::Critical);
+
+        // 4. DeviceCardVm carries all 4 telemetry fields cleanly.
+        let vm_card = DeviceCardVm {
+            index: 0,
+            title: "Pixel 9 Pro".to_owned(),
+            icon: DeviceIconKind::AndroidPhone,
+            online: true,
+            saved: true,
+            can_wake: false,
+            latency_ms: None,
+            rtt_ms: Some(11),
+            network_badge: Some("Wi-Fi".to_owned()),
+            battery_pct: Some(84),
+            battery_charging: true,
+            transfer: None,
+        };
+        assert_eq!(vm_card.rtt_ms, Some(11));
+        assert_eq!(vm_card.network_badge.as_deref(), Some("Wi-Fi"));
+        assert_eq!(vm_card.battery_pct, Some(84));
+        assert!(vm_card.battery_charging);
     }
 
     #[test]

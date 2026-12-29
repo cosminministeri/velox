@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use velox_core::mdns::{
 use velox_core::settings::sanitize_device_name;
 use velox_core::wol::normalize_mac_address;
 
+use crate::telemetry::{read_host_power_telemetry, HostPowerTelemetry};
 use crate::tray::{discover_tailscale_status_peers, TailscalePeer};
 use crate::{discover_local_lan_ifaces, discover_local_lan_ips, discover_tailscale_ipv4};
 
@@ -42,6 +43,9 @@ const MAX_RESPONSE_BYTES: usize = 1150;
 /// Minimum time between `tailscale status` refreshes.
 const PEER_CACHE_TTL: Duration = Duration::from_secs(10);
 
+/// Minimum interval between local host power/battery queries for `VLXDISC1` replies.
+const POWER_TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(10);
+
 /// Minimum interval between outbound discovery replies per source IP (anti-amplification).
 const MIN_REPLY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -57,6 +61,23 @@ const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(250);
 type PeerProvider = Box<dyn Fn(Option<&str>) -> Vec<TailscalePeer> + Send + 'static>;
 type NetworkProvider =
     Box<dyn Fn() -> (String, Option<String>, Option<String>) + Send + 'static>;
+type PowerProvider = Box<dyn Fn() -> HostPowerTelemetry + Send + 'static>;
+
+fn cached_host_power_telemetry() -> HostPowerTelemetry {
+    static CACHE: Mutex<Option<(Instant, HostPowerTelemetry)>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some((ts, cached)) = *guard {
+            if now.saturating_duration_since(ts) < POWER_TELEMETRY_CACHE_TTL {
+                return cached;
+            }
+        }
+        let fresh = read_host_power_telemetry();
+        *guard = Some((now, fresh));
+        return fresh;
+    }
+    read_host_power_telemetry()
+}
 
 /// Configuration for the Velox UDP peer discovery responder.
 #[derive(Clone)]
@@ -95,6 +116,9 @@ pub struct DiscoveredNamePeer {
     pub port: u16,
     pub online: bool,
     pub velox_ready: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub rtt_ms: Option<u16>,
 }
 
 /// Resolves the unicast Ethernet MAC address (`AA:BB:CC:DD:EE:FF`) of the local Windows LAN
@@ -350,7 +374,8 @@ pub fn build_discovery_response_json_with_velox_id(
 }
 
 /// Builds a compact discovery JSON response optionally advertising `velox_id`, `user_tag`, and
-/// normalized LAN Ethernet `mac_address` (`AA:BB:CC:DD:EE:FF`) for 1-tap Wake-on-LAN.
+/// normalized LAN Ethernet `mac_address` (`AA:BB:CC:DD:EE:FF`) for 1-tap Wake-on-LAN, plus
+/// cached (`>= 10s`) host battery telemetry (`"bat"`/`"chg"`) when a system battery is present.
 #[allow(clippy::too_many_arguments)]
 pub fn build_discovery_response_json_full(
     host_name: &str,
@@ -361,6 +386,31 @@ pub fn build_discovery_response_json_full(
     mac_address: Option<&str>,
     port: u16,
     peers: &[TailscalePeer],
+) -> Vec<u8> {
+    build_discovery_response_json_with_power(
+        host_name,
+        velox_id,
+        user_tag,
+        lan_ip,
+        tailscale_ip,
+        mac_address,
+        port,
+        peers,
+        cached_host_power_telemetry(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_discovery_response_json_with_power(
+    host_name: &str,
+    velox_id: Option<&str>,
+    user_tag: Option<&str>,
+    lan_ip: &str,
+    tailscale_ip: Option<&str>,
+    mac_address: Option<&str>,
+    port: u16,
+    peers: &[TailscalePeer],
+    power: HostPowerTelemetry,
 ) -> Vec<u8> {
     let clean_name = sanitize_device_name(host_name);
     let display_name = if clean_name.is_empty() {
@@ -403,6 +453,9 @@ pub fn build_discovery_response_json_full(
     }
     if let Some(ref mac) = clean_mac {
         let _ = write!(json, ",\"mac\":\"{mac}\"");
+    }
+    if let Some(pct) = power.battery_pct {
+        let _ = write!(json, ",\"bat\":{},\"chg\":{}", pct.min(100), power.charging);
     }
     json.push_str("},\"peers\":[");
 
@@ -717,6 +770,22 @@ fn extract_json_u16(obj: &str, key: &str) -> Option<u16> {
     raw.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
+fn extract_json_u8(obj: &str, key: &str) -> Option<u8> {
+    let raw = find_json_obj_field(obj, key)?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u8>().ok()
+}
+
+fn extract_json_bool(obj: &str, key: &str) -> Option<bool> {
+    match find_json_obj_field(obj, key)?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parses a `VLXDISC1` JSON discovery reply and extracts the `host` descriptor if it carries
 /// a valid Parsec-style `user_tag` (`Username#12345`).
 pub fn parse_discovered_tag_peer_json(json: &str, fallback_ip: &str) -> Option<DiscoveredTagPeer> {
@@ -811,6 +880,8 @@ pub fn parse_discovered_name_peer_json(
     let mac_address =
         extract_json_string(host_obj, "mac").and_then(|raw| normalize_mac_address(&raw));
     let port = extract_json_u16(host_obj, "port").unwrap_or(velox_core::DEFAULT_PORT);
+    let battery_pct = extract_json_u8(host_obj, "bat").filter(|&b| b <= 100);
+    let charging = extract_json_bool(host_obj, "chg").unwrap_or(false);
 
     Some(DiscoveredNamePeer {
         name,
@@ -823,6 +894,9 @@ pub fn parse_discovered_name_peer_json(
         port,
         online: true,
         velox_ready: true,
+        battery_pct,
+        charging,
+        rtt_ms: None,
     })
 }
 
@@ -870,6 +944,9 @@ fn discovered_name_peer_from_mdns(
         port: rec.port,
         online: true,
         velox_ready: true,
+        battery_pct: None,
+        charging: false,
+        rtt_ms: None,
     })
 }
 
@@ -912,6 +989,18 @@ fn upsert_discovered_name_peer(peers: &mut Vec<DiscoveredNamePeer>, incoming: Di
         }
         if existing.name == "Velox PC" && !incoming.name.is_empty() {
             existing.name = incoming.name;
+        }
+        if incoming.battery_pct.is_some() {
+            existing.battery_pct = incoming.battery_pct;
+            existing.charging = incoming.charging;
+        } else if incoming.charging {
+            existing.charging = true;
+        }
+        if let Some(in_rtt) = incoming.rtt_ms {
+            existing.rtt_ms = Some(match existing.rtt_ms {
+                Some(cur) => cur.min(in_rtt),
+                None => in_rtt,
+            });
         }
         existing.online |= incoming.online;
         existing.velox_ready |= incoming.velox_ready;
@@ -1114,6 +1203,7 @@ fn discover_lan_and_mdns_peers_on_targets(
             }
         }
     };
+    let mut probe_sent = Instant::now();
     send_probes(&socket, &iface_sockets);
 
     let start = Instant::now();
@@ -1132,6 +1222,7 @@ fn discover_lan_and_mdns_peers_on_targets(
     while start.elapsed() < timeout {
         if !resent && start.elapsed() >= Duration::from_millis(250) && timeout > Duration::from_millis(300) {
             resent = true;
+            probe_sent = Instant::now();
             send_probes(&socket, &iface_sockets);
         }
 
@@ -1140,9 +1231,11 @@ fn discover_lan_and_mdns_peers_on_targets(
             Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
                 let data = &buf[..len];
                 if let Ok(text) = std::str::from_utf8(data) {
-                    if let Some(peer) =
+                    if let Some(mut peer) =
                         parse_discovered_name_peer_json(text, &src.ip().to_string())
                     {
+                        peer.rtt_ms =
+                            Some(probe_sent.elapsed().as_millis().min(u16::MAX as u128) as u16);
                         if !is_excluded(&peer) {
                             upsert_discovered_name_peer(&mut peers, peer);
                         }
@@ -1176,9 +1269,12 @@ fn discover_lan_and_mdns_peers_on_targets(
                     Ok((len, src)) if is_allowed_discovery_source(src.ip()) => {
                         let data = &buf[..len];
                         if let Ok(text) = std::str::from_utf8(data) {
-                            if let Some(peer) =
+                            if let Some(mut peer) =
                                 parse_discovered_name_peer_json(text, &src.ip().to_string())
                             {
+                                peer.rtt_ms = Some(
+                                    probe_sent.elapsed().as_millis().min(u16::MAX as u128) as u16,
+                                );
                                 if !is_excluded(&peer) {
                                     upsert_discovered_name_peer(&mut peers, peer);
                                 }
@@ -1823,6 +1919,29 @@ fn start_discovery_responder_inner(
     peer_provider: PeerProvider,
     network_provider: NetworkProvider,
 ) -> Result<DiscoveryHandle, String> {
+    start_discovery_responder_with_power_provider(
+        bind_addr,
+        config,
+        display_name,
+        accepting_connections,
+        mdns_mode,
+        peer_provider,
+        network_provider,
+        Box::new(cached_host_power_telemetry),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_discovery_responder_with_power_provider(
+    bind_addr: SocketAddr,
+    config: DiscoveryConfig,
+    display_name: Option<Arc<RwLock<String>>>,
+    accepting_connections: Option<Arc<AtomicBool>>,
+    mdns_mode: MdnsBindMode,
+    peer_provider: PeerProvider,
+    network_provider: NetworkProvider,
+    power_provider: PowerProvider,
+) -> Result<DiscoveryHandle, String> {
     let socket = match UdpSocket::bind(bind_addr) {
         Ok(sock) => sock,
         Err(err) => {
@@ -1918,7 +2037,8 @@ fn start_discovery_responder_inner(
                 if refresh {
                     let (live_lan_ip, live_ts_ip, live_mac) = network_provider();
                     let peers = peer_provider(live_ts_ip.as_deref());
-                    let tailscale_payload = build_discovery_response_json_full(
+                    let live_power = power_provider();
+                    let tailscale_payload = build_discovery_response_json_with_power(
                         &live_name,
                         config.velox_id.as_deref(),
                         live_user_tag.as_deref(),
@@ -1927,9 +2047,10 @@ fn start_discovery_responder_inner(
                         live_mac.as_deref(),
                         config.port,
                         &peers,
+                        live_power,
                     );
                     // LAN queries receive only this host's endpoint (never full Tailnet inventory).
-                    let lan_payload = build_discovery_response_json_full(
+                    let lan_payload = build_discovery_response_json_with_power(
                         &live_name,
                         config.velox_id.as_deref(),
                         live_user_tag.as_deref(),
@@ -1938,6 +2059,7 @@ fn start_discovery_responder_inner(
                         live_mac.as_deref(),
                         config.port,
                         &[],
+                        live_power,
                     );
                     cached = Some(CachedPayloads {
                         refreshed_at: Instant::now(),
@@ -2105,7 +2227,14 @@ mod tests {
         let text = String::from_utf8(raw).expect("valid utf-8");
         assert!(text.len() <= MAX_RESPONSE_BYTES);
         let ver = crate::updater::APP_VERSION;
-        assert!(text.starts_with(&format!(r#"{{"v":1,"host":{{"name":"PC-\"FISSO\"\\","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":["#)));
+        let power_suffix = match super::cached_host_power_telemetry() {
+            crate::telemetry::HostPowerTelemetry {
+                battery_pct: Some(pct),
+                charging,
+            } => format!(r#","bat":{pct},"chg":{charging}"#),
+            _ => String::new(),
+        };
+        assert!(text.starts_with(&format!(r#"{{"v":1,"host":{{"name":"PC-\"FISSO\"\\","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987{power_suffix}}},"peers":["#)));
         assert!(text.contains(r#""name":"alice\"pc\\1\n\t\u0001""#));
         assert!(text.ends_with("]}"));
 
@@ -2120,7 +2249,7 @@ mod tests {
         .expect("valid utf-8");
         assert_eq!(
             lan_only,
-            format!(r#"{{"v":1,"host":{{"name":"HOST-LAN","os":"windows","ip":"192.168.1.50","lan_ip":"192.168.1.50","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[]}}"#)
+            format!(r#"{{"v":1,"host":{{"name":"HOST-LAN","os":"windows","ip":"192.168.1.50","lan_ip":"192.168.1.50","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987{power_suffix}}},"peers":[]}}"#)
         );
 
         // Stress test with 100 peers: must stay <= MAX_RESPONSE_BYTES and end cleanly with `]}`.
@@ -2227,9 +2356,16 @@ mod tests {
         assert!(len <= MAX_RESPONSE_BYTES);
         let body = std::str::from_utf8(&resp[..len]).expect("valid utf-8 reply");
         let ver = crate::updater::APP_VERSION;
+        let power_suffix = match super::cached_host_power_telemetry() {
+            crate::telemetry::HostPowerTelemetry {
+                battery_pct: Some(pct),
+                charging,
+            } => format!(r#","bat":{pct},"chg":{charging}"#),
+            _ => String::new(),
+        };
         assert_eq!(
             body,
-            format!(r#"{{"v":1,"host":{{"name":"PC-FISSO","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987}},"peers":[{{"name":"alice","os":"windows","ip":"100.64.0.11","online":true}},{{"name":"phone-alpha","os":"android","ip":"100.64.0.12","online":true}}]}}"#)
+            format!(r#"{{"v":1,"host":{{"name":"PC-FISSO","os":"windows","ip":"100.64.0.10","lan_ip":"192.168.1.3","port":47984,"online":true,"velox":true,"app_version":"{ver}","update_port":47987{power_suffix}}},"peers":[{{"name":"alice","os":"windows","ip":"100.64.0.11","online":true}},{{"name":"phone-alpha","os":"android","ip":"100.64.0.12","online":true}}]}}"#)
         );
 
         handle.stop();
@@ -2804,5 +2940,102 @@ mod tests {
                 "expected prefix length in 1..=30, got {prefix} for {ip}"
             );
         }
+    }
+
+    #[test]
+    fn discovery_roundtrip_advertises_and_parses_battery_charging_and_rtt_ms() {
+        use crate::telemetry::HostPowerTelemetry;
+
+        // 1. Desktop PC (battery_pct: None) omits `"bat"` and `"chg"` completely.
+        let desktop_json = String::from_utf8(super::build_discovery_response_json_with_power(
+            "DESKTOP-NO-BAT",
+            Some("VLX-DESK-0001"),
+            None,
+            "192.168.1.20",
+            None,
+            None,
+            47984,
+            &[],
+            HostPowerTelemetry {
+                battery_pct: None,
+                charging: true,
+            },
+        ))
+        .expect("utf8");
+        assert!(!desktop_json.contains(r#""bat""#));
+        assert!(!desktop_json.contains(r#""chg""#));
+        let parsed_desktop =
+            parse_discovered_name_peer_json(&desktop_json, "192.168.1.20").expect("desktop peer");
+        assert_eq!(parsed_desktop.battery_pct, None);
+        assert!(!parsed_desktop.charging);
+        assert_eq!(parsed_desktop.rtt_ms, None);
+
+        // 2. Out-of-range `"bat"` (> 100) is sanitized to None.
+        let bogus_bat = r#"{"v":1,"host":{"name":"BadBat","os":"windows","ip":"192.168.1.21","lan_ip":"192.168.1.21","port":47984,"online":true,"velox":true,"bat":150,"chg":true}}"#;
+        let parsed_bad = parse_discovered_name_peer_json(bogus_bat, "192.168.1.21").expect("peer");
+        assert_eq!(parsed_bad.battery_pct, None);
+        assert!(parsed_bad.charging);
+
+        // 3. Real loopback responder with battery + charging -> UDP discovery populates bat/chg + rtt_ms!
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = super::start_discovery_responder_with_power_provider(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            DiscoveryConfig {
+                host_name: "LAPTOP-STUDIO".to_owned(),
+                velox_id: Some("VLX-BATT-7801".to_owned()),
+                user_tag: Arc::new(RwLock::new(Some("Laptop#54321".to_owned()))),
+                lan_ip: "192.168.1.88".to_owned(),
+                tailscale_ip: None,
+                port: 47984,
+                shutdown: Arc::clone(&shutdown),
+            },
+            None,
+            None,
+            MdnsBindMode::TestLoopback,
+            Box::new(|_| Vec::new()),
+            Box::new(|| ("192.168.1.88".to_owned(), None, None)),
+            Box::new(|| HostPowerTelemetry {
+                battery_pct: Some(78),
+                charging: true,
+            }),
+        )
+        .expect("bind loopback responder with battery telemetry");
+
+        let udp_addr = handle.local_addr();
+        let mdns_addr = handle.mdns_local_addr().expect("mdns loopback addr");
+
+        // UDP probe must populate battery_pct = Some(78), charging = true, and rtt_ms = Some(_).
+        let udp_peers = discover_lan_and_mdns_peers_on_targets(
+            Duration::from_millis(250),
+            &[udp_addr],
+            &[],
+            &[],
+            None,
+            &HashSet::new(),
+        );
+        assert_eq!(udp_peers.len(), 1);
+        assert_eq!(udp_peers[0].name, "LAPTOP-STUDIO");
+        assert_eq!(udp_peers[0].battery_pct, Some(78));
+        assert!(udp_peers[0].charging);
+        assert!(
+            udp_peers[0].rtt_ms.is_some_and(|ms| ms < 500),
+            "expected measured loopback rtt_ms < 500, got {:?}",
+            udp_peers[0].rtt_ms
+        );
+
+        // Pure mDNS query (no UDP VLXDISC1 probe) must leave rtt_ms = None.
+        let mdns_only_peers = discover_lan_and_mdns_peers_on_targets(
+            Duration::from_millis(250),
+            &[],
+            &[mdns_addr],
+            &[],
+            None,
+            &HashSet::new(),
+        );
+        assert_eq!(mdns_only_peers.len(), 1);
+        assert_eq!(mdns_only_peers[0].rtt_ms, None);
+        assert_eq!(mdns_only_peers[0].battery_pct, None);
+
+        handle.stop();
     }
 }

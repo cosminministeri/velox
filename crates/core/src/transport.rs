@@ -26,9 +26,9 @@ use crate::protocol::{
     decode_gamepad_datagram, decode_message, decode_message_with_limit, decode_mic_datagram,
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
-    validate_safe_http_url, AetherClipboardPayload, AetherFileTransferAction,
-    AetherFileTransferControl, AetherMediaControl, ChromaMode, ClipboardPayload, CodecId,
-    ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
+    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
+    AetherFileTransferAction, AetherFileTransferControl, AetherMediaControl,
+    AetherRemoteInputControl, ChromaMode, ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
     MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
     ResolutionRequestMode, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN,
     INPUT_DATAGRAM_MAGIC, MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
@@ -1868,6 +1868,7 @@ struct ActiveClient {
     access_level: AccessLevel,
     is_relayed: bool,
     audio_muted: Arc<AtomicBool>,
+    video_paused: Arc<AtomicBool>,
     control_tx: mpsc::Sender<ControlMessage>,
     clipboard_tx: mpsc::Sender<ClipboardPayload>,
     video_tx: mpsc::Sender<OutboundClientVideoFrame>,
@@ -2172,6 +2173,16 @@ pub enum HostEvent {
     MediaControlV2 {
         client_id: u64,
         control: AetherMediaControl,
+    },
+    TelemetryV2 {
+        client_id: u64,
+        client_name: String,
+        telemetry: AetherDeviceTelemetry,
+    },
+    RemoteInputV2 {
+        client_id: u64,
+        control: AetherRemoteInputControl,
+        all_video_paused: bool,
     },
 }
 
@@ -3446,6 +3457,10 @@ impl QuicHostServer {
                 let mut to_evict: Vec<u64> = Vec::new();
 
                 for active in &clients {
+                    if active.video_paused.load(Ordering::Acquire) {
+                        healthy_clients += 1;
+                        continue;
+                    }
                     // Hybrid opt-in fast-path: small P-frames <= 16 KiB may use zero-RTT Reed-Solomon
                     // FEC QUIC Datagrams (H.264/HEVC) when BOTH host and client explicitly enable FEC,
                     // a GOP is active, and no recent MoQ Uni-Stream frame is still in flight.
@@ -3577,16 +3592,24 @@ impl QuicHostServer {
                 }
 
                 if !to_evict.is_empty() {
-                    let (evicted, notify_all_muted): (Vec<ActiveClient>, bool) = {
+                    let (evicted, notify_all_muted, notify_all_video_paused): (
+                        Vec<ActiveClient>,
+                        bool,
+                        bool,
+                    ) = {
                         let mut guard = self.active_clients.write().await;
                         let mut removed = Vec::new();
                         let mut removed_any_unmuted = false;
+                        let mut removed_any_video_active = false;
                         let mut idx = 0;
                         while idx < guard.len() {
                             if to_evict.contains(&guard[idx].client_id) {
                                 let c = guard.swap_remove(idx);
                                 if !c.audio_muted.load(Ordering::Acquire) {
                                     removed_any_unmuted = true;
+                                }
+                                if !c.video_paused.load(Ordering::Acquire) {
+                                    removed_any_video_active = true;
                                 }
                                 if let Ok(mut fec_map) = self.active_clients_fec.lock() {
                                     fec_map.remove(&c.client_id);
@@ -3603,7 +3626,10 @@ impl QuicHostServer {
                         let all_remaining_muted = removed_any_unmuted
                             && !guard.is_empty()
                             && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
-                        (removed, all_remaining_muted)
+                        let all_remaining_video_paused = removed_any_video_active
+                            && !guard.is_empty()
+                            && guard.iter().all(|c| c.video_paused.load(Ordering::Acquire));
+                        (removed, all_remaining_muted, all_remaining_video_paused)
                     };
                     let evicted_count = evicted.len();
                     for c in evicted {
@@ -3630,6 +3656,12 @@ impl QuicHostServer {
                                 tokio::select! {
                                     _ = wait_for_shutdown(&mut shutdown_rx) => {}
                                     _ = event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+                                }
+                            }
+                            if notify_all_video_paused {
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                                    _ = event_tx.send(HostEvent::SessionModeChanged { kvm_only: true }) => {}
                                 }
                             }
                         });
@@ -3796,6 +3828,93 @@ impl QuicHostServer {
         Ok(sent)
     }
 
+    /// Sends a validated Aether v2 device telemetry snapshot (`TelemetryV2`, tag `28`) to a
+    /// specific `FullControl` client (or all `FullControl` clients when `target_client_id` is
+    /// `None`). `ViewOnly` clients are excluded to prevent exposing host hardware/battery metrics.
+    pub async fn send_telemetry_v2(
+        &self,
+        telemetry: AetherDeviceTelemetry,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        telemetry.validate()?;
+        let msg = ControlMessage::TelemetryV2(telemetry);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a validated Aether v2 remote input mode acknowledgement (`RemoteInputV2`, tag `29`)
+    /// to a specific `FullControl` client (or all `FullControl` clients when `target_client_id`
+    /// is `None`).
+    pub async fn send_remote_input_v2(
+        &self,
+        control: AetherRemoteInputControl,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        control.validate()?;
+        let msg = ControlMessage::RemoteInputV2(control);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed() && target_client_id.is_none_or(|id| id == c.client_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Returns the smoothed QUIC RTT in milliseconds for `client_id`, if connected.
+    pub async fn client_rtt_ms(&self, client_id: u64) -> Option<u16> {
+        let guard = self.active_clients.read().await;
+        guard
+            .iter()
+            .find(|c| c.client_id == client_id)
+            .map(|c| c.conn.rtt().as_millis().min(u16::MAX as u128) as u16)
+    }
+
+    /// Returns `(client_id, client_name, rtt_ms, is_relayed)` for all connected clients directly
+    /// from Quinn's zero-overhead smoothed RTT estimator.
+    pub async fn client_rtts_snapshot(&self) -> Vec<(u64, String, u16, bool)> {
+        let guard = self.active_clients.read().await;
+        guard
+            .iter()
+            .map(|c| {
+                let rtt_ms = c.conn.rtt().as_millis().min(u16::MAX as u128) as u16;
+                (c.client_id, c.client_name.clone(), rtt_ms, c.is_relayed)
+            })
+            .collect()
+    }
+
+    /// Returns `true` when there is at least one connected client and ALL of them have paused
+    /// video streaming (e.g. Touchpad / Media Remote / Gamepad / KVM-only mode).
+    pub async fn all_clients_video_paused(&self) -> bool {
+        let guard = self.active_clients.read().await;
+        !guard.is_empty() && guard.iter().all(|c| c.video_paused.load(Ordering::Acquire))
+    }
+
     pub async fn has_client(&self) -> bool {
         !self.active_clients.read().await.is_empty()
     }
@@ -3824,7 +3943,7 @@ impl QuicHostServer {
         block_duration: Option<Duration>,
     ) -> bool {
         let clean_reason = sanitize_disconnect_reason(reason);
-        let (removed_clients, notify_all_muted) = {
+        let (removed_clients, notify_all_muted, notify_all_video_paused) = {
             let mut guard = self.active_clients.write().await;
             let Some(pos) = guard.iter().position(|c| c.client_id == client_id) else {
                 return false;
@@ -3858,9 +3977,13 @@ impl QuicHostServer {
             }
 
             let mut removed_any_unmuted = false;
+            let mut removed_any_video_active = false;
             for client in &taken {
                 if !client.audio_muted.load(Ordering::Acquire) {
                     removed_any_unmuted = true;
+                }
+                if !client.video_paused.load(Ordering::Acquire) {
+                    removed_any_video_active = true;
                 }
                 if let Ok(mut fec_map) = self.active_clients_fec.lock() {
                     fec_map.remove(&client.client_id);
@@ -3879,7 +4002,10 @@ impl QuicHostServer {
             let all_remaining_muted = removed_any_unmuted
                 && !guard.is_empty()
                 && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
-            (taken, all_remaining_muted)
+            let all_remaining_video_paused = removed_any_video_active
+                && !guard.is_empty()
+                && guard.iter().all(|c| c.video_paused.load(Ordering::Acquire));
+            (taken, all_remaining_muted, all_remaining_video_paused)
         };
 
         let cb = self.security_audit.lock().ok().and_then(|g| g.clone());
@@ -3926,6 +4052,12 @@ impl QuicHostServer {
             tokio::select! {
                 _ = wait_for_shutdown(&mut shutdown_rx) => {}
                 _ = self.event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+            }
+        }
+        if notify_all_video_paused {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = self.event_tx.send(HostEvent::SessionModeChanged { kvm_only: true }) => {}
             }
         }
         true
@@ -4812,14 +4944,17 @@ async fn handle_host_connection(
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardPayload>(32);
     let (video_tx, mut video_rx) = mpsc::channel::<OutboundClientVideoFrame>(PER_CLIENT_VIDEO_QUEUE_CAP);
     let client_audio_muted = Arc::new(AtomicBool::new(false));
+    let client_video_paused = Arc::new(AtomicBool::new(false));
     let client_supports_fec = Arc::new(AtomicBool::new(false));
     let client_has_active_gop = Arc::new(AtomicBool::new(false));
     let client_last_stream_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let client_video_drops = Arc::new(AtomicU32::new(0));
-    let prev_all_muted = {
+    let (prev_all_muted, prev_all_video_paused) = {
         let mut guard = shared.active_clients.write().await;
         let was_all_muted = !guard.is_empty()
             && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
+        let was_all_video_paused = !guard.is_empty()
+            && guard.iter().all(|c| c.video_paused.load(Ordering::Acquire));
         let current_cap = shared
             .max_clients
             .load(Ordering::Acquire)
@@ -4860,6 +4995,7 @@ async fn handle_host_connection(
             access_level,
             is_relayed: peer_info.is_relayed,
             audio_muted: Arc::clone(&client_audio_muted),
+            video_paused: Arc::clone(&client_video_paused),
             control_tx: host_ctrl_tx.clone(),
             clipboard_tx: clip_tx,
             video_tx,
@@ -4868,7 +5004,7 @@ async fn handle_host_connection(
             supports_fec: Arc::clone(&client_supports_fec),
             consecutive_video_drops: client_video_drops,
         });
-        was_all_muted
+        (was_all_muted, was_all_video_paused)
     };
     let client_name_ctrl = peer_info.client_name.clone();
     if let Some(cached_shape) = shared
@@ -4885,6 +5021,11 @@ async fn handle_host_connection(
         .await;
     if prev_all_muted {
         let _ = shared.event_tx.try_send(HostEvent::AudioMuteChanged(false));
+    }
+    if prev_all_video_paused {
+        let _ = shared
+            .event_tx
+            .try_send(HostEvent::SessionModeChanged { kvm_only: false });
     }
 
     // Isolated per-client MoQ Per-GOP Uni-Stream video writer task (zero inter-client HoL).
@@ -5058,11 +5199,14 @@ async fn handle_host_connection(
     let conn_ctrl = conn.clone();
     let fec_flag_ctrl = Arc::clone(&client_supports_fec);
     let audio_muted_ctrl = Arc::clone(&client_audio_muted);
+    let video_paused_ctrl = Arc::clone(&client_video_paused);
+    let has_gop_ctrl = Arc::clone(&client_has_active_gop);
     let active_clients_ctrl = Arc::clone(&shared.active_clients);
     let allow_host_control = input_allowed;
     let mut sd_ctrl = shutdown_rx.clone();
     let ctrl_task = tokio::spawn(async move {
         let mut last_laser_ping_at: Option<Instant> = None;
+        let mut last_telemetry_v2_at: Option<Instant> = None;
         loop {
             let frame = tokio::select! {
                 _ = wait_for_shutdown(&mut sd_ctrl) => break,
@@ -5151,7 +5295,23 @@ async fn handle_host_connection(
                 }
                 ControlMessage::SetSessionMode { kvm_only } => {
                     if allow_host_control {
-                        let _ = evt_ctrl.try_send(HostEvent::SessionModeChanged { kvm_only });
+                        video_paused_ctrl.store(kvm_only, Ordering::Release);
+                        if kvm_only {
+                            has_gop_ctrl.store(false, Ordering::Release);
+                        }
+                        let all_paused = {
+                            let guard = active_clients_ctrl.read().await;
+                            !guard.is_empty()
+                                && guard
+                                    .iter()
+                                    .all(|c| c.video_paused.load(Ordering::Acquire))
+                        };
+                        let _ = evt_ctrl.try_send(HostEvent::SessionModeChanged {
+                            kvm_only: all_paused,
+                        });
+                        if !kvm_only {
+                            let _ = evt_ctrl.try_send(HostEvent::KeyframeRequested);
+                        }
                     }
                 }
                 ControlMessage::SetPrivacyMode { enabled } => {
@@ -5214,17 +5374,53 @@ async fn handle_host_connection(
                         let _ = evt_ctrl.try_send(HostEvent::MediaControlV2 { client_id, control });
                     }
                 }
-                ControlMessage::TelemetryV2(_)
-                | ControlMessage::RemoteInputV2(_)
-                | ControlMessage::KvmV2(_)
+                ControlMessage::TelemetryV2(telemetry) => {
+                    let now = Instant::now();
+                    let allowed = last_telemetry_v2_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_secs(1)
+                    });
+                    if allowed {
+                        last_telemetry_v2_at = Some(now);
+                        let _ = evt_ctrl.try_send(HostEvent::TelemetryV2 {
+                            client_id,
+                            client_name: client_name_ctrl.clone(),
+                            telemetry,
+                        });
+                    }
+                }
+                ControlMessage::RemoteInputV2(control) => {
+                    if allow_host_control {
+                        let paused = !control.video_enabled;
+                        video_paused_ctrl.store(paused, Ordering::Release);
+                        if paused {
+                            has_gop_ctrl.store(false, Ordering::Release);
+                        }
+                        let all_video_paused = {
+                            let guard = active_clients_ctrl.read().await;
+                            !guard.is_empty()
+                                && guard
+                                    .iter()
+                                    .all(|c| c.video_paused.load(Ordering::Acquire))
+                        };
+                        let _ = evt_ctrl.try_send(HostEvent::RemoteInputV2 {
+                            client_id,
+                            control,
+                            all_video_paused,
+                        });
+                        if !paused {
+                            let _ = evt_ctrl.try_send(HostEvent::KeyframeRequested);
+                        }
+                    }
+                }
+                ControlMessage::KvmV2(_)
                 | ControlMessage::RezumeV2(_)
                 | ControlMessage::NotificationV2(_) => {
-                    // Validated post-handshake; no privileged action executed until Sprints 3-4
-                    // wire dedicated per-feature ACL/ViewOnly handlers.
+                    // Validated post-handshake; no privileged action executed until Sprint 4
+                    // wires dedicated per-feature ACL/ViewOnly handlers.
                     tracing::debug!(
                         client_id,
                         allow_host_control,
-                        "deferred Aether v2 control message received (wired in Sprints 3-4)"
+                        "deferred Aether v2 control message received (wired in Sprint 4)"
                     );
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -5442,11 +5638,12 @@ async fn handle_host_connection(
     clip_out_task.abort();
     dgram_in_task.abort();
 
-    let (was_active, notify_all_muted) = {
+    let (was_active, notify_all_muted, notify_all_video_paused) = {
         let mut guard = shared.active_clients.write().await;
         if let Some(pos) = guard.iter().position(|c| c.client_id == client_id) {
             let removed = guard.swap_remove(pos);
             let was_unmuted = !removed.audio_muted.load(Ordering::Acquire);
+            let was_video_active = !removed.video_paused.load(Ordering::Acquire);
             if let Ok(mut fec_map) = shared.active_clients_fec.lock() {
                 fec_map.remove(&client_id);
             }
@@ -5456,9 +5653,12 @@ async fn handle_host_connection(
             let all_remaining_muted = was_unmuted
                 && !guard.is_empty()
                 && guard.iter().all(|c| c.audio_muted.load(Ordering::Acquire));
-            (true, all_remaining_muted)
+            let all_remaining_video_paused = was_video_active
+                && !guard.is_empty()
+                && guard.iter().all(|c| c.video_paused.load(Ordering::Acquire));
+            (true, all_remaining_muted, all_remaining_video_paused)
         } else {
-            (false, false)
+            (false, false, false)
         }
     };
     if was_active {
@@ -5472,6 +5672,12 @@ async fn handle_host_connection(
             tokio::select! {
                 _ = wait_for_shutdown(&mut shutdown_rx) => {}
                 _ = shared.event_tx.send(HostEvent::AudioMuteChanged(true)) => {}
+            }
+        }
+        if notify_all_video_paused {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = shared.event_tx.send(HostEvent::SessionModeChanged { kvm_only: true }) => {}
             }
         }
     }
@@ -5537,6 +5743,8 @@ pub enum ClientEvent {
     ClipboardV2(AetherClipboardPayload),
     FileTransferV2(AetherFileTransferControl),
     MediaControlV2(AetherMediaControl),
+    TelemetryV2(AetherDeviceTelemetry),
+    RemoteInputV2(AetherRemoteInputControl),
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -6259,13 +6467,17 @@ impl QuicClientSession {
                     ControlMessage::MediaControlV2(control) => {
                         let _ = evt_ctrl.try_send(ClientEvent::MediaControlV2(control));
                     }
-                    ControlMessage::TelemetryV2(_)
-                    | ControlMessage::RemoteInputV2(_)
-                    | ControlMessage::KvmV2(_)
+                    ControlMessage::TelemetryV2(telemetry) => {
+                        let _ = evt_ctrl.try_send(ClientEvent::TelemetryV2(telemetry));
+                    }
+                    ControlMessage::RemoteInputV2(control) => {
+                        let _ = evt_ctrl.try_send(ClientEvent::RemoteInputV2(control));
+                    }
+                    ControlMessage::KvmV2(_)
                     | ControlMessage::RezumeV2(_)
                     | ControlMessage::NotificationV2(_) => {
                         tracing::debug!(
-                            "deferred Aether v2 control message received (wired in Sprints 3-4)"
+                            "deferred Aether v2 control message received (wired in Sprint 4)"
                         );
                     }
                     ControlMessage::Disconnect { reason } => {
@@ -7327,6 +7539,44 @@ impl QuicClientSession {
             .send(msg)
             .await
             .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 device telemetry snapshot (`TelemetryV2`, tag `28`) to the host.
+    pub async fn send_telemetry_v2(
+        &self,
+        telemetry: AetherDeviceTelemetry,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::TelemetryV2(telemetry);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 remote input mode command (`RemoteInputV2`, tag `29`) to the host
+    /// (e.g. toggling Touchpad / Media Remote / Virtual Gamepad video-less mode).
+    pub async fn send_remote_input_v2(
+        &self,
+        control: AetherRemoteInputControl,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::RemoteInputV2(control);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Returns Quinn's current smoothed QUIC RTT in milliseconds (zero-overhead).
+    pub fn current_rtt_ms(&self) -> u16 {
+        self.conn.rtt().as_millis().min(u16::MAX as u128) as u16
     }
 
     /// Sends a 14-byte ultra-low-latency gamepad state datagram (`0x47`) directly via QUIC datagrams (zero-HoL).
@@ -12413,6 +12663,253 @@ mod tests {
 
         drop(full_client);
         drop(view_client);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sprint3_telemetry_v2_and_remote_input_v2_per_client_video_pause_and_view_only_gate() {
+        use crate::protocol::{
+            AetherNetworkKind, AetherRemoteInputMode, AETHER_CONTROL_SCHEMA_VERSION,
+        };
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("generate identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let addr = server.local_addr();
+
+        let (phone_remote, mut phone_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Android,
+                client_name: "PixelRemote".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("FULL-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect phone_remote");
+
+        let (view_peer, mut view_rx) = QuicClientSession::connect(
+            addr,
+            Some(&fp),
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_platform: PlatformKind::Windows,
+                client_name: "SpectatorLaptop".to_owned(),
+                preferred_codec: CodecId::H264,
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+                pairing_code: Some("VIEW-CODE".to_owned()),
+            },
+            QualityProfile::Balanced,
+        )
+        .await
+        .expect("connect view_peer");
+
+        let mut connected = 0usize;
+        while connected < 2 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly client tries RemoteInputV2(TouchpadOnly, video_enabled=false) -> MUST be blocked.
+        view_peer
+            .send_remote_input_v2(AetherRemoteInputControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                mode: AetherRemoteInputMode::TouchpadOnly,
+                video_enabled: false,
+                haptics_enabled: true,
+            })
+            .await
+            .expect("send view remote input");
+
+        // 2. FullControl phone enters TouchpadOnly(video_enabled=false) + sends TelemetryV2.
+        let phone_tel = AetherDeviceTelemetry {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: Some(82),
+            charging: true,
+            rtt_ms: Some(phone_remote.current_rtt_ms()),
+            network_kind: AetherNetworkKind::Wifi,
+            cpu_pct: None,
+            gpu_pct: None,
+            wol_capable: false,
+        };
+        phone_remote
+            .send_telemetry_v2(phone_tel)
+            .await
+            .expect("send phone telemetry");
+        let phone_ctrl = AetherRemoteInputControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            mode: AetherRemoteInputMode::TouchpadOnly,
+            video_enabled: false,
+            haptics_enabled: true,
+        };
+        phone_remote
+            .send_remote_input_v2(phone_ctrl)
+            .await
+            .expect("send phone remote input");
+
+        let (mut got_tel, mut got_ri) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(got_tel && got_ri) && Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(400), host_rx.recv()).await
+            {
+                match ev {
+                    HostEvent::TelemetryV2 {
+                        client_name,
+                        telemetry,
+                        ..
+                    } => {
+                        assert_eq!(client_name, "PixelRemote");
+                        assert_eq!(telemetry, phone_tel);
+                        got_tel = true;
+                    }
+                    HostEvent::RemoteInputV2 {
+                        control,
+                        all_video_paused,
+                        ..
+                    } => {
+                        assert_eq!(control, phone_ctrl);
+                        // SpectatorLaptop is still watching video -> all_video_paused MUST be false!
+                        assert!(
+                            !all_video_paused,
+                            "multi-client video must stay active while second peer watches"
+                        );
+                        got_ri = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_tel && got_ri, "host received TelemetryV2 and RemoteInputV2");
+        assert!(!server.all_clients_video_paused().await);
+        assert_eq!(server.client_rtts_snapshot().await.len(), 2);
+
+        // 3. Host sends a video keyframe: SpectatorLaptop receives it, PixelRemote (video_paused) receives ZERO video frames!
+        server
+            .send_media_frame(
+                1,
+                1000,
+                MediaKind::Video,
+                CodecId::H264,
+                true,
+                &[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA],
+            )
+            .await
+            .expect("send video frame");
+        let mut spectator_got_video = false;
+        let v_deadline = Instant::now() + Duration::from_secs(2);
+        while !spectator_got_video && Instant::now() < v_deadline {
+            if let Ok(Some(ClientEvent::VideoFrame(_))) =
+                tokio::time::timeout(Duration::from_millis(300), view_rx.recv()).await
+            {
+                spectator_got_video = true;
+            }
+        }
+        assert!(spectator_got_video, "watching peer must still receive video");
+
+        // 4. Host broadcasts TelemetryV2 -> ONLY FullControl receives (sent == 1), ViewOnly excluded!
+        let host_tel = AetherDeviceTelemetry {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            battery_pct: None,
+            charging: true,
+            rtt_ms: Some(3),
+            network_kind: AetherNetworkKind::Lan,
+            cpu_pct: Some(12),
+            gpu_pct: Some(0),
+            wol_capable: true,
+        };
+        assert_eq!(
+            server
+                .send_telemetry_v2(host_tel, None)
+                .await
+                .expect("send host telemetry"),
+            1
+        );
+
+        let mut phone_got_tel = false;
+        let p_deadline = Instant::now() + Duration::from_secs(2);
+        while !phone_got_tel && Instant::now() < p_deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(250), phone_rx.recv()).await
+            {
+                assert!(
+                    !matches!(ev, ClientEvent::VideoFrame(_)),
+                    "video-paused peer must receive 0 video frames"
+                );
+                if let ClientEvent::TelemetryV2(t) = ev {
+                    assert_eq!(t, host_tel);
+                    phone_got_tel = true;
+                }
+            }
+        }
+        assert!(phone_got_tel, "FullControl phone received host TelemetryV2");
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), view_rx.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::TelemetryV2(_)),
+                "ViewOnly client must never receive host TelemetryV2"
+            );
+        }
+
+        // 5. Disconnect SpectatorLaptop -> only video-paused PixelRemote remains -> SessionModeChanged { kvm_only: true }!
+        drop(view_peer);
+        let mut got_all_paused = false;
+        let d_deadline = Instant::now() + Duration::from_secs(3);
+        while !got_all_paused && Instant::now() < d_deadline {
+            if let Ok(Some(HostEvent::SessionModeChanged { kvm_only: true })) =
+                tokio::time::timeout(Duration::from_millis(300), host_rx.recv()).await
+            {
+                got_all_paused = true;
+            }
+        }
+        assert!(got_all_paused, "disconnecting last video peer pauses GPU capture");
+        assert!(server.all_clients_video_paused().await);
+
+        drop(phone_remote);
         server.shutdown().await;
     }
 }

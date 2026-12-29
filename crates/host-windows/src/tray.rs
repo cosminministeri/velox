@@ -503,11 +503,12 @@ mod platform {
         ApprovalDecisionKind, HostFilePushRequest, PendingApprovalDecision, PendingApprovalRequest,
         CLIPBOARD_HISTORY_IPC_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME,
     };
+    use crate::telemetry::{classify_peer_network_kind, network_kind_badge_label};
     use crate::ui_d2d::{
         compute_clipboard_max_scroll, compute_home_max_scroll, compute_settings_max_scroll,
-        device_card_index_at_point, hit_test, search_box_rect, search_edit_box_dip,
-        window_controls_rect, CardTransferVm, ClipboardEntryVm, CloudSearchResultVm,
-        D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
+        device_card_index_at_point, hit_test, peer_name_matches_active, search_box_rect,
+        search_edit_box_dip, window_controls_rect, CardTransferVm, ClipboardEntryVm,
+        CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
         GuestInviteVm, HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
         PendingApprovalVm, PendingCloudFriendVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H,
         DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
@@ -587,11 +588,97 @@ mod platform {
     const COL_INPUT_BG: COLORREF = rgb(0x23, 0x23, 0x27);
     const COL_TEXT_PRIMARY: COLORREF = rgb(0xF5, 0xF5, 0xF7);
 
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct PeerLiveTelemetry {
+        rtt_ms: Option<u16>,
+        network_badge: Option<String>,
+        battery_pct: Option<u8>,
+        battery_charging: bool,
+    }
+
+    impl PeerLiveTelemetry {
+        fn merge_from(&mut self, other: &Self) {
+            if let Some(in_rtt) = other.rtt_ms {
+                self.rtt_ms = Some(match self.rtt_ms {
+                    Some(cur) => cur.min(in_rtt),
+                    None => in_rtt,
+                });
+            }
+            if other.battery_pct.is_some() {
+                self.battery_pct = other.battery_pct;
+                self.battery_charging = other.battery_charging;
+            }
+            if let Some(ref other_net) = other.network_badge {
+                let prefer_other = match self.network_badge.as_deref() {
+                    None => true,
+                    Some("TS") if other_net == "LAN" => true,
+                    _ => false,
+                };
+                if prefer_other {
+                    self.network_badge = Some(other_net.clone());
+                }
+            }
+        }
+    }
+
+    /// Maps an IP string (LAN RFC1918 / Tailscale `100.64.0.0/10`) into a clean human network
+    /// badge (`"LAN"` / `"TS"`) without ever exposing raw IP addresses on Device Cards.
+    fn badge_label_for_ip_str(ip: &str) -> Option<String> {
+        let addr = ip.trim().parse::<std::net::IpAddr>().ok()?;
+        let kind = classify_peer_network_kind(addr, false);
+        network_kind_badge_label(kind).map(str::to_owned)
+    }
+
+    /// Normalizes a network kind / badge label coming from `ServiceLiveStatus` into the strict
+    /// allow-listed badge set (`"LAN"`, `"Wi-Fi"`, `"5G"`, `"TS"`, `"Relay"`), rejecting raw IPs.
+    fn normalize_network_badge_label(raw: &str) -> Option<String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lan" => Some("LAN".to_owned()),
+            "wi-fi" | "wifi" => Some("Wi-Fi".to_owned()),
+            "5g" | "4g" | "cellular" => Some("5G".to_owned()),
+            "ts" | "tailscale" => Some("TS".to_owned()),
+            "relay" => Some("Relay".to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Overlays freshest real-time telemetry from `ServiceLiveStatus` onto the Device Card
+    /// matching the currently connected client.
+    fn apply_active_client_telemetry_to_cards(
+        cards: &mut [DeviceCardVm],
+        active_client_name: Option<&str>,
+        active_rtt_ms: Option<u16>,
+        active_battery_pct: Option<u8>,
+        active_charging: bool,
+        active_network_kind: Option<&str>,
+    ) {
+        let Some(active_name) = active_client_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let normalized_net = active_network_kind.and_then(normalize_network_badge_label);
+        for card in cards {
+            if !peer_name_matches_active(active_name, &card.title) {
+                continue;
+            }
+            if active_rtt_ms.is_some() {
+                card.rtt_ms = active_rtt_ms;
+            }
+            if active_battery_pct.is_some() {
+                card.battery_pct = active_battery_pct.map(|b| b.min(100));
+                card.battery_charging = active_charging;
+            }
+            if let Some(ref net) = normalized_net {
+                card.network_badge = Some(net.clone());
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum ComboEntry {
         RemoteFriend {
             entry: FriendEntry,
             online: bool,
+            telemetry: PeerLiveTelemetry,
         },
         LocalInvite {
             entry: FriendEntry,
@@ -676,6 +763,16 @@ mod platform {
                     && !incoming.name.is_empty()
                 {
                     existing.name = incoming.name;
+                }
+                if incoming.battery_pct.is_some() {
+                    existing.battery_pct = incoming.battery_pct;
+                    existing.charging = incoming.charging;
+                }
+                if let Some(in_rtt) = incoming.rtt_ms {
+                    existing.rtt_ms = Some(match existing.rtt_ms {
+                        Some(cur) => cur.min(in_rtt),
+                        None => in_rtt,
+                    });
                 }
                 existing.online |= incoming.online;
                 existing.velox_ready |= incoming.velox_ready;
@@ -777,7 +874,7 @@ mod platform {
 
         // 1. Separate RemoteFriends vs LocalInvites, deduplicating RemoteFriends so each physical
         //    device appears ONCE (highest privilege wins: Libero > Conferma > Solo vista).
-        let mut dedup_remote: Vec<(bool, FriendEntry)> = Vec::new();
+        let mut dedup_remote: Vec<(bool, FriendEntry, PeerLiveTelemetry)> = Vec::new();
         let mut raw_local_invites: Vec<FriendEntry> = Vec::new();
 
         for entry in friends {
@@ -834,15 +931,30 @@ mod platform {
                 }
             }
 
+            let online_via_ts = enriched
+                .tailscale_ip
+                .as_deref()
+                .is_some_and(|ts| online_ts_ips.contains(ts))
+                || (!norm_name.is_empty() && online_ts_names.contains(&norm_name));
             let is_online = matched_live.is_some_and(|dp| dp.online)
                 || online_friend_ids.contains(&entry.velox_id)
-                || enriched
+                || online_via_ts;
+
+            let mut incoming_tel = PeerLiveTelemetry::default();
+            if let Some(dp) = matched_live {
+                incoming_tel.rtt_ms = dp.rtt_ms;
+                incoming_tel.battery_pct = dp.battery_pct.map(|b| b.min(100));
+                incoming_tel.battery_charging = dp.charging;
+                incoming_tel.network_badge = badge_label_for_ip_str(&dp.ip);
+            } else if online_via_ts {
+                incoming_tel.network_badge = enriched
                     .tailscale_ip
                     .as_deref()
-                    .is_some_and(|ts| online_ts_ips.contains(ts))
-                || (!norm_name.is_empty() && online_ts_names.contains(&norm_name));
+                    .and_then(badge_label_for_ip_str)
+                    .or_else(|| Some("TS".to_owned()));
+            }
 
-            let existing_pos = dedup_remote.iter().position(|(_, existing)| {
+            let existing_pos = dedup_remote.iter().position(|(_, existing, _)| {
                 if velox_ids_conflict(Some(&existing.velox_id), Some(&enriched.velox_id)) {
                     return false;
                 }
@@ -860,8 +972,9 @@ mod platform {
             });
 
             if let Some(pos) = existing_pos {
-                let (existing_online, existing_entry) = &mut dedup_remote[pos];
+                let (existing_online, existing_entry, existing_tel) = &mut dedup_remote[pos];
                 let merged_online = *existing_online || is_online;
+                existing_tel.merge_from(&incoming_tel);
                 let incoming_better =
                     friend_access_rank(enriched.access) > friend_access_rank(existing_entry.access);
                 if incoming_better {
@@ -901,7 +1014,7 @@ mod platform {
                 }
                 *existing_online = merged_online;
             } else {
-                dedup_remote.push((is_online, enriched));
+                dedup_remote.push((is_online, enriched, incoming_tel));
             }
         }
 
@@ -913,7 +1026,7 @@ mod platform {
         let mut known_ips: HashSet<String> = HashSet::new();
         let mut known_names: HashSet<String> = HashSet::new();
 
-        for (_, entry) in &dedup_remote {
+        for (_, entry, _) in &dedup_remote {
             let norm_name = normalize_device_key(&entry.name);
             if !norm_name.is_empty() {
                 known_names.insert(norm_name.clone());
@@ -973,14 +1086,15 @@ mod platform {
         }
 
         // 3. Sort RemoteFriends (online first, then highest access, then alphabetical).
-        let mut remote_friends: Vec<(bool, u8, String, FriendEntry)> = dedup_remote
-            .into_iter()
-            .map(|(online, entry)| {
-                let rank = friend_access_rank(entry.access);
-                let sort_name = normalize_device_key(&entry.name);
-                (online, rank, sort_name, entry)
-            })
-            .collect();
+        let mut remote_friends: Vec<(bool, u8, String, FriendEntry, PeerLiveTelemetry)> =
+            dedup_remote
+                .into_iter()
+                .map(|(online, entry, telemetry)| {
+                    let rank = friend_access_rank(entry.access);
+                    let sort_name = normalize_device_key(&entry.name);
+                    (online, rank, sort_name, entry, telemetry)
+                })
+                .collect();
         remote_friends.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
@@ -993,7 +1107,7 @@ mod platform {
         let mut discovered_entries: Vec<DiscoveredNamePeer> = Vec::new();
         for dp in discovered_velox {
             let dp_name_key = normalize_device_key(&dp.name);
-            let covered_by_remote = remote_friends.iter().any(|(_, _, _, entry)| {
+            let covered_by_remote = remote_friends.iter().any(|(_, _, _, entry, _)| {
                 if velox_ids_conflict(dp.velox_id.as_deref(), Some(&entry.velox_id)) {
                     return false;
                 }
@@ -1091,8 +1205,12 @@ mod platform {
                 + discovered_entries.len()
                 + filtered_ts_peers.len(),
         );
-        for (online, _, _, entry) in remote_friends {
-            items.push(ComboEntry::RemoteFriend { entry, online });
+        for (online, _, _, entry, telemetry) in remote_friends {
+            items.push(ComboEntry::RemoteFriend {
+                entry,
+                online,
+                telemetry,
+            });
         }
         for entry in local_invites {
             items.push(ComboEntry::LocalInvite { entry });
@@ -1123,7 +1241,11 @@ mod platform {
 
         for (idx, item) in items.iter().enumerate() {
             match item {
-                ComboEntry::RemoteFriend { entry, online } => {
+                ComboEntry::RemoteFriend {
+                    entry,
+                    online,
+                    telemetry,
+                } => {
                     if !matches_device_search_query(
                         search_query,
                         &entry.name,
@@ -1149,7 +1271,15 @@ mod platform {
                         online: *online,
                         saved: true,
                         can_wake,
-                        latency_ms: None,
+                        latency_ms: telemetry.rtt_ms.map(u32::from),
+                        rtt_ms: if *online { telemetry.rtt_ms } else { None },
+                        network_badge: if *online {
+                            telemetry.network_badge.clone()
+                        } else {
+                            None
+                        },
+                        battery_pct: if *online { telemetry.battery_pct } else { None },
+                        battery_charging: *online && telemetry.battery_charging,
                         transfer: None,
                     });
                 }
@@ -1181,6 +1311,11 @@ mod platform {
                     } else {
                         DeviceIconKind::WindowsPc
                     };
+                    let net_badge = if peer.online {
+                        badge_label_for_ip_str(&peer.ip)
+                    } else {
+                        None
+                    };
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
@@ -1188,7 +1323,15 @@ mod platform {
                         online: peer.online,
                         saved: false,
                         can_wake: false,
-                        latency_ms: None,
+                        latency_ms: peer.rtt_ms.map(u32::from),
+                        rtt_ms: if peer.online { peer.rtt_ms } else { None },
+                        network_badge: net_badge,
+                        battery_pct: if peer.online {
+                            peer.battery_pct.map(|b| b.min(100))
+                        } else {
+                            None
+                        },
+                        battery_charging: peer.online && peer.charging,
                         transfer: None,
                     });
                 }
@@ -1203,6 +1346,11 @@ mod platform {
                     } else {
                         DeviceIconKind::WindowsPc
                     };
+                    let net_badge = if peer.online {
+                        badge_label_for_ip_str(&peer.ip)
+                    } else {
+                        None
+                    };
                     cards.push(DeviceCardVm {
                         index: idx,
                         title: peer.name.clone(),
@@ -1211,6 +1359,10 @@ mod platform {
                         saved: false,
                         can_wake: false,
                         latency_ms: None,
+                        rtt_ms: None,
+                        network_badge: net_badge,
+                        battery_pct: None,
+                        battery_charging: false,
                         transfer: None,
                     });
                 }
@@ -2640,6 +2792,10 @@ mod platform {
         running_as_system: bool,
         service_online: bool,
         active_client: Option<crate::session_badge::RemoteSessionBadgeInfo>,
+        active_client_rtt_ms: Option<u16>,
+        active_client_battery_pct: Option<u8>,
+        active_client_charging: bool,
+        active_client_network_kind: Option<String>,
     }
 
     impl LiveDisplayInfo {
@@ -2684,6 +2840,10 @@ mod platform {
                 running_as_system: config.running_as_system,
                 service_online: config.companion_service_mode,
                 active_client: None,
+                active_client_rtt_ms: None,
+                active_client_battery_pct: None,
+                active_client_charging: false,
+                active_client_network_kind: None,
             }
         }
     }
@@ -3433,6 +3593,21 @@ mod platform {
                     } else {
                         None
                     };
+                    if live.active_client.is_some() {
+                        live.active_client_rtt_ms = status.active_client_rtt_ms;
+                        live.active_client_battery_pct =
+                            status.active_client_battery_pct.map(|b| b.min(100));
+                        live.active_client_charging = status.active_client_charging;
+                        live.active_client_network_kind = status
+                            .active_client_network_kind
+                            .as_deref()
+                            .and_then(normalize_network_badge_label);
+                    } else {
+                        live.active_client_rtt_ms = None;
+                        live.active_client_battery_pct = None;
+                        live.active_client_charging = false;
+                        live.active_client_network_kind = None;
+                    }
 
                     if !live.cert_sha256.is_empty() && live.pairing_code != "----" {
                         if let Ok(uri) = encode_pairing_uri(&PairingPayload {
@@ -3454,6 +3629,13 @@ mod platform {
                         });
                     }
                 }
+            }
+            if !live.service_online {
+                live.active_client = None;
+                live.active_client_rtt_ms = None;
+                live.active_client_battery_pct = None;
+                live.active_client_charging = false;
+                live.active_client_network_kind = None;
             }
             if let Ok(snap) = ctx.config.network_snapshot.lock() {
                 live.signaling_server = snap.signaling_server.clone();
@@ -4079,7 +4261,7 @@ mod platform {
 
         let target_key = card_transfer_key_for_combo(&target);
         let (target_name, is_online, saved_friend_opt) = match &target {
-            ComboEntry::RemoteFriend { entry, online } => {
+            ComboEntry::RemoteFriend { entry, online, .. } => {
                 (entry.name.clone(), *online, Some(entry.clone()))
             }
             ComboEntry::LocalInvite { entry } => (entry.name.clone(), false, None),
@@ -8929,6 +9111,14 @@ mod platform {
 
             let (mut cards, guest_invites) =
                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            apply_active_client_telemetry_to_cards(
+                &mut cards,
+                active_client_name.as_deref(),
+                live.active_client_rtt_ms,
+                live.active_client_battery_pct,
+                live.active_client_charging,
+                live.active_client_network_kind.as_deref(),
+            );
             if !st.card_transfers.is_empty() {
                 for card in &mut cards {
                     let by_combo = st
@@ -9092,7 +9282,7 @@ mod platform {
                 device_name: live.device_name.clone(),
                 accepting_connections: live.host_accepting_connections,
                 active_client_name,
-                active_session_rtt_ms: None,
+                active_session_rtt_ms: live.active_client_rtt_ms.map(u32::from),
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
                 universal_connect_cta,
@@ -12392,6 +12582,7 @@ mod platform {
                             if let ComboEntry::RemoteFriend {
                                 entry: cand,
                                 online,
+                                ..
                             } = item
                             {
                                 let cand_vid = cand.velox_id.trim().to_ascii_uppercase();
@@ -14300,6 +14491,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
             let ts_noise = vec![
                 TailscalePeer {
@@ -14702,6 +14896,10 @@ mod platform {
                 running_as_system: false,
                 service_online: true,
                 active_client: None,
+                active_client_rtt_ms: None,
+                active_client_battery_pct: None,
+                active_client_charging: false,
+                active_client_network_kind: None,
             };
             let link = super::build_shareable_pair_link(&live, Some("Alice#12345"))
                 .expect("build shareable link");
@@ -14795,6 +14993,10 @@ mod platform {
                 running_as_system: false,
                 service_online: true,
                 active_client: None,
+                active_client_rtt_ms: None,
+                active_client_battery_pct: None,
+                active_client_charging: false,
+                active_client_network_kind: None,
             };
 
             // 1. Direct-access QR URI prefers complete `velox://pair?...` with all fields.
@@ -14895,6 +15097,7 @@ mod platform {
                     inbox_pubkey: None,
                 },
                 online: true,
+                telemetry: super::PeerLiveTelemetry::default(),
             };
             let discovered_peer = ComboEntry::DiscoveredPeer(DiscoveredNamePeer {
                 name: "Laptop-LAN".to_owned(),
@@ -14907,6 +15110,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             });
             let items = vec![saved_friend, discovered_peer];
 
@@ -15034,6 +15240,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
 
             let combo = build_unified_combo_entries(
@@ -15048,7 +15257,7 @@ mod platform {
                 "same device name with different velox_id must NEVER merge"
             );
             match &combo[0] {
-                super::ComboEntry::RemoteFriend { entry, online } => {
+                super::ComboEntry::RemoteFriend { entry, online, .. } => {
                     assert_eq!(entry.velox_id, "VLX-1111-AAAA");
                     assert_eq!(
                         entry.lan_ip.as_deref(),
@@ -15098,6 +15307,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
             // Distinct remote PC reached via Tailscale whose own office LAN happens to also be 192.168.1.50.
             let remote_ts_peer = DiscoveredNamePeer {
@@ -15111,6 +15323,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
 
             let merged = super::merge_discovered_velox_peers(
@@ -15183,6 +15398,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
             assert!(!super::sync_discovered_macs_to_store(&mut store, &[impostor]));
             assert_eq!(store.entries[0].mac_address, None);
@@ -15199,6 +15417,9 @@ mod platform {
                 port: 47984,
                 online: true,
                 velox_ready: true,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: None,
             };
             assert!(super::sync_discovered_macs_to_store(
                 &mut store,
@@ -15305,6 +15526,10 @@ mod platform {
                     saved: true,
                     can_wake: false,
                     latency_ms: None,
+                    rtt_ms: None,
+                    network_badge: None,
+                    battery_pct: None,
+                    battery_charging: false,
                     transfer: None,
                 },
                 super::DeviceCardVm {
@@ -15315,6 +15540,10 @@ mod platform {
                     saved: true,
                     can_wake: false,
                     latency_ms: Some(4),
+                    rtt_ms: Some(4),
+                    network_badge: Some("LAN".to_owned()),
+                    battery_pct: None,
+                    battery_charging: false,
                     transfer: None,
                 },
             ];
@@ -15445,6 +15674,7 @@ mod platform {
                 super::card_transfer_key_for_combo(&ComboEntry::RemoteFriend {
                     entry: f,
                     online: true,
+                    telemetry: super::PeerLiveTelemetry::default(),
                 }),
                 "id:vlx-abcd-1234"
             );
@@ -15491,6 +15721,124 @@ mod platform {
                     "scan_card_drop_paths must reject {bad}"
                 );
             }
+        }
+
+        #[test]
+        fn dashboard_card_telemetry_merges_discovery_tailscale_and_live_service_override() {
+            let saved_laptop = FriendEntry {
+                velox_id: "VLX-LAP-1111".to_owned(),
+                user_tag: Some("Laptop#11111".to_owned()),
+                name: "ThinkPad-X1".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.40".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: Some("100.64.0.40".to_owned()),
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let discovered_laptop = DiscoveredNamePeer {
+                name: "ThinkPad-X1".to_owned(),
+                velox_id: Some("VLX-LAP-1111".to_owned()),
+                user_tag: Some("Laptop#11111".to_owned()),
+                os: "windows".to_owned(),
+                ip: "192.168.1.40".to_owned(),
+                lan_ip: Some("192.168.1.40".to_owned()),
+                mac_address: None,
+                port: 47984,
+                online: true,
+                velox_ready: true,
+                battery_pct: Some(72),
+                charging: false,
+                rtt_ms: Some(4),
+            };
+            let discovered_phone = DiscoveredNamePeer {
+                name: "Pixel-9".to_owned(),
+                velox_id: Some("VLX-PHN-2222".to_owned()),
+                user_tag: Some("Pixel#22222".to_owned()),
+                os: "android".to_owned(),
+                ip: "100.64.0.88".to_owned(),
+                lan_ip: None,
+                mac_address: None,
+                port: 47984,
+                online: true,
+                velox_ready: true,
+                battery_pct: Some(84),
+                charging: true,
+                rtt_ms: Some(28),
+            };
+            let ts_only_peer = TailscalePeer {
+                name: "Office-Box".to_owned(),
+                ip: "100.64.0.77".to_owned(),
+                os: "linux".to_owned(),
+                online: true,
+            };
+
+            let combo = build_unified_combo_entries(
+                std::slice::from_ref(&saved_laptop),
+                &HashSet::new(),
+                &[discovered_laptop, discovered_phone],
+                std::slice::from_ref(&ts_only_peer),
+            );
+            let (mut cards, _) = build_home_cards_and_guests_vm(&combo, "");
+            let laptop = cards
+                .iter()
+                .find(|c| c.title == "ThinkPad-X1")
+                .expect("saved laptop card");
+            assert_eq!(laptop.rtt_ms, Some(4));
+            assert_eq!(laptop.network_badge.as_deref(), Some("LAN"));
+            assert_eq!(laptop.battery_pct, Some(72));
+            assert!(!laptop.battery_charging);
+
+            let phone = cards
+                .iter()
+                .find(|c| c.title == "Pixel-9")
+                .expect("discovered phone card");
+            assert_eq!(phone.rtt_ms, Some(28));
+            assert_eq!(phone.network_badge.as_deref(), Some("TS"));
+            assert_eq!(phone.battery_pct, Some(84));
+            assert!(phone.battery_charging);
+
+            // Tailscale peer surfaced via search gets `"TS"` badge (never raw IP!).
+            let (ts_cards, _) = build_home_cards_and_guests_vm(&combo, "office");
+            assert_eq!(ts_cards.len(), 1);
+            assert_eq!(ts_cards[0].network_badge.as_deref(), Some("TS"));
+            assert_eq!(ts_cards[0].battery_pct, None);
+
+            // Real-time `ServiceLiveStatus` override updates active client card cleanly and
+            // rejects raw IPs in `network_kind`.
+            super::apply_active_client_telemetry_to_cards(
+                &mut cards,
+                Some("Pixel-9"),
+                Some(9),
+                Some(91),
+                true,
+                Some("5G"),
+            );
+            let phone_live = cards
+                .iter()
+                .find(|c| c.title == "Pixel-9")
+                .expect("updated phone card");
+            assert_eq!(phone_live.rtt_ms, Some(9));
+            assert_eq!(phone_live.battery_pct, Some(91));
+            assert!(phone_live.battery_charging);
+            assert_eq!(phone_live.network_badge.as_deref(), Some("5G"));
+
+            // Ensure raw IP strings are never allowed through `normalize_network_badge_label`.
+            assert_eq!(super::normalize_network_badge_label("192.168.1.40"), None);
+            assert_eq!(super::normalize_network_badge_label("100.64.0.88"), None);
+            assert_eq!(
+                super::normalize_network_badge_label("Wi-Fi").as_deref(),
+                Some("Wi-Fi")
+            );
+            assert_eq!(
+                super::normalize_network_badge_label("Relay").as_deref(),
+                Some("Relay")
+            );
         }
     }
 }

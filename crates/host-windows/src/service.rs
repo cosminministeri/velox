@@ -213,6 +213,10 @@ pub struct ServiceLiveStatus {
     pub active_client_since_unix: Option<u64>,
     pub active_client_count: u8,
     pub active_client_names: Vec<String>,
+    pub active_client_rtt_ms: Option<u16>,
+    pub active_client_battery_pct: Option<u8>,
+    pub active_client_charging: bool,
+    pub active_client_network_kind: Option<String>,
 }
 
 impl Default for ServiceLiveStatus {
@@ -240,6 +244,10 @@ impl Default for ServiceLiveStatus {
             active_client_since_unix: None,
             active_client_count: 0,
             active_client_names: Vec::new(),
+            active_client_rtt_ms: None,
+            active_client_battery_pct: None,
+            active_client_charging: false,
+            active_client_network_kind: None,
         }
     }
 }
@@ -1402,8 +1410,49 @@ fn serialize_live_status_json(status: &ServiceLiveStatus) -> String {
     }
     out.push(']');
 
+    push_json_key(&mut out, "active_client_rtt_ms", false);
+    match status.active_client_rtt_ms {
+        Some(rtt) => out.push_str(&rtt.to_string()),
+        None => out.push_str("null"),
+    }
+
+    push_json_key(&mut out, "active_client_battery_pct", false);
+    match status.active_client_battery_pct.filter(|&b| b <= 100) {
+        Some(pct) => out.push_str(&pct.to_string()),
+        None => out.push_str("null"),
+    }
+
+    push_json_key(&mut out, "active_client_charging", false);
+    out.push_str(if status.active_client_charging {
+        "true"
+    } else {
+        "false"
+    });
+
+    let safe_net_kind = status
+        .active_client_network_kind
+        .as_deref()
+        .and_then(sanitize_network_kind_token);
+    push_json_key(&mut out, "active_client_network_kind", false);
+    push_json_opt_str(&mut out, safe_net_kind.as_deref());
+
     out.push('}');
     out
+}
+
+fn sanitize_network_kind_token(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&ch| ch.is_ascii_graphic() || ch == ' ')
+        .take(16)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn push_json_key(out: &mut String, key: &str, first: bool) {
@@ -1507,6 +1556,32 @@ fn parse_live_status_json(input: &str) -> Option<ServiceLiveStatus> {
             }
             "active_client_names" => {
                 status.active_client_names = parser.parse_string_array()?;
+            }
+            "active_client_rtt_ms" => {
+                if parser.peek_byte() == Some(b'n') {
+                    parser.skip_value(0)?;
+                    status.active_client_rtt_ms = None;
+                } else {
+                    let n = parser.parse_u64()?;
+                    status.active_client_rtt_ms = u16::try_from(n).ok();
+                }
+            }
+            "active_client_battery_pct" => {
+                if parser.peek_byte() == Some(b'n') {
+                    parser.skip_value(0)?;
+                    status.active_client_battery_pct = None;
+                } else {
+                    let n = parser.parse_u64()?;
+                    status.active_client_battery_pct = u8::try_from(n).ok().filter(|&b| b <= 100);
+                }
+            }
+            "active_client_charging" => {
+                status.active_client_charging = parser.parse_bool()?;
+            }
+            "active_client_network_kind" => {
+                status.active_client_network_kind = parser
+                    .parse_opt_string()?
+                    .and_then(|s| sanitize_network_kind_token(&s));
             }
             _ => parser.skip_value(0)?,
         }
@@ -8435,11 +8510,33 @@ mod tests {
             active_client_since_unix: Some(1_735_130_000),
             active_client_count: 2,
             active_client_names: vec!["LAPTOP-ALICE".to_owned(), "PIXEL-BOB".to_owned()],
+            active_client_rtt_ms: Some(18),
+            active_client_battery_pct: Some(74),
+            active_client_charging: true,
+            active_client_network_kind: Some("Wi-Fi".to_owned()),
         };
 
         let json = serialize_live_status_json(&original);
         let parsed = parse_live_status_json(&json).expect("serialized status must parse");
         assert_eq!(parsed, original);
+
+        // Sanitization checks: overlong/non-ASCII network kind and out-of-range battery are sanitized.
+        let dirty_raw = r#"{
+            "pid": 4242,
+            "port": 47984,
+            "active_client_rtt_ms": 25,
+            "active_client_battery_pct": 145,
+            "active_client_charging": true,
+            "active_client_network_kind": "  Wi-Fi\u0007\u202E12345678901234567890  "
+        }"#;
+        let sanitized = parse_live_status_json(dirty_raw).expect("dirty status parses safely");
+        assert_eq!(sanitized.active_client_rtt_ms, Some(25));
+        assert_eq!(sanitized.active_client_battery_pct, None);
+        assert!(sanitized.active_client_charging);
+        assert_eq!(
+            sanitized.active_client_network_kind.as_deref(),
+            Some("Wi-Fi12345678901")
+        );
     }
 
     #[test]
@@ -8469,6 +8566,10 @@ mod tests {
         assert_eq!(parsed.public_endpoint, None);
         assert!(!parsed.upnp_active);
         assert!(!parsed.running_as_system);
+        assert_eq!(parsed.active_client_rtt_ms, None);
+        assert_eq!(parsed.active_client_battery_pct, None);
+        assert!(!parsed.active_client_charging);
+        assert_eq!(parsed.active_client_network_kind, None);
     }
 
     #[test]
@@ -8502,6 +8603,10 @@ mod tests {
             active_client_since_unix: None,
             active_client_count: 0,
             active_client_names: Vec::new(),
+            active_client_rtt_ms: None,
+            active_client_battery_pct: None,
+            active_client_charging: false,
+            active_client_network_kind: None,
         };
 
         write_live_status(&dir, &status);

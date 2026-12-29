@@ -1,6 +1,7 @@
 package com.velox.remote.host
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.VeloxPrefs
@@ -85,6 +86,9 @@ object TailscalePeerDiscovery {
         var userTag: String?,
         var veloxId: String?,
         var macAddress: String?,
+        var batteryPct: Int?,
+        var charging: Boolean,
+        var rttMs: Int?,
         var authority: Int, // 3 = confirmed Velox UDP/mDNS host, 2 = API / UDP peer list, 1 = cached
     )
 
@@ -331,6 +335,7 @@ object TailscalePeerDiscovery {
         try {
             var anySent = false
             val queryPacket = DatagramPacket(queryBytes, queryBytes.size, multicastAddr, MDNS_PORT)
+            val mdnsSentAtMs = SystemClock.elapsedRealtime()
 
             // Best-effort send across active LAN IPv4 interfaces (Wi-Fi / Ethernet) first so
             // Tailscale/cellular default routes don't swallow LAN multicast probes.
@@ -383,6 +388,9 @@ object TailscalePeerDiscovery {
                     break
                 }
 
+                val receivedAtMs = SystemClock.elapsedRealtime()
+                val measuredRttMs = (receivedAtMs - mdnsSentAtMs).coerceIn(0L, 9_999L).toInt()
+
                 receivedCount += 1
                 val len = rxPacket.length
                 val offset = rxPacket.offset
@@ -423,6 +431,7 @@ object TailscalePeerDiscovery {
                         veloxActive = true,
                         userTag = peerUserTag,
                         veloxId = peerVeloxId,
+                        rttMs = measuredRttMs,
                     ),
                 )
             }
@@ -666,17 +675,25 @@ object TailscalePeerDiscovery {
                 }
             }
 
-            var anyBroadcastSent = false
-            for (bcastIp in broadcastTargets) {
-                if (sendProbePacket(socket, bcastIp)) {
-                    anyBroadcastSent = true
+            val unicastSentAtMs = HashMap<String, Long>(unicastTargets.size)
+            val sentUnicastTargets = HashSet<String>()
+            for (targetIp in unicastTargets) {
+                val sentAt = SystemClock.elapsedRealtime()
+                if (sendProbePacket(socket, targetIp)) {
+                    sentUnicastTargets.add(targetIp)
+                    unicastSentAtMs[targetIp] = sentAt
                 }
             }
 
-            val sentUnicastTargets = HashSet<String>()
-            for (targetIp in unicastTargets) {
-                if (sendProbePacket(socket, targetIp)) {
-                    sentUnicastTargets.add(targetIp)
+            var anyBroadcastSent = false
+            var broadcastSentAtMs = 0L
+            for (bcastIp in broadcastTargets) {
+                val sentAt = SystemClock.elapsedRealtime()
+                if (sendProbePacket(socket, bcastIp)) {
+                    if (!anyBroadcastSent) {
+                        broadcastSentAtMs = sentAt
+                    }
+                    anyBroadcastSent = true
                 }
             }
 
@@ -716,6 +733,8 @@ object TailscalePeerDiscovery {
                     break
                 }
 
+                val receivedAtMs = SystemClock.elapsedRealtime()
+
                 receivedCount += 1
                 val len = packet.length
                 if (len <= 0 || len > MAX_PACKET_BYTES) continue
@@ -728,10 +747,17 @@ object TailscalePeerDiscovery {
                     repliedSenders.add(senderIp)
                 }
 
+                val sentAtMs = senderIp?.let { unicastSentAtMs[it] }
+                    ?: broadcastSentAtMs.takeIf { it > 0L }
+                val measuredRttMs = sentAtMs?.let {
+                    (receivedAtMs - it).coerceIn(0L, 9_999L).toInt()
+                }
+
                 val payload = String(packet.data, packet.offset, len, Charsets.UTF_8)
                 parseDiscoveryReply(
                     jsonText = payload,
                     senderIp = senderIp,
+                    measuredRttMs = measuredRttMs,
                     selfIps = selfIps,
                     phoneHasTailscale = phoneHasTailscale,
                     usbSubnets = usbSubnets,
@@ -787,6 +813,7 @@ object TailscalePeerDiscovery {
     private fun parseDiscoveryReply(
         jsonText: String,
         senderIp: String?,
+        measuredRttMs: Int?,
         selfIps: Set<String>,
         phoneHasTailscale: Boolean,
         usbSubnets: List<UsbTetherSubnet>,
@@ -834,6 +861,8 @@ object TailscalePeerDiscovery {
                 val hostUserTag = VeloxPrefs.sanitizeUserTag(hostObj.optNonNullString("user_tag"))
                 val hostVeloxId = sanitizeVeloxId(hostObj.optNonNullString("velox_id"))
                 val hostMac = VeloxPrefs.normalizeMacAddress(hostObj.optNonNullString("mac"))
+                val hostBatteryPct = hostObj.optBatteryPct("bat")
+                val hostCharging = hostObj.optBoolean("chg", false)
 
                 confirmedHostsOut.add(
                     DiscoveredPeer(
@@ -847,6 +876,9 @@ object TailscalePeerDiscovery {
                         userTag = hostUserTag,
                         veloxId = hostVeloxId,
                         macAddress = hostMac,
+                        batteryPct = hostBatteryPct,
+                        charging = hostCharging,
+                        rttMs = measuredRttMs,
                     ),
                 )
             }
@@ -871,6 +903,8 @@ object TailscalePeerDiscovery {
             val peerUserTag = VeloxPrefs.sanitizeUserTag(obj.optNonNullString("user_tag"))
             val peerVeloxId = sanitizeVeloxId(obj.optNonNullString("velox_id"))
             val peerMac = VeloxPrefs.normalizeMacAddress(obj.optNonNullString("mac"))
+            val peerBatteryPct = obj.optBatteryPct("bat")
+            val peerCharging = obj.optBoolean("chg", false)
 
             announcedPeersOut.add(
                 DiscoveredPeer(
@@ -884,6 +918,8 @@ object TailscalePeerDiscovery {
                     userTag = peerUserTag,
                     veloxId = peerVeloxId,
                     macAddress = peerMac,
+                    batteryPct = peerBatteryPct,
+                    charging = peerCharging,
                 ),
             )
         }
@@ -1077,6 +1113,9 @@ object TailscalePeerDiscovery {
             val cleanUserTag = VeloxPrefs.sanitizeUserTag(peer.userTag)
             val cleanVeloxId = sanitizeVeloxId(peer.veloxId)
             val cleanMac = VeloxPrefs.normalizeMacAddress(peer.macAddress)
+            val cleanBatteryPct = peer.batteryPct?.takeIf { it in 0..100 }
+            val cleanCharging = cleanBatteryPct != null && peer.charging
+            val cleanRttMs = if (authority >= 3) peer.rttMs?.takeIf { it in 0..9_999 } else null
             // Only direct host UDP/mDNS replies (authority >= 3) can assert live Velox availability.
             val liveVelox = authority >= 3 && peer.veloxActive
             val liveOnline = authority >= 2 && (peer.online || liveVelox)
@@ -1095,6 +1134,9 @@ object TailscalePeerDiscovery {
                         userTag = cleanUserTag,
                         veloxId = cleanVeloxId,
                         macAddress = cleanMac,
+                        batteryPct = cleanBatteryPct,
+                        charging = cleanCharging,
+                        rttMs = cleanRttMs,
                         authority = authority,
                     ),
                 )
@@ -1103,6 +1145,14 @@ object TailscalePeerDiscovery {
 
             existing.veloxActive = existing.veloxActive || liveVelox
             existing.online = existing.online || liveOnline || existing.veloxActive
+            if (cleanRttMs != null) {
+                val prevRtt = existing.rttMs
+                existing.rttMs = if (prevRtt == null) cleanRttMs else minOf(prevRtt, cleanRttMs)
+            }
+            if (cleanBatteryPct != null && (existing.batteryPct == null || authority >= existing.authority)) {
+                existing.batteryPct = cleanBatteryPct
+                existing.charging = cleanCharging
+            }
 
             if (authority > existing.authority) {
                 val previousIp = existing.ip
@@ -1167,6 +1217,9 @@ object TailscalePeerDiscovery {
                     userTag = slot.userTag,
                     veloxId = slot.veloxId,
                     macAddress = slot.macAddress,
+                    batteryPct = slot.batteryPct,
+                    charging = slot.charging,
+                    rttMs = slot.rttMs,
                 )
             }
             .sortedWith(
@@ -1497,5 +1550,11 @@ object TailscalePeerDiscovery {
     private fun JSONObject.optNonNullString(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return optString(key, "").trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun JSONObject.optBatteryPct(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
+        val value = optInt(key, -1)
+        return value.takeIf { it in 0..100 }
     }
 }
