@@ -15,8 +15,8 @@ jobs:
     name: Cloud Signaling (Node 24)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Run signaling-cloud unit tests
@@ -26,7 +26,7 @@ jobs:
     name: Rust Workspace (Windows x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -40,19 +40,55 @@ jobs:
     name: Android Kotlin Compile & Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Generate UniFFI Kotlin bindings (velox_core_ffi.kt)
         run: |
           cargo build -p velox-core-ffi --lib
           cargo run -p velox-core-ffi --features cli --bin uniffi-bindgen -- generate --library target/debug/libvelox_core_ffi.so --language kotlin --config crates/core-ffi/uniffi.toml --out-dir client-android/app/src/main/java
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Ensure Android SDK (API 35) & licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK directory not found at $SDK_ROOT" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          if [[ ! -d "$SDK_ROOT/licenses" ]]; then
+            echo "Android SDK licenses directory missing after sdkmanager --licenses" >&2
+            exit 1
+          fi
+
+          MISSING_PKGS=()
+          [[ -d "$SDK_ROOT/platform-tools" ]] || MISSING_PKGS+=("platform-tools")
+          [[ -d "$SDK_ROOT/platforms/android-35" ]] || MISSING_PKGS+=("platforms;android-35")
+          [[ -d "$SDK_ROOT/build-tools/35.0.0" ]] || MISSING_PKGS+=("build-tools;35.0.0")
+          if (( ${#MISSING_PKGS[@]} > 0 )); then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${MISSING_PKGS[@]}"
+          fi
+      - uses: gradle/actions/setup-gradle@v6
       - name: Compile Debug & Run Lint
         working-directory: client-android
-        run: ./gradlew assembleDebug lintDebug --console=plain
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug lintDebug --no-daemon --console=plain --stacktrace

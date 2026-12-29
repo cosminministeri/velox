@@ -20,6 +20,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -141,6 +142,10 @@ import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.TouchControllerState
 import com.velox.remote.input.VideoViewportGeometry
 import com.velox.remote.input.veloxTouchInput
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
@@ -1050,13 +1055,15 @@ fun StreamScreen(
                 modifier = Modifier
                     .heightIn(min = 44.dp)
                     .semantics { contentDescription = disableLaserDesc },
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.92f),
+                shape = AetherPillShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 shadowElevation = 6.dp,
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1225,12 +1232,14 @@ fun StreamScreen(
         ) {
             Surface(
                 onClick = { session.dismissTransferNotice() },
-                shape = RoundedCornerShape(24.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                shape = RoundedCornerShape(22.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1301,13 +1310,15 @@ fun StreamScreen(
                 .padding(horizontal = 16.dp, vertical = 16.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+                shape = AetherPillShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 shadowElevation = 10.dp,
             ) {
                 Row(
-                    modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -1326,8 +1337,8 @@ fun StreamScreen(
                     )
                     Surface(
                         onClick = cancelReconnectAndExit,
-                        modifier = Modifier.heightIn(min = 40.dp),
-                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        shape = AetherPillShape,
                         color = VeloxColors.RoseContainer,
                         border = BorderStroke(1.dp, VeloxColors.RoseBorder),
                     ) {
@@ -1458,20 +1469,20 @@ private fun FloatingAetherToolbarLayer(
             }
         }
 
-        // Expanded state: Aether / Fluent Glass quick-action pill toolbar
+        // Expanded state: Aether Glass quick-action pill toolbar
         AnimatedVisibility(
             visible = expanded,
-            enter = fadeIn(animationSpec = tween(180)) +
-                slideInVertically(animationSpec = tween(180)) { -it / 2 },
-            exit = fadeOut(animationSpec = tween(200)) +
-                slideOutVertically(animationSpec = tween(200)) { -it / 2 },
+            enter = fadeIn(animationSpec = tween(160)) +
+                slideInVertically(animationSpec = tween(170)) { -it / 2 },
+            exit = fadeOut(animationSpec = tween(160)) +
+                slideOutVertically(animationSpec = tween(170)) { -it / 2 },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 2.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.88f),
+                shape = AetherPillShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.90f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 shadowElevation = 10.dp,
             ) {
@@ -1518,24 +1529,26 @@ private fun FloatingAetherToolbarLayer(
         // Discreet Zoom Reset chip at TopEnd when zoomed (> 1.05x)
         AnimatedVisibility(
             visible = isZoomed,
-            enter = fadeIn() + scaleIn(initialScale = 0.92f),
-            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.92f),
+            exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.92f),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = if (expanded) 54.dp else 4.dp),
+                .padding(top = if (expanded) 60.dp else 4.dp),
         ) {
             val resetZoomDesc = trf("Reimposta zoom da %.1f per", zoomScale)
             Surface(
                 onClick = onResetZoom,
                 modifier = Modifier
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 44.dp)
                     .semantics { contentDescription = resetZoomDesc },
-                shape = RoundedCornerShape(20.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.90f),
+                shape = AetherPillShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -1560,31 +1573,39 @@ private fun ToolbarQuickPill(
     danger: Boolean = false,
     badgeDotColor: Color? = null,
 ) {
-    val containerColor = when {
-        danger -> VeloxColors.RoseContainer.copy(alpha = 0.90f)
-        highlighted || accentCyan -> VeloxColors.CyanContainer.copy(alpha = 0.90f)
-        else -> VeloxColors.GlassBase.copy(alpha = 0.78f)
-    }
-    val textColor = when {
-        danger -> VeloxColors.RoseOnContainer
-        highlighted || accentCyan -> VeloxColors.CyanOnContainer
-        else -> VeloxColors.TextPrimary
-    }
+    val containerColor by animateColorAsState(
+        targetValue = when {
+            danger -> VeloxColors.RoseContainer.copy(alpha = 0.90f)
+            highlighted || accentCyan -> AetherActivePillFill
+            else -> VeloxColors.GlassBase.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(150),
+        label = "toolbar_pill_bg",
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
+            danger -> VeloxColors.RoseOnContainer
+            highlighted || accentCyan -> VeloxColors.CyanOnContainer
+            else -> VeloxColors.TextPrimary
+        },
+        animationSpec = tween(150),
+        label = "toolbar_pill_text",
+    )
     val borderStroke = when {
         danger -> BorderStroke(1.dp, VeloxColors.RoseBorder)
-        highlighted || accentCyan -> BorderStroke(1.dp, VeloxColors.CyanBorder)
+        highlighted || accentCyan -> BorderStroke(1.dp, AetherActivePillBorder)
         else -> BorderStroke(1.dp, GlassCardBorderBrush)
     }
 
     Surface(
         onClick = onClick,
-        modifier = Modifier.heightIn(min = 38.dp),
-        shape = RoundedCornerShape(999.dp),
+        modifier = Modifier.heightIn(min = 44.dp),
+        shape = AetherPillShape,
         color = containerColor,
         border = borderStroke,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -2199,7 +2220,7 @@ private fun HudFlagBadge(
     textColor: Color,
 ) {
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = AetherPillShape,
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
     ) {
@@ -2247,17 +2268,18 @@ private fun StreamModalOverlay(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 420.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = VeloxColors.GlassCard,
+            shape = AetherCardShape,
+            color = VeloxColors.GlassBase.copy(alpha = 0.94f),
             border = if (primaryDanger) {
                 BorderStroke(1.dp, VeloxColors.RoseBorder)
             } else {
-                BorderStroke(1.dp, GlassCardBorderBrush)
+                BorderStroke(1.dp, GlassCardBorderActiveBrush)
             },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(FluentGlassElevatedFillBrush)
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -2282,11 +2304,11 @@ private fun StreamModalOverlay(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                            shape = AetherPillShape,
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = VeloxColors.Obsidian,
+                                containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
                                 contentColor = VeloxColors.TextPrimary,
                             ),
                         ) {
@@ -2305,11 +2327,11 @@ private fun StreamModalOverlay(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = AetherPillShape,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (primaryDanger) VeloxColors.Rose else VeloxColors.Cyan,
-                            contentColor = if (primaryDanger) Color(0xFF2A090D) else VeloxColors.CyanDeep,
+                            contentColor = VeloxColors.CyanDeep,
                         ),
                     ) {
                         Text(
@@ -2351,12 +2373,12 @@ private const val LASER_PING_DURATION_MS = 1_800L
 private const val WALL_CLOCK_EPOCH_THRESHOLD_MS = 1_000_000_000_000L
 private val RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 6_000L)
 private val LASER_PING_PALETTE = arrayOf(
-    Color(0xFF00D4FF), // Electric Cyan
-    Color(0xFFF43F5E), // Coral Rose
-    Color(0xFF10B981), // Emerald Glow
-    Color(0xFFF59E0B), // Amber
-    Color(0xFF8B5CF6), // Violet
-    Color(0xFF3B82F6), // Hyper Blue
-    Color(0xFFEC4899), // Magenta
-    Color(0xFFF8FAFC), // White
+    Color(0xFF6EB5FF), // Aether Sky
+    Color(0xFFFF453A), // Apple Rose
+    Color(0xFF32D74B), // Apple Emerald
+    Color(0xFFFF9F0A), // Apple Amber
+    Color(0xFFBF5AF2), // Apple Violet
+    Color(0xFF0A84FF), // Vivid Blue
+    Color(0xFFFF375F), // Pink
+    Color(0xFFF5F5F7), // Snow
 )

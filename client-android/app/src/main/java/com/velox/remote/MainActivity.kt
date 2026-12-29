@@ -29,9 +29,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -71,8 +72,10 @@ import com.velox.remote.ui.IncomingFriendRequestDialog
 import com.velox.remote.ui.LanguagePickerScreen
 import com.velox.remote.ui.RemoteControllerScreen
 import com.velox.remote.ui.StreamScreen
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
+import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxTheme
 import com.velox.remote.update.AppUpdater
@@ -185,6 +188,7 @@ class MainActivity : ComponentActivity() {
             handleIncomingIntent(intent)
         }
         if (isFinishing) return
+        window.decorView.setBackgroundColor(AETHER_CANVAS_ARGB)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -785,6 +789,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        private const val AETHER_CANVAS_ARGB = 0xFF151518.toInt()
         private const val DEEP_LINK_SCHEME = "velox"
         private val ALLOWED_DEEP_LINK_HOSTS = setOf("pair", "qr", "friend")
         private const val MIN_DEEP_LINK_LEN = 10
@@ -823,16 +828,16 @@ private fun IncomingRezumeBanner(
         modifier = Modifier
             .fillMaxWidth()
             .widthIn(max = 460.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.GlassBase.copy(alpha = 0.94f),
+        shape = AetherPillShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
-        shadowElevation = 8.dp,
+        shadowElevation = 10.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(FluentGlassElevatedFillBrush)
-                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -848,14 +853,14 @@ private fun IncomingRezumeBanner(
                 onClick = onOpen,
                 modifier = Modifier
                     .heightIn(min = 44.dp)
-                    .widthIn(min = 56.dp)
+                    .widthIn(min = 60.dp)
                     .semantics { contentDescription = openDesc },
-                shape = RoundedCornerShape(10.dp),
+                shape = AetherPillShape,
                 color = VeloxColors.Cyan,
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                border = BorderStroke(1.dp, VeloxColors.GlassHighlight),
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -872,15 +877,13 @@ private fun IncomingRezumeBanner(
             Surface(
                 onClick = onDismiss,
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .widthIn(min = 44.dp)
+                    .size(44.dp)
                     .semantics { contentDescription = dismissDesc },
-                shape = RoundedCornerShape(10.dp),
-                color = VeloxColors.SlateContainer,
-                border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                shape = CircleShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.78f),
+                border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

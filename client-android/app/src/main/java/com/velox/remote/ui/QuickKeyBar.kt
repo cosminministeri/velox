@@ -96,6 +96,10 @@ import com.velox.remote.input.InputMode
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.input.PcKey
 import com.velox.remote.input.TouchControllerState
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
@@ -204,8 +208,8 @@ fun QuickControlsPanel(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 396.dp),
-        shape = RoundedCornerShape(22.dp),
-        color = VeloxColors.GlassBase.copy(alpha = 0.90f),
+        shape = AetherCardShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Column(
@@ -468,13 +472,13 @@ fun QuickControlsPanel(
                 }
             }
 
-            // Dedicated Fluent/Aether Glass Media & Volume PC card (Windows hosts only)
+            // Dedicated Aether Glass Media & Volume PC card (Windows hosts only)
             if (hostPlatform != FfiPlatform.ANDROID) {
                 val hasTrack = hostMediaState.title.isNotBlank()
                 val hostMuted = hostMediaState.muted
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(18.dp),
+                    shape = AetherCardShape,
                     color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                     border = BorderStroke(
                         1.dp,
@@ -627,9 +631,9 @@ fun QuickControlsPanel(
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .semantics { contentDescription = prevTrackDesc },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = AetherPillShape,
                                 color = VeloxColors.SlateContainer,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
                             ) {
                                 Box(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
@@ -652,9 +656,9 @@ fun QuickControlsPanel(
                                     .weight(2.2f)
                                     .heightIn(min = 48.dp)
                                     .semantics { contentDescription = playPauseDesc },
-                                shape = RoundedCornerShape(12.dp),
-                                color = VeloxColors.CyanContainer,
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                shape = AetherPillShape,
+                                color = AetherActivePillFill,
+                                border = BorderStroke(1.dp, AetherActivePillBorder),
                             ) {
                                 Box(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
@@ -684,9 +688,9 @@ fun QuickControlsPanel(
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .semantics { contentDescription = nextTrackDesc },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = AetherPillShape,
                                 color = VeloxColors.SlateContainer,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorder),
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
                             ) {
                                 Box(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
@@ -747,7 +751,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .semantics { contentDescription = toggleHostMuteDesc },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = AetherPillShape,
                                 color = if (hostMuted) {
                                     VeloxColors.AmberContainer
                                 } else {
@@ -990,7 +994,7 @@ fun QuickControlsPanel(
                 ) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = AetherCardShape,
                         color = VeloxColors.GlassBase.copy(alpha = 0.72f),
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
@@ -1019,7 +1023,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = AetherPillShape,
                                 color = if (lockSelected) {
                                     VeloxColors.AmberContainer
                                 } else {
@@ -1052,7 +1056,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = AetherPillShape,
                                 color = if (sleepSelected) {
                                     VeloxColors.RoseContainer
                                 } else {
@@ -1095,7 +1099,7 @@ fun QuickControlsPanel(
                                 }
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(16.dp),
                                     color = if (isSleep) VeloxColors.RoseContainer else VeloxColors.AmberContainer,
                                     border = BorderStroke(
                                         1.dp,
@@ -1131,7 +1135,7 @@ fun QuickControlsPanel(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .heightIn(min = 48.dp),
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = AetherPillShape,
                                                 color = VeloxColors.Obsidian.copy(alpha = 0.55f),
                                                 border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                             ) {
@@ -1157,7 +1161,7 @@ fun QuickControlsPanel(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .heightIn(min = 48.dp),
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = AetherPillShape,
                                                 color = if (isSleep) VeloxColors.Rose else VeloxColors.Amber,
                                             ) {
                                                 Box(
@@ -1169,7 +1173,7 @@ fun QuickControlsPanel(
                                                         style = MaterialTheme.typography.labelMedium.copy(
                                                             fontWeight = FontWeight.Bold,
                                                         ),
-                                                        color = VeloxColors.Obsidian,
+                                                        color = VeloxColors.CyanDeep,
                                                         maxLines = 1,
                                                         softWrap = false,
                                                     )
@@ -1216,7 +1220,7 @@ fun QuickControlsPanel(
             ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = AetherCardShape,
                     color = VeloxColors.GlassBase.copy(alpha = 0.72f),
                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
@@ -1342,13 +1346,13 @@ fun QuickControlsPanel(
                                                 .heightIn(min = 48.dp)
                                                 .widthIn(min = 48.dp)
                                                 .semantics { contentDescription = openLinkOnPcDesc },
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = VeloxColors.CyanContainer,
-                                            border = BorderStroke(1.dp, VeloxColors.Cyan),
+                                            shape = AetherPillShape,
+                                            color = VeloxColors.Cyan,
+                                            border = BorderStroke(1.dp, VeloxColors.GlassHighlight),
                                         ) {
                                             Box(
                                                 modifier = Modifier.padding(
-                                                    horizontal = 10.dp,
+                                                    horizontal = 12.dp,
                                                     vertical = 12.dp,
                                                 ),
                                                 contentAlignment = Alignment.Center,
@@ -1356,9 +1360,9 @@ fun QuickControlsPanel(
                                                 Text(
                                                     text = tr("Apri su PC"),
                                                     style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontWeight = FontWeight.Bold,
                                                     ),
-                                                    color = VeloxColors.CyanOnContainer,
+                                                    color = VeloxColors.CyanDeep,
                                                     maxLines = 1,
                                                     softWrap = false,
                                                 )
@@ -1378,7 +1382,7 @@ fun QuickControlsPanel(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .semantics { contentDescription = clearHistoryDesc },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = AetherPillShape,
                                 color = Color.Transparent,
                             ) {
                                 Box(
@@ -1420,7 +1424,7 @@ fun QuickControlsPanel(
             ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = AetherCardShape,
                     color = VeloxColors.GlassBase.copy(alpha = 0.72f),
                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
@@ -1511,7 +1515,7 @@ fun QuickControlsPanel(
 
             HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
 
-            // Clearly separated red Disconnect button
+            // Clearly separated red Disconnect pill button
             Surface(
                 onClick = {
                     onDismiss()
@@ -1520,7 +1524,7 @@ fun QuickControlsPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = AetherPillShape,
                 color = VeloxColors.RoseContainer,
                 border = BorderStroke(1.dp, VeloxColors.RoseBorder),
             ) {
@@ -1591,8 +1595,8 @@ fun CompactImeInputBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = VeloxColors.GlassBase.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.GlassBase.copy(alpha = 0.94f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
@@ -1671,8 +1675,8 @@ private class RemoteImeEditText(
     private val strokePx = (1f * density).roundToInt().coerceAtLeast(1)
     private val bgDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = 10f * density
-        setColor(VeloxColors.SlateSurface.toArgb())
+        cornerRadius = 14f * density
+        setColor(VeloxColors.InputSurface.toArgb())
         setStroke(strokePx, VeloxColors.Cyan.toArgb())
     }
 
@@ -2589,7 +2593,7 @@ private fun QuickActionTile(
     Surface(
         onClick = onClick,
         modifier = modifier.heightIn(min = 56.dp),
-        shape = RoundedCornerShape(15.dp),
+        shape = RoundedCornerShape(16.dp),
         color = containerColor,
         border = if (!isLiveDanger && !isWarning && !active) {
             BorderStroke(borderWidth, GlassCardBorderBrush)
@@ -2628,15 +2632,15 @@ private fun QuickActionTile(
                 )
                 if (!trailingBadgeText.isNullOrBlank()) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = AetherPillShape,
                         color = if (isLiveDanger) VeloxColors.Rose else VeloxColors.Cyan,
                     ) {
                         Text(
                             text = trailingBadgeText,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = VeloxColors.Obsidian,
+                            color = VeloxColors.CyanDeep,
                             maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         )
                     }
                 }
@@ -2679,7 +2683,7 @@ private fun PanelSectionToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = containerColor,
         border = BorderStroke(
             width = borderWidth,
@@ -2742,8 +2746,8 @@ private fun QuickKeyChip(
         }
 
         active -> {
-            targetContainerColor = VeloxColors.CyanContainer
-            targetBorderColor = VeloxColors.Cyan
+            targetContainerColor = AetherActivePillFill
+            targetBorderColor = AetherActivePillBorder
             targetTextColor = VeloxColors.CyanOnContainer
         }
 
@@ -2773,9 +2777,9 @@ private fun QuickKeyChip(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .heightIn(min = 48.dp)
+            .heightIn(min = 44.dp)
             .widthIn(min = 48.dp),
-        shape = RoundedCornerShape(11.dp),
+        shape = AetherPillShape,
         color = containerColor,
         border = if (!isDanger && !active) {
             BorderStroke(1.dp, GlassCardBorderBrush)
@@ -2786,7 +2790,7 @@ private fun QuickKeyChip(
         Box(
             modifier = Modifier
                 .background(if (active) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

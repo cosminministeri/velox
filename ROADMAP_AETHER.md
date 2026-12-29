@@ -10,7 +10,7 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
 | **Sprint 2** | **Fase 1:** Clipboard Sync bidirezionale + cronologia, Drag & Drop File sulle card con progress bar, Media & Volume Control da telefono | `DONE` |
 | **Sprint 3** | **Fase 2:** Floating Toolbar a scomparsa sullo streaming, Telemetria live (batteria/ping/rete + WoL), modalità Android Touchpad / Telecomando / Gamepad senza video | `DONE` |
 | **Sprint 4** | **Fase 3:** KVM multi-monitor (edge switching), ReZume (handoff link/contenuti), bridge Notifiche Android → Windows | `DONE` |
-| **Sprint 5** | **Parità UI Android Aether Glass (Jetpack Compose)** + fix completo CI GitHub Actions (Rust/Android) | `PENDING` |
+| **Sprint 5** | **Parità UI Android Aether Glass (Jetpack Compose)** + fix completo CI GitHub Actions (Rust/Android) | `DONE` |
 
 ---
 
@@ -99,3 +99,17 @@ Trasformazione di **Velox** in una suite nativa Rust/Direct2D + Kotlin/Jetpack C
   - Nuovo `VeloxNotificationListenerService.kt` + `VeloxNotificationBridgeBus`: opt-in privacy-first (default `false` in `Impostazioni → Generale`), `O(1)` `0%` CPU/batteria a riposo, filtri anti-ongoing/foreground/group-summary/`VISIBILITY_SECRET`/self, esecuzione nativa `DISMISSED` (`cancelNotification`) e `QUICK_REPLY` (`RemoteInput` `PendingIntent` con priorità `SEMANTIC_ACTION_REPLY`).
   - ReZume bidirezionale Android: `Apri su PC` + Android Share Sheet `ACTION_SEND` (`RezumeV2(URL)` con fallback `v0.22.0`), banner flottante `IncomingRezumeBanner` (`Apri`/`×`, zero auto-apertura silenziosa) per URL dal PC e copia sicura su Main Looper per `TEXT_NOTE`.
 - **Audit Chiusura Sprint 4 (`PASS`):** `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace` (`450/450` PASS), Gradle `:app:assembleDebug :app:lintDebug` (0 errori), Audit Ostile (chiusi 1 `[ALTO]` isolamento `client_id` su `QuickReply`/`Dismissed` + 2 `[MEDIO]` sanitizzazione `TextNote` host e preservazione `MediaTimestamp` su `OpenRezumeItem`).
+
+---
+
+## Dettaglio Sprint 5 (Completato & Auditato)
+
+- **Parità UI Android "Aether Glass" (`client-android/app/src/main/java/com/velox/remote/ui/{theme/VeloxTheme.kt,ConnectScreen.kt,LanguagePickerScreen.kt,StreamScreen.kt,QuickKeyBar.kt,RemoteControllerScreen.kt,FileTransferSheet.kt,QrScannerDialog.kt}`, `MainActivity.kt`):**
+  - Palette & Sfondo Aether Glass allineati al 100% con il flagship Windows `ui_d2d.rs`: base `#151518` + `Modifier.aetherGlassBackdrop()` con `drawWithCache` (zero allocazioni per-frame, `0%` overhead a riposo: bagliori radiali top-left `#0A84FF 14%→0%` e bottom-right `#5E5CE6 11%→0%`), superfici frosted `#EBF2FF` (`6.2%` riposo / `9.5%` elevato), top specular rim `1.dp`, accento morbido **Aether Sky `#6EB5FF`** con inchiostro `#101114` (contrasto 8.8:1 AAA), pillole attive vetro-blu (`#6EB5FF @ 22%` + bordo `48%`), semantici Apple/Aether (`#32D74B`, `#FF453A`, `#FF9F0A`, `#BF5AF2`).
+  - Geometria coerente (`AetherCardShape = 20.dp`, `AetherPillShape = 999.dp`) su tutte le card, barra di ricerca protagonista, CTA primari/secondari, chip stato, segmenti, sheet, `IncomingRezumeBanner` e Floating Toolbar; `VeloxBrandMark` `#0A84FF → #5E5CE6`; `enableEdgeToEdge` su sfondo `#151518`; micro-animazioni finite `140–170ms`, Home Zero-Attrito intatta, safe-area & `360dp`-safe.
+- **Fix Completo CI GitHub Actions & Build Hygiene (`.github/workflows/ci.yml`, `crates/client-windows/src/render_d3d12.rs`, `crates/{host,client}-windows/build.rs`):**
+  - Aggiornate le GitHub Actions deprecate (Node 20 → Node 24) a versioni major verificate (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/setup-java@v6`, `gradle/actions/setup-gradle@v6`).
+  - Sostituito `android-actions/setup-android@v3` (rotto sul pacchetto legacy `tools`) con step bash deterministico su `$ANDROID_HOME` (accettazione licenze + installazione `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`) + `chmod +x ./gradlew` e `--no-daemon --stacktrace`.
+  - Fix test headless CI in `render_d3d12.rs`: `d3d12_renderer_initializes_and_renders_nv12_frame_on_real_gpu` salta pulitamente con cleanup `HWND` su VM headless senza GPU DX12/D3D11 interop (`0x887A0004` / `DXGI_ERROR_UNSUPPORTED` / `CI`) senza mai mascherare errori reali di compilazione HLSL/PSO, e continua a eseguire tutte le asserzioni Zero-Copy + `CpuNv12` su GPU reali.
+  - Supporto MSVC `rc.exe` aggiunto in `crates/host-windows/build.rs` e `crates/client-windows/build.rs` (ricerca `PATH` + `WindowsSdkDir` + `Windows Kits\10\bin\*\<arch>\rc.exe`, link `.res`), preservando `llvm-windres` su `gnullvm` locale.
+- **Audit Chiusura Sprint 5 (`PASS`):** `node --test signaling-cloud/test/signaling.test.mjs` (`2/2`), `cargo clippy --workspace --all-targets -- -D warnings` (0 warning), `cargo test --workspace -- --test-threads=2` (`450/450` PASS, incluso DX12 su GPU reale), Gradle `:app:assembleDebug :app:lintDebug` (0 errori, 0 nuovi warning lint), deploy live `Velox.exe` + verifica visiva 3 schermate Windows (`1020×650`, `IdleCpuDelta3s = 15.63 ms`).

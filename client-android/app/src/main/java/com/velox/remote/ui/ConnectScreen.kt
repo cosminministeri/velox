@@ -89,7 +89,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -177,17 +176,21 @@ import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.DesktopIconGradient
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.MobileIconGradient
-import com.velox.remote.ui.theme.ObsidianCanvasBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaDisabledGradient
 import com.velox.remote.ui.theme.VeloxCtaGradient
 import com.velox.remote.ui.theme.VeloxTheme
+import com.velox.remote.ui.theme.aetherGlassBackdrop
 import com.velox.remote.update.AppUpdater
 import com.velox.remote.update.AvailableAppUpdate
 import com.velox.remote.update.InstallResult
@@ -3973,7 +3976,7 @@ fun ConnectScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .veloxAuroraBackground(),
+            .aetherGlassBackdrop(),
     ) {
         if (!showSettings) {
             Scaffold(
@@ -4163,7 +4166,7 @@ fun ConnectScreen(
                             } else if (cloudSearching) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(18.dp),
+                                    shape = AetherCardShape,
                                     color = VeloxColors.GlassBase.copy(alpha = 0.68f),
                                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                                 ) {
@@ -4335,7 +4338,7 @@ fun ConnectScreen(
                                 } else {
                                     Surface(
                                         modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(18.dp),
+                                        shape = AetherCardShape,
                                         color = VeloxColors.GlassBase.copy(alpha = 0.66f),
                                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                                     ) {
@@ -4643,7 +4646,7 @@ fun ConnectScreen(
             containerColor = VeloxColors.SlateSurface,
             titleContentColor = VeloxColors.TextPrimary,
             textContentColor = VeloxColors.TextSecondary,
-            shape = RoundedCornerShape(18.dp),
+            shape = AetherCardShape,
             title = {
                 Text(
                     text = tr("Rimuovere dispositivo?"),
@@ -4664,10 +4667,10 @@ fun ConnectScreen(
                         removeFriend(toDelete)
                     },
                     modifier = Modifier.heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = AetherPillShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = VeloxColors.Rose,
-                        contentColor = Color(0xFF2A090D),
+                        contentColor = VeloxColors.CyanDeep,
                     ),
                 ) {
                     Text(tr("Rimuovi"), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
@@ -4866,13 +4869,13 @@ private fun ZeroFrictionHeader(
                 }
             }
 
-            // Compact Share / QR Fluent Glass pill (opens ShareAndQrSheet with Tag + Share + QR)
+            // Compact Share / QR Aether Glass pill (opens ShareAndQrSheet with Tag + Share + QR)
             Surface(
                 onClick = onOpenShareSheet,
                 modifier = Modifier
                     .heightIn(min = 46.dp)
                     .semantics { contentDescription = sharePillDesc },
-                shape = RoundedCornerShape(15.dp),
+                shape = AetherPillShape,
                 color = sharePillBg,
                 border = if (hostActive) {
                     BorderStroke(sharePillBorderWidth, VeloxColors.EmeraldBorder)
@@ -4884,7 +4887,7 @@ private fun ZeroFrictionHeader(
                     modifier = Modifier
                         .background(if (hostActive) FluentGlassElevatedFillBrush else FluentGlassFillBrush)
                         .padding(
-                            horizontal = if (isCompactHeader) 10.dp else 12.dp,
+                            horizontal = if (isCompactHeader) 12.dp else 14.dp,
                             vertical = 10.dp,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4912,14 +4915,14 @@ private fun ZeroFrictionHeader(
                 }
             }
 
-            // 48x48dp Fluent Glass Gear button
+            // 48x48dp Aether Glass circular Gear button
             val settingsContentDesc = tr("Impostazioni")
             Surface(
                 onClick = onOpenSettings,
                 modifier = Modifier
                     .size(48.dp)
                     .semantics { contentDescription = settingsContentDesc },
-                shape = RoundedCornerShape(15.dp),
+                shape = CircleShape,
                 color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                 border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
@@ -4949,9 +4952,9 @@ private fun ZeroFrictionHeader(
                 enabled = !updateDownloading,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 44.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = VeloxColors.CyanContainer.copy(alpha = 0.82f),
+                    .heightIn(min = 46.dp),
+                shape = AetherPillShape,
+                color = VeloxColors.CyanContainer.copy(alpha = 0.86f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Row(
@@ -5007,8 +5010,8 @@ private fun ZeroFrictionHeader(
 private fun ActiveStatusStrip(message: String) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.CyanContainer.copy(alpha = 0.78f),
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.CyanContainer.copy(alpha = 0.82f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
@@ -5070,7 +5073,7 @@ private fun ShareAndQrSheet(
         containerColor = VeloxColors.GlassBase.copy(alpha = 0.96f),
         contentColor = VeloxColors.TextPrimary,
         scrimColor = Color.Black.copy(alpha = 0.65f),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -5140,7 +5143,7 @@ private fun ShareAndQrSheet(
             // 1. Personal Tag Card (moved cleanly from Home into this sheet)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
+                shape = AetherCardShape,
                 color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
@@ -5168,14 +5171,14 @@ private fun ShareAndQrSheet(
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .semantics { contentDescription = copyTagDesc },
-                            shape = RoundedCornerShape(13.dp),
+                            shape = AetherPillShape,
                             color = VeloxColors.Obsidian.copy(alpha = 0.72f),
                             border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -5206,7 +5209,7 @@ private fun ShareAndQrSheet(
                             modifier = Modifier
                                 .size(48.dp)
                                 .semantics { contentDescription = editTagDesc },
-                            shape = RoundedCornerShape(13.dp),
+                            shape = CircleShape,
                             color = VeloxColors.GlassBase.copy(alpha = 0.84f),
                             border = BorderStroke(1.dp, GlassCardBorderBrush),
                         ) {
@@ -5232,7 +5235,7 @@ private fun ShareAndQrSheet(
             // 2. Share This Phone + Live QR Code when active
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
+                shape = AetherCardShape,
                 color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                 border = if (hostActive) {
                     BorderStroke(1.dp, VeloxColors.EmeraldBorder)
@@ -5280,11 +5283,11 @@ private fun ShareAndQrSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 50.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = AetherPillShape,
                         colors = if (hostActive) {
                             ButtonDefaults.buttonColors(
                                 containerColor = VeloxColors.Rose,
-                                contentColor = Color(0xFF2A090D),
+                                contentColor = VeloxColors.CyanDeep,
                             )
                         } else {
                             ButtonDefaults.buttonColors(
@@ -5338,7 +5341,7 @@ private fun ShareAndQrSheet(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 ) {
                                     Text(tr("Copia link"), style = MaterialTheme.typography.labelMedium, color = VeloxColors.Cyan)
@@ -5349,7 +5352,7 @@ private fun ShareAndQrSheet(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
                                 ) {
                                     Text(
@@ -5385,7 +5388,7 @@ private fun ShareAndQrSheet(
                             OutlinedButton(
                                 onClick = onOpenAccessibility,
                                 modifier = Modifier.heightIn(min = 44.dp),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = AetherPillShape,
                                 border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                             ) {
                                 Text(tr("Abilita"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.Amber)
@@ -5412,13 +5415,17 @@ private fun ShareAndQrSheet(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    shape = AetherPillShape,
+                    border = BorderStroke(1.dp, AetherActivePillBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AetherActivePillFill,
+                        contentColor = VeloxColors.CyanOnContainer,
+                    ),
                 ) {
                     Text(
                         text = tr("Scansiona QR"),
                         style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.Cyan,
+                        color = VeloxColors.CyanOnContainer,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -5428,7 +5435,7 @@ private fun ShareAndQrSheet(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = AetherPillShape,
                     border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
                 ) {
                     Text(
@@ -5473,7 +5480,7 @@ private fun QrCodeMatrixCanvas(
                 for (x in 0 until cols) {
                     if (matrix.get(x, y)) {
                         drawRect(
-                            color = Color(0xFF070B14),
+                            color = VeloxColors.CyanDeep,
                             topLeft = Offset(x * cellW, y * cellH),
                             size = Size(cellW + 0.5f, cellH + 0.5f),
                         )
@@ -5508,9 +5515,9 @@ private fun SearchAndQrRow(
     )
     val searchContainerColor by animateColorAsState(
         targetValue = if (isFocused) {
-            VeloxColors.GlassBase.copy(alpha = 0.92f)
+            VeloxColors.InputSurface
         } else {
-            VeloxColors.GlassBase.copy(alpha = 0.78f)
+            VeloxColors.InputSurface.copy(alpha = 0.88f)
         },
         animationSpec = tween(durationMillis = 160),
         label = "search_bg_color",
@@ -5572,10 +5579,10 @@ private fun SearchAndQrRow(
             ),
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 56.dp)
+                .heightIn(min = 54.dp)
                 .focusRequester(focusRequester)
                 .onFocusChanged { isFocused = it.isFocused },
-            shape = RoundedCornerShape(20.dp),
+            shape = AetherPillShape,
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = VeloxColors.Cyan,
                 unfocusedBorderColor = unfocusedBorderColor,
@@ -5588,14 +5595,14 @@ private fun SearchAndQrRow(
             ),
         )
 
-        // Prominent 1-tap QR Scanner button right alongside the Spotlight bar
+        // Prominent 1-tap circular QR Scanner pill right alongside the protagonist search bar
         Surface(
             onClick = onQrClick,
             modifier = Modifier
-                .size(56.dp)
+                .size(54.dp)
                 .semantics { contentDescription = scanQrDesc },
-            shape = RoundedCornerShape(18.dp),
-            color = VeloxColors.GlassBase.copy(alpha = 0.84f),
+            shape = CircleShape,
+            color = VeloxColors.GlassBase.copy(alpha = 0.86f),
             border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
         ) {
             Box(
@@ -5606,7 +5613,7 @@ private fun SearchAndQrRow(
             ) {
                 QrViewfinderIcon(
                     tint = VeloxColors.Cyan,
-                    modifier = Modifier.size(26.dp),
+                    modifier = Modifier.size(25.dp),
                 )
             }
         }
@@ -5623,7 +5630,7 @@ private fun PendingCloudFriendRequestsCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = AetherCardShape,
         color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
@@ -5733,18 +5740,18 @@ private fun PendingCloudFriendRequestsCard(
                             modifier = Modifier
                                 .weight(1.25f)
                                 .heightIn(min = 44.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            shape = AetherPillShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = VeloxColors.Emerald,
-                                contentColor = VeloxColors.Obsidian,
+                                contentColor = VeloxColors.CyanDeep,
                             ),
                         ) {
                             if (isThisBusy) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
-                                    color = VeloxColors.Obsidian,
+                                    color = VeloxColors.CyanDeep,
                                 )
                             } else {
                                 Text(
@@ -5763,14 +5770,18 @@ private fun PendingCloudFriendRequestsCard(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 44.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                            shape = AetherPillShape,
+                            border = BorderStroke(1.dp, AetherActivePillBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = AetherActivePillFill,
+                                contentColor = VeloxColors.CyanOnContainer,
+                            ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Text(
                                 text = tr("Conferma"),
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = VeloxColors.Cyan,
+                                color = VeloxColors.CyanOnContainer,
                                 maxLines = 1,
                                 softWrap = false,
                             )
@@ -5782,8 +5793,8 @@ private fun PendingCloudFriendRequestsCard(
                         enabled = !isBusy,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 40.dp),
-                        shape = RoundedCornerShape(10.dp),
+                            .heightIn(min = 44.dp),
+                        shape = AetherPillShape,
                         border = BorderStroke(1.dp, VeloxColors.RoseBorder),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
@@ -5810,7 +5821,7 @@ private fun UniversalConnectCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = AetherCardShape,
         color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
@@ -5949,7 +5960,7 @@ private fun CloudPeerSearchCard(
                 onClick = onAddClick,
                 enabled = enabled && !isAdding,
                 modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = AetherPillShape,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = VeloxColors.Cyan,
@@ -5992,7 +6003,7 @@ private fun ConnectByCodeDialog(
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = AetherCardShape,
         title = {
             Text(
                 text = tr("Connetti da Codice / Link"),
@@ -6060,7 +6071,7 @@ private fun ConnectByCodeDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = AetherPillShape,
                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                 ) {
                     Text(
@@ -6098,7 +6109,7 @@ private fun ConnectByCodeDialog(
                 onClick = { detected?.let { onConnectInput(it.normalizedValue) } },
                 enabled = enabled && detected != null,
                 modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
+                shape = AetherPillShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = VeloxColors.Cyan,
                     contentColor = VeloxColors.CyanDeep,
@@ -6232,7 +6243,7 @@ private fun DeviceHomeCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = AetherCardShape,
         color = cardBaseColor,
         border = BorderStroke(cardBorderWidth, cardBorderBrush),
     ) {
@@ -6378,7 +6389,7 @@ private fun DeviceHomeCard(
                 }
             }
 
-            // Element 4: Primary CTA (+ compact Controller pill on Online Windows PC cards)
+            // Element 4: Primary Aether Sky pill CTA (+ compact glass-blue Controller pill on Online PC cards)
             when {
                 isOnline && !isMobile && onControllerClick != null -> {
                     Row(
@@ -6398,13 +6409,13 @@ private fun DeviceHomeCard(
                             onClick = onControllerClick,
                             enabled = connectEnabled && !isConnectingThis,
                             modifier = Modifier
-                                .heightIn(min = 52.dp)
+                                .heightIn(min = 50.dp)
                                 .semantics { contentDescription = controllerDesc },
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                            shape = AetherPillShape,
+                            border = BorderStroke(1.dp, AetherActivePillBorder),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = VeloxColors.CyanContainer.copy(alpha = 0.72f),
+                                containerColor = AetherActivePillFill,
                                 contentColor = VeloxColors.CyanOnContainer,
                                 disabledContainerColor = VeloxColors.GlassBase.copy(alpha = 0.45f),
                                 disabledContentColor = VeloxColors.TextMuted,
@@ -6416,7 +6427,7 @@ private fun DeviceHomeCard(
                                 softWrap = false,
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    fontWeight = FontWeight.SemiBold,
                                 ),
                             )
                         }
@@ -6445,7 +6456,7 @@ private fun DeviceHomeCard(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 50.dp),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = AetherPillShape,
                             border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -6492,7 +6503,7 @@ private fun DeviceHomeCard(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 50.dp),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = AetherPillShape,
                             border = BorderStroke(1.dp, GlassCardBorderBrush),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -6529,7 +6540,7 @@ private fun DeviceHomeCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 50.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = AetherPillShape,
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -6583,20 +6594,20 @@ private fun VeloxGradientCtaButton(
     val active = enabled && !loading
     Box(
         modifier = modifier
-            .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .heightIn(min = 50.dp)
+            .clip(AetherPillShape)
             .background(if (active) VeloxCtaGradient else VeloxCtaDisabledGradient)
             .border(
                 width = 1.dp,
                 color = VeloxColors.GlassHighlight,
-                shape = RoundedCornerShape(14.dp),
+                shape = AetherPillShape,
             )
             .clickable(
                 enabled = active,
                 role = Role.Button,
                 onClick = onClick,
             )
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 18.dp, vertical = 13.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -6675,7 +6686,7 @@ private fun SearchTagRequestCard(
         onClick = onSendRequest,
         enabled = enabled && !isSearching,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = AetherCardShape,
         color = VeloxColors.GlassBase.copy(alpha = 0.80f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
@@ -6749,7 +6760,7 @@ private fun EmptyDevicesState(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        shape = AetherCardShape,
         color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
@@ -6818,14 +6829,14 @@ private fun EmptyDevicesState(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            // Primary CTA 1: Aggiungi con QR
+            // Primary Aether Sky Pill CTA 1: Aggiungi con QR
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)
-                    .clip(RoundedCornerShape(15.dp))
+                    .clip(AetherPillShape)
                     .background(VeloxCtaGradient)
-                    .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(15.dp))
+                    .border(1.dp, VeloxColors.GlassHighlight, AetherPillShape)
                     .clickable(role = Role.Button, onClick = onScanQrClick)
                     .padding(horizontal = 18.dp, vertical = 14.dp),
                 contentAlignment = Alignment.Center,
@@ -6852,13 +6863,13 @@ private fun EmptyDevicesState(
                 }
             }
 
-            // Secondary Glass CTA 2: Cerca amico (Nome#12345)
+            // Secondary Glass Pill CTA 2: Cerca amico (Nome#12345)
             Surface(
                 onClick = onFindFriendClick,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp),
-                shape = RoundedCornerShape(15.dp),
+                shape = AetherPillShape,
                 color = VeloxColors.GlassBase.copy(alpha = 0.82f),
                 border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
@@ -6898,7 +6909,7 @@ private fun EmptySearchState(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = AetherCardShape,
         color = VeloxColors.GlassBase.copy(alpha = 0.78f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
@@ -6919,13 +6930,17 @@ private fun EmptySearchState(
             OutlinedButton(
                 onClick = onClearSearch,
                 modifier = Modifier.heightIn(min = 48.dp),
-                shape = RoundedCornerShape(13.dp),
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                shape = AetherPillShape,
+                border = BorderStroke(1.dp, AetherActivePillBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = AetherActivePillFill,
+                    contentColor = VeloxColors.CyanOnContainer,
+                ),
             ) {
                 Text(
                     text = tr("Cancella ricerca"),
                     style = MaterialTheme.typography.labelLarge,
-                    color = VeloxColors.Cyan,
+                    color = VeloxColors.CyanOnContainer,
                 )
             }
         }
@@ -6948,8 +6963,8 @@ private fun PendingShareBanner(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = VeloxColors.CyanContainer.copy(alpha = 0.84f),
+        shape = RoundedCornerShape(22.dp),
+        color = VeloxColors.CyanContainer.copy(alpha = 0.86f),
         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
     ) {
         Row(
@@ -7004,7 +7019,7 @@ private fun FeedbackBanner(
     val closeNoticeDesc = tr("Chiudi avviso")
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(22.dp),
         color = bg.copy(alpha = 0.88f),
         border = BorderStroke(1.dp, border),
     ) {
@@ -7232,9 +7247,7 @@ private fun SettingsOverlayScreen(
     onClose: () -> Unit,
 ) {
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .veloxAuroraBackground(),
+        modifier = Modifier.fillMaxSize(),
     ) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -7268,7 +7281,7 @@ private fun SettingsOverlayScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .semantics { contentDescription = backToHomeDesc },
-                            shape = RoundedCornerShape(15.dp),
+                            shape = CircleShape,
                             color = VeloxColors.GlassBase.copy(alpha = 0.80f),
                             border = BorderStroke(1.dp, GlassCardBorderBrush),
                         ) {
@@ -7326,9 +7339,9 @@ private fun SettingsOverlayScreen(
                             )
                             Surface(
                                 modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = AetherPillShape,
                                 color = VeloxColors.Obsidian,
-                                border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -7381,10 +7394,14 @@ private fun SettingsOverlayScreen(
                             OutlinedButton(
                                 onClick = onEditDeviceNameClick,
                                 modifier = Modifier.heightIn(min = 44.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                shape = AetherPillShape,
+                                border = BorderStroke(1.dp, AetherActivePillBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = AetherActivePillFill,
+                                    contentColor = VeloxColors.CyanOnContainer,
+                                ),
                             ) {
-                                Text(tr("Modifica"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
+                                Text(tr("Modifica"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.CyanOnContainer)
                             }
                         }
                     }
@@ -7424,11 +7441,11 @@ private fun SettingsOverlayScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
+                            shape = AetherPillShape,
                             colors = if (hostActive) {
                                 ButtonDefaults.buttonColors(
                                     containerColor = VeloxColors.Rose,
-                                    contentColor = Color(0xFF2A090D),
+                                    contentColor = VeloxColors.CyanDeep,
                                 )
                             } else {
                                 ButtonDefaults.buttonColors(
@@ -7453,7 +7470,7 @@ private fun SettingsOverlayScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 ) {
                                     Text(tr("Copia link"), style = MaterialTheme.typography.labelMedium, color = VeloxColors.Cyan)
@@ -7464,7 +7481,7 @@ private fun SettingsOverlayScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                 ) {
                                     Text(
@@ -7511,7 +7528,7 @@ private fun SettingsOverlayScreen(
                                 OutlinedButton(
                                     onClick = onOpenAccessibility,
                                     modifier = Modifier.heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                                 ) {
                                     Text(tr("Abilita"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.Amber)
@@ -7569,7 +7586,7 @@ private fun SettingsOverlayScreen(
                                 checked = notificationBridgeEnabled,
                                 onCheckedChange = onToggleNotificationBridge,
                                 colors = SwitchDefaults.colors(
-                                    checkedThumbColor = VeloxColors.Obsidian,
+                                    checkedThumbColor = VeloxColors.CyanDeep,
                                     checkedTrackColor = VeloxColors.Cyan,
                                     uncheckedThumbColor = VeloxColors.TextSecondary,
                                     uncheckedTrackColor = VeloxColors.SlateContainer,
@@ -7601,7 +7618,7 @@ private fun SettingsOverlayScreen(
                                 OutlinedButton(
                                     onClick = onOpenNotificationListenerSettings,
                                     modifier = Modifier.heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(
                                         1.dp,
                                         if (notificationBridgeEnabled) VeloxColors.AmberBorder else VeloxColors.CyanBorder,
@@ -7651,7 +7668,7 @@ private fun SettingsOverlayScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = AetherPillShape,
                                 border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                             ) {
                                 if (updateChecking) {
@@ -7672,7 +7689,7 @@ private fun SettingsOverlayScreen(
                                     onClick = onInstallUpdate,
                                     enabled = !updateDownloading,
                                     modifier = Modifier.heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = AetherPillShape,
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = VeloxColors.Cyan,
                                         contentColor = VeloxColors.CyanDeep,
@@ -7717,7 +7734,7 @@ private fun SettingsOverlayScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 54.dp),
-                        shape = RoundedCornerShape(18.dp),
+                        shape = AetherCardShape,
                         color = advToggleBg,
                         border = BorderStroke(
                             1.dp,
@@ -7842,7 +7859,7 @@ private fun SettingsOverlayScreen(
                                     OutlinedButton(
                                         onClick = onSavePersonalKey,
                                         modifier = Modifier.heightIn(min = 46.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = AetherPillShape,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
                                         Text(tr("Salva chiave"), style = MaterialTheme.typography.labelMedium, color = VeloxColors.TextPrimary)
@@ -7852,8 +7869,8 @@ private fun SettingsOverlayScreen(
                                         enabled = canManualConnect,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .heightIn(min = 46.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                            .heightIn(min = 48.dp),
+                                        shape = AetherPillShape,
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = VeloxColors.Cyan,
                                             contentColor = VeloxColors.CyanDeep,
@@ -7895,8 +7912,8 @@ private fun SettingsOverlayScreen(
                                         OutlinedButton(
                                             onClick = onCopyUserTag,
                                             enabled = !localUserTag.isNullOrBlank(),
-                                            modifier = Modifier.heightIn(min = 40.dp),
-                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                            shape = AetherPillShape,
                                             border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                         ) {
@@ -7904,8 +7921,8 @@ private fun SettingsOverlayScreen(
                                         }
                                         OutlinedButton(
                                             onClick = onEditUserTag,
-                                            modifier = Modifier.heightIn(min = 40.dp),
-                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                            shape = AetherPillShape,
                                             border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                         ) {
@@ -7917,14 +7934,18 @@ private fun SettingsOverlayScreen(
                                     onClick = onAddByTagClick,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 44.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                        .heightIn(min = 46.dp),
+                                    shape = AetherPillShape,
+                                    border = BorderStroke(1.dp, AetherActivePillBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = AetherActivePillFill,
+                                        contentColor = VeloxColors.CyanOnContainer,
+                                    ),
                                 ) {
                                     Text(
                                         text = tr("+ Aggiungi per Tag o link"),
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = VeloxColors.Cyan,
+                                        color = VeloxColors.CyanOnContainer,
                                     )
                                 }
                             }
@@ -8001,7 +8022,7 @@ private fun SettingsOverlayScreen(
                                     OutlinedButton(
                                         onClick = onSaveSignalingServer,
                                         modifier = Modifier.heightIn(min = 48.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = AetherPillShape,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
                                         Text(tr("Salva"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
@@ -8038,7 +8059,7 @@ private fun SettingsOverlayScreen(
                                     OutlinedButton(
                                         onClick = onSaveRelayServer,
                                         modifier = Modifier.heightIn(min = 48.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = AetherPillShape,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
                                         Text(tr("Salva"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
@@ -8076,7 +8097,7 @@ private fun SettingsOverlayScreen(
                                     OutlinedButton(
                                         onClick = onSaveTailscaleKey,
                                         modifier = Modifier.heightIn(min = 48.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = AetherPillShape,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
                                         Text(tr("Salva"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
@@ -8114,7 +8135,7 @@ private fun SettingsOverlayScreen(
                                     OutlinedButton(
                                         onClick = onSaveGitHubToken,
                                         modifier = Modifier.heightIn(min = 48.dp),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = AetherPillShape,
                                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                     ) {
                                         Text(tr("Salva"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
@@ -8170,7 +8191,7 @@ private fun SettingsOverlayScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                                 ) {
                                     if (isTesting) {
@@ -8284,9 +8305,9 @@ private fun QualityAndCodecPanel(
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(18.dp),
             color = VeloxColors.Obsidian,
-            border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+            border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
             Column(
                 modifier = Modifier
@@ -8350,9 +8371,9 @@ private fun QualityAndCodecPanel(
             )
             Surface(
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
+                shape = AetherPillShape,
                 color = VeloxColors.Obsidian,
-                border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
+                border = BorderStroke(1.dp, GlassCardBorderBrush),
             ) {
                 Row(
                     modifier = Modifier
@@ -8458,7 +8479,7 @@ private fun SegmentedOptionPill(
     modifier: Modifier = Modifier,
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.88f) else Color.Transparent,
+        targetValue = if (selected) AetherActivePillFill else Color.Transparent,
         animationSpec = tween(durationMillis = 160),
         label = "seg_pill_bg",
     )
@@ -8475,16 +8496,16 @@ private fun SegmentedOptionPill(
 
     Surface(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 42.dp),
-        shape = RoundedCornerShape(10.dp),
+        modifier = modifier.heightIn(min = 44.dp),
+        shape = AetherPillShape,
         color = bgColor,
-        border = if (selected) BorderStroke(borderWidth, GlassCardBorderActiveBrush) else null,
+        border = if (selected) BorderStroke(borderWidth, AetherActivePillBorder) else null,
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .then(if (selected) Modifier.background(FluentGlassElevatedFillBrush) else Modifier)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {
             Text(
                 text = label,
@@ -8513,7 +8534,7 @@ private fun EditDeviceNameDialog(
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = AetherCardShape,
         title = {
             Text(
                 text = tr("Nome di questo dispositivo"),
@@ -8553,7 +8574,7 @@ private fun EditDeviceNameDialog(
             Button(
                 onClick = { onSave(input) },
                 modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
+                shape = AetherPillShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = VeloxColors.Cyan,
                     contentColor = VeloxColors.CyanDeep,
@@ -8624,7 +8645,7 @@ private fun EditUsernameDialog(
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = AetherCardShape,
         title = {
             Text(
                 text = tr("Personalizza il tuo Tag"),
@@ -8690,7 +8711,7 @@ private fun EditUsernameDialog(
                 onClick = { submitUsername() },
                 enabled = !saving && usernameInput.trim().length >= 3,
                 modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
+                shape = AetherPillShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = VeloxColors.Cyan,
                     contentColor = VeloxColors.CyanDeep,
@@ -8794,10 +8815,10 @@ internal fun IncomingFriendRequestDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = AetherPillShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = VeloxColors.Emerald,
-                            contentColor = VeloxColors.Obsidian,
+                            contentColor = VeloxColors.CyanDeep,
                         ),
                     ) {
                         Text(
@@ -8811,13 +8832,17 @@ internal fun IncomingFriendRequestDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                        shape = AetherPillShape,
+                        border = BorderStroke(1.dp, AetherActivePillBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = AetherActivePillFill,
+                            contentColor = VeloxColors.CyanOnContainer,
+                        ),
                     ) {
                         Text(
                             text = tr("Chiedi ogni volta"),
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = VeloxColors.Cyan,
+                            color = VeloxColors.CyanOnContainer,
                         )
                     }
                 }
@@ -8888,13 +8913,17 @@ internal fun IncomingConnectionApprovalDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                    shape = AetherPillShape,
+                    border = BorderStroke(1.dp, AetherActivePillBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AetherActivePillFill,
+                        contentColor = VeloxColors.CyanOnContainer,
+                    ),
                 ) {
                     Text(
                         text = tr("Solo vista (senza tocco)"),
                         style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.Cyan,
+                        color = VeloxColors.CyanOnContainer,
                     )
                 }
             }
@@ -8903,10 +8932,10 @@ internal fun IncomingConnectionApprovalDialog(
             Button(
                 onClick = { onDecision("allow") },
                 modifier = Modifier.heightIn(min = 44.dp),
-                shape = RoundedCornerShape(10.dp),
+                shape = AetherPillShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = VeloxColors.Emerald,
-                    contentColor = VeloxColors.Obsidian,
+                    contentColor = VeloxColors.CyanDeep,
                 ),
             ) {
                 Text(tr("Consenti"), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
@@ -9311,7 +9340,7 @@ private fun AddFriendDialog(
         containerColor = VeloxColors.SlateSurface,
         titleContentColor = VeloxColors.TextPrimary,
         textContentColor = VeloxColors.TextSecondary,
-        shape = RoundedCornerShape(18.dp),
+        shape = AetherCardShape,
         title = {
             Text(
                 text = tr("Aggiungi per Tag o link"),
@@ -9387,7 +9416,7 @@ private fun AddFriendDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = AetherPillShape,
                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                 ) {
                     Text(tr("Incolla dagli appunti"), style = MaterialTheme.typography.labelLarge, color = VeloxColors.Cyan)
@@ -9477,7 +9506,7 @@ private fun AddFriendDialog(
                     },
                     enabled = decodedFriend != null && !isDecoding && !isSendingRequest,
                     modifier = Modifier.heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = AetherPillShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = VeloxColors.Cyan,
                         contentColor = VeloxColors.CyanDeep,
@@ -9492,7 +9521,7 @@ private fun AddFriendDialog(
                     onClick = { submitTagFriendRequest() },
                     enabled = rawCode.trim().isNotEmpty() && !isSendingRequest && pairUriNotice == null,
                     modifier = Modifier.heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = AetherPillShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = VeloxColors.Cyan,
                         contentColor = VeloxColors.CyanDeep,
@@ -9522,40 +9551,8 @@ private fun AddFriendDialog(
 }
 
 // ============================================================================
-// Vector / Canvas Icons & Aurora Background
+// Vector / Canvas Icons (aligned with Windows flagship Aether Glass)
 // ============================================================================
-
-private fun Modifier.veloxAuroraBackground(): Modifier = this
-    .background(ObsidianCanvasBrush)
-    .drawBehind {
-        if (size.width <= 0f || size.height <= 0f) return@drawBehind
-        val cyanCenter = Offset(x = size.width * 0.10f, y = size.height * 0.03f)
-        val cyanRadius = (size.width * 0.92f).coerceAtLeast(1f)
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    VeloxColors.Cyan.copy(alpha = 0.12f),
-                    VeloxColors.Cyan.copy(alpha = 0.03f),
-                    Color.Transparent,
-                ),
-                center = cyanCenter,
-                radius = cyanRadius,
-            ),
-        )
-        val indigoCenter = Offset(x = size.width * 0.92f, y = size.height * 0.08f)
-        val indigoRadius = (size.width * 0.84f).coerceAtLeast(1f)
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    VeloxColors.HyperBlue.copy(alpha = 0.09f),
-                    VeloxColors.Violet.copy(alpha = 0.04f),
-                    Color.Transparent,
-                ),
-                center = indigoCenter,
-                radius = indigoRadius,
-            ),
-        )
-    }
 
 @Composable
 private fun VeloxBrandMark(modifier: Modifier = Modifier) {
@@ -9566,7 +9563,7 @@ private fun VeloxBrandMark(modifier: Modifier = Modifier) {
         val radius = CornerRadius(w * 0.28f, h * 0.28f)
         drawRoundRect(
             brush = Brush.linearGradient(
-                colors = listOf(VeloxColors.Cyan, VeloxColors.HyperBlue),
+                colors = listOf(VeloxColors.HyperBlue, VeloxColors.Indigo),
                 start = Offset.Zero,
                 end = Offset(w, h),
             ),
@@ -9575,7 +9572,7 @@ private fun VeloxBrandMark(modifier: Modifier = Modifier) {
         val borderWidth = 1.dp.toPx()
         val halfBorder = borderWidth / 2f
         drawRoundRect(
-            color = Color.White.copy(alpha = 0.28f),
+            color = Color.White.copy(alpha = 0.22f),
             topLeft = Offset(halfBorder, halfBorder),
             size = Size((w - borderWidth).coerceAtLeast(0f), (h - borderWidth).coerceAtLeast(0f)),
             cornerRadius = CornerRadius(
@@ -9595,7 +9592,7 @@ private fun VeloxBrandMark(modifier: Modifier = Modifier) {
             lineTo(w * 0.44f, h * 0.82f)
             close()
         }
-        drawPath(path = boltPath, color = VeloxColors.CyanDeep)
+        drawPath(path = boltPath, color = VeloxColors.TextPrimary)
     }
 }
 
@@ -9819,9 +9816,9 @@ private fun DeviceOsIcon(
 @Composable
 private fun veloxFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = VeloxColors.Cyan,
-    unfocusedBorderColor = VeloxColors.SlateBorder,
-    focusedContainerColor = VeloxColors.Obsidian,
-    unfocusedContainerColor = VeloxColors.Obsidian,
+    unfocusedBorderColor = VeloxColors.GlassBorderTop,
+    focusedContainerColor = VeloxColors.InputSurface,
+    unfocusedContainerColor = VeloxColors.InputSurface.copy(alpha = 0.88f),
     focusedTextColor = VeloxColors.TextPrimary,
     unfocusedTextColor = VeloxColors.TextPrimary,
     focusedLabelColor = VeloxColors.Cyan,

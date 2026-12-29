@@ -112,13 +112,17 @@ import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
 import com.velox.remote.input.GamepadController
 import com.velox.remote.input.KeyMapper
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
-import com.velox.remote.ui.theme.ObsidianCanvasBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
+import com.velox.remote.ui.theme.aetherGlassBackdrop
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -351,36 +355,8 @@ fun RemoteControllerScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianCanvasBrush),
+            .aetherGlassBackdrop(),
     ) {
-        // Subtle Aether ambient top glow
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        VeloxColors.Cyan.copy(alpha = 0.12f),
-                        Color.Transparent,
-                    ),
-                    center = Offset(size.width * 0.22f, size.height * 0.08f),
-                    radius = size.maxDimension * 0.52f,
-                ),
-                radius = size.maxDimension * 0.52f,
-                center = Offset(size.width * 0.22f, size.height * 0.08f),
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        VeloxColors.Violet.copy(alpha = 0.10f),
-                        Color.Transparent,
-                    ),
-                    center = Offset(size.width * 0.85f, size.height * 0.16f),
-                    radius = size.maxDimension * 0.45f,
-                ),
-                radius = size.maxDimension * 0.45f,
-                center = Offset(size.width * 0.85f, size.height * 0.16f),
-            )
-        }
-
         val topSafeInsets = WindowInsets.displayCutout
             .union(WindowInsets.safeDrawing)
             .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
@@ -489,12 +465,14 @@ fun RemoteControllerScreen(
         ) {
             Surface(
                 onClick = { session.dismissTransferNotice() },
-                shape = RoundedCornerShape(24.dp),
-                color = VeloxColors.Obsidian.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                shape = RoundedCornerShape(22.dp),
+                color = VeloxColors.GlassBase.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -525,13 +503,15 @@ fun RemoteControllerScreen(
                 .padding(horizontal = 16.dp, vertical = 56.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.GlassCard.copy(alpha = 0.95f),
+                shape = AetherPillShape,
+                color = VeloxColors.GlassBase.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 shadowElevation = 10.dp,
             ) {
                 Row(
-                    modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    modifier = Modifier
+                        .background(FluentGlassElevatedFillBrush)
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -550,8 +530,8 @@ fun RemoteControllerScreen(
                     )
                     Surface(
                         onClick = cancelReconnectAndExit,
-                        modifier = Modifier.heightIn(min = 38.dp),
-                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        shape = AetherPillShape,
                         color = VeloxColors.RoseContainer,
                         border = BorderStroke(1.dp, VeloxColors.RoseBorder),
                     ) {
@@ -611,8 +591,8 @@ private fun RemoteControllerTopBar(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = VeloxColors.GlassBase.copy(alpha = 0.86f),
+        shape = AetherPillShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.88f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
         shadowElevation = 6.dp,
     ) {
@@ -646,19 +626,19 @@ private fun RemoteControllerTopBar(
             // Instant switch back to live PC screen (zero QUIC disconnect)
             Surface(
                 onClick = onSwitchToFullStream,
-                modifier = Modifier.heightIn(min = 38.dp),
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.CyanContainer.copy(alpha = 0.90f),
-                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                modifier = Modifier.heightIn(min = 44.dp),
+                shape = AetherPillShape,
+                color = VeloxColors.Cyan,
+                border = BorderStroke(1.dp, VeloxColors.GlassHighlight),
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = tr("Schermo PC"),
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = VeloxColors.CyanOnContainer,
+                        color = VeloxColors.CyanDeep,
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -667,12 +647,12 @@ private fun RemoteControllerTopBar(
 
             // Live RTT badge
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = VeloxColors.EmeraldContainer.copy(alpha = 0.78f),
+                shape = AetherPillShape,
+                color = VeloxColors.EmeraldContainer.copy(alpha = 0.80f),
                 border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -696,13 +676,13 @@ private fun RemoteControllerTopBar(
             Surface(
                 onClick = onDisconnectClick,
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(44.dp)
                     .semantics {
                         contentDescription = disconnectDesc
                         role = Role.Button
                     },
                 shape = CircleShape,
-                color = VeloxColors.RoseContainer.copy(alpha = 0.85f),
+                color = VeloxColors.RoseContainer.copy(alpha = 0.86f),
                 border = BorderStroke(1.dp, VeloxColors.RoseBorder),
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -724,24 +704,24 @@ private fun ModeSwitcherPill(
     onClick: () -> Unit,
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (selected) VeloxColors.Cyan.copy(alpha = 0.22f) else Color.Transparent,
-        animationSpec = tween(150),
+        targetValue = if (selected) AetherActivePillFill else Color.Transparent,
+        animationSpec = tween(160),
         label = "mode_pill_bg",
     )
     val textColor by animateColorAsState(
         targetValue = if (selected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
-        animationSpec = tween(150),
+        animationSpec = tween(160),
         label = "mode_pill_text",
     )
     Surface(
         onClick = onClick,
-        modifier = Modifier.heightIn(min = 38.dp),
-        shape = RoundedCornerShape(999.dp),
+        modifier = Modifier.heightIn(min = 44.dp),
+        shape = AetherPillShape,
         color = bgColor,
-        border = if (selected) BorderStroke(1.dp, VeloxColors.CyanBorder) else null,
+        border = if (selected) BorderStroke(1.dp, AetherActivePillBorder) else null,
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -785,7 +765,7 @@ private fun TouchpadControllerTab(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
+            shape = AetherCardShape,
             color = VeloxColors.GlassBase.copy(alpha = 0.78f),
             border = BorderStroke(
                 width = if (activeTouchPos != null) 1.25.dp else 1.dp,
@@ -1062,7 +1042,7 @@ private fun HoldableMouseButton(
                     session.sendMouseButtonSafe(button, pressed = false)
                 }
             },
-        shape = RoundedCornerShape(16.dp),
+        shape = AetherPillShape,
         color = bg,
         border = BorderStroke(
             width = 1.dp,
@@ -1095,24 +1075,32 @@ private fun QuickGlassActionButton(
     highlighted: Boolean = false,
     danger: Boolean = false,
 ) {
-    val containerColor = when {
-        danger -> VeloxColors.RoseContainer.copy(alpha = 0.88f)
-        highlighted -> VeloxColors.CyanContainer.copy(alpha = 0.90f)
-        else -> VeloxColors.GlassBase.copy(alpha = 0.82f)
-    }
-    val textColor = when {
-        danger -> VeloxColors.RoseOnContainer
-        highlighted -> VeloxColors.CyanOnContainer
-        else -> VeloxColors.TextPrimary
-    }
+    val containerColor by animateColorAsState(
+        targetValue = when {
+            danger -> VeloxColors.RoseContainer.copy(alpha = 0.88f)
+            highlighted -> AetherActivePillFill
+            else -> VeloxColors.GlassBase.copy(alpha = 0.82f)
+        },
+        animationSpec = tween(150),
+        label = "quick_glass_bg",
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
+            danger -> VeloxColors.RoseOnContainer
+            highlighted -> VeloxColors.CyanOnContainer
+            else -> VeloxColors.TextPrimary
+        },
+        animationSpec = tween(150),
+        label = "quick_glass_text",
+    )
     Surface(
         onClick = onClick,
         modifier = modifier.heightIn(min = 46.dp),
-        shape = RoundedCornerShape(14.dp),
+        shape = AetherPillShape,
         color = containerColor,
         border = when {
             danger -> BorderStroke(1.dp, VeloxColors.RoseBorder)
-            highlighted -> BorderStroke(1.dp, VeloxColors.CyanBorder)
+            highlighted -> BorderStroke(1.dp, AetherActivePillBorder)
             else -> BorderStroke(1.dp, GlassCardBorderBrush)
         },
     ) {
@@ -1174,7 +1162,7 @@ private fun MediaRemoteControllerTab(
         // Circular tactile D-Pad + OK center button
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
+            shape = AetherCardShape,
             color = VeloxColors.GlassBase.copy(alpha = 0.80f),
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
@@ -1248,7 +1236,7 @@ private fun MediaRemoteControllerTab(
                         modifier = Modifier.size(78.dp),
                         shape = CircleShape,
                         color = Color.Transparent,
-                        border = BorderStroke(1.25.dp, VeloxColors.CyanBorder),
+                        border = BorderStroke(1.dp, VeloxColors.GlassHighlight),
                         shadowElevation = 6.dp,
                     ) {
                         Box(
@@ -1310,7 +1298,7 @@ private fun MediaRemoteControllerTab(
         // Live Media & Volume PC Card (reuses MediaControlV2 + hostMediaState)
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
+            shape = AetherCardShape,
             color = VeloxColors.GlassBase.copy(alpha = 0.82f),
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
@@ -1465,7 +1453,7 @@ private fun MediaRemoteControllerTab(
         // 2-tap PC Power Actions Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
+            shape = AetherCardShape,
             color = VeloxColors.GlassBase.copy(alpha = 0.78f),
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
@@ -2065,7 +2053,7 @@ private fun XboxFaceButton(
             Text(
                 text = letter,
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                color = if (pressed) Color(0xFF061018) else VeloxColors.TextPrimary,
+                color = if (pressed) VeloxColors.CyanDeep else VeloxColors.TextPrimary,
             )
         }
     }
@@ -2099,7 +2087,7 @@ private fun GamepadBitButton(
 
     Surface(
         modifier = modifier
-            .heightIn(min = if (compact) 40.dp else 44.dp)
+            .heightIn(min = 44.dp)
             .semantics {
                 contentDescription = label
                 role = Role.Button
@@ -2115,7 +2103,7 @@ private fun GamepadBitButton(
                     stateHolder.setButton(bit, pressed = false)
                 }
             },
-        shape = RoundedCornerShape(12.dp),
+        shape = AetherPillShape,
         color = bg,
         border = BorderStroke(
             width = 1.dp,
@@ -2180,7 +2168,7 @@ private fun GamepadTriggerButton(
                     latestOnPressedChange(false)
                 }
             },
-        shape = RoundedCornerShape(12.dp),
+        shape = AetherPillShape,
         color = bg,
         border = BorderStroke(
             width = 1.dp,
@@ -2219,8 +2207,8 @@ private fun RemoteModalDialog(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = VeloxColors.GlassCard.copy(alpha = 0.96f),
+            shape = AetherCardShape,
+            color = VeloxColors.GlassBase.copy(alpha = 0.94f),
             border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
             shadowElevation = 14.dp,
         ) {
@@ -2250,11 +2238,11 @@ private fun RemoteModalDialog(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
+                            shape = AetherPillShape,
                             border = BorderStroke(1.dp, GlassCardBorderBrush),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = VeloxColors.Obsidian,
+                                containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
                                 contentColor = VeloxColors.TextPrimary,
                             ),
                         ) {
@@ -2270,11 +2258,11 @@ private fun RemoteModalDialog(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = AetherPillShape,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (primaryDanger) VeloxColors.Rose else VeloxColors.Cyan,
-                            contentColor = if (primaryDanger) Color(0xFF2A090D) else VeloxColors.CyanDeep,
+                            contentColor = VeloxColors.CyanDeep,
                         ),
                     ) {
                         Text(

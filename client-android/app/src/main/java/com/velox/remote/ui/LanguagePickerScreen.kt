@@ -1,6 +1,5 @@
 package com.velox.remote.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -42,9 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -60,16 +56,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.velox.remote.i18n.I18n
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
-import com.velox.remote.ui.theme.ObsidianCanvasBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
+import com.velox.remote.ui.theme.aetherGlassBackdrop
 
 /**
- * Full-screen first-launch language picker styled in Fluent Glass.
+ * Full-screen first-launch language picker styled in Aether Glass.
  * Pre-selects [I18n.suggestedLanguage] and persists the user's choice on confirm.
  */
 @Composable
@@ -84,32 +84,7 @@ fun LanguagePickerScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianCanvasBrush)
-            .drawBehind {
-                if (size.width <= 0f || size.height <= 0f) return@drawBehind
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            VeloxColors.Cyan.copy(alpha = 0.11f),
-                            VeloxColors.Cyan.copy(alpha = 0.025f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.16f, size.height * 0.08f),
-                        radius = maxOf(size.width, size.height) * 0.64f,
-                    ),
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            VeloxColors.HyperBlue.copy(alpha = 0.10f),
-                            VeloxColors.Violet.copy(alpha = 0.03f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.88f, size.height * 0.14f),
-                        radius = maxOf(size.width, size.height) * 0.56f,
-                    ),
-                )
-            },
+            .aetherGlassBackdrop(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -128,10 +103,10 @@ fun LanguagePickerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                // Fluent Glass brand badge + Velox title
+                // Aether Glass brand pill + Velox title
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = VeloxColors.GlassBase.copy(alpha = 0.80f),
+                    shape = AetherPillShape,
+                    color = VeloxColors.GlassBase.copy(alpha = 0.82f),
                     border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                 ) {
                     Row(
@@ -218,19 +193,19 @@ fun LanguagePickerScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Primary bottom CTA synced with currently selected language card
+            // Primary bottom Aether Sky pill CTA synced with currently selected language card
             val ctaLabel = if (selectedLang == I18n.Lang.IT) "Continua" else "Continue"
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .heightIn(min = 54.dp)
+                    .clip(AetherPillShape)
                     .background(VeloxCtaGradient)
-                    .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(16.dp))
+                    .border(1.dp, VeloxColors.GlassHighlight, AetherPillShape)
                     .clickable(role = Role.Button) {
                         onLanguageSelected(selectedLang)
                     }
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp, vertical = 15.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -258,7 +233,7 @@ private fun LanguageOptionCard(
 ) {
     val cardBaseColor by animateColorAsState(
         targetValue = if (isSelected) {
-            VeloxColors.CyanContainer.copy(alpha = 0.74f)
+            VeloxColors.CyanContainer.copy(alpha = 0.82f)
         } else {
             VeloxColors.GlassBase.copy(alpha = 0.78f)
         },
@@ -272,7 +247,7 @@ private fun LanguageOptionCard(
     )
     val badgeBg by animateColorAsState(
         targetValue = if (isSelected) {
-            VeloxColors.Cyan.copy(alpha = 0.20f)
+            AetherActivePillFill
         } else {
             VeloxColors.GlassBase.copy(alpha = 0.88f)
         },
@@ -280,12 +255,12 @@ private fun LanguageOptionCard(
         label = "lang_badge_bg",
     )
     val badgeBorder by animateColorAsState(
-        targetValue = if (isSelected) VeloxColors.Cyan else VeloxColors.GlassBorderTop,
+        targetValue = if (isSelected) AetherActivePillBorder else VeloxColors.GlassBorderTop,
         animationSpec = tween(durationMillis = 160),
         label = "lang_badge_border",
     )
     val badgeTextColor by animateColorAsState(
-        targetValue = if (isSelected) VeloxColors.Cyan else VeloxColors.TextSecondary,
+        targetValue = if (isSelected) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
         animationSpec = tween(durationMillis = 160),
         label = "lang_badge_text",
     )
@@ -309,7 +284,7 @@ private fun LanguageOptionCard(
                 selected = isSelected
                 role = Role.RadioButton
             },
-        shape = RoundedCornerShape(20.dp),
+        shape = AetherCardShape,
         color = cardBaseColor,
         border = BorderStroke(
             width = borderWidth,

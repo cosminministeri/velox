@@ -78,9 +78,12 @@ import com.velox.remote.ffi.FfiRemoteDirEntry
 import com.velox.remote.ffi.FfiRemoteDirListing
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherActivePillFill
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
-import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
@@ -90,7 +93,7 @@ private val SheetBg = VeloxColors.GlassBase.copy(alpha = 0.96f)
 private val SheetCardBg = VeloxColors.GlassBase.copy(alpha = 0.80f)
 
 /**
- * Midnight Obsidian + Electric Cyan modal sheet for bidirectional Ag-Sync file & project transfers
+ * Aether Glass modal sheet for bidirectional Ag-Sync file & project transfers
  * and live remote PC filesystem browsing.
  *
  * Uses a single unified [LazyColumn] with adaptive compact spacing when `screenHeightDp < 500`
@@ -132,7 +135,7 @@ fun FileTransferSheet(
         containerColor = SheetBg,
         contentColor = VeloxColors.TextPrimary,
         scrimColor = Color.Black.copy(alpha = 0.65f),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
         dragHandle = if (isCompactHeight) {
             {
                 Box(
@@ -226,7 +229,7 @@ fun FileTransferSheet(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = AetherPillShape,
                         color = VeloxColors.Obsidian,
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
@@ -344,7 +347,7 @@ fun FileTransferSheet(
                                 OutlinedButton(
                                     onClick = { onNavigateRemoteDir(currentPath) },
                                     modifier = Modifier.heightIn(min = 48.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = AetherPillShape,
                                     border = BorderStroke(1.dp, VeloxColors.CyanBorder),
                                 ) {
                                     Text(
@@ -403,7 +406,7 @@ private fun SheetSegmentTab(
     modifier: Modifier = Modifier,
 ) {
     val containerColor by animateColorAsState(
-        targetValue = if (selected) VeloxColors.CyanContainer.copy(alpha = 0.86f) else Color.Transparent,
+        targetValue = if (selected) AetherActivePillFill else Color.Transparent,
         animationSpec = tween(durationMillis = 160),
         label = "sheet_tab_bg",
     )
@@ -413,17 +416,17 @@ private fun SheetSegmentTab(
         label = "sheet_tab_text",
     )
     val borderWidth by animateDpAsState(
-        targetValue = if (selected) 1.25.dp else 0.dp,
+        targetValue = if (selected) 1.dp else 0.dp,
         animationSpec = tween(durationMillis = 160),
         label = "sheet_tab_border_w",
     )
 
     Surface(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 48.dp),
-        shape = RoundedCornerShape(11.dp),
+        modifier = modifier.heightIn(min = 46.dp),
+        shape = AetherPillShape,
         color = containerColor,
-        border = if (selected) BorderStroke(borderWidth, GlassCardBorderActiveBrush) else null,
+        border = if (selected) BorderStroke(borderWidth, AetherActivePillBorder) else null,
     ) {
         Box(
             modifier = Modifier
@@ -500,7 +503,7 @@ private fun TransferProgressCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = AetherCardShape,
         color = SheetCardBg,
         border = BorderStroke(1.dp, borderColor),
     ) {
@@ -518,7 +521,7 @@ private fun TransferProgressCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = AetherPillShape,
                     color = accentColor.copy(alpha = 0.16f),
                     border = BorderStroke(1.dp, borderColor),
                 ) {
@@ -601,9 +604,9 @@ private fun TransferProgressCard(
                         OutlinedButton(
                             onClick = onCancel,
                             modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = AetherPillShape,
                             border = BorderStroke(1.dp, VeloxColors.RoseBorder),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = VeloxColors.RoseContainer,
                                 contentColor = VeloxColors.RoseOnContainer,
@@ -619,11 +622,11 @@ private fun TransferProgressCard(
                             OutlinedButton(
                                 onClick = onOpenFolder,
                                 modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                shape = AetherPillShape,
+                                border = BorderStroke(1.dp, AetherActivePillBorder),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = VeloxColors.CyanContainer,
+                                    containerColor = AetherActivePillFill,
                                     contentColor = VeloxColors.CyanOnContainer,
                                 ),
                             ) {
@@ -636,11 +639,11 @@ private fun TransferProgressCard(
                         Button(
                             onClick = onDismissFinished,
                             modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            shape = AetherPillShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (status.success) VeloxColors.Emerald else VeloxColors.SlateElevated,
-                                contentColor = if (status.success) VeloxColors.Obsidian else VeloxColors.TextPrimary,
+                                contentColor = if (status.success) VeloxColors.CyanDeep else VeloxColors.TextPrimary,
                             ),
                         ) {
                             Text(
@@ -675,7 +678,7 @@ private fun TransferProgressCard(
 
                 if (status.excludedDirs > 0u) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = AetherPillShape,
                         color = VeloxColors.EmeraldContainer,
                         border = BorderStroke(1.dp, VeloxColors.EmeraldBorder),
                     ) {
@@ -688,7 +691,7 @@ private fun TransferProgressCard(
                             text = skippedLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.EmeraldOnContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -702,7 +705,7 @@ private fun TransferProgressCard(
                         OutlinedButton(
                             onClick = onCancel,
                             modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = AetherPillShape,
                             border = BorderStroke(1.dp, VeloxColors.RoseBorder),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -722,11 +725,11 @@ private fun TransferProgressCard(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .padding(end = 8.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VeloxColors.CyanBorder),
+                                shape = AetherPillShape,
+                                border = BorderStroke(1.dp, AetherActivePillBorder),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = VeloxColors.CyanContainer,
+                                    containerColor = AetherActivePillFill,
                                     contentColor = VeloxColors.CyanOnContainer,
                                 ),
                             ) {
@@ -739,11 +742,11 @@ private fun TransferProgressCard(
                         Button(
                             onClick = onDismissFinished,
                             modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = AetherPillShape,
                             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (status.success) VeloxColors.Emerald else VeloxColors.SlateElevated,
-                                contentColor = if (status.success) VeloxColors.Obsidian else VeloxColors.TextPrimary,
+                                contentColor = if (status.success) VeloxColors.CyanDeep else VeloxColors.TextPrimary,
                             ),
                         ) {
                             Text(
@@ -774,7 +777,7 @@ private fun SendToPcContent(
         // Smart Exclude Toggle Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = AetherCardShape,
             color = SheetCardBg,
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
@@ -814,7 +817,7 @@ private fun SendToPcContent(
             }
         }
 
-        // Primary Gradient CTA: Send Files / Photos / Videos
+        // Primary Aether Sky Pill CTA: Send Files / Photos / Videos
         val primaryBrush = if (transferBusy) {
             Brush.horizontalGradient(listOf(VeloxColors.SlateElevated, VeloxColors.SlateElevated))
         } else {
@@ -824,9 +827,9 @@ private fun SendToPcContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = if (compact) 48.dp else 52.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(AetherPillShape)
                 .background(primaryBrush)
-                .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(14.dp))
+                .border(1.dp, VeloxColors.GlassHighlight, AetherPillShape)
                 .clickable(enabled = !transferBusy, onClick = onPickFiles)
                 .padding(horizontal = 16.dp, vertical = if (compact) 10.dp else 14.dp),
             contentAlignment = Alignment.Center,
@@ -843,24 +846,24 @@ private fun SendToPcContent(
             )
         }
 
-        // Secondary CTA: Send Whole Project Folder
+        // Secondary Pill CTA: Send Whole Project Folder
         OutlinedButton(
             onClick = onPickProjectFolder,
             enabled = !transferBusy,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = if (compact) 48.dp else 50.dp),
-            shape = RoundedCornerShape(14.dp),
+            shape = AetherPillShape,
             border = BorderStroke(
                 width = 1.dp,
-                color = if (transferBusy) VeloxColors.SlateBorderSubtle else VeloxColors.CyanBorder,
+                color = if (transferBusy) VeloxColors.SlateBorderSubtle else AetherActivePillBorder,
             ),
             contentPadding = PaddingValues(
                 horizontal = 16.dp,
                 vertical = if (compact) 10.dp else 14.dp,
             ),
             colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = SheetCardBg,
+                containerColor = if (transferBusy) VeloxColors.Obsidian else AetherActivePillFill,
                 contentColor = VeloxColors.CyanOnContainer,
                 disabledContainerColor = VeloxColors.Obsidian,
                 disabledContentColor = VeloxColors.TextMuted,
@@ -877,7 +880,7 @@ private fun SendToPcContent(
         // Security & Smart Sync Info Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
+            shape = AetherCardShape,
             color = VeloxColors.Obsidian.copy(alpha = 0.72f),
             border = BorderStroke(1.dp, VeloxColors.SlateBorderSubtle),
         ) {
@@ -907,7 +910,7 @@ private fun BrowsePcHeader(
         // Breadcrumb + Up + Refresh bar
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
+            shape = AetherPillShape,
             color = SheetCardBg,
             border = BorderStroke(1.dp, GlassCardBorderBrush),
         ) {
@@ -925,12 +928,12 @@ private fun BrowsePcHeader(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .widthIn(min = 48.dp),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = AetherPillShape,
                         color = VeloxColors.Obsidian,
                         border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -960,7 +963,7 @@ private fun BrowsePcHeader(
                     modifier = Modifier
                         .size(48.dp)
                         .semantics { contentDescription = refreshDirDesc },
-                    shape = RoundedCornerShape(10.dp),
+                    shape = CircleShape,
                     color = VeloxColors.Obsidian,
                     border = BorderStroke(1.dp, VeloxColors.SlateBorder),
                 ) {
@@ -1018,9 +1021,9 @@ private fun RemoteEntryRow(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .clickable(enabled = entry.isDir, onClick = onOpenDir),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = SheetCardBg,
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
@@ -1068,11 +1071,11 @@ private fun RemoteEntryRow(
                     modifier = Modifier
                         .size(48.dp)
                         .semantics { contentDescription = downloadEntryDesc },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (downloadEnabled) VeloxColors.CyanContainer else VeloxColors.Obsidian,
+                    shape = CircleShape,
+                    color = if (downloadEnabled) AetherActivePillFill else VeloxColors.Obsidian,
                     border = BorderStroke(
                         width = 1.dp,
-                        color = if (downloadEnabled) VeloxColors.CyanBorder else VeloxColors.SlateBorderSubtle,
+                        color = if (downloadEnabled) AetherActivePillBorder else VeloxColors.SlateBorderSubtle,
                     ),
                 ) {
                     Box(contentAlignment = Alignment.Center) {

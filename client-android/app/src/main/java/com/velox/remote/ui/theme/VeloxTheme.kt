@@ -1,129 +1,210 @@
 package com.velox.remote.ui.theme
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Fluent Glass design tokens for Velox (coherent with Windows 11 Fluent Glass).
+ * Aether Glass design tokens for Velox (100% aligned with Windows flagship `ui_d2d.rs`).
+ *
+ * Preserves all legacy [VeloxColors] symbol names for zero-regression compatibility while upgrading
+ * the visual system to `#151518` obsidian canvas + `#0A84FF` / `#5E5CE6` dual radial blooms,
+ * `#EBF2FF` frosted glass cards (`20.dp` radius), and `#6EB5FF` Aether Sky pill CTAs with
+ * `#101114` high-contrast dark ink.
  */
 object VeloxColors {
-    // Deep atmospheric canvas & Fluent Glass layered surfaces
-    val Obsidian = Color(0xFF070B14)
-    val GlassBase = Color(0xFF0E1626)
-    val GlassSheen = Color.White.copy(alpha = 0.065f)
-    val GlassElevatedSheen = Color.White.copy(alpha = 0.095f)
-    val GlassCardTranslucent = Color(0xCC0E1626)
+    // Deep Aether Glass canvas & layered surfaces
+    val Obsidian = Color(0xFF151518)
+    val GlassBase = Color(0xFF1C1C22)
+    val GlassSheen = Color(0xFFEBF2FF).copy(alpha = 0.062f)
+    val GlassElevatedSheen = Color(0xFFEBF2FF).copy(alpha = 0.095f)
+    val GlassCardTranslucent = Color(0xD91C1C22)
 
-    // Opaque-safe Fluent Glass surfaces (composited #0E1626 + 6.5% / 9.5% white sheen)
-    val GlassCard = Color(0xFF1A2232)
+    // Opaque-safe Aether Glass surfaces (composited #1C1C22 + 6.2% / 9.5% #EBF2FF sheen)
+    val GlassCard = Color(0xFF21222A)
     val SlateSurface = GlassCard
-    val SlateContainer = Color(0xFF131C2E)
-    val ElevatedSurface = Color(0xFF212B3D)
+    val SlateContainer = Color(0xFF1A1B20)
+    val ElevatedSurface = Color(0xFF23242B)
     val SlateElevated = ElevatedSurface
+    val InputSurface = Color(0xFF232327)
 
-    // Subtle 1dp borders & luminous top-highlight rim (White 18% -> 6%)
-    val GlassBorderTop = Color.White.copy(alpha = 0.18f)
-    val GlassBorderMid = Color.White.copy(alpha = 0.10f)
-    val GlassBorderBottom = Color.White.copy(alpha = 0.06f)
-    val SlateBorder = Color(0xFF25344E)
-    val SlateBorderSubtle = Color(0xFF1A273E)
-    val LuminousTopRim = Color(0xFF354A6D)
-    val GlassHighlight = Color.White.copy(alpha = 0.18f)
+    // Subtle 1dp borders & top specular rim (White 14% -> 6% -> 3%)
+    val GlassBorderTop = Color.White.copy(alpha = 0.14f)
+    val GlassBorderMid = Color.White.copy(alpha = 0.06f)
+    val GlassBorderBottom = Color.White.copy(alpha = 0.03f)
+    val SlateBorder = Color(0xFF2F313B)
+    val SlateBorderSubtle = Color(0xFF25262E)
+    val LuminousTopRim = Color.White.copy(alpha = 0.14f)
+    val GlassHighlight = Color.White.copy(alpha = 0.24f)
 
-    // Electric Cyan & Hyper Blue flagship accents
-    val Cyan = Color(0xFF00D4FF)
-    val HyperBlue = Color(0xFF2563EB)
-    val Sky = Color(0xFF0EA5E9)
-    val CyanDeep = Color(0xFF03121C)
-    val CyanContainer = Color(0xFF0B253A)
-    val CyanBorder = Color(0xFF1B5B82)
-    val CyanOnContainer = Color(0xFFC2F4FF)
-    val CyanGlow = Color(0x2E00D4FF)
+    // Aether Sky (#6EB5FF) & Vivid Blue (#0A84FF) flagship accents
+    val Cyan = Color(0xFF6EB5FF)
+    val HyperBlue = Color(0xFF0A84FF)
+    val Sky = Color(0xFF5CA6FA)
+    val CyanDeep = Color(0xFF101114)
+    val CyanContainer = Color(0xFF223044)
+    val CyanBorder = Color(0xFF6EB5FF).copy(alpha = 0.45f)
+    val CyanOnContainer = Color(0xFFEAF3FF)
+    val CyanGlow = Color(0xFF0A84FF).copy(alpha = 0.14f)
 
-    // Violet Mobile & Indigo accents
-    val Violet = Color(0xFF8B5CF6)
-    val VioletContainer = Color(0xFF1E173E)
-    val VioletBorder = Color(0xFF47378C)
-    val VioletOnContainer = Color(0xFFE3DCFE)
+    // Violet Mobile & Indigo Aether accents
+    val Violet = Color(0xFFBF5AF2)
+    val VioletContainer = Color(0xFF2D1E38)
+    val VioletBorder = Color(0xFFBF5AF2).copy(alpha = 0.42f)
+    val VioletOnContainer = Color(0xFFF3E2FF)
 
-    val Indigo = Color(0xFF818CF8)
-    val IndigoContainer = Color(0xFF181F40)
-    val IndigoBorder = Color(0xFF364282)
+    val Indigo = Color(0xFF5E5CE6)
+    val IndigoContainer = Color(0xFF20203A)
+    val IndigoBorder = Color(0xFF5E5CE6).copy(alpha = 0.42f)
 
-    // Typography hierarchy (WCAG AA+ on #070B14 & Fluent Glass surfaces)
-    val TextPrimary = Color(0xFFF5F8FD)
-    val TextSecondary = Color(0xFFA2B3CD)
-    val TextMuted = Color(0xFF8EA1BD)
+    // Typography hierarchy (WCAG AA+ on #151518 & Aether Glass surfaces)
+    val TextPrimary = Color(0xFFF5F5F7)
+    val TextSecondary = Color(0xFFA1A1A6)
+    val TextMuted = Color(0xFF8E8E93)
 
-    // Semantic status colors
-    val Emerald = Color(0xFF10B981)
-    val EmeraldGlow = Color(0x5210B981)
-    val EmeraldContainer = Color(0xFF092A21)
-    val EmeraldBorder = Color(0xFF17614E)
-    val EmeraldOnContainer = Color(0xFFD6FBEB)
+    // Apple / Aether semantic status colors
+    val Emerald = Color(0xFF32D74B)
+    val EmeraldGlow = Color(0xFF32D74B).copy(alpha = 0.34f)
+    val EmeraldContainer = Color(0xFF172C1E)
+    val EmeraldBorder = Color(0xFF32D74B).copy(alpha = 0.38f)
+    val EmeraldOnContainer = Color(0xFFD5FCE0)
 
-    val Amber = Color(0xFFF59E0B)
-    val AmberContainer = Color(0xFF2D2009)
-    val AmberBorder = Color(0xFF69490F)
+    val Amber = Color(0xFFFF9F0A)
+    val AmberContainer = Color(0xFF322514)
+    val AmberBorder = Color(0xFFFF9F0A).copy(alpha = 0.40f)
 
-    val Rose = Color(0xFFF43F5E)
-    val RoseContainer = Color(0xFF31121D)
-    val RoseBorder = Color(0xFF6E2238)
-    val RoseOnContainer = Color(0xFFFFD6DF)
+    val Rose = Color(0xFFFF453A)
+    val RoseContainer = Color(0xFF341B1C)
+    val RoseBorder = Color(0xFFFF453A).copy(alpha = 0.44f)
+    val RoseOnContainer = Color(0xFFFFD8D5)
 }
 
-/** Deep vertical Fluent Glass canvas gradient for root surfaces (#070B14). */
+/** Consistent Aether Glass card geometry (`20.dp` matching Windows `ui_d2d.rs`). */
+val AetherCardShape: RoundedCornerShape = RoundedCornerShape(20.dp)
+
+/** Consistent Aether Glass pill geometry (`999.dp` for search bar, CTAs, chips & segmented tabs). */
+val AetherPillShape: RoundedCornerShape = RoundedCornerShape(999.dp)
+
+/** Glass-blue active pill fill (`#6EB5FF` @ 22%) for selected tabs, segments & secondary pills. */
+val AetherActivePillFill: Color = Color(0xFF6EB5FF).copy(alpha = 0.22f)
+
+/** Glass-blue active pill border (`#6EB5FF` @ 48%) paired with [AetherActivePillFill]. */
+val AetherActivePillBorder: Color = Color(0xFF6EB5FF).copy(alpha = 0.48f)
+
+/**
+ * Continuous Aether Glass ambient backdrop: `#151518` base with soft top-left `#0A84FF` (`14% -> 0%`)
+ * and bottom-right `#5E5CE6` (`11% -> 0%`) radial blooms.
+ *
+ * Uses [drawWithCache] so radial brushes are allocated only when layout dimensions change (zero
+ * per-frame allocations, 0% idle overhead).
+ */
+fun Modifier.aetherGlassBackdrop(): Modifier = this
+    .background(VeloxColors.Obsidian)
+    .drawWithCache {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) {
+            return@drawWithCache onDrawBehind { }
+        }
+        val maxDim = maxOf(w, h)
+        val topLeftGlow = Brush.radialGradient(
+            colors = listOf(
+                VeloxColors.HyperBlue.copy(alpha = 0.14f),
+                VeloxColors.HyperBlue.copy(alpha = 0.04f),
+                Color.Transparent,
+            ),
+            center = Offset(x = w * 0.12f, y = h * 0.06f),
+            radius = (maxDim * 0.68f).coerceAtLeast(1f),
+        )
+        val bottomRightGlow = Brush.radialGradient(
+            colors = listOf(
+                VeloxColors.Indigo.copy(alpha = 0.11f),
+                VeloxColors.Indigo.copy(alpha = 0.03f),
+                Color.Transparent,
+            ),
+            center = Offset(x = w * 0.90f, y = h * 0.88f),
+            radius = (maxDim * 0.66f).coerceAtLeast(1f),
+        )
+        onDrawBehind {
+            drawRect(brush = topLeftGlow)
+            drawRect(brush = bottomRightGlow)
+        }
+    }
+
+/** Full-size container wrapping [content] over the continuous Aether Glass dual-radial backdrop. */
+@Composable
+fun AetherGlassBackground(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .aetherGlassBackdrop(),
+        content = content,
+    )
+}
+
+/** Deep vertical Aether Glass canvas gradient for root surfaces (`#151518`). */
 val ObsidianCanvasBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF070B14),
-        Color(0xFF0A1120),
-        Color(0xFF070B14),
+        Color(0xFF151518),
+        Color(0xFF17171C),
+        Color(0xFF151518),
     ),
 )
 
-/** Translucent Fluent Glass surface sheen (~6.5% white top-lit overlay on #0E1626). */
+/** Translucent Aether Glass card fill (`#EBF2FF` ~6.2% resting top-lit overlay). */
 val FluentGlassFillBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        Color.White.copy(alpha = 0.080f),
-        Color.White.copy(alpha = 0.065f),
-        Color.White.copy(alpha = 0.045f),
+        Color(0xFFEBF2FF).copy(alpha = 0.072f),
+        Color(0xFFEBF2FF).copy(alpha = 0.062f),
+        Color(0xFFEBF2FF).copy(alpha = 0.044f),
     ),
 )
 
-/** Elevated Fluent Glass surface sheen (~9.5% white top-lit overlay on #0E1626). */
+/** Elevated Aether Glass surface fill (`#EBF2FF` ~9.5% top-lit overlay for hover/modals/active). */
 val FluentGlassElevatedFillBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        Color.White.copy(alpha = 0.115f),
-        Color.White.copy(alpha = 0.095f),
-        Color.White.copy(alpha = 0.070f),
+        Color(0xFFEBF2FF).copy(alpha = 0.112f),
+        Color(0xFFEBF2FF).copy(alpha = 0.095f),
+        Color(0xFFEBF2FF).copy(alpha = 0.072f),
     ),
 )
 
-/** Flagship Electric Cyan -> Hyper Blue gradient for primary thumb CTAs. */
-val VeloxCtaGradient: Brush = Brush.horizontalGradient(
+/** Soft Aether Sky (`#6EB5FF -> #5CA6FA`) gradient for primary pill CTAs with `#101114` ink. */
+val VeloxCtaGradient: Brush = Brush.verticalGradient(
     colors = listOf(
         VeloxColors.Cyan,
-        VeloxColors.HyperBlue,
+        VeloxColors.Sky,
     ),
 )
 
 /** Disabled state gradient matching CTA geometry without visual jump. */
-val VeloxCtaDisabledGradient: Brush = Brush.horizontalGradient(
+val VeloxCtaDisabledGradient: Brush = Brush.verticalGradient(
     colors = listOf(
-        VeloxColors.Cyan.copy(alpha = 0.42f),
-        VeloxColors.HyperBlue.copy(alpha = 0.42f),
+        VeloxColors.Cyan.copy(alpha = 0.38f),
+        VeloxColors.Sky.copy(alpha = 0.38f),
     ),
 )
 
-/** Subtle 1dp Fluent Glass border with luminous top highlight (White 18% -> 6%). */
+/** Subtle 1dp Aether Glass border with top specular rim (`White 14% -> 6% -> 3%`). */
 val GlassCardBorderBrush: Brush = Brush.verticalGradient(
     colors = listOf(
         VeloxColors.GlassBorderTop,
@@ -132,28 +213,28 @@ val GlassCardBorderBrush: Brush = Brush.verticalGradient(
     ),
 )
 
-/** Active / online Fluent Glass border with soft cyan-white top-rim sheen. */
+/** Active / online Aether Glass border with soft Aether Sky specular rim (`#6EB5FF` @ 45%). */
 val GlassCardBorderActiveBrush: Brush = Brush.verticalGradient(
     colors = listOf(
-        VeloxColors.Cyan.copy(alpha = 0.52f),
-        Color.White.copy(alpha = 0.16f),
-        VeloxColors.Cyan.copy(alpha = 0.16f),
+        VeloxColors.Cyan.copy(alpha = 0.45f),
+        Color.White.copy(alpha = 0.12f),
+        VeloxColors.Cyan.copy(alpha = 0.14f),
     ),
 )
 
-/** Luminous glass medallion gradient for Desktop / PC devices. */
+/** Luminous glass medallion gradient for Desktop / PC devices (`#0A84FF -> #5E5CE6`). */
 val DesktopIconGradient: Brush = Brush.linearGradient(
     colors = listOf(
-        VeloxColors.Cyan.copy(alpha = 0.24f),
-        VeloxColors.HyperBlue.copy(alpha = 0.22f),
+        VeloxColors.HyperBlue.copy(alpha = 0.24f),
+        VeloxColors.Indigo.copy(alpha = 0.22f),
     ),
 )
 
-/** Luminous glass medallion gradient for Mobile / Android devices. */
+/** Luminous glass medallion gradient for Mobile / Android devices (`#BF5AF2 -> #5E5CE6`). */
 val MobileIconGradient: Brush = Brush.linearGradient(
     colors = listOf(
-        VeloxColors.Violet.copy(alpha = 0.28f),
-        VeloxColors.HyperBlue.copy(alpha = 0.18f),
+        VeloxColors.Violet.copy(alpha = 0.24f),
+        VeloxColors.Indigo.copy(alpha = 0.22f),
     ),
 )
 
@@ -167,7 +248,7 @@ private val VeloxDarkColorScheme = darkColorScheme(
     secondaryContainer = VeloxColors.ElevatedSurface,
     onSecondaryContainer = VeloxColors.TextPrimary,
     tertiary = VeloxColors.Emerald,
-    onTertiary = VeloxColors.Obsidian,
+    onTertiary = VeloxColors.CyanDeep,
     tertiaryContainer = VeloxColors.EmeraldContainer,
     onTertiaryContainer = VeloxColors.EmeraldOnContainer,
     background = VeloxColors.Obsidian,
@@ -182,7 +263,7 @@ private val VeloxDarkColorScheme = darkColorScheme(
     outline = VeloxColors.SlateBorder,
     outlineVariant = VeloxColors.SlateBorderSubtle,
     error = VeloxColors.Rose,
-    onError = Color(0xFF2A090D),
+    onError = VeloxColors.CyanDeep,
     errorContainer = VeloxColors.RoseContainer,
     onErrorContainer = VeloxColors.RoseOnContainer,
 )

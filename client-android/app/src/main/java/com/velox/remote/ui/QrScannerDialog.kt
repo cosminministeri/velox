@@ -117,6 +117,9 @@ import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import com.velox.remote.i18n.tr
+import com.velox.remote.ui.theme.AetherActivePillBorder
+import com.velox.remote.ui.theme.AetherCardShape
+import com.velox.remote.ui.theme.AetherPillShape
 import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
@@ -350,8 +353,8 @@ fun QrScannerDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = VeloxColors.GlassBase.copy(alpha = 0.82f),
+                    shape = AetherPillShape,
+                    color = VeloxColors.GlassBase.copy(alpha = 0.84f),
                     border = BorderStroke(1.dp, GlassCardBorderBrush),
                 ) {
                     Text(
@@ -380,7 +383,7 @@ fun QrScannerDialog(
                             targetValue = if (flashEnabled) {
                                 VeloxColors.CyanContainer.copy(alpha = 0.90f)
                             } else {
-                                VeloxColors.GlassBase.copy(alpha = 0.82f)
+                                VeloxColors.GlassBase.copy(alpha = 0.84f)
                             },
                             animationSpec = tween(durationMillis = 160),
                             label = "qr_flash_bg",
@@ -400,12 +403,13 @@ fun QrScannerDialog(
                                 .heightIn(min = 48.dp)
                                 .widthIn(min = 48.dp)
                                 .semantics { contentDescription = torchDesc },
-                            shape = RoundedCornerShape(24.dp),
+                            shape = AetherPillShape,
                             color = flashBg,
-                            border = BorderStroke(
-                                width = 1.dp,
-                                brush = if (flashEnabled) GlassCardBorderActiveBrush else GlassCardBorderBrush,
-                            ),
+                            border = if (flashEnabled) {
+                                BorderStroke(1.dp, AetherActivePillBorder)
+                            } else {
+                                BorderStroke(1.dp, GlassCardBorderBrush)
+                            },
                         ) {
                             Box(
                                 modifier = Modifier
@@ -434,8 +438,8 @@ fun QrScannerDialog(
                             .heightIn(min = 48.dp)
                             .widthIn(min = 48.dp)
                             .semantics { contentDescription = closeScannerDesc },
-                        shape = RoundedCornerShape(24.dp),
-                        color = VeloxColors.GlassBase.copy(alpha = 0.84f),
+                        shape = AetherPillShape,
+                        color = VeloxColors.GlassBase.copy(alpha = 0.86f),
                         border = BorderStroke(1.dp, GlassCardBorderBrush),
                     ) {
                         Box(
@@ -477,7 +481,7 @@ fun QrScannerDialog(
                         exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(22.dp),
                             color = VeloxColors.AmberContainer.copy(alpha = 0.94f),
                             border = BorderStroke(1.dp, VeloxColors.AmberBorder),
                         ) {
@@ -492,8 +496,8 @@ fun QrScannerDialog(
                     }
 
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = VeloxColors.GlassBase.copy(alpha = 0.84f),
+                        shape = RoundedCornerShape(22.dp),
+                        color = VeloxColors.GlassBase.copy(alpha = 0.86f),
                         border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
                     ) {
                         Text(
@@ -589,7 +593,7 @@ private fun QrViewfinderOverlay(modifier: Modifier = Modifier) {
             val top = (size.height - sidePx) * 0.5f
             val right = left + sidePx
             val bottom = top + sidePx
-            val radiusPx = 18.dp.toPx()
+            val radiusPx = 20.dp.toPx()
 
             // Translucent dark backdrop
             drawRect(color = Color.Black.copy(alpha = 0.58f))
@@ -664,8 +668,8 @@ private fun ScannerFallbackCard(
             .padding(24.dp)
             .fillMaxWidth()
             .widthIn(max = 400.dp),
-        shape = RoundedCornerShape(22.dp),
-        color = VeloxColors.GlassBase.copy(alpha = 0.90f),
+        shape = AetherCardShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, GlassCardBorderBrush),
     ) {
         Column(
@@ -694,7 +698,7 @@ private fun ScannerFallbackCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(13.dp),
+                    shape = AetherPillShape,
                     border = BorderStroke(1.dp, VeloxColors.GlassBorderTop),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -713,9 +717,9 @@ private fun ScannerFallbackCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(AetherPillShape)
                         .background(VeloxCtaGradient)
-                        .border(1.dp, VeloxColors.GlassHighlight, RoundedCornerShape(13.dp))
+                        .border(1.dp, VeloxColors.GlassHighlight, AetherPillShape)
                         .clickable(role = Role.Button, onClick = onPrimaryClick)
                         .padding(horizontal = 12.dp, vertical = 12.dp),
                     contentAlignment = Alignment.Center,
