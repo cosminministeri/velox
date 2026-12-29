@@ -30,6 +30,23 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         }
 
         // Guest access levels & status labels
+        "Rinomina" => "Rename",
+        "Rimuovi" => "Remove",
+        "Accendi (WoL)" => "Wake (WoL)",
+        "Disconnetti" => "Disconnect",
+        "Rinomina dispositivo" => "Rename device",
+        "Rinomina dispositivo — Velox" => "Rename device — Velox",
+        "Scegli un nome per riconoscere questo dispositivo" => {
+            "Choose a name to recognize this device"
+        }
+        "Max 32 caratteri · lascia vuoto per usare il nome di Windows." => {
+            "Max 32 characters · leave empty to use the Windows PC name."
+        }
+        "Max 32 caratteri · visibile solo su questo dispositivo." => {
+            "Max 32 characters · visible only on this device."
+        }
+        "Inserisci un nome valido." => "Enter a valid name.",
+        "Dispositivo non trovato." => "Device not found.",
         "Libero" => "Unattended",
         "Conferma" => "Ask approval",
         "Solo vista" => "View only",

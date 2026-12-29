@@ -1,17 +1,17 @@
 //! Hardware-accelerated Direct2D + DirectWrite UI renderer for Velox Desktop (`Velox.exe`).
 //!
-//! **"Aether Glass" Edition** (`1020 × 650` DIP default, resizable min `860 × 560` DIP):
+//! **"Aether Glass × Parsec Grid" Edition** (`1020 × 650` DIP default, resizable min `860 × 560` DIP):
 //! - Integrated custom frameless titlebar (`TITLEBAR_H = 40 DIP`) with native Windows 11 window
 //!   controls (`—`, `□`, `×` with `#C42B1C` hover) and seamless continuous Aether Glass canvas
-//!   (`#151518` base + `#0A84FF` top-left & `#5E5CE6` bottom-right soft radial blooms).
-//! - Unified continuous sidebar (`SIDEBAR_W = 220 DIP`, `1px` `rgba(255,255,255,0.07)` hairline)
-//!   with scrollable Device Tiles featuring vector PC/Phone silhouettes, `+ Aggiungi dispositivo`,
-//!   and extensible bottom navigation (`Panoramica`, `Condividi / QR`, `Impostazioni`).
-//! - Hero Card `"PC ↔ Dispositivo"` (`radius: 20px`) with vector silhouettes, animated P2P pulse
-//!   line (active ONLY while connected and visible — 0% CPU when idle!), pill actions, and
-//!   3-row Quick Controls card (`Visibilità PC` `38×22` switch, `Qualità streaming` segmented
-//!   `Fluido`/`Bilanciato`/`Nitido`, `Il tuo Tag` + `Copia Tag`/`Mostra QR`).
-//! - Dedicated `Condividi / QR` stage, responsive Aether Glass Settings with `▸ Avanzate`,
+//!   (`#151518` base + `#0A84FF` 12% top-left & `#5E5CE6` 9% bottom-right soft radial blooms).
+//! - Ultra-slim navigation-only sidebar (`SIDEBAR_W = 204 DIP`, `1px` `rgba(255,255,255,0.07)` hairline)
+//!   with Logo, clickable `Online` / `Invisibile` toggle pill, and 3 nav pills (`Dispositivi`,
+//!   `Condividi questo PC`, `Impostazioni`). Zero device list in sidebar -> zero double selection.
+//! - Parsec-style Home `"I miei dispositivi"`: full-width protagonist search pill + responsive
+//!   2–3 column Aether Glass device grid (`radius: 20px`, `rgba(235,242,255,0.062)`, `1px` top
+//!   specular rim, 1 primary `#6EB5FF` pill CTA + subtle `⋮` menu) + dashed `+ Aggiungi dispositivo`.
+//! - Clean `Condividi questo PC` stage (QR + Quick Access Code hero + quiet PC/Tag footer),
+//!   `Impostazioni` with `Qualità streaming` in `Generale` and collapsible `▸ Avanzate`,
 //!   centered In-App Approval Modal, and 6 standalone Direct2D dialogs.
 
 #![cfg(windows)]
@@ -69,25 +69,23 @@ pub const TITLEBAR_H: f32 = 40.0;
 pub const WIN_CTRL_W: f32 = 46.0;
 pub const WIN_CTRL_H: f32 = 36.0;
 
-pub const SIDEBAR_W: f32 = 220.0;
+pub const SIDEBAR_W: f32 = 204.0;
 pub const SIDEBAR_PAD_X: f32 = 14.0;
-pub const SIDEBAR_INNER_W: f32 = 192.0;
-pub const SIDEBAR_LIST_TOP: f32 = 96.0;
-pub const SIDEBAR_TILE_H: f32 = 64.0;
-pub const SIDEBAR_TILE_GAP: f32 = 8.0;
-pub const SIDEBAR_ADD_BTN_H: f32 = 36.0;
-pub const SIDEBAR_NAV_H: f32 = 36.0;
-pub const SIDEBAR_NAV_GAP: f32 = 4.0;
+pub const SIDEBAR_INNER_W: f32 = 176.0;
+pub const SIDEBAR_NAV_H: f32 = 40.0;
+pub const SIDEBAR_NAV_GAP: f32 = 6.0;
 
 pub const STAGE_PAD_X: f32 = 28.0;
-pub const STAGE_HEADER_TOP: f32 = 44.0;
-pub const STAGE_CONTENT_TOP: f32 = 112.0;
+pub const STAGE_HEADER_TOP: f32 = 38.0;
+pub const HOME_SEARCH_Y: f32 = 98.0;
+pub const HOME_SEARCH_H: f32 = 44.0;
+pub const HOME_GRID_TOP: f32 = 158.0;
+pub const STAGE_CONTENT_TOP: f32 = 108.0;
 
-pub const HERO_CARD_H: f32 = 238.0;
-pub const HERO_TOP_H: f32 = 164.0;
-pub const HERO_QUICK_GAP: f32 = 14.0;
-pub const QUICK_ROW_H: f32 = 46.0;
-pub const QUICK_CARD_H: f32 = QUICK_ROW_H * 3.0;
+pub const HOME_ACTIVE_BAR_H: f32 = 52.0;
+pub const HOME_ACTIVE_BAR_GAP: f32 = 14.0;
+pub const GRID_CARD_H: f32 = 174.0;
+pub const GRID_GAP: f32 = 18.0;
 
 const TAG_CTA_BANNER_H: f32 = 64.0;
 const TAG_CTA_BANNER_GAP: f32 = 12.0;
@@ -98,15 +96,15 @@ const CLOUD_RESULT_ROW_H: f32 = 62.0;
 const CLOUD_RESULT_ROW_GAP: f32 = 8.0;
 
 // Settings section vertical metrics
-const SETTINGS_GENERAL_ROW_H: f32 = 50.0;
-const SETTINGS_GENERAL_ROW_COUNT: usize = 6;
+const SETTINGS_GENERAL_ROW_H: f32 = 48.0;
+const SETTINGS_GENERAL_ROW_COUNT: usize = 7;
 const SETTINGS_GENERAL_CARD_H: f32 =
     34.0 + (SETTINGS_GENERAL_ROW_COUNT as f32) * SETTINGS_GENERAL_ROW_H + 10.0;
 const SETTINGS_ADV_TOGGLE_Y: f32 = SETTINGS_GENERAL_CARD_H + 14.0;
 const SETTINGS_ADV_TOGGLE_H: f32 = 48.0;
 const SETTINGS_VIDEO_CARD_Y: f32 = SETTINGS_ADV_TOGGLE_Y + SETTINGS_ADV_TOGGLE_H + 12.0;
 const SETTINGS_VIDEO_ROW_H: f32 = 46.0;
-const SETTINGS_VIDEO_ROW_COUNT: usize = 17;
+const SETTINGS_VIDEO_ROW_COUNT: usize = 16;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
@@ -152,11 +150,11 @@ struct SidebarNavSpec {
 const SIDEBAR_NAV_ITEMS: [SidebarNavSpec; 3] = [
     SidebarNavSpec {
         view: NavView::Home,
-        label_it: "Panoramica",
+        label_it: "Dispositivi",
     },
     SidebarNavSpec {
         view: NavView::Share,
-        label_it: "Condividi / QR",
+        label_it: "Condividi questo PC",
     },
     SidebarNavSpec {
         view: NavView::Settings,
@@ -189,235 +187,105 @@ pub fn stage_content_bounds(canvas_w: f32) -> (f32, f32) {
     (sx, sw)
 }
 
-/// Scrollable viewport for `NavView::Home` stage content (`y: 112..canvas_h - 30`).
+/// Scrollable viewport for `NavView::Home` device grid (`y: 158..canvas_h - 28`).
 pub fn home_stage_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
     let (sx, sw) = stage_content_bounds(canvas_w);
-    DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 30.0).max(320.0))
+    DipRect::new(sx, HOME_GRID_TOP, sw, (canvas_h - HOME_GRID_TOP - 28.0).max(280.0))
 }
 
-/// Scrollable viewport for `NavView::Settings` stage content (`y: 112..canvas_h - 16`).
+/// Scrollable viewport for `NavView::Settings` stage content (`y: 108..canvas_h - 16`).
 pub fn settings_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
     let (sx, sw) = stage_content_bounds(canvas_w);
     DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 16.0).max(320.0))
 }
 
-/// Discrete circular refresh button (`36 × 36`) at the right of the Home stage header.
+/// Responsive Parsec-style grid column count (2 columns at standard widths, 3 at wide viewports).
+pub fn compute_grid_cols(stage_w: f32) -> usize {
+    if stage_w >= 820.0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Circular Refresh pill (`44 × 44`, `radius: 22`) aligned to the right of the protagonist search bar.
 pub fn search_refresh_rect(canvas_w: f32) -> DipRect {
     let (sx, sw) = stage_content_bounds(canvas_w);
-    DipRect::new(sx + sw - 36.0, 52.0, 36.0, 36.0)
+    DipRect::new(sx + sw - HOME_SEARCH_H, HOME_SEARCH_Y, HOME_SEARCH_H, HOME_SEARCH_H)
 }
 
-/// Compact search pill (`230 DIP` → `300 DIP` expanded, `36 DIP` tall) next to `↻`.
-pub fn search_box_rect(canvas_w: f32, expand_t: f32) -> DipRect {
+/// Full-width protagonist Search Pill (`h: 44 DIP`, `radius: 22`) across the top of `Dispositivi`.
+pub fn search_box_rect(canvas_w: f32) -> DipRect {
+    let (sx, _) = stage_content_bounds(canvas_w);
     let ref_rc = search_refresh_rect(canvas_w);
-    let w = lerp_f32(230.0, 300.0, expand_t.clamp(0.0, 1.0));
-    DipRect::new(ref_rc.x - 8.0 - w, 52.0, w, 36.0)
+    let w = (ref_rc.x - 10.0 - sx).max(240.0);
+    DipRect::new(sx, HOME_SEARCH_Y, w, HOME_SEARCH_H)
 }
 
-/// Clear (`×`) button inside the search pill when query is non-empty.
-pub fn search_clear_rect(canvas_w: f32, expand_t: f32) -> DipRect {
-    let s_rc = search_box_rect(canvas_w, expand_t);
-    DipRect::new(s_rc.x + s_rc.w - 30.0, s_rc.y + 6.0, 24.0, 24.0)
+/// Clear (`×`) button inside the protagonist search pill when query is non-empty.
+pub fn search_clear_rect(canvas_w: f32) -> DipRect {
+    let s_rc = search_box_rect(canvas_w);
+    DipRect::new(s_rc.x + s_rc.w - 36.0, s_rc.y + (s_rc.h - 26.0) * 0.5, 26.0, 26.0)
 }
 
-/// Inner DIP box for the single native Win32 dark `EDIT` control inside the Home search pill.
-pub fn search_edit_box_dip(
-    canvas_w: f32,
-    expand_t: f32,
-    has_query: bool,
-) -> (i32, i32, i32, i32) {
-    let s_rc = search_box_rect(canvas_w, expand_t);
-    let right_pad = if has_query { 34.0 } else { 14.0 };
-    let ex = (s_rc.x + 28.0).round() as i32;
-    let ey = (s_rc.y + 4.0).round() as i32;
-    let ew = ((s_rc.w - 28.0 - right_pad).round() as i32).max(80);
-    let eh = (s_rc.h - 8.0).round() as i32;
+/// Inner DIP box for the single native Win32 dark `EDIT` control inside the protagonist search pill.
+pub fn search_edit_box_dip(canvas_w: f32, has_query: bool) -> (i32, i32, i32, i32) {
+    let s_rc = search_box_rect(canvas_w);
+    let right_pad = if has_query { 40.0 } else { 18.0 };
+    let ex = (s_rc.x + 38.0).round() as i32;
+    let ey = (s_rc.y + 11.0).round() as i32;
+    let ew = ((s_rc.w - 38.0 - right_pad).round() as i32).max(120);
+    let eh = 22;
     (ex, ey, ew, eh)
 }
 
-/// Single-source-of-truth geometry for the left Sidebar (`220 DIP` wide).
+/// Single-source-of-truth geometry for the ultra-slim Navigation-Only Sidebar (`204 DIP`).
 pub struct SidebarLayout {
     pub icon: DipRect,
     pub brand_title: DipRect,
     pub status_pill: DipRect,
-    pub list_viewport: DipRect,
-    pub add_btn: DipRect,
     pub nav_divider_y: f32,
-    pub update_badge: Option<DipRect>,
     pub nav_items: [DipRect; 3],
+    pub update_badge: Option<DipRect>,
+    pub footer_rect: DipRect,
 }
 
 pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarLayout {
-    let nav2_y = canvas_h - 14.0 - SIDEBAR_NAV_H;
-    let nav1_y = nav2_y - (SIDEBAR_NAV_H + SIDEBAR_NAV_GAP);
-    let nav0_y = nav1_y - (SIDEBAR_NAV_H + SIDEBAR_NAV_GAP);
-
-    let (update_badge, nav_top) = if has_update_badge {
-        let upd_rc = DipRect::new(SIDEBAR_PAD_X, nav0_y - 42.0, SIDEBAR_INNER_W, 34.0);
-        (Some(upd_rc), upd_rc.y - 8.0)
-    } else {
-        (None, nav0_y - 8.0)
-    };
-
-    let add_btn = DipRect::new(
+    let nav_start_y = 114.0;
+    let nav0 = DipRect::new(SIDEBAR_PAD_X, nav_start_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let nav1 = DipRect::new(
         SIDEBAR_PAD_X,
-        nav_top - SIDEBAR_ADD_BTN_H - 8.0,
+        nav0.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
         SIDEBAR_INNER_W,
-        SIDEBAR_ADD_BTN_H,
+        SIDEBAR_NAV_H,
     );
-    let list_h = (add_btn.y - 8.0 - SIDEBAR_LIST_TOP).max(72.0);
+    let nav2 = DipRect::new(
+        SIDEBAR_PAD_X,
+        nav1.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
+        SIDEBAR_INNER_W,
+        SIDEBAR_NAV_H,
+    );
+
+    let footer_rect = DipRect::new(SIDEBAR_PAD_X, canvas_h - 34.0, SIDEBAR_INNER_W, 20.0);
+    let update_badge = if has_update_badge {
+        Some(DipRect::new(
+            SIDEBAR_PAD_X,
+            footer_rect.y - 44.0,
+            SIDEBAR_INNER_W,
+            34.0,
+        ))
+    } else {
+        None
+    };
 
     SidebarLayout {
         icon: DipRect::new(16.0, 16.0, 32.0, 32.0),
-        brand_title: DipRect::new(58.0, 16.0, 146.0, 32.0),
-        status_pill: DipRect::new(SIDEBAR_PAD_X, 56.0, SIDEBAR_INNER_W, 28.0),
-        list_viewport: DipRect::new(SIDEBAR_PAD_X, SIDEBAR_LIST_TOP, SIDEBAR_INNER_W, list_h),
-        add_btn,
-        nav_divider_y: nav_top,
+        brand_title: DipRect::new(56.0, 16.0, 134.0, 32.0),
+        status_pill: DipRect::new(SIDEBAR_PAD_X, 58.0, SIDEBAR_INNER_W, 30.0),
+        nav_divider_y: 100.0,
+        nav_items: [nav0, nav1, nav2],
         update_badge,
-        nav_items: [
-            DipRect::new(SIDEBAR_PAD_X, nav0_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H),
-            DipRect::new(SIDEBAR_PAD_X, nav1_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H),
-            DipRect::new(SIDEBAR_PAD_X, nav2_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H),
-        ],
-    }
-}
-
-/// Computes maximum vertical scroll offset in DIPs for the Sidebar Device Tiles list.
-pub fn compute_sidebar_max_scroll(
-    card_count: usize,
-    canvas_h: f32,
-    has_update_badge: bool,
-) -> f32 {
-    if card_count == 0 {
-        return 0.0;
-    }
-    let lay = compute_sidebar_layout(canvas_h, has_update_badge);
-    let total_h = (card_count as f32) * SIDEBAR_TILE_H
-        + (card_count.saturating_sub(1) as f32) * SIDEBAR_TILE_GAP;
-    (total_h - lay.list_viewport.h).max(0.0)
-}
-
-/// Geometry of the Hero Card `"PC ↔ Dispositivo"`.
-struct HeroCardLayout {
-    card: DipRect,
-    divider_y: f32,
-    left_cx: f32,
-    right_cx: f32,
-    line_y: f32,
-    line_x0: f32,
-    line_x1: f32,
-    center_pill: DipRect,
-    this_pc_name: DipRect,
-    this_pc_sub: DipRect,
-    target_name: DipRect,
-    target_sub: DipRect,
-    action_y: f32,
-    action_h: f32,
-}
-
-fn compute_hero_card_layout(x: f32, y: f32, w: f32) -> HeroCardLayout {
-    let card = DipRect::new(x, y, w, HERO_CARD_H);
-    let divider_y = card.y + HERO_TOP_H;
-    let left_cx = card.x + card.w * 0.21;
-    let right_cx = card.x + card.w * 0.79;
-    let line_y = card.y + 56.0;
-    let line_x0 = left_cx + 60.0;
-    let line_x1 = right_cx - 60.0;
-    let pill_w = 116.0;
-    let pill_h = 26.0;
-    let mid_x = (line_x0 + line_x1) * 0.5;
-    let name_w = (card.w * 0.36).clamp(150.0, 236.0);
-    let action_h = 38.0;
-    let action_y = divider_y + ((HERO_CARD_H - HERO_TOP_H) - action_h) * 0.5;
-
-    HeroCardLayout {
-        card,
-        divider_y,
-        left_cx,
-        right_cx,
-        line_y,
-        line_x0,
-        line_x1,
-        center_pill: DipRect::new(mid_x - pill_w * 0.5, line_y - pill_h * 0.5, pill_w, pill_h),
-        this_pc_name: DipRect::new(left_cx - name_w * 0.5, card.y + 100.0, name_w, 26.0),
-        this_pc_sub: DipRect::new(left_cx - name_w * 0.5, card.y + 128.0, name_w, 18.0),
-        target_name: DipRect::new(right_cx - name_w * 0.5, card.y + 100.0, name_w, 26.0),
-        target_sub: DipRect::new(right_cx - name_w * 0.5, card.y + 128.0, name_w, 18.0),
-        action_y,
-        action_h,
-    }
-}
-
-/// Geometry of the 3-row Quick Controls Card beneath the Hero Card.
-struct QuickControlsLayout {
-    card: DipRect,
-    rows: [DipRect; 3],
-    visibility_switch: DipRect,
-    quality_track: DipRect,
-    quality_pills: [DipRect; 3],
-    tag_title: DipRect,
-    tag_value: DipRect,
-    btn_copy_tag: DipRect,
-    btn_show_qr: DipRect,
-}
-
-fn compute_quick_controls_layout(x: f32, y: f32, w: f32) -> QuickControlsLayout {
-    let card = DipRect::new(x, y, w, QUICK_CARD_H);
-    let row0 = DipRect::new(x, y, w, QUICK_ROW_H);
-    let row1 = DipRect::new(x, y + QUICK_ROW_H, w, QUICK_ROW_H);
-    let row2 = DipRect::new(x, y + QUICK_ROW_H * 2.0, w, QUICK_ROW_H);
-
-    // Row 0: 38 × 22 rounded switch
-    let visibility_switch = DipRect::new(
-        card.x + card.w - 18.0 - 38.0,
-        row0.y + (QUICK_ROW_H - 22.0) * 0.5,
-        38.0,
-        22.0,
-    );
-
-    // Row 1: 3-way segmented control (`Fluido` / `Bilanciato` / `Nitido`)
-    let track_w = (card.w * 0.42).clamp(246.0, 276.0);
-    let quality_track = DipRect::new(
-        card.x + card.w - 18.0 - track_w,
-        row1.y + (QUICK_ROW_H - 30.0) * 0.5,
-        track_w,
-        30.0,
-    );
-    let segs = split_pill_rects(quality_track, &[1.0, 1.15, 1.0]);
-    let quality_pills = [segs[0], segs[1], segs[2]];
-
-    // Row 2: Tag + 2 compact pills (`Copia Tag`, `Mostra QR`)
-    let btn_show_qr = DipRect::new(
-        card.x + card.w - 18.0 - 96.0,
-        row2.y + (QUICK_ROW_H - 28.0) * 0.5,
-        96.0,
-        28.0,
-    );
-    let btn_copy_tag = DipRect::new(
-        btn_show_qr.x - 8.0 - 96.0,
-        row2.y + (QUICK_ROW_H - 28.0) * 0.5,
-        96.0,
-        28.0,
-    );
-    let tag_title = DipRect::new(card.x + 18.0, row2.y, 92.0, QUICK_ROW_H);
-    let tag_value = DipRect::new(
-        card.x + 114.0,
-        row2.y,
-        (btn_copy_tag.x - (card.x + 124.0)).max(80.0),
-        QUICK_ROW_H,
-    );
-
-    QuickControlsLayout {
-        card,
-        rows: [row0, row1, row2],
-        visibility_switch,
-        quality_track,
-        quality_pills,
-        tag_title,
-        tag_value,
-        btn_copy_tag,
-        btn_show_qr,
+        footer_rect,
     }
 }
 
@@ -541,21 +409,38 @@ fn install_virtual_display_btn_rect(vp_x: f32, vp_w: f32, net_card_y: f32) -> Di
     DipRect::new(vp_x + vp_w - 220.0, row_y + 11.0, 204.0, 32.0)
 }
 
-/// Parameters describing dynamic vertical sections inside the Home stage viewport.
+/// Parameters describing dynamic vertical sections inside the Home Parsec-grid viewport.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HomeScrollMetrics {
     pub canvas_w: f32,
     pub canvas_h: f32,
+    pub has_active_session: bool,
     pub has_universal_cta: bool,
     pub pending_friend_count: usize,
     pub cloud_search_count: usize,
     pub cloud_search_loading: bool,
     pub has_tag_cta: bool,
+    pub card_count: usize,
+    pub has_search_empty_notice: bool,
 }
 
-/// Computes maximum vertical scroll offset in DIPs for the Home stage viewport.
+/// Computes maximum vertical scroll offset in DIPs for the Home Parsec-grid viewport.
 pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
+    let cw = if m.canvas_w > 1.0 {
+        m.canvas_w
+    } else {
+        DASHBOARD_W as f32
+    };
+    let ch = if m.canvas_h > 1.0 {
+        m.canvas_h
+    } else {
+        DASHBOARD_H as f32
+    };
+    let vp = home_stage_viewport(cw, ch);
     let mut total_h = 0.0_f32;
+    if m.has_active_session {
+        total_h += HOME_ACTIVE_BAR_H + HOME_ACTIVE_BAR_GAP;
+    }
     if m.has_universal_cta {
         total_h += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
     }
@@ -576,20 +461,18 @@ pub fn compute_home_max_scroll(m: HomeScrollMetrics) -> f32 {
     if m.has_tag_cta {
         total_h += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
     }
-    total_h += HERO_CARD_H + HERO_QUICK_GAP + QUICK_CARD_H;
+    if m.has_search_empty_notice {
+        total_h += 54.0 + 12.0;
+    }
+    // Grid tiles = all matching device cards + 1 dashed `+ Aggiungi dispositivo` tile
+    let total_tiles = m.card_count.saturating_add(1);
+    let cols = compute_grid_cols(vp.w);
+    let rows = total_tiles.div_ceil(cols);
+    if rows > 0 {
+        total_h += (rows as f32) * GRID_CARD_H + (rows.saturating_sub(1) as f32) * GRID_GAP + 8.0;
+    }
 
-    let cw = if m.canvas_w > 1.0 {
-        m.canvas_w
-    } else {
-        DASHBOARD_W as f32
-    };
-    let ch = if m.canvas_h > 1.0 {
-        m.canvas_h
-    } else {
-        DASHBOARD_H as f32
-    };
-    let viewport_h = home_stage_viewport(cw, ch).h.max(1.0);
-    (total_h - viewport_h).max(0.0)
+    (total_h - vp.h.max(1.0)).max(0.0)
 }
 
 /// Computes maximum vertical scroll offset in DIPs for the Settings stage viewport.
@@ -654,24 +537,24 @@ fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     }
 }
 
-// Continuous Aether Glass background (`#151518`) & soft radial accents (`#0A84FF` / `#5E5CE6`)
+// Continuous Aether Glass background (`#151518`) & soft radial accents (`#0A84FF` 14% / `#5E5CE6` 11%)
 const C_AETHER_BASE_OPAQUE: D2D1_COLOR_F = rgb(0x15, 0x15, 0x18);
-const C_AETHER_BASE_GLASS: D2D1_COLOR_F = rgba(0x15, 0x15, 0x18, 0.94);
-const C_GLOW_BLUE_INNER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.13);
+const C_AETHER_BASE_GLASS: D2D1_COLOR_F = rgba(0x15, 0x15, 0x18, 0.88);
+const C_GLOW_BLUE_INNER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.14);
 const C_GLOW_BLUE_OUTER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.0);
-const C_GLOW_INDIGO_INNER: D2D1_COLOR_F = rgba(0x5E, 0x5C, 0xE6, 0.09);
+const C_GLOW_INDIGO_INNER: D2D1_COLOR_F = rgba(0x5E, 0x5C, 0xE6, 0.11);
 const C_GLOW_INDIGO_OUTER: D2D1_COLOR_F = rgba(0x5E, 0x5C, 0xE6, 0.0);
 
 const C_HAIRLINE: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.07);
 const C_ROW_DIVIDER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.06);
 
-// Sidebar device tiles & nav surfaces
+// Nav pills & subtle control surfaces
 const C_TILE_REST: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.06);
 const C_TILE_HOVER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.095);
 const C_TILE_BORDER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.08);
-const C_TILE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.13);
-const C_TILE_SELECTED: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.20);
-const C_TILE_SELECTED_BORDER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.50);
+const C_TILE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.14);
+const C_TILE_SELECTED: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.18);
+const C_TILE_SELECTED_BORDER: D2D1_COLOR_F = rgba(0x6E, 0xB5, 0xFF, 0.34);
 
 // Stage Aether Glass cards (`rgba(235, 242, 255, 0.062)`)
 const C_STAGE_CARD_FILL: D2D1_COLOR_F = rgba(0xEB, 0xF2, 0xFF, 0.062);
@@ -736,7 +619,6 @@ const ANIM_DUR_HOVER: Duration = Duration::from_millis(150);
 const ANIM_DUR_PRESS: Duration = Duration::from_millis(150);
 const ANIM_DUR_MODAL: Duration = Duration::from_millis(150);
 const ANIM_DUR_TOAST: Duration = Duration::from_millis(150);
-const ANIM_DUR_SEARCH: Duration = Duration::from_millis(150);
 const PULSE_PERIOD_SECS: f32 = 1.85;
 
 /// Smooth cubic ease-out (`1 - (1 - t)^3`) for natural Aether Glass micro-motion.
@@ -825,7 +707,6 @@ pub struct UiAnimSnapshot {
     pub press_t: f32,
     pub modal_t: f32,
     pub toast_t: f32,
-    pub search_expand_t: f32,
     pub pulse_phase: f32,
 }
 
@@ -837,7 +718,6 @@ impl Default for UiAnimSnapshot {
             press_t: 0.0,
             modal_t: 1.0,
             toast_t: 1.0,
-            search_expand_t: 0.0,
             pulse_phase: 0.0,
         }
     }
@@ -851,7 +731,6 @@ pub struct UiAnimState {
     press: AnimTrack,
     modal: AnimTrack,
     toast: AnimTrack,
-    search_expand: AnimTrack,
     pulse_active: bool,
     last_pulse_tick: Option<Instant>,
     pub toggle_ready_t: f32,
@@ -859,7 +738,6 @@ pub struct UiAnimState {
     pub press_t: f32,
     pub modal_t: f32,
     pub toast_t: f32,
-    pub search_expand_t: f32,
     pub pulse_phase: f32,
 }
 
@@ -872,7 +750,6 @@ impl UiAnimState {
             press: AnimTrack::settled(0.0, ANIM_DUR_PRESS),
             modal: AnimTrack::settled(1.0, ANIM_DUR_MODAL),
             toast: AnimTrack::settled(1.0, ANIM_DUR_TOAST),
-            search_expand: AnimTrack::settled(0.0, ANIM_DUR_SEARCH),
             pulse_active: false,
             last_pulse_tick: None,
             toggle_ready_t: ready,
@@ -880,7 +757,6 @@ impl UiAnimState {
             press_t: 0.0,
             modal_t: 1.0,
             toast_t: 1.0,
-            search_expand_t: 0.0,
             pulse_phase: 0.0,
         }
     }
@@ -894,11 +770,6 @@ impl UiAnimState {
         let val = if accepting { 1.0 } else { 0.0 };
         self.toggle_ready.snap(val);
         self.toggle_ready_t = val;
-    }
-
-    pub fn set_search_expanded(&mut self, expanded: bool, now: Instant) -> bool {
-        self.search_expand
-            .set_target(if expanded { 1.0 } else { 0.0 }, now)
     }
 
     /// Enables or disables the continuous P2P connection line pulse (ONLY while connected & visible!).
@@ -948,7 +819,6 @@ impl UiAnimState {
         self.press.settle();
         self.modal.settle();
         self.toast.settle();
-        self.search_expand.settle();
         self.pulse_active = false;
         self.last_pulse_tick = None;
         self.sync_fields();
@@ -960,7 +830,6 @@ impl UiAnimState {
             || self.press.is_active()
             || self.modal.is_active()
             || self.toast.is_active()
-            || self.search_expand.is_active()
             || self.pulse_active
     }
 
@@ -973,7 +842,6 @@ impl UiAnimState {
         active |= self.press.step(now);
         active |= self.modal.step(now);
         active |= self.toast.step(now);
-        active |= self.search_expand.step(now);
         if self.pulse_active {
             let dt = self
                 .last_pulse_tick
@@ -995,7 +863,6 @@ impl UiAnimState {
             press_t: self.press_t,
             modal_t: self.modal_t,
             toast_t: self.toast_t,
-            search_expand_t: self.search_expand_t,
             pulse_phase: self.pulse_phase,
         }
     }
@@ -1006,7 +873,6 @@ impl UiAnimState {
         self.press_t = self.press.value;
         self.modal_t = self.modal.value;
         self.toast_t = self.toast.value;
-        self.search_expand_t = self.search_expand.value;
     }
 }
 
@@ -1025,10 +891,8 @@ pub enum DashboardHit {
     WindowMaximizeRestore,
     WindowClose,
     NavSelect(NavView),
-    SelectDevice(usize),
     RenameThisPc,
     ToggleAcceptingConnections,
-    CopyMyTag,
     OpenQrModal,
     QrCopyTag,
     QrCopyCode,
@@ -1037,7 +901,6 @@ pub enum DashboardHit {
     KickActiveClient,
     FocusSearch,
     ClearSearch,
-    EmptyAddQr,
     EmptyFindFriend,
     ConnectUniversalInput,
     SearchAddByTag,
@@ -1051,6 +914,7 @@ pub enum DashboardHit {
     ApprovalDeny,
     CardConnect(usize),
     CardWake(usize),
+    CardMenu(usize),
     CardRemove(usize),
     CheckOrApplyUpdate,
     InstallOrElevateService,
@@ -1172,7 +1036,7 @@ pub enum DeviceIconKind {
     AndroidPhone,
 }
 
-/// Sidebar & Hero device view-model.
+/// Device card view-model for the Parsec-style Home grid.
 #[derive(Debug, Clone)]
 pub struct DeviceCardVm {
     pub index: usize,
@@ -1240,7 +1104,6 @@ pub struct DashboardRenderVm {
     pub accepting_connections: bool,
     pub active_client_name: Option<String>,
     pub active_session_rtt_ms: Option<u32>,
-    pub selected_card_index: Option<usize>,
     pub search_query: String,
     pub search_focused: bool,
     pub universal_connect_cta: Option<UniversalConnectCtaVm>,
@@ -1264,7 +1127,6 @@ pub struct DashboardRenderVm {
     pub admin_uac_action_label: String,
     pub cards: Vec<DeviceCardVm>,
     pub guest_invites: Vec<GuestInviteVm>,
-    pub sidebar_scroll_y: f32,
     pub grid_scroll_y: f32,
     pub home_feedback: String,
     pub home_feedback_is_err: bool,
@@ -1353,7 +1215,6 @@ fn split_pill_rects(track: DipRect, weights: &[f32]) -> Vec<DipRect> {
 
 fn advanced_video_rows_spec(
     settings: &VeloxSettings,
-    selected_quality: usize,
     selected_codec: usize,
 ) -> Vec<SettingRowSpec> {
     let fps_sub = if matches!(settings.host_fps, 30 | 60 | 120) {
@@ -1385,30 +1246,6 @@ fn advanced_video_rows_spec(
     };
 
     vec![
-        SettingRowSpec {
-            title: tr("Qualità"),
-            subtitle: tr("Profilo risoluzione e banda del viewer").to_owned(),
-            options: vec![
-                SettingOptionSpec {
-                    label: tr("Fluido"),
-                    weight: 1.0,
-                    hit: DashboardHit::QualityProfile(0),
-                    active: selected_quality == 0,
-                },
-                SettingOptionSpec {
-                    label: tr("Bilanciato"),
-                    weight: 1.2,
-                    hit: DashboardHit::QualityProfile(1),
-                    active: selected_quality == 1,
-                },
-                SettingOptionSpec {
-                    label: tr("Nitido"),
-                    weight: 1.0,
-                    hit: DashboardHit::QualityProfile(2),
-                    active: selected_quality == 2,
-                },
-            ],
-        },
         SettingRowSpec {
             title: tr("Codec Video"),
             subtitle: tr("Compressione hardware NVENC / MF (AV1 fallback auto)").to_owned(),
@@ -2075,21 +1912,21 @@ impl D2dUiRenderer {
         if let Ok(bg) = solid(&self.rt, base) {
             self.rt.FillRectangle(&full.to_d2d(), &bg);
         }
-        // Soft radial bloom top-left: #0A84FF alpha 0.13 -> 0.0
+        // Soft radial bloom top-left: #0A84FF alpha 0.14 -> 0.0 (flows across sidebar & grid)
         self.fill_radial_glow(
-            w * 0.14,
-            h * 0.10,
-            w * 0.52,
-            h * 0.58,
+            w * 0.08,
+            h * 0.06,
+            w * 0.62,
+            h * 0.66,
             C_GLOW_BLUE_INNER,
             C_GLOW_BLUE_OUTER,
         );
-        // Soft radial bloom bottom-right: #5E5CE6 alpha 0.09 -> 0.0
+        // Soft radial bloom bottom-right: #5E5CE6 alpha 0.11 -> 0.0
         self.fill_radial_glow(
-            w * 0.88,
-            h * 0.90,
-            w * 0.50,
-            h * 0.55,
+            w * 0.92,
+            h * 0.94,
+            w * 0.60,
+            h * 0.64,
             C_GLOW_INDIGO_INNER,
             C_GLOW_INDIGO_OUTER,
         );
@@ -2108,10 +1945,10 @@ impl D2dUiRenderer {
         // 1. Continuous Aether Glass canvas across entire window (ZERO seam between sidebar & stage)
         self.draw_aether_canvas(w, h);
 
-        // 2. Left Sidebar (`220 DIP`) + hairline vertical divider (`rgba(255,255,255,0.07)`)
+        // 2. Left Navigation-Only Sidebar (`204 DIP`) + hairline vertical divider (`rgba(255,255,255,0.07)`)
         self.draw_sidebar(vm, h, hits);
 
-        // 3. Right Main Stage (`x: 220..w`, `28 DIP` padding)
+        // 3. Right Main Stage (`x: 204..w`, `28 DIP` padding)
         match vm.active_view {
             NavView::Home => self.draw_home_stage(vm, w, h, hits),
             NavView::Share => self.draw_share_stage(vm, w, h, hits),
@@ -2281,7 +2118,7 @@ impl D2dUiRenderer {
         });
     }
 
-    // ── Left Sidebar (`220 DIP`, shared canvas + hairline divider) ────────────────────────────
+    // ── Left Navigation-Only Sidebar (`204 DIP`, shared canvas + hairline divider) ────────────
 
     unsafe fn draw_sidebar(
         &self,
@@ -2293,7 +2130,7 @@ impl D2dUiRenderer {
         let has_update = vm.header_update_label.is_some();
         let lay = compute_sidebar_layout(canvas_h, has_update);
 
-        // Subtle vertical divider on the right edge (`x = 220`, `1px rgba(255,255,255,0.07)`)
+        // Subtle vertical divider on the right edge (`x = 204`, `1px rgba(255,255,255,0.07)`)
         if let Ok(hb) = solid(rt, C_HAIRLINE) {
             rt.DrawLine(
                 D2D_POINT_2F {
@@ -2330,7 +2167,7 @@ impl D2dUiRenderer {
 
         self.draw_text("Velox", &self.formats.brand, lay.brand_title, C_TEXT_PRIMARY);
 
-        // Status pill beneath title: `● Pronto · Visibile` / `○ In pausa`
+        // Compact status toggle pill beneath title: `Online` / `Invisibile`
         let st_hov = vm.hovered == Some(DashboardHit::ToggleAcceptingConnections);
         let st_prs = vm.pressed == Some(DashboardHit::ToggleAcceptingConnections);
         let ready_t = vm.anim.toggle_ready_t.clamp(0.0, 1.0);
@@ -2364,7 +2201,8 @@ impl D2dUiRenderer {
             },
             ready_t,
         );
-        self.fill_and_stroke_rrect(lay.status_pill, 14.0, pill_bg, pill_border, 1.0);
+        self.fill_and_stroke_rrect(lay.status_pill, 15.0, pill_bg, pill_border, 1.0);
+        self.draw_top_rim(lay.status_pill, 15.0, if st_hov { 0.14 } else { 0.08 });
         let dot_x = lay.status_pill.x + 15.0;
         let dot_y = lay.status_pill.y + lay.status_pill.h * 0.5;
         if ready_t > 0.35 {
@@ -2382,9 +2220,9 @@ impl D2dUiRenderer {
             );
         }
         let status_label = if vm.accepting_connections {
-            tr("Pronto · Visibile")
+            "Online"
         } else {
-            tr("In pausa")
+            tr("Invisibile")
         };
         let status_fg = lerp_color(C_TEXT_SECONDARY, C_GREEN_LIGHT, ready_t);
         self.draw_text(
@@ -2393,104 +2231,40 @@ impl D2dUiRenderer {
             DipRect::new(
                 lay.status_pill.x + 27.0,
                 lay.status_pill.y,
-                lay.status_pill.w - 36.0,
+                lay.status_pill.w - 64.0,
                 lay.status_pill.h,
             ),
             status_fg,
         );
+        // Subtle mini toggle switch indicator on right side of status pill (`28 × 16`, full pill)
+        let mini_sw = DipRect::new(
+            lay.status_pill.x + lay.status_pill.w - 36.0,
+            lay.status_pill.y + (lay.status_pill.h - 16.0) * 0.5,
+            28.0,
+            16.0,
+        );
+        let sw_track = lerp_color(rgba(0xFF, 0xFF, 0xFF, 0.16), C_GREEN, ready_t);
+        self.fill_rrect(mini_sw, 8.0, sw_track);
+        let knob_cx = lerp_f32(mini_sw.x + 8.0, mini_sw.x + mini_sw.w - 8.0, ready_t);
+        if let Ok(kb) = solid(rt, C_WHITE) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: knob_cx,
+                        y: mini_sw.y + mini_sw.h * 0.5,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &kb,
+            );
+        }
         hits.push(HitRegion {
             rect: lay.status_pill,
             hit: DashboardHit::ToggleAcceptingConnections,
         });
 
-        // 2. Scrollable Device Tiles List (`y: 96..add_btn - 8`)
-        let list_vp = lay.list_viewport;
-        if vm.cards.is_empty() {
-            let empty_rc = DipRect::new(list_vp.x, list_vp.y + 8.0, list_vp.w, 56.0);
-            self.fill_and_stroke_rrect(
-                empty_rc,
-                16.0,
-                rgba(0xFF, 0xFF, 0xFF, 0.03),
-                rgba(0xFF, 0xFF, 0xFF, 0.06),
-                1.0,
-            );
-            self.draw_text(
-                tr("Nessun dispositivo"),
-                &self.formats.small_center,
-                empty_rc,
-                C_TEXT_MUTED,
-            );
-        } else {
-            rt.PushAxisAlignedClip(&list_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let mut ty = list_vp.y - vm.sidebar_scroll_y;
-            for card in &vm.cards {
-                let tile_rc = DipRect::new(list_vp.x, ty, SIDEBAR_INNER_W, SIDEBAR_TILE_H);
-                if tile_rc.y + tile_rc.h >= list_vp.y - 2.0
-                    && tile_rc.y <= list_vp.y + list_vp.h + 2.0
-                {
-                    self.draw_sidebar_device_tile(tile_rc, card, vm, list_vp, hits);
-                }
-                ty += SIDEBAR_TILE_H + SIDEBAR_TILE_GAP;
-            }
-            rt.PopAxisAlignedClip();
-
-            let max_scroll = compute_sidebar_max_scroll(vm.cards.len(), canvas_h, has_update);
-            if max_scroll > 0.5 {
-                let sb_track = DipRect::new(
-                    SIDEBAR_W - 6.0,
-                    list_vp.y + 4.0,
-                    3.0,
-                    list_vp.h - 8.0,
-                );
-                let ratio = (list_vp.h / (list_vp.h + max_scroll)).clamp(0.18, 0.85);
-                let thumb_h = (sb_track.h * ratio).max(20.0);
-                let frac = (vm.sidebar_scroll_y / max_scroll).clamp(0.0, 1.0);
-                self.fill_rrect(
-                    DipRect::new(
-                        sb_track.x,
-                        sb_track.y + (sb_track.h - thumb_h) * frac,
-                        sb_track.w,
-                        thumb_h,
-                    ),
-                    1.5,
-                    rgba(0xFF, 0xFF, 0xFF, 0.22),
-                );
-            }
-        }
-
-        // 3. Compact Glass Button `+ Aggiungi dispositivo` (`radius: 14px`, `h: 36 DIP`)
-        let add_hov = vm.hovered == Some(DashboardHit::EmptyFindFriend);
-        let add_prs = vm.pressed == Some(DashboardHit::EmptyFindFriend);
-        self.fill_and_stroke_rrect(
-            lay.add_btn,
-            14.0,
-            if add_prs {
-                rgba(0xFF, 0xFF, 0xFF, 0.11)
-            } else if add_hov {
-                C_TILE_HOVER
-            } else {
-                C_TILE_REST
-            },
-            if add_hov {
-                C_TILE_BORDER_HOVER
-            } else {
-                C_TILE_BORDER
-            },
-            1.0,
-        );
-        self.draw_top_rim(lay.add_btn, 14.0, if add_hov { 0.16 } else { 0.09 });
-        self.draw_text(
-            tr("+ Aggiungi dispositivo"),
-            &self.formats.body_center_bold,
-            lay.add_btn,
-            if add_hov { C_TEXT_PRIMARY } else { C_ACCENT_PILL },
-        );
-        hits.push(HitRegion {
-            rect: lay.add_btn,
-            hit: DashboardHit::EmptyFindFriend,
-        });
-
-        // Horizontal hairline separating device list from bottom navigation
+        // Subtle horizontal hairline separating header from navigation
         if let Ok(hb) = solid(rt, C_HAIRLINE) {
             rt.DrawLine(
                 D2D_POINT_2F {
@@ -2507,46 +2281,31 @@ impl D2dUiRenderer {
             );
         }
 
-        // 4. Optional Compact Update Badge above Nav
-        if let (Some(upd_rc), Some(ref upd_label)) = (lay.update_badge, &vm.header_update_label) {
-            if vm.header_update_clickable {
-                let hov = vm.hovered == Some(DashboardHit::CheckOrApplyUpdate);
-                let prs = vm.pressed == Some(DashboardHit::CheckOrApplyUpdate);
-                self.draw_accent_pill_button(upd_rc, upd_label, hov, prs, 12.0);
-                hits.push(HitRegion {
-                    rect: upd_rc,
-                    hit: DashboardHit::CheckOrApplyUpdate,
-                });
-            } else {
-                self.fill_and_stroke_rrect(upd_rc, 12.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-                self.draw_text(upd_label, &self.formats.pill_small, upd_rc, C_ACCENT_PILL);
-            }
-        }
-
-        // 5. Bottom Navigation Items (`Panoramica`, `Condividi / QR`, `Impostazioni`)
+        // 2. Navigation Items ONLY (`Dispositivi`, `Condividi questo PC`, `Impostazioni`)
         for (spec, nav_rc) in SIDEBAR_NAV_ITEMS.iter().zip(lay.nav_items.iter()) {
             let hit = DashboardHit::NavSelect(spec.view);
             let active = vm.active_view == spec.view;
             let hov = vm.hovered == Some(hit);
             let prs = vm.pressed == Some(hit);
+            let r = nav_rc.h * 0.5;
 
             if active {
                 self.fill_and_stroke_rrect(
                     *nav_rc,
-                    14.0,
-                    rgba(0xFF, 0xFF, 0xFF, 0.10),
-                    rgba(0xFF, 0xFF, 0xFF, 0.12),
+                    r,
+                    C_TILE_SELECTED,
+                    C_TILE_SELECTED_BORDER,
                     1.0,
                 );
-                self.draw_top_rim(*nav_rc, 14.0, 0.14);
+                self.draw_top_rim(*nav_rc, r, 0.16);
             } else if hov || prs {
                 self.fill_rrect(
                     *nav_rc,
-                    14.0,
+                    r,
                     if prs {
-                        rgba(0xFF, 0xFF, 0xFF, 0.08)
+                        rgba(0xFF, 0xFF, 0xFF, 0.09)
                     } else {
-                        rgba(0xFF, 0xFF, 0xFF, 0.055)
+                        rgba(0xFF, 0xFF, 0xFF, 0.06)
                     },
                 );
             }
@@ -2583,78 +2342,40 @@ impl D2dUiRenderer {
                 hit,
             });
         }
-    }
 
-    unsafe fn draw_sidebar_device_tile(
-        &self,
-        rc: DipRect,
-        card: &DeviceCardVm,
-        vm: &DashboardRenderVm,
-        clip_bounds: DipRect,
-        hits: &mut Vec<HitRegion<DashboardHit>>,
-    ) {
-        let hit = DashboardHit::SelectDevice(card.index);
-        let selected = vm.selected_card_index == Some(card.index);
-        let hov = vm.hovered == Some(hit);
-
-        let (fill, border, border_w) = if selected {
-            (C_TILE_SELECTED, C_TILE_SELECTED_BORDER, 1.15)
-        } else if hov {
-            (C_TILE_HOVER, C_TILE_BORDER_HOVER, 1.0)
-        } else {
-            (C_TILE_REST, C_TILE_BORDER, 1.0)
-        };
-        self.fill_and_stroke_rrect(rc, 18.0, fill, border, border_w);
-        if selected {
-            self.draw_top_rim(rc, 18.0, 0.14);
-        }
-
-        // Left: Mini vector device silhouette (`36×28` PC monitor or `22×36` smartphone)
-        let sil_cx = rc.x + 30.0;
-        let sil_cy = rc.y + rc.h * 0.5;
-        let is_connected_peer = vm
-            .active_client_name
-            .as_deref()
-            .is_some_and(|active| peer_name_matches_active(active, &card.title));
-        let lit = card.online || is_connected_peer;
-        match card.icon {
-            DeviceIconKind::WindowsPc => self.draw_mini_pc_silhouette(sil_cx, sil_cy, lit),
-            DeviceIconKind::AndroidPhone => self.draw_mini_phone_silhouette(sil_cx, sil_cy, lit),
-        }
-
-        // Right: Device Name (`13.5pt SemiBold`) + status / latency
-        self.draw_text(
-            &card.title,
-            &self.formats.tile_name,
-            DipRect::new(rc.x + 58.0, rc.y + 12.0, rc.w - 68.0, 22.0),
-            C_TEXT_PRIMARY,
-        );
-
-        let latency = card
-            .latency_ms
-            .or(if is_connected_peer { vm.active_session_rtt_ms } else { None });
-        let (status_txt, status_col) = if lit {
-            if let Some(ms) = latency {
-                (format!("Online · {ms} ms"), C_GREEN)
+        // 3. Optional Compact Update Pill above footer (only when update available)
+        if let (Some(upd_rc), Some(ref upd_label)) = (lay.update_badge, &vm.header_update_label) {
+            let ur = upd_rc.h * 0.5;
+            if vm.header_update_clickable {
+                let hov = vm.hovered == Some(DashboardHit::CheckOrApplyUpdate);
+                let prs = vm.pressed == Some(DashboardHit::CheckOrApplyUpdate);
+                self.draw_accent_pill_button(upd_rc, upd_label, hov, prs, ur);
+                hits.push(HitRegion {
+                    rect: upd_rc,
+                    hit: DashboardHit::CheckOrApplyUpdate,
+                });
             } else {
-                ("Online".to_owned(), C_GREEN)
+                self.fill_and_stroke_rrect(upd_rc, ur, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+                self.draw_text(upd_label, &self.formats.pill_small, upd_rc, C_ACCENT_PILL);
             }
-        } else {
-            ("Offline".to_owned(), C_TEXT_MUTED)
-        };
-        self.draw_text(
-            &status_txt,
-            &self.formats.small,
-            DipRect::new(rc.x + 58.0, rc.y + 35.0, rc.w - 68.0, 18.0),
-            status_col,
-        );
-
-        if let Some(clipped) = intersect_rects(rc, clip_bounds) {
-            hits.push(HitRegion { rect: clipped, hit });
         }
+
+        // 4. Subtle Sidebar Footer (`<PC Name> · v0.22.0`)
+        let footer_txt = format!("{} · {}", vm.device_name, vm.version_tag);
+        self.draw_text(
+            &footer_txt,
+            &self.formats.small,
+            DipRect::new(
+                lay.footer_rect.x + 4.0,
+                lay.footer_rect.y,
+                lay.footer_rect.w - 8.0,
+                lay.footer_rect.h,
+            ),
+            C_TEXT_MUTED,
+        );
     }
 
-    // ── Main Stage: `NavView::Home` (`Panoramica`) ────────────────────────────────────────────
+    // ── Main Stage: `NavView::Home` (`I miei dispositivi` — Griglia stile Parsec) ─────────────
 
     unsafe fn draw_home_stage(
         &self,
@@ -2666,51 +2387,54 @@ impl D2dUiRenderer {
         let rt = &self.rt;
         let (sx, sw) = stage_content_bounds(canvas_w);
 
-        // 1. Stage Header (`y: 44..108`): Title `Panoramica` + human summary on left;
-        //    Compact Search Pill `Ctrl+K` + circular `↻` on right.
-        let expand_t = vm.anim.search_expand_t.clamp(0.0, 1.0);
-        let search_rc = search_box_rect(canvas_w, expand_t);
-        let title_max_w = (search_rc.x - sx - 16.0).max(160.0);
-
+        // 1. Clean Stage Header (`y: 38..90`): Title `I miei dispositivi` + concise live count
         self.draw_text(
-            tr("Panoramica"),
+            tr("I miei dispositivi"),
             &self.formats.stage_title,
-            DipRect::new(sx, STAGE_HEADER_TOP, title_max_w, 34.0),
+            DipRect::new(sx, STAGE_HEADER_TOP, sw - 140.0, 34.0),
             C_TEXT_PRIMARY,
         );
 
+        let total_count = vm.cards.len();
         let online_count = vm.cards.iter().filter(|c| c.online).count();
-        let subtitle = if online_count == 0 {
-            pick(
-                format!("Nessun dispositivo online · Questo PC: {}", vm.device_name),
-                format!("No devices online · This PC: {}", vm.device_name),
-            )
-        } else if online_count == 1 {
-            pick(
-                format!("1 dispositivo pronto · Questo PC: {}", vm.device_name),
-                format!("1 device ready · This PC: {}", vm.device_name),
-            )
+        let subtitle = if total_count == 0 {
+            tr("Aggiungi un PC o un telefono per iniziare").to_owned()
         } else {
-            pick(
-                format!(
-                    "{online_count} dispositivi pronti · Questo PC: {}",
-                    vm.device_name
-                ),
-                format!("{online_count} devices ready · This PC: {}", vm.device_name),
-            )
+            let total_it = if total_count == 1 {
+                "1 dispositivo".to_owned()
+            } else {
+                format!("{total_count} dispositivi")
+            };
+            let total_en = if total_count == 1 {
+                "1 device".to_owned()
+            } else {
+                format!("{total_count} devices")
+            };
+            if online_count == 0 {
+                pick(
+                    format!("{total_it} · nessuno online al momento"),
+                    format!("{total_en} · none online right now"),
+                )
+            } else {
+                pick(
+                    format!("{online_count} online · {total_it}"),
+                    format!("{online_count} online · {total_en}"),
+                )
+            }
         };
         self.draw_text(
             &subtitle,
             &self.formats.small,
-            DipRect::new(sx, STAGE_HEADER_TOP + 36.0, title_max_w, 20.0),
+            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw - 140.0, 20.0),
             C_TEXT_SECONDARY,
         );
 
-        // Compact Search Pill `Ctrl+K` (`230 -> 300 DIP`, `h: 36 DIP`, `radius: 18px`)
+        // 2. Protagonist Full-Width Search Pill (`y: 98..142`, `h: 44 DIP`, `radius: 22`)
+        let search_rc = search_box_rect(canvas_w);
         let has_opaque_edit = vm.search_focused || !vm.search_query.is_empty();
         self.draw_search_pill(search_rc, vm.search_focused, has_opaque_edit);
         self.draw_icon_search(
-            search_rc.x + 17.0,
+            search_rc.x + 21.0,
             search_rc.y + search_rc.h * 0.5,
             if vm.search_focused {
                 C_ACCENT_PILL
@@ -2720,25 +2444,35 @@ impl D2dUiRenderer {
         );
         if vm.search_query.is_empty() && !vm.search_focused {
             self.draw_text(
-                tr("Cerca o Nome#12345..."),
+                tr("Cerca un PC o un amico per nome..."),
                 &self.formats.small,
                 DipRect::new(
-                    search_rc.x + 32.0,
+                    search_rc.x + 40.0,
                     search_rc.y,
-                    search_rc.w - 86.0,
+                    search_rc.w - 104.0,
                     search_rc.h,
                 ),
                 C_TEXT_MUTED,
             );
-            let keycap = DipRect::new(search_rc.x + search_rc.w - 50.0, search_rc.y + 7.0, 42.0, 22.0);
+            let keycap = DipRect::new(
+                search_rc.x + search_rc.w - 58.0,
+                search_rc.y + (search_rc.h - 24.0) * 0.5,
+                46.0,
+                24.0,
+            );
             self.fill_and_stroke_rrect(
                 keycap,
-                6.0,
+                12.0,
                 rgba(0xFF, 0xFF, 0xFF, 0.07),
                 rgba(0xFF, 0xFF, 0xFF, 0.10),
                 0.9,
             );
-            self.draw_text("Ctrl+K", &self.formats.micro_center, keycap, C_TEXT_SECONDARY);
+            self.draw_text(
+                "Ctrl+K",
+                &self.formats.micro_center,
+                keycap,
+                C_TEXT_SECONDARY,
+            );
         }
         hits.push(HitRegion {
             rect: search_rc,
@@ -2746,15 +2480,15 @@ impl D2dUiRenderer {
         });
 
         if !vm.search_query.is_empty() {
-            let clr_rc = search_clear_rect(canvas_w, expand_t);
+            let clr_rc = search_clear_rect(canvas_w);
             let clr_hov = vm.hovered == Some(DashboardHit::ClearSearch);
             self.fill_rrect(
                 clr_rc,
-                12.0,
+                clr_rc.h * 0.5,
                 if clr_hov {
                     rgba(0xFF, 0xFF, 0xFF, 0.14)
                 } else {
-                    rgba(0xFF, 0xFF, 0xFF, 0.06)
+                    rgba(0xFF, 0xFF, 0xFF, 0.07)
                 },
             );
             self.draw_icon_close(
@@ -2772,27 +2506,28 @@ impl D2dUiRenderer {
             });
         }
 
-        // Discrete circular Refresh (`↻`, `36 × 36`)
+        // Circular Refresh Pill (`44 × 44`, `radius: 22`)
         let ref_rc = search_refresh_rect(canvas_w);
         let ref_hov = vm.hovered == Some(DashboardHit::RefreshPeers);
         let ref_prs = vm.pressed == Some(DashboardHit::RefreshPeers);
         self.fill_and_stroke_rrect(
             ref_rc,
-            18.0,
+            ref_rc.h * 0.5,
             if ref_prs {
                 rgba(0xFF, 0xFF, 0xFF, 0.12)
             } else if ref_hov {
                 C_TILE_HOVER
             } else {
-                C_TILE_REST
+                C_STAGE_CARD_FILL
             },
             if ref_hov {
                 C_TILE_BORDER_HOVER
             } else {
-                C_TILE_BORDER
+                C_STAGE_CARD_BORDER
             },
             1.0,
         );
+        self.draw_top_rim(ref_rc, ref_rc.h * 0.5, if ref_hov { 0.14 } else { 0.09 });
         self.draw_icon_refresh(
             ref_rc.x + ref_rc.w * 0.5,
             ref_rc.y + ref_rc.h * 0.5,
@@ -2807,18 +2542,48 @@ impl D2dUiRenderer {
             hit: DashboardHit::RefreshPeers,
         });
 
-        // 2. Scrollable Home Stage Viewport (`y: 112..canvas_h - 30`)
+        // 3. Scrollable Parsec-Style Device Grid Viewport (`y: 158..canvas_h - 28`)
         let vp = home_stage_viewport(canvas_w, canvas_h);
+        let has_active_session = vm.active_client_name.is_some();
         let has_universal = vm.universal_connect_cta.is_some();
         let has_pending = !vm.pending_cloud_friends.is_empty();
         let has_cloud_results = !vm.cloud_search_results.is_empty();
         let has_tag_cta = vm.search_tag_cta.is_some();
+        let has_search_empty_notice = !vm.search_query.trim().is_empty()
+            && vm.cards.is_empty()
+            && !has_universal
+            && !has_cloud_results
+            && !vm.cloud_search_loading
+            && !has_tag_cta;
+
+        let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
+            canvas_w,
+            canvas_h,
+            has_active_session,
+            has_universal_cta: has_universal,
+            pending_friend_count: vm.pending_cloud_friends.len(),
+            cloud_search_count: vm.cloud_search_results.len(),
+            cloud_search_loading: vm.cloud_search_loading,
+            has_tag_cta,
+            card_count: vm.cards.len(),
+            has_search_empty_notice,
+        });
+        let clamped_scroll = vm.grid_scroll_y.clamp(0.0, max_scroll);
 
         let view_slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
         rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        let mut cursor_y = vp.y - vm.grid_scroll_y + view_slide_y;
+        let mut cursor_y = vp.y - clamped_scroll + view_slide_y;
 
-        // 2a. Universal Link / 8-Char Access Code Banner (preserved 100%)
+        // 3a. Compact Active Session Pill Banner (shown ONLY while a remote peer is connected)
+        if let Some(ref active_name) = vm.active_client_name {
+            let bar_rc = DipRect::new(vp.x, cursor_y, vp.w, HOME_ACTIVE_BAR_H);
+            if bar_rc.y + bar_rc.h >= vp.y - 2.0 && bar_rc.y <= vp.y + vp.h + 2.0 {
+                self.draw_active_session_banner(bar_rc, active_name, vm, hits, vp);
+            }
+            cursor_y += HOME_ACTIVE_BAR_H + HOME_ACTIVE_BAR_GAP;
+        }
+
+        // 3b. Universal Link / 8-Char Access Code Banner
         if let Some(ref cta) = vm.universal_connect_cta {
             let banner_rc = DipRect::new(vp.x, cursor_y, vp.w, TAG_CTA_BANNER_H);
             if banner_rc.y + banner_rc.h >= vp.y - 2.0 && banner_rc.y <= vp.y + vp.h + 2.0 {
@@ -2827,7 +2592,7 @@ impl D2dUiRenderer {
             cursor_y += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
         }
 
-        // 2b. Persistent Incoming Friend Requests (preserved 100%)
+        // 3c. Persistent Incoming Friend Requests
         if has_pending {
             let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
             if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
@@ -2864,7 +2629,7 @@ impl D2dUiRenderer {
             cursor_y += TAG_CTA_BANNER_GAP;
         }
 
-        // 2c. Worldwide Search Results (`Trovati nel mondo`, preserved 100%)
+        // 3d. Worldwide Search Results (`Trovati nel mondo`)
         if has_cloud_results {
             let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
             if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
@@ -2901,7 +2666,7 @@ impl D2dUiRenderer {
             cursor_y += SECTION_HEADER_H;
             let load_rc = DipRect::new(vp.x, cursor_y, vp.w, 40.0);
             if load_rc.y + load_rc.h >= vp.y - 2.0 && load_rc.y <= vp.y + vp.h + 2.0 {
-                self.draw_stage_glass_card(load_rc, 14.0, false);
+                self.draw_stage_glass_card(load_rc, 20.0, false);
                 self.draw_text(
                     tr("Ricerca nella directory globale in corso..."),
                     &self.formats.small_center,
@@ -2912,7 +2677,7 @@ impl D2dUiRenderer {
             cursor_y += 40.0 + TAG_CTA_BANNER_GAP;
         }
 
-        // 2d. Direct Tag Search CTA Banner (preserved 100%)
+        // 3e. Direct Tag Search CTA Banner
         if let Some(ref target_tag) = vm.search_tag_cta {
             let banner_rc = DipRect::new(vp.x, cursor_y, vp.w, TAG_CTA_BANNER_H);
             if banner_rc.y + banner_rc.h >= vp.y - 2.0 && banner_rc.y <= vp.y + vp.h + 2.0 {
@@ -2921,37 +2686,80 @@ impl D2dUiRenderer {
             cursor_y += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
         }
 
-        // 2e. Hero Card `"PC ↔ Dispositivo"` (`radius: 20px`, `h: 238 DIP`)
-        let hero_lay = compute_hero_card_layout(vp.x, cursor_y, vp.w);
-        if hero_lay.card.y + hero_lay.card.h >= vp.y - 2.0
-            && hero_lay.card.y <= vp.y + vp.h + 2.0
-        {
-            self.draw_hero_card(&hero_lay, vm, vp, hits);
+        // 3f. Compact no-match notice when search filter yields 0 local devices
+        if has_search_empty_notice {
+            let notice_rc = DipRect::new(vp.x, cursor_y, vp.w, 54.0);
+            if notice_rc.y + notice_rc.h >= vp.y - 2.0 && notice_rc.y <= vp.y + vp.h + 2.0 {
+                self.draw_stage_glass_card(notice_rc, 20.0, false);
+                self.draw_text(
+                    tr("Nessun dispositivo corrisponde alla ricerca"),
+                    &self.formats.small,
+                    DipRect::new(
+                        notice_rc.x + 18.0,
+                        notice_rc.y,
+                        notice_rc.w - 168.0,
+                        notice_rc.h,
+                    ),
+                    C_TEXT_SECONDARY,
+                );
+                let clr_btn = DipRect::new(
+                    notice_rc.x + notice_rc.w - 142.0,
+                    notice_rc.y + 11.0,
+                    126.0,
+                    32.0,
+                );
+                self.draw_glass_pill_button(
+                    clr_btn,
+                    tr("Pulisci ricerca"),
+                    vm.hovered == Some(DashboardHit::ClearSearch),
+                    vm.pressed == Some(DashboardHit::ClearSearch),
+                    clr_btn.h * 0.5,
+                );
+                if let Some(clipped) = intersect_rects(clr_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::ClearSearch,
+                    });
+                }
+            }
+            cursor_y += 54.0 + 12.0;
         }
-        cursor_y += HERO_CARD_H + HERO_QUICK_GAP;
 
-        // 2f. Quick Controls Card (3 rows × `46 DIP`, `radius: 20px`)
-        let quick_lay = compute_quick_controls_layout(vp.x, cursor_y, vp.w);
-        if quick_lay.card.y + quick_lay.card.h >= vp.y - 2.0
-            && quick_lay.card.y <= vp.y + vp.h + 2.0
-        {
-            self.draw_quick_controls_card(&quick_lay, vm, vp, hits);
+        // 3g. Parsec-Style Responsive Device Grid (`2` or `3` columns) + Dashed `+ Aggiungi dispositivo` Card
+        let cols = compute_grid_cols(vp.w);
+        let card_w = ((vp.w - GRID_GAP * ((cols.saturating_sub(1)) as f32)) / (cols as f32))
+            .floor()
+            .max(220.0);
+
+        for (slot_idx, card) in vm.cards.iter().enumerate() {
+            let col = slot_idx % cols;
+            let row = slot_idx / cols;
+            let cx = vp.x + (col as f32) * (card_w + GRID_GAP);
+            let cy = cursor_y + (row as f32) * (GRID_CARD_H + GRID_GAP);
+            let card_rc = DipRect::new(cx, cy, card_w, GRID_CARD_H);
+            if card_rc.y + card_rc.h >= vp.y - 4.0 && card_rc.y <= vp.y + vp.h + 4.0 {
+                self.draw_device_grid_card(card_rc, card, vm, vp, hits);
+            }
+        }
+
+        // Dashed `+ Aggiungi dispositivo` tile directly in the grid right after the last device
+        let add_slot = vm.cards.len();
+        let add_col = add_slot % cols;
+        let add_row = add_slot / cols;
+        let add_rc = DipRect::new(
+            vp.x + (add_col as f32) * (card_w + GRID_GAP),
+            cursor_y + (add_row as f32) * (GRID_CARD_H + GRID_GAP),
+            card_w,
+            GRID_CARD_H,
+        );
+        if add_rc.y + add_rc.h >= vp.y - 4.0 && add_rc.y <= vp.y + vp.h + 4.0 {
+            self.draw_add_device_grid_card(add_rc, vm, vp, hits);
         }
 
         rt.PopAxisAlignedClip();
+        self.draw_scrollbar(vp, clamped_scroll, max_scroll);
 
-        let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
-            canvas_w,
-            canvas_h,
-            has_universal_cta: has_universal,
-            pending_friend_count: vm.pending_cloud_friends.len(),
-            cloud_search_count: vm.cloud_search_results.len(),
-            cloud_search_loading: vm.cloud_search_loading,
-            has_tag_cta,
-        });
-        self.draw_scrollbar(vp, vm.grid_scroll_y, max_scroll);
-
-        // 3. Subtle Animated Feedback Toast at bottom of stage
+        // 4. Subtle Animated Feedback Toast at bottom of stage
         if !vm.home_feedback.is_empty() {
             let tt = vm.anim.toast_t.clamp(0.0, 1.0);
             let slide_y = (1.0 - tt) * 5.0;
@@ -2967,34 +2775,226 @@ impl D2dUiRenderer {
             self.draw_text(
                 &vm.home_feedback,
                 &self.formats.small,
-                DipRect::new(sx, canvas_h - 26.0 + slide_y, sw, 20.0),
+                DipRect::new(sx, canvas_h - 24.0 + slide_y, sw, 20.0),
                 toast_c,
             );
         }
     }
 
-    // ── Hero Card `"PC ↔ Dispositivo"` ────────────────────────────────────────────────────────
+    // ── Compact Active Session Pill Banner (only when connected) ──────────────────────────────
 
-    unsafe fn draw_hero_card(
+    unsafe fn draw_active_session_banner(
         &self,
-        lay: &HeroCardLayout,
+        rc: DipRect,
+        active_name: &str,
+        vm: &DashboardRenderVm,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+        clip_bounds: DipRect,
+    ) {
+        let r = rc.h * 0.5;
+        let pulse_alpha = 0.08 + 0.06 * (vm.anim.pulse_phase * std::f32::consts::TAU).sin().abs();
+        self.fill_and_stroke_rrect(
+            rc,
+            r,
+            rgba(0x16, 0x2B, 0x22, 0.78),
+            rgba(0x32, 0xD7, 0x4B, 0.36 + pulse_alpha),
+            1.1,
+        );
+        self.draw_top_rim(rc, r, 0.16);
+
+        let cy = rc.y + rc.h * 0.5;
+        self.draw_glow_dot(rc.x + 22.0, cy, 4.2, C_GREEN);
+
+        let disc_w = 122.0;
+        let disc_rc = DipRect::new(rc.x + rc.w - disc_w - 9.0, rc.y + 9.0, disc_w, rc.h - 18.0);
+
+        let label = match vm.active_session_rtt_ms {
+            Some(ms) => pick(
+                format!("Collegato a {active_name} · P2P {ms} ms"),
+                format!("Connected to {active_name} · P2P {ms} ms"),
+            ),
+            None => pick(
+                format!("Collegato a {active_name} · Sessione attiva"),
+                format!("Connected to {active_name} · Active session"),
+            ),
+        };
+        self.draw_text(
+            &label,
+            &self.formats.setting_label,
+            DipRect::new(rc.x + 36.0, rc.y, (disc_rc.x - rc.x - 46.0).max(120.0), rc.h),
+            C_GREEN_LIGHT,
+        );
+
+        let dh = vm.hovered == Some(DashboardHit::KickActiveClient);
+        let dp = vm.pressed == Some(DashboardHit::KickActiveClient);
+        let dfill = if dp {
+            C_RED_DISCONNECT_PRESS
+        } else if dh {
+            C_RED_DISCONNECT_HOVER
+        } else {
+            C_RED_DISCONNECT
+        };
+        self.fill_rrect(disc_rc, disc_rc.h * 0.5, dfill);
+        self.draw_top_rim(disc_rc, disc_rc.h * 0.5, 0.24);
+        self.draw_text(
+            tr("Disconnetti"),
+            &self.formats.body_center_bold,
+            disc_rc,
+            C_WHITE,
+        );
+        if let Some(clipped) = intersect_rects(disc_rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: DashboardHit::KickActiveClient,
+            });
+        }
+    }
+
+    // ── Parsec-Style Aether Glass Device Grid Card (`radius: 20px`) ───────────────────────────
+
+    unsafe fn draw_device_grid_card(
+        &self,
+        rc: DipRect,
+        card: &DeviceCardVm,
         vm: &DashboardRenderVm,
         clip_bounds: DipRect,
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
-        self.draw_stage_glass_card(lay.card, 20.0, false);
+        let is_connected = vm
+            .active_client_name
+            .as_deref()
+            .is_some_and(|active| peer_name_matches_active(active, &card.title));
+        let is_online = card.online || is_connected;
+        let card_hov = matches!(
+            vm.hovered,
+            Some(DashboardHit::CardConnect(i))
+                | Some(DashboardHit::CardWake(i))
+                | Some(DashboardHit::CardMenu(i))
+                if i == card.index
+        );
 
-        // Inner horizontal divider between diagram zone (`164 DIP`) and action bar (`74 DIP`)
-        if let Ok(db) = solid(rt, C_HAIRLINE) {
+        self.draw_stage_glass_card(rc, 20.0, card_hov);
+        if is_connected {
+            if let Ok(gb) = solid(rt, rgba(0x32, 0xD7, 0x4B, 0.42)) {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &gb, 1.2, None);
+            }
+        }
+
+        // Top-left: Vector PC / Smartphone silhouette
+        let sil_cx = rc.x + 50.0;
+        let sil_cy = rc.y + 54.0;
+        match card.icon {
+            DeviceIconKind::WindowsPc => {
+                self.draw_card_pc_silhouette(sil_cx, sil_cy, is_online, 1.0)
+            }
+            DeviceIconKind::AndroidPhone => {
+                self.draw_card_phone_silhouette(sil_cx, sil_cy, is_online, 1.0)
+            }
+        }
+
+        // Top-right: Subtle circular `⋮` menu pill (`28 × 28`, `radius: 14`)
+        let menu_hit = DashboardHit::CardMenu(card.index);
+        let menu_rc = DipRect::new(rc.x + rc.w - 44.0, rc.y + 16.0, 28.0, 28.0);
+        let menu_hov = vm.hovered == Some(menu_hit);
+        let menu_prs = vm.pressed == Some(menu_hit);
+        if menu_hov || menu_prs {
+            self.fill_and_stroke_rrect(
+                menu_rc,
+                menu_rc.h * 0.5,
+                if menu_prs {
+                    rgba(0xFF, 0xFF, 0xFF, 0.14)
+                } else {
+                    rgba(0xFF, 0xFF, 0xFF, 0.08)
+                },
+                rgba(0xFF, 0xFF, 0xFF, 0.12),
+                1.0,
+            );
+        }
+        self.draw_icon_more_vert(
+            menu_rc.x + menu_rc.w * 0.5,
+            menu_rc.y + menu_rc.h * 0.5,
+            if menu_hov {
+                C_WHITE
+            } else {
+                C_TEXT_SECONDARY
+            },
+        );
+        if let Some(clipped) = intersect_rects(menu_rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: menu_hit,
+            });
+        }
+
+        // Center-right of silhouette: Bold Device Name + clean Online/Offline status dot
+        let text_x = rc.x + 94.0;
+        let text_w = (menu_rc.x - text_x - 8.0).max(80.0);
+        self.draw_text(
+            &card.title,
+            &self.formats.tile_name,
+            DipRect::new(text_x, rc.y + 28.0, text_w, 26.0),
+            C_TEXT_PRIMARY,
+        );
+
+        let st_y = rc.y + 57.0;
+        let dot_cy = st_y + 10.0;
+        let latency = card
+            .latency_ms
+            .or(if is_connected { vm.active_session_rtt_ms } else { None });
+        if is_online {
+            self.draw_glow_dot(text_x + 5.0, dot_cy, 3.6, C_GREEN);
+            let status_txt = if is_connected {
+                match latency {
+                    Some(ms) => pick(format!("Connesso · {ms} ms"), format!("Connected · {ms} ms")),
+                    None => tr("Connesso").to_owned(),
+                }
+            } else if let Some(ms) = latency {
+                format!("Online · {ms} ms")
+            } else {
+                "Online".to_owned()
+            };
+            self.draw_text(
+                &status_txt,
+                &self.formats.small,
+                DipRect::new(text_x + 15.0, st_y, text_w - 15.0, 20.0),
+                C_GREEN_LIGHT,
+            );
+        } else {
+            if let Ok(b) = solid(rt, C_TEXT_MUTED) {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: text_x + 5.0,
+                            y: dot_cy,
+                        },
+                        radiusX: 3.3,
+                        radiusY: 3.3,
+                    },
+                    &b,
+                    1.4,
+                    None,
+                );
+            }
+            self.draw_text(
+                "Offline",
+                &self.formats.small,
+                DipRect::new(text_x + 15.0, st_y, text_w - 15.0, 20.0),
+                C_TEXT_MUTED,
+            );
+        }
+
+        // Subtle inner divider separating device info from action pill
+        let div_y = rc.y + 108.0;
+        if let Ok(db) = solid(rt, C_ROW_DIVIDER) {
             rt.DrawLine(
                 D2D_POINT_2F {
-                    x: lay.card.x + 18.0,
-                    y: lay.divider_y,
+                    x: rc.x + 18.0,
+                    y: div_y,
                 },
                 D2D_POINT_2F {
-                    x: lay.card.x + lay.card.w - 18.0,
-                    y: lay.divider_y,
+                    x: rc.x + rc.w - 18.0,
+                    y: div_y,
                 },
                 &db,
                 1.0,
@@ -3002,289 +3002,25 @@ impl D2dUiRenderer {
             );
         }
 
-        let selected_card = vm
-            .selected_card_index
-            .and_then(|idx| vm.cards.iter().find(|c| c.index == idx))
-            .or_else(|| vm.cards.first());
-        let is_connected = vm.active_client_name.is_some();
-
-        // ── Left Side: Large Vector Silhouette of THIS PC (`94×64`) ───────────────────────────
-        self.draw_hero_pc_silhouette(lay.left_cx, lay.line_y, vm.accepting_connections, false);
-
-        // Clickable PC name with subtle edit pencil (`DashboardHit::RenameThisPc`)
-        let ren_hov = vm.hovered == Some(DashboardHit::RenameThisPc);
-        let ren_prs = vm.pressed == Some(DashboardHit::RenameThisPc);
-        let approx_w = (vm.device_name.chars().count() as f32 * 8.4 + 34.0)
-            .clamp(92.0, lay.this_pc_name.w);
-        let ren_rc = DipRect::new(
-            lay.left_cx - approx_w * 0.5,
-            lay.this_pc_name.y,
-            approx_w,
-            lay.this_pc_name.h,
-        );
-        if ren_hov || ren_prs {
-            self.fill_and_stroke_rrect(
-                ren_rc,
-                8.0,
-                if ren_prs {
-                    rgba(0xFF, 0xFF, 0xFF, 0.11)
-                } else {
-                    rgba(0xFF, 0xFF, 0xFF, 0.07)
-                },
-                rgba(0xFF, 0xFF, 0xFF, 0.12),
-                1.0,
-            );
-        }
-        self.draw_text(
-            &vm.device_name,
-            &self.formats.hero_device_name,
-            DipRect::new(ren_rc.x + 8.0, ren_rc.y, ren_rc.w - 28.0, ren_rc.h),
-            C_TEXT_PRIMARY,
-        );
-        self.draw_icon_pencil(
-            ren_rc.x + ren_rc.w - 12.0,
-            ren_rc.y + ren_rc.h * 0.5,
-            if ren_hov {
-                C_ACCENT_PILL
-            } else {
-                rgba(0x98, 0x98, 0x9D, 0.55)
-            },
-        );
-        if let Some(clipped) = intersect_rects(ren_rc, clip_bounds) {
-            hits.push(HitRegion {
-                rect: clipped,
-                hit: DashboardHit::RenameThisPc,
-            });
-        }
-        self.draw_text(
-            tr("Questo PC"),
-            &self.formats.small_center,
-            lay.this_pc_sub,
-            C_TEXT_SECONDARY,
-        );
-
-        // ── Right Side: Large Vector Silhouette of Selected / Active Device ───────────────────
-        if let Some(card) = selected_card {
-            let matches_active = vm
-                .active_client_name
-                .as_deref()
-                .is_some_and(|active| peer_name_matches_active(active, &card.title));
-            let right_online = card.online || matches_active;
-            match card.icon {
-                DeviceIconKind::WindowsPc => {
-                    self.draw_hero_pc_silhouette(lay.right_cx, lay.line_y, right_online, true);
-                }
-                DeviceIconKind::AndroidPhone => {
-                    self.draw_hero_phone_silhouette(lay.right_cx, lay.line_y - 2.0, right_online);
-                }
-            }
-            self.draw_text(
-                &card.title,
-                &self.formats.hero_device_name,
-                lay.target_name,
-                C_TEXT_PRIMARY,
-            );
-            let sub_y = lay.target_sub.y + lay.target_sub.h * 0.5;
-            if right_online {
-                self.draw_glow_dot(lay.right_cx - 21.0, sub_y, 3.4, C_GREEN);
-                self.draw_text(
-                    "Online",
-                    &self.formats.small,
-                    DipRect::new(lay.right_cx - 12.0, lay.target_sub.y, 64.0, lay.target_sub.h),
-                    C_GREEN,
-                );
-            } else {
-                if let Ok(b) = solid(rt, C_TEXT_MUTED) {
-                    rt.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: lay.right_cx - 21.0,
-                                y: sub_y,
-                            },
-                            radiusX: 3.2,
-                            radiusY: 3.2,
-                        },
-                        &b,
-                        1.4,
-                        None,
-                    );
-                }
-                self.draw_text(
-                    "Offline",
-                    &self.formats.small,
-                    DipRect::new(lay.right_cx - 12.0, lay.target_sub.y, 64.0, lay.target_sub.h),
-                    C_TEXT_SECONDARY,
-                );
-            }
-        } else if let Some(ref active_name) = vm.active_client_name {
-            self.draw_hero_pc_silhouette(lay.right_cx, lay.line_y, true, true);
-            self.draw_text(
-                active_name,
-                &self.formats.hero_device_name,
-                lay.target_name,
-                C_TEXT_PRIMARY,
-            );
-            let sub_y = lay.target_sub.y + lay.target_sub.h * 0.5;
-            self.draw_glow_dot(lay.right_cx - 21.0, sub_y, 3.4, C_GREEN);
-            self.draw_text(
-                "Online",
-                &self.formats.small,
-                DipRect::new(lay.right_cx - 12.0, lay.target_sub.y, 64.0, lay.target_sub.h),
-                C_GREEN,
-            );
-        } else {
-            // Empty state: dashed monitor silhouette
-            self.draw_hero_empty_silhouette(lay.right_cx, lay.line_y);
-            self.draw_text(
-                tr("Nessun dispositivo selezionato"),
-                &self.formats.title_center,
-                lay.target_name,
-                C_TEXT_SECONDARY,
-            );
-            self.draw_text(
-                tr("Aggiungi con QR o cerca un amico"),
-                &self.formats.small_center,
-                lay.target_sub,
-                C_TEXT_MUTED,
-            );
-        }
-
-        // ── Center: Connection Line (`PC ↔ Dispositivo`) + Animated Pulse when Connected ──────
-        if lay.line_x1 > lay.line_x0 + 20.0 {
-            if is_connected {
-                // Soft ambient glow behind the solid P2P line
-                self.fill_radial_glow(
-                    (lay.line_x0 + lay.line_x1) * 0.5,
-                    lay.line_y,
-                    (lay.line_x1 - lay.line_x0) * 0.5,
-                    18.0,
-                    rgba(0x32, 0xD7, 0x4B, 0.14),
-                    rgba(0x0A, 0x84, 0xFF, 0.0),
-                );
-                // Solid `#32D74B → #0A84FF` gradient line (`2.5 DIP`)
-                let line_rc = DipRect::new(
-                    lay.line_x0,
-                    lay.line_y - 1.25,
-                    lay.line_x1 - lay.line_x0,
-                    2.5,
-                );
-                if let Ok(grad) = horizontal_gradient(rt, line_rc, C_GREEN, C_BLUE_VIVID) {
-                    rt.DrawLine(
-                        D2D_POINT_2F {
-                            x: lay.line_x0,
-                            y: lay.line_y,
-                        },
-                        D2D_POINT_2F {
-                            x: lay.line_x1,
-                            y: lay.line_y,
-                        },
-                        &grad,
-                        2.5,
-                        None,
-                    );
-                }
-                // Traveling luminous pulse along the connection line (`pulse_phase` 0.0..1.0)
-                let pulse_x = lerp_f32(lay.line_x0 + 6.0, lay.line_x1 - 6.0, vm.anim.pulse_phase);
-                self.fill_radial_glow(
-                    pulse_x,
-                    lay.line_y,
-                    26.0,
-                    8.0,
-                    rgba(0xFF, 0xFF, 0xFF, 0.65),
-                    rgba(0x0A, 0x84, 0xFF, 0.0),
-                );
-                if let Ok(orb) = solid(rt, C_WHITE) {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: pulse_x,
-                                y: lay.line_y,
-                            },
-                            radiusX: 3.5,
-                            radiusY: 3.5,
-                        },
-                        &orb,
-                    );
-                }
-
-                // Centered luminous pill badge (`P2P · X ms` or `P2P · Attivo`)
-                self.fill_and_stroke_rrect(
-                    lay.center_pill,
-                    13.0,
-                    rgba(0x12, 0x24, 0x20, 0.94),
-                    rgba(0x32, 0xD7, 0x4B, 0.55),
-                    1.1,
-                );
-                let p2p_label = match vm.active_session_rtt_ms {
-                    Some(ms) => format!("P2P · {ms} ms"),
-                    None => tr("P2P · Attivo").to_owned(),
-                };
-                self.draw_text(
-                    &p2p_label,
-                    &self.formats.pill_small,
-                    lay.center_pill,
-                    C_GREEN_LIGHT,
-                );
-            } else {
-                // Idle dashed horizontal line (`rgba(255,255,255,0.20)`)
-                if let Ok(db) = solid(rt, rgba(0xFF, 0xFF, 0xFF, 0.20)) {
-                    let p0 = D2D_POINT_2F {
-                        x: lay.line_x0,
-                        y: lay.line_y,
-                    };
-                    let p1 = D2D_POINT_2F {
-                        x: lay.line_x1,
-                        y: lay.line_y,
-                    };
-                    if let Some(ref dash) = self.dashed_stroke {
-                        rt.DrawLine(p0, p1, &db, 1.5, dash);
-                    } else {
-                        rt.DrawLine(p0, p1, &db, 1.5, None);
-                    }
-                }
-                // Neutral glass pill badge (`Pronto` / `Offline` / `In pausa`)
-                self.fill_and_stroke_rrect(
-                    lay.center_pill,
-                    13.0,
-                    rgb(0x1D, 0x1E, 0x24),
-                    rgba(0xFF, 0xFF, 0xFF, 0.10),
-                    1.0,
-                );
-                let idle_label = if !vm.accepting_connections {
-                    tr("In pausa")
-                } else if selected_card.is_some_and(|c| !c.online) {
-                    "Offline"
-                } else {
-                    tr("Pronto")
-                };
-                self.draw_text(
-                    idle_label,
-                    &self.formats.pill_small,
-                    lay.center_pill,
-                    C_TEXT_SECONDARY,
-                );
-            }
-        }
-
-        // ── Bottom Zone: Pill Action Bar (`h: 38 DIP`, `radius: 19px`) ────────────────────────
-        let mut ax = lay.card.x + 20.0;
-        let ay = lay.action_y;
-        let ah = lay.action_h;
+        // Bottom CTA row (`y: div_y + 14`, `h: 36 DIP`, full pill `radius: 18`)
+        let btn_y = div_y + 14.0;
+        let btn_h = 36.0;
+        let btn_x = rc.x + 18.0;
+        let btn_w = rc.w - 36.0;
 
         if is_connected {
-            // Prominent red `#FF453A` Disconnetti pill
-            let disc_rc = DipRect::new(ax, ay, 140.0, ah);
-            let hov = vm.hovered == Some(DashboardHit::KickActiveClient);
-            let prs = vm.pressed == Some(DashboardHit::KickActiveClient);
-            let bg = if prs {
+            let disc_rc = DipRect::new(btn_x, btn_y, btn_w, btn_h);
+            let dh = vm.hovered == Some(DashboardHit::KickActiveClient);
+            let dp = vm.pressed == Some(DashboardHit::KickActiveClient);
+            let fill = if dp {
                 C_RED_DISCONNECT_PRESS
-            } else if hov {
+            } else if dh {
                 C_RED_DISCONNECT_HOVER
             } else {
                 C_RED_DISCONNECT
             };
-            self.fill_rrect(disc_rc, 19.0, bg);
-            self.draw_top_rim(disc_rc, 19.0, 0.24);
+            self.fill_rrect(disc_rc, btn_h * 0.5, fill);
+            self.draw_top_rim(disc_rc, btn_h * 0.5, 0.24);
             self.draw_text(
                 tr("Disconnetti"),
                 &self.formats.body_center_bold,
@@ -3297,70 +3033,28 @@ impl D2dUiRenderer {
                     hit: DashboardHit::KickActiveClient,
                 });
             }
-            ax += disc_rc.w + 10.0;
-
-            // If user selected another device while connected, still expose Connect/WoL/Remove
-            if let Some(card) = selected_card {
-                let selected_matches_active = vm
-                    .active_client_name
-                    .as_deref()
-                    .is_some_and(|active| peer_name_matches_active(active, &card.title));
-                if !selected_matches_active {
-                    let conn_rc = DipRect::new(ax, ay, 132.0, ah);
-                    self.draw_accent_pill_button(
-                        conn_rc,
-                        tr("Connetti"),
-                        vm.hovered == Some(DashboardHit::CardConnect(card.index)),
-                        vm.pressed == Some(DashboardHit::CardConnect(card.index)),
-                        19.0,
-                    );
-                    if let Some(clipped) = intersect_rects(conn_rc, clip_bounds) {
-                        hits.push(HitRegion {
-                            rect: clipped,
-                            hit: DashboardHit::CardConnect(card.index),
-                        });
-                    }
-                    ax += conn_rc.w + 10.0;
-
-                    if !card.online && card.can_wake {
-                        let wake_rc = DipRect::new(ax, ay, 142.0, ah);
-                        self.draw_wol_pill_button(
-                            wake_rc,
-                            vm.hovered == Some(DashboardHit::CardWake(card.index)),
-                            vm.pressed == Some(DashboardHit::CardWake(card.index)),
-                        );
-                        if let Some(clipped) = intersect_rects(wake_rc, clip_bounds) {
-                            hits.push(HitRegion {
-                                rect: clipped,
-                                hit: DashboardHit::CardWake(card.index),
-                            });
-                        }
-                    }
-                }
-                if card.saved {
-                    let rem_rc = DipRect::new(lay.card.x + lay.card.w - 20.0 - 102.0, ay, 102.0, ah);
-                    self.draw_remove_pill_button(
-                        rem_rc,
-                        vm.hovered == Some(DashboardHit::CardRemove(card.index)),
-                        vm.pressed == Some(DashboardHit::CardRemove(card.index)),
-                    );
-                    if let Some(clipped) = intersect_rects(rem_rc, clip_bounds) {
-                        hits.push(HitRegion {
-                            rect: clipped,
-                            hit: DashboardHit::CardRemove(card.index),
-                        });
-                    }
-                }
+        } else if !is_online && card.can_wake {
+            let wake_w = ((btn_w - 8.0) * 0.54).floor();
+            let conn_w = btn_w - 8.0 - wake_w;
+            let wake_rc = DipRect::new(btn_x, btn_y, wake_w, btn_h);
+            let conn_rc = DipRect::new(btn_x + wake_w + 8.0, btn_y, conn_w, btn_h);
+            self.draw_wol_pill_button(
+                wake_rc,
+                vm.hovered == Some(DashboardHit::CardWake(card.index)),
+                vm.pressed == Some(DashboardHit::CardWake(card.index)),
+            );
+            if let Some(clipped) = intersect_rects(wake_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::CardWake(card.index),
+                });
             }
-        } else if let Some(card) = selected_card {
-            // Primary `#6EB5FF` pill `Connetti` (always available, even for offline Tailscale/WAN)
-            let conn_rc = DipRect::new(ax, ay, 136.0, ah);
-            self.draw_accent_pill_button(
+            self.draw_glass_pill_button(
                 conn_rc,
                 tr("Connetti"),
                 vm.hovered == Some(DashboardHit::CardConnect(card.index)),
                 vm.pressed == Some(DashboardHit::CardConnect(card.index)),
-                19.0,
+                btn_h * 0.5,
             );
             if let Some(clipped) = intersect_rects(conn_rc, clip_bounds) {
                 hits.push(HitRegion {
@@ -3368,283 +3062,91 @@ impl D2dUiRenderer {
                     hit: DashboardHit::CardConnect(card.index),
                 });
             }
-            ax += conn_rc.w + 10.0;
-
-            // Optional `Accendi (WoL)` amber pill when offline & has MAC
-            if !card.online && card.can_wake {
-                let wake_rc = DipRect::new(ax, ay, 146.0, ah);
-                self.draw_wol_pill_button(
-                    wake_rc,
-                    vm.hovered == Some(DashboardHit::CardWake(card.index)),
-                    vm.pressed == Some(DashboardHit::CardWake(card.index)),
-                );
-                if let Some(clipped) = intersect_rects(wake_rc, clip_bounds) {
-                    hits.push(HitRegion {
-                        rect: clipped,
-                        hit: DashboardHit::CardWake(card.index),
-                    });
-                }
-            }
-
-            // Right-aligned discrete `Rimuovi` pill for saved devices
-            if card.saved {
-                let rem_rc = DipRect::new(lay.card.x + lay.card.w - 20.0 - 104.0, ay, 104.0, ah);
-                self.draw_remove_pill_button(
-                    rem_rc,
-                    vm.hovered == Some(DashboardHit::CardRemove(card.index)),
-                    vm.pressed == Some(DashboardHit::CardRemove(card.index)),
-                );
-                if let Some(clipped) = intersect_rects(rem_rc, clip_bounds) {
-                    hits.push(HitRegion {
-                        rect: clipped,
-                        hit: DashboardHit::CardRemove(card.index),
-                    });
-                }
-            }
         } else {
-            // 0 devices — Guided Empty State directly inside Hero Card Action Bar
-            let qr_rc = DipRect::new(ax, ay, 178.0, ah);
-            self.draw_accent_pill_button(
-                qr_rc,
-                tr("+ Aggiungi con QR"),
-                vm.hovered == Some(DashboardHit::EmptyAddQr),
-                vm.pressed == Some(DashboardHit::EmptyAddQr),
-                19.0,
-            );
-            if let Some(clipped) = intersect_rects(qr_rc, clip_bounds) {
-                hits.push(HitRegion {
-                    rect: clipped,
-                    hit: DashboardHit::EmptyAddQr,
-                });
-            }
-            ax += qr_rc.w + 10.0;
-
-            if !vm.search_query.trim().is_empty() {
-                let clr_rc = DipRect::new(ax, ay, 152.0, ah);
-                self.draw_glass_pill_button(
-                    clr_rc,
-                    tr("Pulisci ricerca"),
-                    vm.hovered == Some(DashboardHit::ClearSearch),
-                    vm.pressed == Some(DashboardHit::ClearSearch),
-                    19.0,
-                );
-                if let Some(clipped) = intersect_rects(clr_rc, clip_bounds) {
-                    hits.push(HitRegion {
-                        rect: clipped,
-                        hit: DashboardHit::ClearSearch,
-                    });
-                }
+            let conn_rc = DipRect::new(btn_x, btn_y, btn_w, btn_h);
+            let hit = DashboardHit::CardConnect(card.index);
+            let hov = vm.hovered == Some(hit);
+            let prs = vm.pressed == Some(hit);
+            if is_online {
+                self.draw_accent_pill_button(conn_rc, tr("Connetti"), hov, prs, btn_h * 0.5);
             } else {
-                let find_rc = DipRect::new(ax, ay, 224.0, ah);
-                self.draw_glass_pill_button(
-                    find_rc,
-                    tr("Cerca amico (Nome#12345)"),
-                    vm.hovered == Some(DashboardHit::EmptyFindFriend),
-                    vm.pressed == Some(DashboardHit::EmptyFindFriend),
-                    19.0,
-                );
-                if let Some(clipped) = intersect_rects(find_rc, clip_bounds) {
-                    hits.push(HitRegion {
-                        rect: clipped,
-                        hit: DashboardHit::EmptyFindFriend,
-                    });
-                }
+                self.draw_glass_pill_button(conn_rc, tr("Connetti"), hov, prs, btn_h * 0.5);
+            }
+            if let Some(clipped) = intersect_rects(conn_rc, clip_bounds) {
+                hits.push(HitRegion { rect: clipped, hit });
             }
         }
     }
 
-    // ── Quick Controls Card (3 Rows × `46 DIP`, `radius: 20px`) ───────────────────────────────
+    // ── Dashed `+ Aggiungi dispositivo` Grid Card (`radius: 20px`) ───────────────────────────
 
-    unsafe fn draw_quick_controls_card(
+    unsafe fn draw_add_device_grid_card(
         &self,
-        lay: &QuickControlsLayout,
+        rc: DipRect,
         vm: &DashboardRenderVm,
         clip_bounds: DipRect,
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
-        self.draw_stage_glass_card(lay.card, 20.0, false);
+        let hit = DashboardHit::EmptyFindFriend;
+        let hov = vm.hovered == Some(hit);
+        let prs = vm.pressed == Some(hit);
 
-        // Dividers between rows (`rgba(255,255,255,0.06)`)
-        if let Ok(db) = solid(rt, C_ROW_DIVIDER) {
-            for row in &lay.rows[1..] {
-                let dy = row.y;
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: lay.card.x + 18.0,
-                        y: dy,
-                    },
-                    D2D_POINT_2F {
-                        x: lay.card.x + lay.card.w - 18.0,
-                        y: dy,
-                    },
-                    &db,
-                    1.0,
-                    None,
-                );
+        let fill = if prs {
+            rgba(0xEB, 0xF2, 0xFF, 0.085)
+        } else if hov {
+            C_STAGE_CARD_FILL
+        } else {
+            rgba(0xEB, 0xF2, 0xFF, 0.026)
+        };
+        let border = if hov {
+            rgba(0x6E, 0xB5, 0xFF, 0.52)
+        } else {
+            rgba(0xFF, 0xFF, 0xFF, 0.16)
+        };
+        self.fill_rrect(rc, 20.0, fill);
+        if let Ok(b) = solid(rt, border) {
+            if let Some(ref dash) = self.dashed_stroke {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &b, 1.3, dash);
+            } else {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &b, 1.3, None);
             }
         }
 
-        // Row 1 (`46 DIP`): Visibilità PC + `38 × 22` rounded switch
-        let r0 = lay.rows[0];
-        let text_w0 = (lay.visibility_switch.x - (r0.x + 18.0) - 16.0).max(160.0);
-        self.draw_text(
-            tr("Visibilità PC"),
-            &self.formats.setting_label,
-            DipRect::new(r0.x + 18.0, r0.y + 6.0, text_w0, 18.0),
-            C_TEXT_PRIMARY,
-        );
-        self.draw_text(
-            tr("Permetti ai tuoi dispositivi di trovarti"),
-            &self.formats.small,
-            DipRect::new(r0.x + 18.0, r0.y + 24.0, text_w0, 16.0),
-            C_TEXT_SECONDARY,
-        );
-
-        let sw_rc = lay.visibility_switch;
-        let ready_t = vm.anim.toggle_ready_t.clamp(0.0, 1.0);
-        let sw_hov = vm.hovered == Some(DashboardHit::ToggleAcceptingConnections);
-        let track_color = lerp_color(
-            if sw_hov {
-                rgba(0xFF, 0xFF, 0xFF, 0.22)
-            } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.16)
-            },
-            C_GREEN,
-            ready_t,
-        );
-        self.fill_rrect(sw_rc, 11.0, track_color);
-        let knob_cx = lerp_f32(sw_rc.x + 11.0, sw_rc.x + sw_rc.w - 11.0, ready_t);
-        let knob_cy = sw_rc.y + sw_rc.h * 0.5;
-        if let Ok(kb) = solid(rt, C_WHITE) {
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: knob_cx,
-                        y: knob_cy,
-                    },
-                    radiusX: 9.0,
-                    radiusY: 9.0,
-                },
-                &kb,
-            );
-        }
-        let sw_hit = DipRect::new(sw_rc.x - 6.0, sw_rc.y - 6.0, sw_rc.w + 12.0, sw_rc.h + 12.0);
-        if let Some(clipped) = intersect_rects(sw_hit, clip_bounds) {
-            hits.push(HitRegion {
-                rect: clipped,
-                hit: DashboardHit::ToggleAcceptingConnections,
-            });
-        }
-
-        // Row 2 (`46 DIP`): Qualità streaming + segmented pill (`Fluido` · `Bilanciato` · `Nitido`)
-        let r1 = lay.rows[1];
-        let text_w1 = (lay.quality_track.x - (r1.x + 18.0) - 12.0).max(120.0);
-        self.draw_text(
-            tr("Qualità streaming"),
-            &self.formats.setting_label,
-            DipRect::new(r1.x + 18.0, r1.y, text_w1, QUICK_ROW_H),
-            C_TEXT_PRIMARY,
-        );
+        let cx = rc.x + rc.w * 0.5;
+        let circle = DipRect::new(cx - 22.0, rc.y + 34.0, 44.0, 44.0);
         self.fill_and_stroke_rrect(
-            lay.quality_track,
-            15.0,
-            C_TRACK_RECESSED,
-            rgba(0xFF, 0xFF, 0xFF, 0.06),
+            circle,
+            22.0,
+            if hov { C_ACCENT_BG_HOVER } else { C_TILE_REST },
+            if hov { C_ACCENT_BORDER } else { C_TILE_BORDER },
             1.0,
         );
-        let qual_labels = [tr("Fluido"), tr("Bilanciato"), tr("Nitido")];
-        for (idx, (label, pill_rc)) in qual_labels.iter().zip(lay.quality_pills.iter()).enumerate() {
-            let hit = DashboardHit::QualityProfile(idx);
-            let active = vm.selected_quality == idx;
-            let hov = vm.hovered == Some(hit);
-            if active {
-                self.fill_and_stroke_rrect(
-                    *pill_rc,
-                    12.0,
-                    rgba(0xFF, 0xFF, 0xFF, 0.14),
-                    rgba(0xFF, 0xFF, 0xFF, 0.16),
-                    0.9,
-                );
-                self.draw_text(label, &self.formats.pill_small, *pill_rc, C_WHITE);
-            } else {
-                if hov {
-                    self.fill_rrect(*pill_rc, 12.0, rgba(0xFF, 0xFF, 0xFF, 0.06));
-                }
-                self.draw_text(
-                    label,
-                    &self.formats.pill_small,
-                    *pill_rc,
-                    if hov { C_TEXT_PRIMARY } else { C_TEXT_SECONDARY },
-                );
-            }
-            if let Some(clipped) = intersect_rects(*pill_rc, clip_bounds) {
-                hits.push(HitRegion { rect: clipped, hit });
-            }
-        }
-
-        // Row 3 (`46 DIP`): Il tuo Tag + `#XXXXX` monospace + `Copia Tag` & `Mostra QR` pills
-        self.draw_text(
-            tr("Il tuo Tag"),
-            &self.formats.setting_label,
-            lay.tag_title,
-            C_TEXT_PRIMARY,
-        );
-        self.draw_text(
-            &vm.user_tag_display,
-            &self.formats.mono_small,
-            lay.tag_value,
-            C_ACCENT_PILL,
+        self.draw_icon_plus(
+            cx,
+            circle.y + 22.0,
+            if hov { C_ACCENT_PILL } else { C_TEXT_PRIMARY },
         );
 
-        self.draw_glass_pill_button(
-            lay.btn_copy_tag,
-            tr("Copia Tag"),
-            vm.hovered == Some(DashboardHit::CopyMyTag),
-            vm.pressed == Some(DashboardHit::CopyMyTag),
-            14.0,
-        );
-        if let Some(clipped) = intersect_rects(lay.btn_copy_tag, clip_bounds) {
-            hits.push(HitRegion {
-                rect: clipped,
-                hit: DashboardHit::CopyMyTag,
-            });
-        }
-
-        let qr_hov = vm.hovered == Some(DashboardHit::NavSelect(NavView::Share));
-        let qr_prs = vm.pressed == Some(DashboardHit::NavSelect(NavView::Share));
-        self.fill_and_stroke_rrect(
-            lay.btn_show_qr,
-            14.0,
-            if qr_prs {
-                rgba(0x0A, 0x84, 0xFF, 0.24)
-            } else if qr_hov {
-                C_ACCENT_BG_HOVER
-            } else {
-                C_ACCENT_BG
-            },
-            if qr_hov {
-                C_ACCENT_PILL
-            } else {
-                C_ACCENT_BORDER
-            },
-            1.0,
+        self.draw_text(
+            tr("Aggiungi dispositivo"),
+            &self.formats.hero_device_name,
+            DipRect::new(rc.x + 16.0, rc.y + 92.0, rc.w - 32.0, 24.0),
+            if hov { C_WHITE } else { C_TEXT_PRIMARY },
         );
         self.draw_text(
-            tr("Mostra QR"),
-            &self.formats.pill_small,
-            lay.btn_show_qr,
-            if qr_hov { C_WHITE } else { C_ACCENT_PILL },
+            tr("Per nome, codice o QR"),
+            &self.formats.small_center,
+            DipRect::new(rc.x + 16.0, rc.y + 118.0, rc.w - 32.0, 20.0),
+            C_TEXT_MUTED,
         );
-        if let Some(clipped) = intersect_rects(lay.btn_show_qr, clip_bounds) {
-            hits.push(HitRegion {
-                rect: clipped,
-                hit: DashboardHit::NavSelect(NavView::Share),
-            });
+
+        if let Some(clipped) = intersect_rects(rc, clip_bounds) {
+            hits.push(HitRegion { rect: clipped, hit });
         }
     }
 
-    // ── Main Stage: `NavView::Share` (`Condividi / QR`) ───────────────────────────────────────
+    // ── Main Stage: `NavView::Share` (`Condividi questo PC`) ──────────────────────────────────
 
     unsafe fn draw_share_stage(
         &self,
@@ -3657,29 +3159,32 @@ impl D2dUiRenderer {
         let (sx, sw) = stage_content_bounds(canvas_w);
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
 
-        // Header Stage
+        // 1. Clean Header
         self.draw_text(
-            tr("Condividi / QR"),
+            tr("Condividi questo PC"),
             &self.formats.stage_title,
             DipRect::new(sx, STAGE_HEADER_TOP, sw, 34.0),
             C_TEXT_PRIMARY,
         );
         self.draw_text(
-            tr("Condividi il QR Code, il Tag o il codice di accesso"),
+            tr("Inquadra il QR dal telefono o condividi il codice rapido"),
             &self.formats.small,
-            DipRect::new(sx, STAGE_HEADER_TOP + 36.0, sw, 20.0),
+            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw, 20.0),
             C_TEXT_SECONDARY,
         );
 
-        // Large Aether Glass Share Card (`radius: 20px`)
-        let card_h = (canvas_h - STAGE_CONTENT_TOP - 28.0).clamp(384.0, 418.0);
+        // 2. Main Aether Glass Share Card — 1 Primary Method (QR Code + Quick Access Code)
+        let footer_h = 64.0;
+        let footer_gap = 14.0;
+        let card_h = (canvas_h - STAGE_CONTENT_TOP - footer_h - footer_gap - 24.0)
+            .clamp(334.0, 376.0);
         let card = DipRect::new(sx, STAGE_CONTENT_TOP + slide_y, sw, card_h);
         self.draw_stage_glass_card(card, 20.0, false);
 
-        // Left: Crisp `228 × 228` QR Code on white rounded card
-        let qr_size = 228.0_f32;
-        let qr_x = (card.x + 28.0).floor();
-        let qr_y = (card.y + 32.0).floor();
+        // Left: Crisp `224 × 224` QR Code on white rounded tile
+        let qr_size = 224.0_f32;
+        let qr_x = (card.x + 30.0).floor();
+        let qr_y = (card.y + ((card_h - qr_size - 38.0) * 0.5).max(24.0)).floor();
         let qr_box = DipRect::new(qr_x, qr_y, qr_size, qr_size);
         self.fill_rrect(qr_box, 16.0, C_WHITE);
 
@@ -3740,105 +3245,36 @@ impl D2dUiRenderer {
             self.draw_text(
                 err_msg,
                 &self.formats.small_center_wrap,
-                DipRect::new(qr_x + 14.0, qr_y + 82.0, qr_size - 28.0, 64.0),
+                DipRect::new(qr_x + 14.0, qr_y + 80.0, qr_size - 28.0, 64.0),
                 C_TEXT_MUTED,
             );
         }
 
         self.draw_text(
-            tr("Inquadra con la fotocamera o con Velox per accedere subito"),
+            tr("Inquadra con la fotocamera o con Velox"),
             &self.formats.small_center_wrap,
-            DipRect::new(qr_x, qr_y + qr_size + 12.0, qr_size, 42.0),
+            DipRect::new(qr_x, qr_y + qr_size + 12.0, qr_size, 36.0),
             C_TEXT_SECONDARY,
         );
 
-        // Right column: PC Name + `Rinomina`, Tag `#XXXXX` + `Copia Tag`,
-        // 8-char Access Code + `Copia Codice`, Quick Link + `Copia Link`.
-        let rx = qr_x + qr_size + 28.0;
-        let rw = (card.x + card.w - 28.0 - rx).max(240.0);
+        // Right column: Prominent Quick Access Code + 2 Full-Pill Buttons + Security Note
+        let rx = qr_x + qr_size + 34.0;
+        let rw = (card.x + card.w - 30.0 - rx).max(240.0);
+        let code_y = qr_y + 10.0;
 
-        // Block 1: This PC + Rename
-        let b1 = DipRect::new(rx, card.y + 26.0, rw, 56.0);
+        let code_card = DipRect::new(rx, code_y, rw, 98.0);
         self.fill_and_stroke_rrect(
-            b1,
-            14.0,
-            rgba(0x00, 0x00, 0x00, 0.22),
-            rgba(0xFF, 0xFF, 0xFF, 0.07),
-            1.0,
-        );
-        self.draw_text(
-            tr("QUESTO PC"),
-            &self.formats.section,
-            DipRect::new(b1.x + 14.0, b1.y + 8.0, rw - 122.0, 14.0),
-            C_TEXT_MUTED,
-        );
-        self.draw_text(
-            &vm.device_name,
-            &self.formats.card_title,
-            DipRect::new(b1.x + 14.0, b1.y + 24.0, rw - 122.0, 24.0),
-            C_TEXT_PRIMARY,
-        );
-        let ren_btn = DipRect::new(b1.x + b1.w - 102.0, b1.y + 13.0, 90.0, 30.0);
-        self.draw_glass_pill_button(
-            ren_btn,
-            tr("Rinomina"),
-            vm.hovered == Some(DashboardHit::RenameThisPc),
-            vm.pressed == Some(DashboardHit::RenameThisPc),
-            15.0,
-        );
-        hits.push(HitRegion {
-            rect: ren_btn,
-            hit: DashboardHit::RenameThisPc,
-        });
-
-        // Block 2: Tag `#XXXXX` + `Copia Tag`
-        let b2 = DipRect::new(rx, b1.y + b1.h + 12.0, rw, 60.0);
-        self.fill_and_stroke_rrect(
-            b2,
-            14.0,
-            rgba(0x00, 0x00, 0x00, 0.22),
-            rgba(0xFF, 0xFF, 0xFF, 0.07),
-            1.0,
-        );
-        self.draw_text(
-            tr("IL TUO TAG AMICO"),
-            &self.formats.section,
-            DipRect::new(b2.x + 14.0, b2.y + 9.0, rw - 126.0, 14.0),
-            C_TEXT_MUTED,
-        );
-        self.draw_text(
-            &vm.user_tag_display,
-            &self.formats.mono_small,
-            DipRect::new(b2.x + 14.0, b2.y + 27.0, rw - 126.0, 24.0),
-            C_ACCENT_PILL,
-        );
-        let cp_tag = DipRect::new(b2.x + b2.w - 108.0, b2.y + 15.0, 96.0, 30.0);
-        self.draw_glass_pill_button(
-            cp_tag,
-            tr("Copia Tag"),
-            vm.hovered == Some(DashboardHit::QrCopyTag),
-            vm.pressed == Some(DashboardHit::QrCopyTag),
-            15.0,
-        );
-        hits.push(HitRegion {
-            rect: cp_tag,
-            hit: DashboardHit::QrCopyTag,
-        });
-
-        // Block 3: 8-char Global Access Code + `Copia Codice`
-        let b3 = DipRect::new(rx, b2.y + b2.h + 12.0, rw, 84.0);
-        self.fill_and_stroke_rrect(
-            b3,
-            16.0,
-            rgba(0x0A, 0x84, 0xFF, 0.11),
-            rgba(0x0A, 0x84, 0xFF, 0.30),
+            code_card,
+            18.0,
+            rgba(0x0A, 0x84, 0xFF, 0.10),
+            rgba(0x6E, 0xB5, 0xFF, 0.28),
             1.1,
         );
-        self.draw_top_rim(b3, 16.0, 0.15);
+        self.draw_top_rim(code_card, 18.0, 0.16);
         self.draw_text(
-            tr("CODICE DI ACCESSO (VALE OVUNQUE)"),
+            tr("CODICE DI ACCESSO RAPIDO"),
             &self.formats.section,
-            DipRect::new(b3.x + 14.0, b3.y + 10.0, rw - 28.0, 14.0),
+            DipRect::new(code_card.x + 18.0, code_card.y + 14.0, rw - 36.0, 14.0),
             C_ACCENT_PILL,
         );
         let code_display = if vm.qr_access_code.trim().is_empty() {
@@ -3846,54 +3282,59 @@ impl D2dUiRenderer {
         } else {
             vm.qr_access_code.as_str()
         };
-        let cp_code_w = 114.0;
         self.draw_text(
             code_display,
             &self.formats.share_code_mono,
-            DipRect::new(b3.x + 14.0, b3.y + 30.0, rw - cp_code_w - 30.0, 42.0),
+            DipRect::new(code_card.x + 18.0, code_card.y + 38.0, rw - 36.0, 44.0),
             C_TEXT_PRIMARY,
         );
-        let cp_code = DipRect::new(b3.x + b3.w - cp_code_w - 12.0, b3.y + 34.0, cp_code_w, 34.0);
+
+        // Primary Action Pills (`Copia Codice` + `Copia Link`, `h: 40 DIP`, full pill `radius: 20`)
+        let btn_y = code_card.y + code_card.h + 18.0;
+        let btn_h = 40.0;
+        let cp_code_w = (rw * 0.52).clamp(132.0, 168.0);
+        let cp_link_w = (rw - cp_code_w - 10.0).clamp(112.0, 152.0);
+        let cp_code = DipRect::new(rx, btn_y, cp_code_w, btn_h);
+        let cp_link = DipRect::new(rx + cp_code_w + 10.0, btn_y, cp_link_w, btn_h);
+
         self.draw_accent_pill_button(
             cp_code,
             tr("Copia Codice"),
             vm.hovered == Some(DashboardHit::QrCopyCode),
             vm.pressed == Some(DashboardHit::QrCopyCode),
-            17.0,
+            btn_h * 0.5,
         );
         hits.push(HitRegion {
             rect: cp_code,
             hit: DashboardHit::QrCopyCode,
         });
 
-        // Block 4: Quick Link (`Copia Link`) + full-width security note below (zero clipping at 860×560)
-        let link_y = b3.y + b3.h + 14.0;
-        let cp_link = DipRect::new(rx, link_y, 134.0, 34.0);
         self.draw_glass_pill_button(
             cp_link,
             tr("Copia Link"),
             vm.hovered == Some(DashboardHit::QrCopyLink),
             vm.pressed == Some(DashboardHit::QrCopyLink),
-            17.0,
+            btn_h * 0.5,
         );
         hits.push(HitRegion {
             rect: cp_link,
             hit: DashboardHit::QrCopyLink,
         });
-        let note_y = link_y + cp_link.h + 8.0;
+
+        // Clean full-width security note beneath buttons
+        let note_y = btn_y + btn_h + 16.0;
         self.draw_text(
             tr("Chiunque abbia questo codice o inquadri il QR può richiedere l'accesso."),
             &self.formats.small_wrap,
-            DipRect::new(rx, note_y, rw, 34.0),
+            DipRect::new(rx, note_y, rw, 36.0),
             C_TEXT_MUTED,
         );
 
-        // Feedback line
         if !vm.qr_feedback.is_empty() {
             self.draw_text(
                 &vm.qr_feedback,
                 &self.formats.small,
-                DipRect::new(rx, note_y + 38.0, rw, 20.0),
+                DipRect::new(rx, note_y + 40.0, rw, 20.0),
                 if vm.qr_feedback_is_err {
                     C_RED_SOFT_TEXT
                 } else {
@@ -3901,6 +3342,99 @@ impl D2dUiRenderer {
                 },
             );
         }
+
+        // 3. Quiet Secondary Footer Card (`Questo PC` + `Rinomina` | `Tag amico` + `Copia Tag`)
+        let footer = DipRect::new(sx, card.y + card.h + footer_gap, sw, footer_h);
+        self.draw_stage_glass_card(footer, 20.0, false);
+
+        let mid_x = footer.x + footer.w * 0.5;
+        if let Ok(db) = solid(rt, C_ROW_DIVIDER) {
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: mid_x,
+                    y: footer.y + 14.0,
+                },
+                D2D_POINT_2F {
+                    x: mid_x,
+                    y: footer.y + footer.h - 14.0,
+                },
+                &db,
+                1.0,
+                None,
+            );
+        }
+
+        // Left half: This PC Name + Rename pill
+        let ren_btn = DipRect::new(mid_x - 16.0 - 88.0, footer.y + 17.0, 88.0, 30.0);
+        self.draw_text(
+            tr("QUESTO PC"),
+            &self.formats.section,
+            DipRect::new(
+                footer.x + 20.0,
+                footer.y + 12.0,
+                ren_btn.x - footer.x - 28.0,
+                14.0,
+            ),
+            C_TEXT_MUTED,
+        );
+        self.draw_text(
+            &vm.device_name,
+            &self.formats.setting_label,
+            DipRect::new(
+                footer.x + 20.0,
+                footer.y + 28.0,
+                ren_btn.x - footer.x - 28.0,
+                22.0,
+            ),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_glass_pill_button(
+            ren_btn,
+            tr("Rinomina"),
+            vm.hovered == Some(DashboardHit::RenameThisPc),
+            vm.pressed == Some(DashboardHit::RenameThisPc),
+            ren_btn.h * 0.5,
+        );
+        hits.push(HitRegion {
+            rect: ren_btn,
+            hit: DashboardHit::RenameThisPc,
+        });
+
+        // Right half: Secondary Friend Tag + Copy Tag pill
+        let cp_tag = DipRect::new(footer.x + footer.w - 16.0 - 94.0, footer.y + 17.0, 94.0, 30.0);
+        self.draw_text(
+            tr("IL TUO TAG AMICO"),
+            &self.formats.section,
+            DipRect::new(
+                mid_x + 20.0,
+                footer.y + 12.0,
+                cp_tag.x - mid_x - 28.0,
+                14.0,
+            ),
+            C_TEXT_MUTED,
+        );
+        self.draw_text(
+            &vm.user_tag_display,
+            &self.formats.mono_small,
+            DipRect::new(
+                mid_x + 20.0,
+                footer.y + 28.0,
+                cp_tag.x - mid_x - 28.0,
+                22.0,
+            ),
+            C_TEXT_PRIMARY,
+        );
+        self.draw_glass_pill_button(
+            cp_tag,
+            tr("Copia Tag"),
+            vm.hovered == Some(DashboardHit::QrCopyTag),
+            vm.pressed == Some(DashboardHit::QrCopyTag),
+            cp_tag.h * 0.5,
+        );
+        hits.push(HitRegion {
+            rect: cp_tag,
+            hit: DashboardHit::QrCopyTag,
+        });
     }
 
     // ── Main Stage: `NavView::Settings` (`Impostazioni`) ──────────────────────────────────────
@@ -3947,10 +3481,17 @@ impl D2dUiRenderer {
             );
         }
 
-        // 2. Scrollable Content Area (`y: 112..canvas_h - 16`)
+        // 2. Scrollable Content Area (`y: 108..canvas_h - 16`)
         let vp = settings_viewport(canvas_w, canvas_h);
+        let max_scroll = compute_settings_max_scroll(
+            vm.show_advanced_settings,
+            vm.guest_invites.len(),
+            canvas_w,
+            canvas_h,
+        );
+        let clamped_scroll = vm.settings_scroll_y.clamp(0.0, max_scroll);
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
-        let base_y = vp.y - vm.settings_scroll_y + slide_y;
+        let base_y = vp.y - clamped_scroll + slide_y;
         rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         let div_brush = solid(rt, C_ROW_DIVIDER).ok();
@@ -3968,20 +3509,65 @@ impl D2dUiRenderer {
 
         let gen_row_y = |idx: usize| base_y + 34.0 + (idx as f32) * SETTINGS_GENERAL_ROW_H;
 
-        // Row 0: Lingua
+        // Row 0: Qualità streaming (spostata qui dalla Home)
+        let qual_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
         self.draw_settings_row_header(
             vp.x,
             vp.w,
             gen_row_y(0),
             SETTINGS_GENERAL_ROW_H,
-            210.0,
+            qual_track_w + 26.0,
             false,
+            &div_brush,
+            tr("Qualità streaming"),
+            tr("Profilo risoluzione e banda del viewer"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(
+                vp.x + vp.w - qual_track_w - 16.0,
+                gen_row_y(0) + 8.0,
+                qual_track_w,
+                32.0,
+            ),
+            &[
+                SettingOptionSpec {
+                    label: tr("Fluido"),
+                    weight: 1.0,
+                    hit: DashboardHit::QualityProfile(0),
+                    active: vm.selected_quality == 0,
+                },
+                SettingOptionSpec {
+                    label: tr("Bilanciato"),
+                    weight: 1.15,
+                    hit: DashboardHit::QualityProfile(1),
+                    active: vm.selected_quality == 1,
+                },
+                SettingOptionSpec {
+                    label: tr("Nitido"),
+                    weight: 1.0,
+                    hit: DashboardHit::QualityProfile(2),
+                    active: vm.selected_quality == 2,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 1: Lingua
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(1),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
             &div_brush,
             tr("Lingua"),
             tr("Lingua dell'interfaccia"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(0) + 9.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(1) + 8.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "Italiano",
@@ -4001,11 +3587,11 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 1: Avvio automatico con Windows
+        // Row 2: Avvio automatico con Windows
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(1),
+            gen_row_y(2),
             SETTINGS_GENERAL_ROW_H,
             210.0,
             true,
@@ -4014,7 +3600,7 @@ impl D2dUiRenderer {
             tr("Avvia Velox automaticamente all'accensione (senza UAC)"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(1) + 9.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(2) + 8.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "ON",
@@ -4034,12 +3620,12 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 2: Quando chiudi la finestra (X)
+        // Row 3: Quando chiudi la finestra (X)
         let close_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(2),
+            gen_row_y(3),
             SETTINGS_GENERAL_ROW_H,
             close_track_w + 26.0,
             true,
@@ -4050,7 +3636,7 @@ impl D2dUiRenderer {
         self.draw_segmented_track_clipped(
             DipRect::new(
                 vp.x + vp.w - close_track_w - 16.0,
-                gen_row_y(2) + 9.0,
+                gen_row_y(3) + 8.0,
                 close_track_w,
                 32.0,
             ),
@@ -4073,11 +3659,11 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 3: Audio del PC
+        // Row 4: Audio del PC
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(3),
+            gen_row_y(4),
             SETTINGS_GENERAL_ROW_H,
             210.0,
             true,
@@ -4086,7 +3672,7 @@ impl D2dUiRenderer {
             tr("Trasmetti l'audio di questo PC durante la connessione"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(3) + 9.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(4) + 8.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "ON",
@@ -4106,11 +3692,11 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 4: Aggiornamenti
+        // Row 5: Aggiornamenti
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(4),
+            gen_row_y(5),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
@@ -4118,14 +3704,14 @@ impl D2dUiRenderer {
             tr("Aggiornamenti"),
             &vm.settings_update_subtitle,
         );
-        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(4) + 9.0, 210.0, 32.0);
+        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(5) + 8.0, 210.0, 32.0);
         if vm.settings_update_btn_primary && !vm.settings_update_btn_disabled {
             self.draw_accent_pill_button(
                 upd_btn_rc,
                 &vm.settings_update_btn_label,
                 vm.hovered == Some(DashboardHit::CheckOrApplyUpdate),
                 vm.pressed == Some(DashboardHit::CheckOrApplyUpdate),
-                16.0,
+                upd_btn_rc.h * 0.5,
             );
         } else {
             self.draw_secondary_button(
@@ -4145,11 +3731,11 @@ impl D2dUiRenderer {
             }
         }
 
-        // Row 5: Permessi Amministratore + UAC
+        // Row 6: Permessi Amministratore + UAC
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(5),
+            gen_row_y(6),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
@@ -4158,8 +3744,8 @@ impl D2dUiRenderer {
             tr("Controllo completo su finestre Admin e Ctrl+Alt+Canc"),
         );
         if vm.admin_uac_active {
-            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(5) + 10.0, 110.0, 30.0);
-            self.fill_and_stroke_rrect(ok_rc, 15.0, C_GREEN_BG, C_GREEN_BORDER, 1.0);
+            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(6) + 9.0, 110.0, 30.0);
+            self.fill_and_stroke_rrect(ok_rc, ok_rc.h * 0.5, C_GREEN_BG, C_GREEN_BORDER, 1.0);
             self.draw_glow_dot(ok_rc.x + 22.0, ok_rc.y + 15.0, 3.6, C_GREEN);
             self.draw_text(
                 tr("Attivi"),
@@ -4168,12 +3754,12 @@ impl D2dUiRenderer {
                 C_GREEN_LIGHT,
             );
         } else {
-            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(5) + 9.0, 210.0, 32.0);
+            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(6) + 8.0, 210.0, 32.0);
             let hov = vm.hovered == Some(DashboardHit::InstallOrElevateService);
             let prs = vm.pressed == Some(DashboardHit::InstallOrElevateService);
             self.fill_and_stroke_rrect(
                 elev_rc,
-                16.0,
+                elev_rc.h * 0.5,
                 if prs {
                     C_AMBER_BG_PRESS
                 } else if hov {
@@ -4206,7 +3792,7 @@ impl D2dUiRenderer {
             SETTINGS_ADV_TOGGLE_H,
         );
         let adv_hov = vm.hovered == Some(DashboardHit::ToggleAdvancedSettings);
-        self.draw_stage_glass_card(adv_bar, 16.0, adv_hov);
+        self.draw_stage_glass_card(adv_bar, 20.0, adv_hov);
         let adv_title = if vm.show_advanced_settings {
             tr("▾ Avanzate")
         } else {
@@ -4223,7 +3809,7 @@ impl D2dUiRenderer {
             },
         );
         self.draw_text(
-            tr("Video, codec, KVM bordo schermo, connessione manuale, Tag e rete"),
+            tr("Video, codec, connessione manuale, Tag e rete"),
             &self.formats.small,
             DipRect::new(adv_bar.x + 18.0, adv_bar.y + 25.0, (adv_bar.w - 130.0).max(200.0), 16.0),
             C_TEXT_MUTED,
@@ -4265,11 +3851,7 @@ impl D2dUiRenderer {
                 C_ACCENT_PILL,
             );
 
-            let rows = advanced_video_rows_spec(
-                &vm.settings,
-                vm.selected_quality,
-                vm.selected_codec,
-            );
+            let rows = advanced_video_rows_spec(&vm.settings, vm.selected_codec);
             for (idx, row) in rows.iter().enumerate() {
                 let ry = video_card.y + 32.0 + (idx as f32) * SETTINGS_VIDEO_ROW_H;
                 self.draw_settings_row_header(
@@ -4789,14 +4371,7 @@ impl D2dUiRenderer {
         }
 
         rt.PopAxisAlignedClip();
-
-        let max_scroll = compute_settings_max_scroll(
-            vm.show_advanced_settings,
-            vm.guest_invites.len(),
-            canvas_w,
-            canvas_h,
-        );
-        self.draw_scrollbar(vp, vm.settings_scroll_y, max_scroll);
+        self.draw_scrollbar(vp, clamped_scroll, max_scroll);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4856,7 +4431,7 @@ impl D2dUiRenderer {
     ) {
         self.fill_and_stroke_rrect(
             track,
-            15.0,
+            track.h * 0.5,
             C_TRACK_RECESSED,
             rgba(0xFF, 0xFF, 0xFF, 0.06),
             1.0,
@@ -5028,14 +4603,16 @@ impl D2dUiRenderer {
         let hit = DashboardHit::CloudAddFriend(peer.index);
         let hovered = vm.hovered == Some(hit);
         let pressed = vm.pressed == Some(hit);
-        self.draw_stage_glass_card(rc, 16.0, hovered);
+        self.draw_stage_glass_card(rc, 20.0, hovered);
 
-        let sil_cx = rc.x + 32.0;
+        let sil_cx = rc.x + 34.0;
         let sil_cy = rc.y + rc.h * 0.5;
         match peer.icon {
-            DeviceIconKind::WindowsPc => self.draw_mini_pc_silhouette(sil_cx, sil_cy, peer.online),
+            DeviceIconKind::WindowsPc => {
+                self.draw_card_pc_silhouette(sil_cx, sil_cy, peer.online, 0.68)
+            }
             DeviceIconKind::AndroidPhone => {
-                self.draw_mini_phone_silhouette(sil_cx, sil_cy, peer.online)
+                self.draw_card_phone_silhouette(sil_cx, sil_cy, peer.online, 0.68)
             }
         }
 
@@ -5469,8 +5046,13 @@ impl D2dUiRenderer {
                         },
                     );
                 } else {
+                    let hint = if vm.extra_info.is_empty() {
+                        tr("Max 32 caratteri · lascia vuoto per usare il nome di Windows.")
+                    } else {
+                        vm.extra_info.as_str()
+                    };
                     self.draw_text(
-                        tr("Max 32 caratteri · lascia vuoto per usare il nome di Windows."),
+                        hint,
                         &self.formats.small,
                         DipRect::new(24.0, 120.0, w - 48.0, 20.0),
                         C_TEXT_MUTED,
@@ -5905,143 +5487,43 @@ impl D2dUiRenderer {
         }
     }
 
-    // ── Vector Device Silhouettes (Sidebar Mini + Hero Large) ─────────────────────────────────
+    // ── Vector Device Silhouettes (Grid Cards & Search Rows) ──────────────────────────────────
 
-    /// Sidebar mini PC monitor (`36 × 28` centered at `(cx, cy)`).
-    unsafe fn draw_mini_pc_silhouette(&self, cx: f32, cy: f32, online: bool) {
+    /// Vector PC monitor silhouette (`54 × 40` at `scale = 1.0`, centered around `(cx, cy)`).
+    unsafe fn draw_card_pc_silhouette(&self, cx: f32, cy: f32, online: bool, scale: f32) {
         let rt = &self.rt;
-        let bezel = DipRect::new(cx - 18.0, cy - 14.0, 36.0, 23.0);
-        let screen = DipRect::new(bezel.x + 2.5, bezel.y + 2.5, 31.0, 18.0);
+        let s = scale.clamp(0.5, 1.5);
+        let bw = 54.0 * s;
+        let bh = 34.0 * s;
+        let pad = 3.0 * s;
+        let bezel = DipRect::new(cx - bw * 0.5, cy - 20.0 * s, bw, bh);
+        let screen = DipRect::new(bezel.x + pad, bezel.y + pad, bw - pad * 2.0, bh - pad * 2.0);
         if online {
             self.fill_radial_glow(
                 cx,
-                cy - 2.0,
-                22.0,
-                16.0,
+                cy - 2.0 * s,
+                34.0 * s,
+                24.0 * s,
                 rgba(0x0A, 0x84, 0xFF, 0.28),
                 rgba(0x0A, 0x84, 0xFF, 0.0),
             );
         }
         self.fill_and_stroke_rrect(
             bezel,
-            4.5,
-            C_BEZEL_DARK,
-            if online {
-                rgba(0xFF, 0xFF, 0xFF, 0.22)
-            } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.16)
-            },
-            1.0,
-        );
-        if online {
-            if let Ok(grad) = linear_gradient(rt, screen, C_BLUE_VIVID, C_INDIGO) {
-                rt.FillRoundedRectangle(&screen.rounded(2.5), &grad);
-            }
-        } else {
-            self.fill_rrect(screen, 2.5, C_SCREEN_OFF);
-        }
-        // Stand neck & base
-        let stand_col = if online {
-            rgba(0xFF, 0xFF, 0xFF, 0.34)
-        } else {
-            rgba(0xFF, 0xFF, 0xFF, 0.16)
-        };
-        if let Ok(sb) = solid(rt, stand_col) {
-            rt.FillRectangle(
-                &DipRect::new(cx - 2.0, bezel.y + bezel.h, 4.0, 3.5).to_d2d(),
-                &sb,
-            );
-            rt.FillRoundedRectangle(
-                &DipRect::new(cx - 8.0, bezel.y + bezel.h + 3.0, 16.0, 2.0).rounded(1.0),
-                &sb,
-            );
-        }
-    }
-
-    /// Sidebar mini smartphone (`22 × 36` centered at `(cx, cy)`).
-    unsafe fn draw_mini_phone_silhouette(&self, cx: f32, cy: f32, online: bool) {
-        let rt = &self.rt;
-        let body = DipRect::new(cx - 11.0, cy - 18.0, 22.0, 36.0);
-        let screen = DipRect::new(body.x + 2.0, body.y + 3.0, 18.0, 30.0);
-        if online {
-            self.fill_radial_glow(
-                cx,
-                cy,
-                16.0,
-                22.0,
-                rgba(0x0A, 0x84, 0xFF, 0.28),
-                rgba(0x0A, 0x84, 0xFF, 0.0),
-            );
-        }
-        self.fill_and_stroke_rrect(
-            body,
-            5.0,
+            6.5 * s,
             C_BEZEL_DARK,
             if online {
                 rgba(0xFF, 0xFF, 0xFF, 0.24)
             } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.16)
+                rgba(0xFF, 0xFF, 0xFF, 0.14)
             },
             1.0,
         );
+        self.draw_top_rim(bezel, 6.5 * s, if online { 0.24 } else { 0.10 });
         if online {
             if let Ok(grad) = linear_gradient(rt, screen, C_BLUE_VIVID, C_INDIGO) {
-                rt.FillRoundedRectangle(&screen.rounded(3.0), &grad);
+                rt.FillRoundedRectangle(&screen.rounded(3.5 * s), &grad);
             }
-        } else {
-            self.fill_rrect(screen, 3.0, C_SCREEN_OFF);
-        }
-        // Subtle home indicator pill at bottom
-        if let Ok(hb) = solid(rt, rgba(0xFF, 0xFF, 0xFF, if online { 0.55 } else { 0.22 })) {
-            rt.FillRoundedRectangle(
-                &DipRect::new(cx - 3.5, body.y + body.h - 5.2, 7.0, 1.5).rounded(0.75),
-                &hb,
-            );
-        }
-    }
-
-    /// Hero Card large PC monitor (`94 × 64` centered around `(cx, cy)`).
-    unsafe fn draw_hero_pc_silhouette(&self, cx: f32, cy: f32, online: bool, remote_tint: bool) {
-        let rt = &self.rt;
-        let bezel = DipRect::new(cx - 47.0, cy - 30.0, 94.0, 54.0);
-        let screen = DipRect::new(bezel.x + 5.0, bezel.y + 5.0, 84.0, 44.0);
-        if online {
-            let glow_c = if remote_tint {
-                rgba(0x32, 0xD7, 0x4B, 0.18)
-            } else {
-                rgba(0x0A, 0x84, 0xFF, 0.22)
-            };
-            self.fill_radial_glow(
-                cx,
-                cy - 2.0,
-                64.0,
-                42.0,
-                glow_c,
-                rgba(0x0A, 0x84, 0xFF, 0.0),
-            );
-        }
-        self.fill_and_stroke_rrect(
-            bezel,
-            9.0,
-            C_BEZEL_DARK,
-            if online {
-                rgba(0xFF, 0xFF, 0xFF, 0.22)
-            } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.14)
-            },
-            1.1,
-        );
-        self.draw_top_rim(bezel, 9.0, if online { 0.24 } else { 0.10 });
-        if online {
-            let (c0, c1) = if remote_tint {
-                (C_BLUE_VIVID, C_GREEN)
-            } else {
-                (C_BLUE_VIVID, C_INDIGO)
-            };
-            if let Ok(grad) = linear_gradient(rt, screen, c0, c1) {
-                rt.FillRoundedRectangle(&screen.rounded(5.5), &grad);
-            }
-            // Delicate upper screen glass sheen
             let sheen_rc = DipRect::new(screen.x, screen.y, screen.w, screen.h * 0.45);
             if let Ok(sheen) = vertical_gradient(
                 rt,
@@ -6049,59 +5531,67 @@ impl D2dUiRenderer {
                 rgba(0xFF, 0xFF, 0xFF, 0.18),
                 rgba(0xFF, 0xFF, 0xFF, 0.0),
             ) {
-                rt.FillRoundedRectangle(&sheen_rc.rounded(5.5), &sheen);
+                rt.FillRoundedRectangle(&sheen_rc.rounded(3.5 * s), &sheen);
             }
         } else {
-            self.fill_rrect(screen, 5.5, C_SCREEN_OFF);
+            self.fill_rrect(screen, 3.5 * s, C_SCREEN_OFF);
         }
-        // Sleek neck & base
         let stand_col = if online {
-            rgba(0xFF, 0xFF, 0xFF, 0.28)
+            rgba(0xFF, 0xFF, 0xFF, 0.32)
         } else {
-            rgba(0xFF, 0xFF, 0xFF, 0.14)
+            rgba(0xFF, 0xFF, 0xFF, 0.15)
         };
         if let Ok(sb) = solid(rt, stand_col) {
             rt.FillRectangle(
-                &DipRect::new(cx - 6.0, bezel.y + bezel.h, 12.0, 6.0).to_d2d(),
+                &DipRect::new(cx - 3.5 * s, bezel.y + bezel.h, 7.0 * s, 4.5 * s).to_d2d(),
                 &sb,
             );
             rt.FillRoundedRectangle(
-                &DipRect::new(cx - 20.0, bezel.y + bezel.h + 5.5, 40.0, 4.0).rounded(2.0),
+                &DipRect::new(cx - 12.0 * s, bezel.y + bezel.h + 4.0 * s, 24.0 * s, 2.8 * s)
+                    .rounded(1.4 * s),
                 &sb,
             );
         }
     }
 
-    /// Hero Card large modern smartphone (`50 × 82` centered around `(cx, cy)`).
-    unsafe fn draw_hero_phone_silhouette(&self, cx: f32, cy: f32, online: bool) {
+    /// Vector modern smartphone silhouette (`30 × 48` at `scale = 1.0`, centered around `(cx, cy)`).
+    unsafe fn draw_card_phone_silhouette(&self, cx: f32, cy: f32, online: bool, scale: f32) {
         let rt = &self.rt;
-        let body = DipRect::new(cx - 25.0, cy - 38.0, 50.0, 82.0);
-        let screen = DipRect::new(body.x + 3.0, body.y + 4.0, 44.0, 74.0);
+        let s = scale.clamp(0.5, 1.5);
+        let bw = 30.0 * s;
+        let bh = 48.0 * s;
+        let body = DipRect::new(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
+        let screen = DipRect::new(
+            body.x + 2.5 * s,
+            body.y + 3.0 * s,
+            bw - 5.0 * s,
+            bh - 6.0 * s,
+        );
         if online {
             self.fill_radial_glow(
                 cx,
                 cy,
-                46.0,
-                52.0,
-                rgba(0x32, 0xD7, 0x4B, 0.18),
+                26.0 * s,
+                32.0 * s,
+                rgba(0x0A, 0x84, 0xFF, 0.28),
                 rgba(0x0A, 0x84, 0xFF, 0.0),
             );
         }
         self.fill_and_stroke_rrect(
             body,
-            11.0,
+            7.5 * s,
             C_BEZEL_DARK,
             if online {
                 rgba(0xFF, 0xFF, 0xFF, 0.24)
             } else {
                 rgba(0xFF, 0xFF, 0xFF, 0.14)
             },
-            1.1,
+            1.0,
         );
-        self.draw_top_rim(body, 11.0, if online { 0.24 } else { 0.10 });
+        self.draw_top_rim(body, 7.5 * s, if online { 0.24 } else { 0.10 });
         if online {
-            if let Ok(grad) = linear_gradient(rt, screen, C_BLUE_VIVID, C_GREEN) {
-                rt.FillRoundedRectangle(&screen.rounded(8.0), &grad);
+            if let Ok(grad) = linear_gradient(rt, screen, C_BLUE_VIVID, C_INDIGO) {
+                rt.FillRoundedRectangle(&screen.rounded(5.0 * s), &grad);
             }
             let sheen_rc = DipRect::new(screen.x, screen.y, screen.w, screen.h * 0.40);
             if let Ok(sheen) = vertical_gradient(
@@ -6110,53 +5600,21 @@ impl D2dUiRenderer {
                 rgba(0xFF, 0xFF, 0xFF, 0.16),
                 rgba(0xFF, 0xFF, 0xFF, 0.0),
             ) {
-                rt.FillRoundedRectangle(&sheen_rc.rounded(8.0), &sheen);
+                rt.FillRoundedRectangle(&sheen_rc.rounded(5.0 * s), &sheen);
             }
         } else {
-            self.fill_rrect(screen, 8.0, C_SCREEN_OFF);
+            self.fill_rrect(screen, 5.0 * s, C_SCREEN_OFF);
         }
-        // Dynamic Island pill at top
         self.fill_rrect(
-            DipRect::new(cx - 7.5, screen.y + 4.5, 15.0, 4.0),
-            2.0,
+            DipRect::new(cx - 4.5 * s, screen.y + 3.0 * s, 9.0 * s, 2.5 * s),
+            1.25 * s,
             rgba(0x0B, 0x0B, 0x0E, 0.85),
         );
-        // Home indicator bar at bottom
         self.fill_rrect(
-            DipRect::new(cx - 8.5, screen.y + screen.h - 5.5, 17.0, 2.2),
-            1.1,
-            rgba(0xFF, 0xFF, 0xFF, if online { 0.65 } else { 0.22 }),
+            DipRect::new(cx - 5.5 * s, screen.y + screen.h - 4.0 * s, 11.0 * s, 1.8 * s),
+            0.9 * s,
+            rgba(0xFF, 0xFF, 0xFF, if online { 0.62 } else { 0.22 }),
         );
-    }
-
-    /// Hero Card empty-state dashed silhouette (`94 × 54`).
-    unsafe fn draw_hero_empty_silhouette(&self, cx: f32, cy: f32) {
-        let rt = &self.rt;
-        let bezel = DipRect::new(cx - 47.0, cy - 30.0, 94.0, 54.0);
-        self.fill_rrect(bezel, 10.0, rgba(0xFF, 0xFF, 0xFF, 0.025));
-        if let Ok(b) = solid(rt, rgba(0xFF, 0xFF, 0xFF, 0.22)) {
-            if let Some(ref dash) = self.dashed_stroke {
-                rt.DrawRoundedRectangle(&bezel.rounded(10.0), &b, 1.4, dash);
-            } else {
-                rt.DrawRoundedRectangle(&bezel.rounded(10.0), &b, 1.4, None);
-            }
-            // Subtle `+` inside dashed frame
-            let mid_y = bezel.y + bezel.h * 0.5;
-            rt.DrawLine(
-                D2D_POINT_2F { x: cx - 7.0, y: mid_y },
-                D2D_POINT_2F { x: cx + 7.0, y: mid_y },
-                &b,
-                1.6,
-                None,
-            );
-            rt.DrawLine(
-                D2D_POINT_2F { x: cx, y: mid_y - 7.0 },
-                D2D_POINT_2F { x: cx, y: mid_y + 7.0 },
-                &b,
-                1.6,
-                None,
-            );
-        }
     }
 
     // ── Reusable Aether Glass Surfaces & Buttons ──────────────────────────────────────────────
@@ -6264,24 +5722,28 @@ impl D2dUiRenderer {
     }
 
     unsafe fn draw_search_pill(&self, rc: DipRect, focused: bool, has_opaque_edit: bool) {
+        let r = rc.h * 0.5;
         if focused {
             let halo = DipRect::new(rc.x - 1.5, rc.y - 1.5, rc.w + 3.0, rc.h + 3.0);
             if let Ok(hb) = solid(&self.rt, rgba(0x0A, 0x84, 0xFF, 0.25)) {
                 self.rt
-                    .DrawRoundedRectangle(&halo.rounded(19.5), &hb, 2.2, None);
+                    .DrawRoundedRectangle(&halo.rounded(r + 1.5), &hb, 2.2, None);
             }
         }
         let fill = if has_opaque_edit {
             C_INPUT_BG
         } else {
-            C_TILE_REST
+            C_STAGE_CARD_FILL
         };
         let border = if focused {
             C_BLUE_VIVID
         } else {
-            C_TILE_BORDER
+            C_STAGE_CARD_BORDER
         };
-        self.fill_and_stroke_rrect(rc, 18.0, fill, border, if focused { 1.3 } else { 1.0 });
+        self.fill_and_stroke_rrect(rc, r, fill, border, if focused { 1.3 } else { 1.0 });
+        if !focused {
+            self.draw_top_rim(rc, r, 0.09);
+        }
     }
 
     unsafe fn draw_input_box(&self, rc: DipRect, focused: bool, radius: f32) {
@@ -6362,6 +5824,7 @@ impl D2dUiRenderer {
     }
 
     unsafe fn draw_wol_pill_button(&self, rc: DipRect, hovered: bool, pressed: bool) {
+        let r = rc.h * 0.5;
         let bg = if pressed {
             C_AMBER_BG_PRESS
         } else if hovered {
@@ -6371,44 +5834,35 @@ impl D2dUiRenderer {
         };
         self.fill_and_stroke_rrect(
             rc,
-            19.0,
+            r,
             bg,
             if hovered { C_AMBER } else { C_AMBER_BORDER },
             1.0,
         );
+        self.draw_top_rim(rc, r, 0.14);
         self.draw_text(
-            tr("Accendi (WoL)"),
+            tr("Accendi"),
             &self.formats.body_center_bold,
             rc,
             if hovered { C_AMBER } else { C_AMBER_WARM },
         );
     }
 
-    unsafe fn draw_remove_pill_button(&self, rc: DipRect, hovered: bool, pressed: bool) {
-        let (bg, border, fg) = if pressed {
-            (C_RED_SOFT_BG_HOVER, C_RED_SOFT_BORDER, C_WHITE)
-        } else if hovered {
-            (C_RED_SOFT_BG, C_RED_SOFT_BORDER, C_RED_SOFT_TEXT)
-        } else {
-            (C_TILE_REST, C_TILE_BORDER, C_TEXT_SECONDARY)
-        };
-        self.fill_and_stroke_rrect(rc, 19.0, bg, border, 1.0);
-        self.draw_text(tr("Rimuovi"), &self.formats.body_center_bold, rc, fg);
-    }
-
     unsafe fn draw_segmented_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
+        let r = rc.h * 0.5;
         if active {
             self.fill_and_stroke_rrect(
                 rc,
-                12.0,
-                rgba(0xFF, 0xFF, 0xFF, 0.14),
-                rgba(0xFF, 0xFF, 0xFF, 0.16),
+                r,
+                rgba(0x6E, 0xB5, 0xFF, 0.22),
+                rgba(0x6E, 0xB5, 0xFF, 0.48),
                 1.0,
             );
+            self.draw_top_rim(rc, r, 0.14);
             self.draw_text(label, &self.formats.body_center_bold, rc, C_WHITE);
         } else {
             if hovered {
-                self.fill_rrect(rc, 12.0, rgba(0xFF, 0xFF, 0xFF, 0.06));
+                self.fill_rrect(rc, r, rgba(0xFF, 0xFF, 0xFF, 0.06));
             }
             self.draw_text(
                 label,
@@ -6424,18 +5878,20 @@ impl D2dUiRenderer {
     }
 
     unsafe fn draw_settings_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
+        let r = rc.h * 0.5;
         if active {
             self.fill_and_stroke_rrect(
                 rc,
-                12.0,
-                rgba(0xFF, 0xFF, 0xFF, 0.14),
-                rgba(0xFF, 0xFF, 0xFF, 0.16),
+                r,
+                rgba(0x6E, 0xB5, 0xFF, 0.22),
+                rgba(0x6E, 0xB5, 0xFF, 0.48),
                 0.95,
             );
+            self.draw_top_rim(rc, r, 0.14);
             self.draw_text(label, &self.formats.pill_small, rc, C_WHITE);
         } else {
             if hovered {
-                self.fill_rrect(rc, 12.0, rgba(0xFF, 0xFF, 0xFF, 0.06));
+                self.fill_rrect(rc, r, rgba(0xFF, 0xFF, 0xFF, 0.06));
             }
             self.draw_text(
                 label,
@@ -6467,7 +5923,7 @@ impl D2dUiRenderer {
         } else {
             (C_TILE_REST, C_TILE_BORDER, C_TEXT_PRIMARY)
         };
-        let r = (rc.h * 0.5).min(16.0);
+        let r = rc.h * 0.5;
         self.fill_and_stroke_rrect(rc, r, bg, border, 1.0);
         if !disabled {
             self.draw_top_rim(rc, r, if hovered { 0.14 } else { 0.08 });
@@ -6489,7 +5945,7 @@ impl D2dUiRenderer {
         } else {
             C_ACCENT_BG
         };
-        let r = (rc.h * 0.5).min(16.0);
+        let r = rc.h * 0.5;
         self.fill_and_stroke_rrect(
             rc,
             r,
@@ -6630,34 +6086,40 @@ impl D2dUiRenderer {
         }
     }
 
-    unsafe fn draw_icon_pencil(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    /// Subtle vertical kebab menu icon (`⋮`, 3 crisp dots).
+    unsafe fn draw_icon_more_vert(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        for dy in [-4.5_f32, 0.0, 4.5] {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy + dy },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                &b,
+            );
+        }
+    }
+
+    /// Crisp vector `+` icon for the dashed Add Device grid card.
+    unsafe fn draw_icon_plus(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         let Ok(b) = solid(&self.rt, color) else {
             return;
         };
         self.rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx - 3.6,
-                y: cy + 3.4,
-            },
-            D2D_POINT_2F {
-                x: cx + 3.0,
-                y: cy - 3.2,
-            },
+            D2D_POINT_2F { x: cx - 7.0, y: cy },
+            D2D_POINT_2F { x: cx + 7.0, y: cy },
             &b,
-            1.6,
+            1.8,
             None,
         );
         self.rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx + 1.6,
-                y: cy - 4.4,
-            },
-            D2D_POINT_2F {
-                x: cx + 4.4,
-                y: cy - 1.8,
-            },
+            D2D_POINT_2F { x: cx, y: cy - 7.0 },
+            D2D_POINT_2F { x: cx, y: cy + 7.0 },
             &b,
-            1.4,
+            1.8,
             None,
         );
     }
@@ -7002,34 +6464,6 @@ unsafe fn linear_gradient(
     Ok(b.into())
 }
 
-unsafe fn horizontal_gradient(
-    rt: &ID2D1DCRenderTarget,
-    rc: DipRect,
-    left: D2D1_COLOR_F,
-    right: D2D1_COLOR_F,
-) -> windows::core::Result<ID2D1Brush> {
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: left,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: right,
-        },
-    ];
-    let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-        startPoint: D2D_POINT_2F { x: rc.x, y: rc.y },
-        endPoint: D2D_POINT_2F {
-            x: rc.x + rc.w,
-            y: rc.y,
-        },
-    };
-    let b: ID2D1LinearGradientBrush = rt.CreateLinearGradientBrush(&props, None, &col)?;
-    Ok(b.into())
-}
-
 unsafe fn vertical_gradient(
     rt: &ID2D1DCRenderTarget,
     rc: DipRect,
@@ -7227,7 +6661,7 @@ unsafe fn build_text_formats(dw: &IDWriteFactory) -> Result<TextFormats, String>
         tile_name: make_text_format(
             dw,
             ui,
-            13.5,
+            15.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -7415,7 +6849,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_layout_device_tiles_and_bottom_nav_never_overlap() {
+    fn sidebar_layout_is_navigation_only_and_never_overlaps() {
         for ch in [DASHBOARD_MIN_H as f32, DASHBOARD_H as f32, 960.0] {
             for has_upd in [false, true] {
                 let lay = compute_sidebar_layout(ch, has_upd);
@@ -7423,11 +6857,10 @@ mod tests {
                     lay.icon,
                     lay.brand_title,
                     lay.status_pill,
-                    lay.list_viewport,
-                    lay.add_btn,
                     lay.nav_items[0],
                     lay.nav_items[1],
                     lay.nav_items[2],
+                    lay.footer_rect,
                 ];
                 if let Some(upd) = lay.update_badge {
                     parts.push(upd);
@@ -7444,104 +6877,63 @@ mod tests {
                 }
                 // Status pill sits safely below the 40-DIP HTCAPTION drag strip
                 assert!(lay.status_pill.y >= TITLEBAR_H);
-                // Sidebar scroll bounds grow cleanly once device tiles exceed viewport height
-                assert!(compute_sidebar_max_scroll(0, ch, has_upd) <= 0.0);
-                assert!(compute_sidebar_max_scroll(2, ch, has_upd) <= 0.0);
-                assert!(compute_sidebar_max_scroll(12, ch, has_upd) > 100.0);
             }
         }
     }
 
     #[test]
-    fn hero_card_and_quick_controls_fit_cleanly_at_min_and_default_sizes() {
-        for (cw, ch) in [
-            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
-            (DASHBOARD_W as f32, DASHBOARD_H as f32),
-            (1600.0, 960.0),
+    fn parsec_device_grid_and_scroll_bounds_are_responsive_and_clean() {
+        for (cw, ch, expected_cols) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32, 2usize),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32, 2usize),
+            (1180.0, 720.0, 3usize),
+            (1600.0, 960.0, 3usize),
         ] {
             let vp = home_stage_viewport(cw, ch);
-            let hero = compute_hero_card_layout(vp.x, vp.y, vp.w);
-            let quick = compute_quick_controls_layout(
-                vp.x,
-                hero.card.y + hero.card.h + HERO_QUICK_GAP,
-                vp.w,
-            );
+            assert_eq!(compute_grid_cols(vp.w), expected_cols);
 
-            // Both Hero Card and Quick Controls Card fit inside viewport with ZERO vertical scroll
-            assert!(quick.card.y + quick.card.h <= vp.y + vp.h + 0.5);
-            assert!(
-                compute_home_max_scroll(HomeScrollMetrics {
-                    canvas_w: cw,
-                    canvas_h: ch,
-                    ..HomeScrollMetrics::default()
-                }) <= 0.0
-            );
-
-            // Hero diagram elements are strictly disjoint
-            assert!(hero.line_x1 > hero.line_x0 + 60.0);
-            assert!(intersect_rects(hero.this_pc_name, hero.target_name).is_none());
-            assert!(intersect_rects(hero.this_pc_sub, hero.target_sub).is_none());
-            assert!(hero.this_pc_sub.y + hero.this_pc_sub.h < hero.divider_y);
-            assert!(hero.action_y > hero.divider_y);
-            assert!(hero.action_y + hero.action_h < hero.card.y + hero.card.h);
-
-            // Hero action bar pills (Connetti + Accendi (WoL) + Rimuovi) never overlap even at min width
-            let btn_connect = DipRect::new(hero.card.x + 20.0, hero.action_y, 136.0, hero.action_h);
-            let btn_wol = DipRect::new(btn_connect.x + btn_connect.w + 10.0, hero.action_y, 146.0, hero.action_h);
-            let btn_remove = DipRect::new(
-                hero.card.x + hero.card.w - 20.0 - 104.0,
-                hero.action_y,
-                104.0,
-                hero.action_h,
-            );
-            assert!(intersect_rects(btn_connect, btn_wol).is_none());
-            assert!(intersect_rects(btn_wol, btn_remove).is_none());
-
-            // Quick Controls 3 rows (46 DIP each), 38x22 switch, 3 segmented quality pills & Tag actions
-            for r in quick.rows {
-                assert!((r.h - 46.0).abs() < 1e-4);
+            // 2 devices + 1 dashed Add card fit cleanly without scroll at default 1020x650
+            let max_s_2 = compute_home_max_scroll(HomeScrollMetrics {
+                canvas_w: cw,
+                canvas_h: ch,
+                card_count: 2,
+                ..HomeScrollMetrics::default()
+            });
+            if ch >= DASHBOARD_H as f32 {
+                assert!(max_s_2 <= 0.0, "2 devices + add card should fit without scroll at {cw}x{ch}");
             }
-            assert!((quick.visibility_switch.w - 38.0).abs() < 1e-4);
-            assert!((quick.visibility_switch.h - 22.0).abs() < 1e-4);
-            assert!(intersect_rects(quick.quality_pills[0], quick.quality_pills[1]).is_none());
-            assert!(intersect_rects(quick.quality_pills[1], quick.quality_pills[2]).is_none());
-            let row2_parts = [
-                quick.tag_title,
-                quick.tag_value,
-                quick.btn_copy_tag,
-                quick.btn_show_qr,
-            ];
-            for i in 0..row2_parts.len() {
-                assert!(row2_parts[i].x >= quick.card.x);
-                assert!(row2_parts[i].x + row2_parts[i].w <= quick.card.x + quick.card.w);
-                for j in (i + 1)..row2_parts.len() {
-                    assert!(intersect_rects(row2_parts[i], row2_parts[j]).is_none());
-                }
-            }
+
+            // 14 devices (+ 1 dashed Add card = 15 tiles -> 5 rows even at 3 cols) trigger positive scroll
+            let max_s_14 = compute_home_max_scroll(HomeScrollMetrics {
+                canvas_w: cw,
+                canvas_h: ch,
+                card_count: 14,
+                ..HomeScrollMetrics::default()
+            });
+            assert!(max_s_14 > 120.0, "14 devices must expose positive scroll at {cw}x{ch}");
         }
     }
 
     #[test]
-    fn search_pill_and_pending_friend_banners_stay_responsive_without_overlap() {
+    fn protagonist_search_pill_and_pending_friend_banners_stay_responsive_without_overlap() {
         for cw in [DASHBOARD_MIN_W as f32, DASHBOARD_W as f32, 1600.0] {
             let (sx, sw) = stage_content_bounds(cw);
             let ref_rc = search_refresh_rect(cw);
-            for exp in [0.0_f32, 1.0_f32] {
-                let s_box = search_box_rect(cw, exp);
-                let s_clr = search_clear_rect(cw, exp);
-                assert!(s_box.x > sx + 150.0, "search pill overlaps stage title at cw={cw}");
-                assert!(intersect_rects(s_box, ref_rc).is_none());
-                assert!(s_clr.x >= s_box.x && s_clr.x + s_clr.w <= s_box.x + s_box.w);
-                for has_q in [false, true] {
-                    let (ex, ey, ew, eh) = search_edit_box_dip(cw, exp, has_q);
-                    assert!((ex as f32) > s_box.x);
-                    assert!((ey as f32) > s_box.y);
-                    assert!(((ex + ew) as f32) < s_box.x + s_box.w);
-                    assert!(((ey + eh) as f32) < s_box.y + s_box.h);
-                }
+            let s_box = search_box_rect(cw);
+            let s_clr = search_clear_rect(cw);
+            assert!((s_box.x - sx).abs() < 1e-4, "search bar must align with stage left edge");
+            assert!(s_box.w > sw * 0.80, "protagonist search bar must span stage width");
+            assert!(intersect_rects(s_box, ref_rc).is_none());
+            assert!(s_clr.x >= s_box.x && s_clr.x + s_clr.w <= s_box.x + s_box.w);
+            for has_q in [false, true] {
+                let (ex, ey, ew, eh) = search_edit_box_dip(cw, has_q);
+                assert!((ex as f32) > s_box.x);
+                assert!((ey as f32) > s_box.y);
+                assert!(((ex + ew) as f32) < s_box.x + s_box.w);
+                assert!(((ey + eh) as f32) < s_box.y + s_box.h);
             }
 
-            let req_card = DipRect::new(sx, 140.0, sw, PENDING_FRIEND_CARD_H);
+            let req_card = DipRect::new(sx, 160.0, sw, PENDING_FRIEND_CARD_H);
             let req_lay = compute_pending_friend_card_layout(req_card);
             let req_parts = [
                 req_lay.badge,
@@ -7570,16 +6962,13 @@ mod tests {
     #[test]
     fn settings_scroll_and_advanced_controls_remain_complete() {
         let defaults = VeloxSettings::default();
-        let rows = advanced_video_rows_spec(&defaults, 1, 0);
+        let rows = advanced_video_rows_spec(&defaults, 0);
         assert_eq!(rows.len(), SETTINGS_VIDEO_ROW_COUNT);
         let hits: Vec<DashboardHit> = rows
             .iter()
             .flat_map(|r| r.options.iter().map(|o| o.hit))
             .collect();
         for expected in [
-            DashboardHit::QualityProfile(0),
-            DashboardHit::QualityProfile(1),
-            DashboardHit::QualityProfile(2),
             DashboardHit::CodecSelect(0),
             DashboardHit::CodecSelect(1),
             DashboardHit::CodecSelect(2),
@@ -7690,7 +7079,6 @@ mod tests {
         assert!(!anim.step(t0 + Duration::from_millis(16)));
 
         assert!(anim.set_toggle_ready(false, t0));
-        assert!(anim.set_search_expanded(true, t0));
         assert!(anim.trigger_hover(true, true, t0));
         assert!(anim.trigger_press(true, t0));
         anim.trigger_modal_enter(t0);
@@ -7698,7 +7086,7 @@ mod tests {
         assert!(anim.is_animating());
 
         assert!(anim.step(t0 + Duration::from_millis(60)));
-        assert!(anim.search_expand_t > 0.0 && anim.search_expand_t < 1.0);
+        assert!(anim.hover_t > 0.0 && anim.hover_t < 1.0);
         assert!(
             !anim.step(t0 + Duration::from_millis(200)),
             "all finite transitions must settle for 0% idle CPU"

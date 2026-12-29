@@ -3,6 +3,19 @@
 pub(super) fn lookup(italian: &str) -> Option<&'static str> {
     Some(match italian {
         // ── Home Header, Navigation Rail, Share Stage, Active Dock, Search & Empty States ────
+        "Dispositivi" => "Devices",
+        "I miei dispositivi" => "My devices",
+        "Invisibile" => "Invisible",
+        "Aggiungi un PC o un telefono per iniziare" => "Add a PC or phone to get started",
+        "Cerca un PC o un amico per nome..." => "Search a PC or friend by name...",
+        "Connesso" => "Connected",
+        "Aggiungi dispositivo" => "Add device",
+        "Per nome, codice o QR" => "By name, code, or QR",
+        "Inquadra il QR dal telefono o condividi il codice rapido" => {
+            "Scan the QR from your phone or share the quick code"
+        }
+        "Inquadra con la fotocamera o con Velox" => "Scan with your camera or Velox",
+        "CODICE DI ACCESSO RAPIDO" => "QUICK ACCESS CODE",
         "Panoramica" => "Overview",
         "Pronto · Visibile" => "Ready · Visible",
         "+ Aggiungi dispositivo" => "+ Add device",
@@ -144,8 +157,8 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Attivi" => "Active",
         "▾ Avanzate" => "▾ Advanced",
         "▸ Avanzate" => "▸ Advanced",
-        "Video, codec, KVM bordo schermo, connessione manuale, Tag e rete" => {
-            "Video, codec, edge KVM, manual connect, Tag & network"
+        "Video, codec, connessione manuale, Tag e rete" => {
+            "Video, codec, manual connect, Tag & network"
         }
         "Nascondi" => "Hide",
         "Mostra" => "Show",

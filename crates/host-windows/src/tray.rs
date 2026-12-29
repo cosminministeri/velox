@@ -454,7 +454,8 @@ mod platform {
         SM_CXPADDEDBORDER, SM_CXSCREEN, SM_CXSIZEFRAME, SM_CYSCREEN, SM_CYSIZEFRAME,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+        TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_CLOSE, WM_COMMAND,
         WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
         WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
@@ -482,17 +483,16 @@ mod platform {
         PENDING_FRIEND_REQUESTS_FILENAME,
     };
     use crate::ui_d2d::{
-        compute_home_max_scroll, compute_settings_max_scroll, compute_sidebar_max_scroll, hit_test,
-        search_box_rect, search_edit_box_dip, window_controls_rect, CloudSearchResultVm,
-        D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect,
-        GuestInviteVm, HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
+        compute_home_max_scroll, compute_settings_max_scroll, hit_test, search_box_rect,
+        search_edit_box_dip, window_controls_rect, CloudSearchResultVm, D2dUiRenderer,
+        DashboardHit, DashboardRenderVm, DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm,
+        HitRegion, HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView,
         PendingApprovalVm, PendingCloudFriendVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H,
         DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H,
         MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_RENAME_H,
         MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
         RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
-        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, SIDEBAR_W,
-        TITLEBAR_H,
+        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, TITLEBAR_H,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -1191,22 +1191,6 @@ mod platform {
         (cards, guests)
     }
 
-    fn resolve_selected_card_index(
-        current: Option<usize>,
-        cards: &[DeviceCardVm],
-    ) -> Option<usize> {
-        if let Some(idx) = current {
-            if cards.iter().any(|c| c.index == idx) {
-                return Some(idx);
-            }
-        }
-        cards
-            .iter()
-            .find(|c| c.online)
-            .or_else(|| cards.first())
-            .map(|c| c.index)
-    }
-
     /// Returns `Some(UniversalConnectCtaVm)` when the Home search query is a valid Velox URI
     /// (`velox://pair`, `velox://qr`, `velox://friend`) or an explicit 8-char global access code
     /// (`XXXX-XXXX`, digits, or ALL-CAPS), without hijacking normal 8-letter names like `"Computer"`.
@@ -1443,6 +1427,43 @@ mod platform {
                 *store = staged;
             }
             Ok(did_remove)
+        })
+    }
+
+    fn rename_and_save_friend(
+        store: &mut FriendsStore,
+        velox_id: &str,
+        new_name: &str,
+        friends_path: &Path,
+    ) -> Result<bool, String> {
+        let clean = sanitize_device_name(new_name);
+        if clean.is_empty() {
+            return Err(tr("Inserisci un nome valido.").to_owned());
+        }
+        crate::service::with_friends_store_lock(|| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            let mut updated = false;
+            if let Some(entry) = staged
+                .entries
+                .iter_mut()
+                .find(|e| e.velox_id.eq_ignore_ascii_case(velox_id))
+            {
+                entry.name = clean.clone();
+                entry.validate()?;
+                updated = true;
+            }
+            if updated {
+                staged
+                    .save(friends_path)
+                    .map_err(|e| format_config_write_error(&e))?;
+                apply_shared_secret_acl_if_needed(friends_path);
+                *store = staged;
+            }
+            Ok(updated)
         })
     }
 
@@ -2660,7 +2681,6 @@ mod platform {
         canvas_h: f32,
         is_maximized: bool,
         combo_items: Vec<ComboEntry>,
-        selected_card_index: Option<usize>,
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
         online_friend_ids: HashSet<String>,
@@ -2673,7 +2693,7 @@ mod platform {
         search_query: String,
         search_focused: bool,
         suppress_search_change: bool,
-        last_search_layout: Option<(i32, i32, bool)>,
+        last_search_layout: Option<(i32, bool)>,
         last_search_visible: Option<bool>,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
@@ -2684,7 +2704,6 @@ mod platform {
         selected_quality: usize, // 0 = Fluido, 1 = Bilanciato, 2 = Nitido
         selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
         optional_drivers_status: String,
-        sidebar_scroll_y: f32,
         grid_scroll_y: f32,
         settings_scroll_y: f32,
         show_advanced_settings: bool,
@@ -2927,18 +2946,7 @@ mod platform {
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let has_update_badge = ctx
-            .update_ui
-            .lock()
-            .ok()
-            .is_some_and(|u| {
-                format_header_update_pill(
-                    u.busy,
-                    u.available_update.as_ref().map(|a| a.version.as_str()),
-                )
-                .0
-                .is_some()
-            });
+        let has_active_session = current_active_client_name(ctx).is_some();
         let mut st = ctx.state.borrow_mut();
         let items = build_unified_combo_entries(
             &friends_entries,
@@ -2947,7 +2955,6 @@ mod platform {
             &st.tailscale_peers,
         );
         let (cards, guests) = build_home_cards_and_guests_vm(&items, &st.search_query);
-        st.selected_card_index = resolve_selected_card_index(st.selected_card_index, &cards);
         let own_tag = st
             .live
             .user_tag
@@ -2961,22 +2968,31 @@ mod platform {
                         .iter()
                         .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
                 });
+        let cloud_count = if has_universal {
+            0
+        } else {
+            st.cloud_search_results.len()
+        };
+        let cloud_loading = st.cloud_search_loading && !has_universal;
+        let has_search_empty_notice = !st.search_query.trim().is_empty()
+            && cards.is_empty()
+            && !has_universal
+            && cloud_count == 0
+            && !cloud_loading
+            && !has_tag_cta;
         let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
             canvas_w: st.canvas_w,
             canvas_h: st.canvas_h,
+            has_active_session,
             has_universal_cta: has_universal,
             pending_friend_count: st.pending_cloud_requests.len(),
-            cloud_search_count: if has_universal {
-                0
-            } else {
-                st.cloud_search_results.len()
-            },
-            cloud_search_loading: st.cloud_search_loading && !has_universal,
+            cloud_search_count: cloud_count,
+            cloud_search_loading: cloud_loading,
             has_tag_cta,
+            card_count: cards.len(),
+            has_search_empty_notice,
         });
         st.grid_scroll_y = st.grid_scroll_y.clamp(0.0, max_scroll);
-        let max_sidebar = compute_sidebar_max_scroll(cards.len(), st.canvas_h, has_update_badge);
-        st.sidebar_scroll_y = st.sidebar_scroll_y.clamp(0.0, max_sidebar);
         let max_set_scroll = compute_settings_max_scroll(
             st.show_advanced_settings,
             guests.len(),
@@ -5217,7 +5233,7 @@ mod platform {
                 class_name: "EDIT",
                 text: spec.text,
                 style,
-                rect: rect_wh(s(x + 6), s(y + (h - 18) / 2), s(w - 12), s(19)),
+                rect: rect_wh(s(x + 6), s(y + (h - 22) / 2), s(w - 12), s(22)),
                 id: spec.id,
                 font: spec.font,
             },
@@ -5305,6 +5321,7 @@ mod platform {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ModalKind {
         RenameDevice,
+        RenameSavedFriend,
         ManualConnect,
         PersonalKey,
         InviteFriend,
@@ -5385,7 +5402,25 @@ mod platform {
                     title: tr("Rinomina questo PC").to_owned(),
                     subtitle: tr("Scegli un nome leggibile visibile agli altri dispositivi")
                         .to_owned(),
-                    extra_info: String::new(),
+                    extra_info: tr(
+                        "Max 32 caratteri · lascia vuoto per usare il nome di Windows.",
+                    )
+                    .to_owned(),
+                    selected_access: 0,
+                    feedback: st.feedback.0.clone(),
+                    feedback_is_err: st.feedback.1,
+                    focused_edit: st.focused_edit,
+                    hovered: st.hovered,
+                    pressed: st.pressed,
+                },
+                ModalKind::RenameSavedFriend => ModalRenderVm {
+                    kind: ModalVmKind::RenameDevice,
+                    title: tr("Rinomina dispositivo").to_owned(),
+                    subtitle: tr("Scegli un nome per riconoscere questo dispositivo").to_owned(),
+                    extra_info: tr(
+                        "Max 32 caratteri · visibile solo su questo dispositivo.",
+                    )
+                    .to_owned(),
                     selected_access: 0,
                     feedback: st.feedback.0.clone(),
                     feedback_is_err: st.feedback.1,
@@ -5587,9 +5622,15 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             ModalHit::Submit => match mctx.kind {
-                ModalKind::RenameDevice => {
+                ModalKind::RenameDevice | ModalKind::RenameSavedFriend => {
                     let raw = read_window_text(mctx.edit_primary);
                     let clean = sanitize_device_name(&raw);
+                    if mctx.kind == ModalKind::RenameSavedFriend && clean.is_empty() {
+                        mctx.state.borrow_mut().feedback =
+                            (tr("Inserisci un nome valido.").to_owned(), true);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return;
+                    }
                     {
                         let mut st = mctx.state.borrow_mut();
                         st.outcome = Some(ModalOutcome::DeviceRenamed(clean));
@@ -5974,9 +6015,9 @@ mod platform {
                             let _ = MoveWindow(
                                 edit,
                                 scale_px(x + 6, new_dpi),
-                                scale_px(y + (h - 18) / 2, new_dpi),
+                                scale_px(y + (h - 22) / 2, new_dpi),
                                 scale_px(w - 12, new_dpi),
-                                scale_px(19, new_dpi),
+                                scale_px(22, new_dpi),
                                 true,
                             );
                         }
@@ -6050,6 +6091,11 @@ mod platform {
 
         let (title, client_w, client_h) = match params.kind {
             ModalKind::RenameDevice => (tr("Rinomina PC — Velox"), MODAL_RENAME_W, MODAL_RENAME_H),
+            ModalKind::RenameSavedFriend => (
+                tr("Rinomina dispositivo — Velox"),
+                MODAL_RENAME_W,
+                MODAL_RENAME_H,
+            ),
             ModalKind::ManualConnect => (
                 tr("Connessione manuale — Velox"),
                 MODAL_MANUAL_W,
@@ -6104,7 +6150,7 @@ mod platform {
         let dwm_backdrop_active = apply_fluent_glass_backdrop(dlg);
 
         let (edit_primary, edit_secondary) = match params.kind {
-            ModalKind::RenameDevice => (
+            ModalKind::RenameDevice | ModalKind::RenameSavedFriend => (
                 create_dark_edit(
                     dlg,
                     params.hinstance,
@@ -6238,7 +6284,9 @@ mod platform {
         };
 
         let (edit_primary_spec, edit_secondary_spec) = match params.kind {
-            ModalKind::RenameDevice => (Some((RECT_MODAL_RENAME_INPUT, false)), None),
+            ModalKind::RenameDevice | ModalKind::RenameSavedFriend => {
+                (Some((RECT_MODAL_RENAME_INPUT, false)), None)
+            }
             ModalKind::ManualConnect => (
                 Some((RECT_MODAL_MANUAL_TARGET, true)),
                 Some((RECT_MODAL_MANUAL_PIN, true)),
@@ -6474,7 +6522,7 @@ mod platform {
             dpi,
             dwm_backdrop_active,
             DarkEditSpec {
-                box_dip: search_edit_box_dip(DASHBOARD_W as f32, 0.0, false),
+                box_dip: search_edit_box_dip(DASHBOARD_W as f32, false),
                 id: ID_EDIT_SEARCH,
                 text: "",
                 font: gdi.font_ui,
@@ -6516,8 +6564,6 @@ mod platform {
             .unwrap_or_default();
         let initial_combo_items =
             build_unified_combo_entries(&initial_friends, &HashSet::new(), &[], &[]);
-        let (initial_cards, _) = build_home_cards_and_guests_vm(&initial_combo_items, "");
-        let initial_selected_card = resolve_selected_card_index(None, &initial_cards);
 
         let show_on_start = config.show_on_start;
         let saved_access_key = config.initial_access_key.clone();
@@ -6607,7 +6653,6 @@ mod platform {
                 canvas_h: DASHBOARD_H as f32,
                 is_maximized: false,
                 combo_items: initial_combo_items,
-                selected_card_index: initial_selected_card,
                 tailscale_peers: Vec::new(),
                 discovered_velox_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
@@ -6620,7 +6665,7 @@ mod platform {
                 search_query: String::new(),
                 search_focused: false,
                 suppress_search_change: false,
-                last_search_layout: Some((DASHBOARD_W, 0, false)),
+                last_search_layout: Some((DASHBOARD_W, false)),
                 last_search_visible: Some(false),
                 qr_code: None,
                 qr_error: None,
@@ -6634,7 +6679,6 @@ mod platform {
                     "Virtual Display: Verifica... · ViGEm Gamepad: Verifica...",
                 )
                 .to_owned(),
-                sidebar_scroll_y: 0.0,
                 grid_scroll_y: 0.0,
                 settings_scroll_y: 0.0,
                 show_advanced_settings: false,
@@ -6867,15 +6911,10 @@ mod platform {
                             }
                             continue;
                         } else if search_focused {
-                            {
-                                let mut st = ctx_box.state.borrow_mut();
-                                st.search_focused = false;
-                                st.anim.set_search_expanded(false, Instant::now());
-                            }
+                            ctx_box.state.borrow_mut().search_focused = false;
                             unsafe {
                                 let _ = SetFocus(hwnd);
                                 sync_dashboard_edit_visibility(hwnd, &ctx_box);
-                                ensure_ui_anim_timer(hwnd, &ctx_box);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                             continue;
@@ -6921,12 +6960,11 @@ mod platform {
     }
 
     unsafe fn sync_dashboard_edit_visibility(hwnd: HWND, ctx: &DashboardContext) {
-        let (active_view, has_pending_approval, search_focused, has_query, canvas_w, expand_t, layout_changed) = {
+        let (active_view, has_pending_approval, search_focused, has_query, canvas_w, layout_changed) = {
             let mut st = ctx.state.borrow_mut();
             let hq = !st.search_query.is_empty();
             let cw = st.canvas_w.max(DASHBOARD_MIN_W as f32);
-            let exp_t = st.anim.search_expand_t.clamp(0.0, 1.0);
-            let key = (cw.round() as i32, (exp_t * 100.0).round() as i32, hq);
+            let key = (cw.round() as i32, hq);
             let changed = st.last_search_layout != Some(key);
             if changed {
                 st.last_search_layout = Some(key);
@@ -6937,21 +6975,20 @@ mod platform {
                 st.search_focused,
                 hq,
                 cw,
-                exp_t,
                 changed,
             )
         };
 
         if layout_changed {
-            let (x, y, w, h) = search_edit_box_dip(canvas_w, expand_t, has_query);
+            let (x, y, w, h) = search_edit_box_dip(canvas_w, has_query);
             let dpi = ctx.dpi.get();
             let s = |dip: i32| scale_px(dip, dpi);
             let _ = MoveWindow(
                 ctx.edit_search,
                 s(x + 6),
-                s(y + (h - 18) / 2),
+                s(y + (h - 22) / 2),
                 s(w - 12),
-                s(19),
+                s(22),
                 true,
             );
         }
@@ -6993,9 +7030,9 @@ mod platform {
 
     fn card_hit_index(hit: Option<DashboardHit>) -> Option<usize> {
         match hit {
-            Some(DashboardHit::SelectDevice(i))
-            | Some(DashboardHit::CardConnect(i))
+            Some(DashboardHit::CardConnect(i))
             | Some(DashboardHit::CardWake(i))
+            | Some(DashboardHit::CardMenu(i))
             | Some(DashboardHit::CardRemove(i)) => Some(i),
             _ => None,
         }
@@ -7286,15 +7323,61 @@ mod platform {
     }
 
     unsafe fn focus_search_edit(hwnd: HWND, ctx: &DashboardContext) {
-        {
-            let mut st = ctx.state.borrow_mut();
-            st.search_focused = true;
-            st.anim.set_search_expanded(true, Instant::now());
-        }
-        ensure_ui_anim_timer(hwnd, ctx);
+        ctx.state.borrow_mut().search_focused = true;
         sync_dashboard_edit_visibility(hwnd, ctx);
         let _ = SetFocus(ctx.edit_search);
         let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    fn clamp_dashboard_scrolls(ctx: &DashboardContext) {
+        let has_active_session = current_active_client_name(ctx).is_some();
+        let mut st = ctx.state.borrow_mut();
+        let (cards, guests) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+        let own_tag = st
+            .live
+            .user_tag
+            .clone()
+            .or_else(|| st.settings.current_user_tag());
+        let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+        let has_tag_cta = !has_universal
+            && resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag.as_deref())
+                .is_some_and(|cand| {
+                    !st.cloud_search_results
+                        .iter()
+                        .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
+                });
+        let cloud_count = if has_universal {
+            0
+        } else {
+            st.cloud_search_results.len()
+        };
+        let cloud_loading = st.cloud_search_loading && !has_universal;
+        let has_search_empty_notice = !st.search_query.trim().is_empty()
+            && cards.is_empty()
+            && !has_universal
+            && cloud_count == 0
+            && !cloud_loading
+            && !has_tag_cta;
+        let max_home = compute_home_max_scroll(HomeScrollMetrics {
+            canvas_w: st.canvas_w,
+            canvas_h: st.canvas_h,
+            has_active_session,
+            has_universal_cta: has_universal,
+            pending_friend_count: st.pending_cloud_requests.len(),
+            cloud_search_count: cloud_count,
+            cloud_search_loading: cloud_loading,
+            has_tag_cta,
+            card_count: cards.len(),
+            has_search_empty_notice,
+        });
+        st.grid_scroll_y = st.grid_scroll_y.clamp(0.0, max_home);
+        let max_set = compute_settings_max_scroll(
+            st.show_advanced_settings,
+            guests.len(),
+            st.canvas_w,
+            st.canvas_h,
+        );
+        st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set);
     }
 
     unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
@@ -7449,7 +7532,6 @@ mod platform {
 
             let (cards, guest_invites) =
                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
-            let selected_card_index = resolve_selected_card_index(st.selected_card_index, &cards);
 
             let user_tag_display = live
                 .user_tag
@@ -7574,7 +7656,6 @@ mod platform {
                 accepting_connections: live.host_accepting_connections,
                 active_client_name,
                 active_session_rtt_ms: None,
-                selected_card_index,
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
                 universal_connect_cta,
@@ -7598,7 +7679,6 @@ mod platform {
                 admin_uac_action_label,
                 cards,
                 guest_invites,
-                sidebar_scroll_y: st.sidebar_scroll_y,
                 grid_scroll_y: st.grid_scroll_y,
                 home_feedback: home_fb,
                 home_feedback_is_err: home_fb_err,
@@ -9447,38 +9527,8 @@ mod platform {
             DashboardHit::WindowClose => {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            DashboardHit::SelectDevice(idx) => {
-                let need_switch_home = {
-                    let mut st = ctx.state.borrow_mut();
-                    st.selected_card_index = Some(idx);
-                    st.active_view != NavView::Home
-                };
-                if need_switch_home {
-                    set_active_view(hwnd, ctx, NavView::Home);
-                } else {
-                    let _ = InvalidateRect(hwnd, None, false);
-                }
-            }
-            DashboardHit::CopyMyTag => {
-                let tag = {
-                    let st = ctx.state.borrow();
-                    st.live
-                        .user_tag
-                        .clone()
-                        .or_else(|| st.settings.current_user_tag())
-                        .unwrap_or_else(|| st.live.velox_id.clone())
-                };
-                let ok = write_clipboard_text(&tag);
-                set_home_feedback(
-                    ctx,
-                    if ok {
-                        pick(format!("Tag {tag} copiato!"), format!("Tag {tag} copied!"))
-                    } else {
-                        tr("Errore copia negli appunti.").to_owned()
-                    },
-                    !ok,
-                );
-                let _ = InvalidateRect(hwnd, None, false);
+            DashboardHit::CardMenu(idx) => {
+                show_card_context_menu(hwnd, ctx, idx);
             }
             DashboardHit::ApprovalAcceptAlways => {
                 submit_pending_approval_decision(hwnd, ctx, ApprovalDecisionKind::Yes);
@@ -9662,14 +9712,10 @@ mod platform {
                     st.cloud_search_results.clear();
                     st.cloud_search_loading = false;
                     st.grid_scroll_y = 0.0;
-                    if !st.search_focused {
-                        st.anim.set_search_expanded(false, Instant::now());
-                    }
                 }
                 set_window_text(ctx.edit_search, "");
                 ctx.state.borrow_mut().suppress_search_change = false;
                 rebuild_combo_from_store(ctx);
-                ensure_ui_anim_timer(hwnd, ctx);
                 sync_dashboard_edit_visibility(hwnd, ctx);
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -9716,7 +9762,7 @@ mod platform {
                             st.edited_name_guard =
                                 Some((effective.clone(), Instant::now() + Duration::from_secs(3)));
                         }
-                        set_home_feedback(
+                        set_active_view_feedback(
                             ctx,
                             pick(
                                 format!("PC rinominato in \"{effective}\"."),
@@ -9726,7 +9772,7 @@ mod platform {
                         );
                     } else {
                         let err_msg = ctx.state.borrow().settings_feedback.clone();
-                        set_home_feedback(ctx, err_msg, true);
+                        set_active_view_feedback(ctx, err_msg, true);
                     }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -9749,7 +9795,7 @@ mod platform {
                     }
                     ensure_ui_anim_timer(hwnd, ctx);
                     update_tray_tooltip(hwnd, next_val);
-                    set_home_feedback(
+                    set_active_view_feedback(
                         ctx,
                         if next_val {
                             tr("Dispositivo pronto e visibile").to_owned()
@@ -9760,11 +9806,11 @@ mod platform {
                     );
                 } else {
                     let err_msg = ctx.state.borrow().settings_feedback.clone();
-                    set_home_feedback(ctx, err_msg, true);
+                    set_active_view_feedback(ctx, err_msg, true);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            DashboardHit::OpenQrModal | DashboardHit::EmptyAddQr => {
+            DashboardHit::OpenQrModal => {
                 set_active_view(hwnd, ctx, NavView::Share);
             }
             DashboardHit::KickActiveClient => {
@@ -9780,249 +9826,20 @@ mod platform {
             }
             DashboardHit::CardConnect(idx) => {
                 let target_item = ctx.state.borrow().combo_items.get(idx).cloned();
-                match target_item {
-                    Some(ComboEntry::RemoteFriend { entry, .. }) => {
-                        launch_saved_friend_viewer(hwnd, ctx, &entry);
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    Some(ComboEntry::DiscoveredPeer(peer)) => {
-                        spawn_background_pair_and_connect(
-                            hwnd,
-                            ctx,
-                            peer.name,
-                            peer.ip,
-                            peer.lan_ip,
-                            peer.mac_address,
-                            peer.port,
-                        );
-                    }
-                    Some(ComboEntry::TailscalePeer(peer)) => {
-                        spawn_background_pair_and_connect(
-                            hwnd,
-                            ctx,
-                            peer.name,
-                            peer.ip,
-                            None,
-                            None,
-                            velox_core::DEFAULT_PORT,
-                        );
-                    }
-                    _ => {}
+                if let Some(item) = target_item {
+                    connect_combo_entry(hwnd, ctx, item);
                 }
             }
             DashboardHit::CardWake(idx) => {
-                let target = {
-                    let mut st = ctx.state.borrow_mut();
-                    let now = Instant::now();
-                    if st
-                        .last_wol_sent
-                        .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(1500))
-                    {
-                        None
-                    } else {
-                        let found = match st.combo_items.get(idx) {
-                            Some(ComboEntry::RemoteFriend { entry, .. }) => entry
-                                .mac_address
-                                .as_deref()
-                                .and_then(velox_core::wol::normalize_mac_address)
-                                .map(|mac| {
-                                    (
-                                        entry.name.clone(),
-                                        entry.velox_id.clone(),
-                                        mac,
-                                        entry.lan_ip.clone(),
-                                    )
-                                }),
-                            _ => None,
-                        };
-                        if let Some((name, target_vid, mac, lan_ip)) = found {
-                            st.last_wol_sent = Some(now);
-                            let cloud_url = st
-                                .settings
-                                .effective_cloud_signaling_url()
-                                .map(str::to_owned);
-                            let own_vid = st.live.velox_id.trim().to_ascii_uppercase();
-                            let mut bridges: Vec<(u8, String, String, String)> = Vec::new();
-                            if cloud_url.is_some() && !own_vid.is_empty() {
-                                for item in &st.combo_items {
-                                    if let ComboEntry::RemoteFriend {
-                                        entry: cand,
-                                        online,
-                                    } = item
-                                    {
-                                        let cand_vid = cand.velox_id.trim().to_ascii_uppercase();
-                                        if !cand_vid.is_empty()
-                                            && !cand_vid.starts_with("INV-")
-                                            && !cand_vid.eq_ignore_ascii_case(&target_vid)
-                                            && !cand_vid.eq_ignore_ascii_case(&own_vid)
-                                            && !cand.friend_secret.trim().is_empty()
-                                        {
-                                            let is_win = cand.os.eq_ignore_ascii_case("windows");
-                                            let prio = match (*online, is_win) {
-                                                (true, true) => 3u8,
-                                                (true, false) => 2u8,
-                                                (false, true) => 1u8,
-                                                (false, false) => 0u8,
-                                            };
-                                            bridges.push((
-                                                prio,
-                                                cand.name.clone(),
-                                                cand_vid,
-                                                cand.friend_secret.clone(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                bridges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                                // Prefer online bridges; if at least one is online, keep only online
-                                // peers (up to 3); otherwise probe up to 2 saved friends best-effort.
-                                let has_online = bridges.first().is_some_and(|b| b.0 >= 2);
-                                if has_online {
-                                    bridges.retain(|b| b.0 >= 2);
-                                    bridges.truncate(3);
-                                } else {
-                                    bridges.truncate(2);
-                                }
-                            }
-                            let bridge_targets: Vec<(String, String, String)> = bridges
-                                .into_iter()
-                                .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
-                                .collect();
-                            Some((name, mac, lan_ip, cloud_url, own_vid, bridge_targets))
-                        } else {
-                            None
-                        }
+                let entry_opt = {
+                    let st = ctx.state.borrow();
+                    match st.combo_items.get(idx) {
+                        Some(ComboEntry::RemoteFriend { entry, .. }) => Some(entry.clone()),
+                        _ => None,
                     }
                 };
-                if let Some((name, mac, lan_ip, cloud_url_opt, own_vid, bridge_targets)) = target {
-                    let has_bridge = cloud_url_opt.is_some() && !bridge_targets.is_empty();
-                    set_home_feedback(
-                        ctx,
-                        if has_bridge {
-                            pick(
-                                format!("Segnale di accensione inviato a {name} (LAN + bridge remoto)..."),
-                                format!("Wake signal sent to {name} (LAN + remote bridge)..."),
-                            )
-                        } else {
-                            pick(
-                                format!("Segnale di accensione inviato a {name}..."),
-                                format!("Wake signal sent to {name}..."),
-                            )
-                        },
-                        false,
-                    );
-                    let _ = InvalidateRect(hwnd, None, false);
-
-                    let fb_arc = Arc::clone(&ctx.client_feedback);
-                    let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
-                    let hwnd_raw = hwnd.0 as isize;
-                    let shutdown = Arc::clone(&ctx.config.shutdown);
-                    let config_dir = ctx.config.config_dir.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("velox-wol".to_owned())
-                        .spawn(move || {
-                            let local_res = velox_core::wol::send_wake_on_lan(&mac, lan_ip.as_deref());
-
-                            let mut relayed_bridge: Option<String> = None;
-                            let cloud_auth = cloud_url_opt
-                                .as_deref()
-                                .filter(|_| !bridge_targets.is_empty() && !own_vid.is_empty())
-                                .and_then(|url| {
-                                    load_or_create_cloud_owner_token(&config_dir)
-                                        .ok()
-                                        .map(|tok| (url, tok))
-                                });
-                            if let Some((cloud_url, owner_token)) = cloud_auth {
-                                let now_unix = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |d| d.as_secs());
-                                let payload = CloudWolRelayPayload {
-                                    target_mac: mac.clone(),
-                                    ts_unix: now_unix,
-                                };
-                                for (bridge_name, bridge_vid, bridge_secret) in &bridge_targets {
-                                    if shutdown.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    let Ok(wol_id) = generate_cloud_id() else {
-                                        continue;
-                                    };
-                                    let Ok(ct) = encrypt_wol_relay_payload(
-                                        bridge_secret,
-                                        &own_vid,
-                                        bridge_vid,
-                                        &wol_id,
-                                        &payload,
-                                    ) else {
-                                        continue;
-                                    };
-                                    if cloud_send_wol_relay(
-                                        cloud_url,
-                                        &own_vid,
-                                        &owner_token,
-                                        &wol_id,
-                                        bridge_vid,
-                                        &ct,
-                                    )
-                                    .is_ok()
-                                        && relayed_bridge.is_none()
-                                    {
-                                        relayed_bridge = Some(bridge_name.clone());
-                                    }
-                                }
-                            }
-
-                            if let Some(ref bridge_name) = relayed_bridge {
-                                if let Ok(mut fb) = fb_arc.lock() {
-                                    fb.message = pick(
-                                        format!(
-                                            "Wake-on-LAN inviato a {name} tramite bridge {bridge_name}."
-                                        ),
-                                        format!(
-                                            "Wake-on-LAN sent to {name} via bridge {bridge_name}."
-                                        ),
-                                    );
-                                    fb.is_err = false;
-                                }
-                                let _ = post_message_if_alive(
-                                    &hwnd_slot,
-                                    hwnd_raw,
-                                    WM_VELOX_REFRESH_STATUS,
-                                );
-                            }
-
-                            if local_res.is_ok() || relayed_bridge.is_some() {
-                                // Wait 4s (responsive to shutdown) then auto-refresh device online state.
-                                for _ in 0..20 {
-                                    if shutdown.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(200));
-                                }
-                                let _ = post_message_if_alive(
-                                    &hwnd_slot,
-                                    hwnd_raw,
-                                    WM_VELOX_WOL_REFRESH,
-                                );
-                            } else if let Err(err) = local_res {
-                                if let Ok(mut fb) = fb_arc.lock() {
-                                    fb.message = pick(
-                                        format!(
-                                            "Impossibile inviare Wake-on-LAN a {name}: {err}"
-                                        ),
-                                        format!(
-                                            "Unable to send Wake-on-LAN to {name}: {err}"
-                                        ),
-                                    );
-                                    fb.is_err = true;
-                                }
-                                let _ = post_message_if_alive(
-                                    &hwnd_slot,
-                                    hwnd_raw,
-                                    WM_VELOX_REFRESH_STATUS,
-                                );
-                            }
-                        });
+                if let Some(entry) = entry_opt {
+                    wake_friend_entry(hwnd, ctx, &entry);
                 }
             }
             DashboardHit::CardRemove(idx) => {
@@ -10035,40 +9852,7 @@ mod platform {
                     }
                 };
                 if let Some(entry) = target_friend {
-                    let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                    let removed = with_locked_friends_store(&ctx.config.friends_store, |store| {
-                        remove_and_save_friend(store, &entry.velox_id, &friends_path)
-                    });
-                    let is_guest = is_local_invite_entry(&entry);
-                    match removed {
-                        Ok(true) => {
-                            rebuild_combo_from_store(ctx);
-                            sync_kvm_controller(hwnd, ctx);
-                            let msg = if is_guest {
-                                pick(
-                                    format!("Invito '{}' revocato.", entry.name),
-                                    format!("Invite '{}' revoked.", entry.name),
-                                )
-                            } else {
-                                pick(
-                                    format!("'{}' rimosso dai tuoi dispositivi.", entry.name),
-                                    format!("'{}' removed from your devices.", entry.name),
-                                )
-                            };
-                            set_active_view_feedback(ctx, msg, false);
-                        }
-                        Ok(false) => {
-                            set_active_view_feedback(
-                                ctx,
-                                tr("Voce già rimossa.").to_owned(),
-                                false,
-                            );
-                        }
-                        Err(err) => {
-                            set_active_view_feedback(ctx, err, true);
-                        }
-                    }
-                    let _ = InvalidateRect(hwnd, None, false);
+                    remove_friend_entry(hwnd, ctx, entry);
                 }
             }
             DashboardHit::CheckOrApplyUpdate => {
@@ -10929,6 +10713,474 @@ mod platform {
         let _ = InvalidateRect(hwnd, None, false);
     }
 
+    unsafe fn connect_combo_entry(hwnd: HWND, ctx: &DashboardContext, item: ComboEntry) {
+        match item {
+            ComboEntry::RemoteFriend { entry, .. } => {
+                launch_saved_friend_viewer(hwnd, ctx, &entry);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            ComboEntry::DiscoveredPeer(peer) => {
+                spawn_background_pair_and_connect(
+                    hwnd,
+                    ctx,
+                    peer.name,
+                    peer.ip,
+                    peer.lan_ip,
+                    peer.mac_address,
+                    peer.port,
+                );
+            }
+            ComboEntry::TailscalePeer(peer) => {
+                spawn_background_pair_and_connect(
+                    hwnd,
+                    ctx,
+                    peer.name,
+                    peer.ip,
+                    None,
+                    None,
+                    velox_core::DEFAULT_PORT,
+                );
+            }
+            ComboEntry::LocalInvite { .. } => {}
+        }
+    }
+
+    unsafe fn wake_friend_entry(hwnd: HWND, ctx: &DashboardContext, entry: &FriendEntry) {
+        let target = {
+            let mut st = ctx.state.borrow_mut();
+            let now = Instant::now();
+            if st
+                .last_wol_sent
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(1500))
+            {
+                None
+            } else {
+                let found = entry
+                    .mac_address
+                    .as_deref()
+                    .and_then(velox_core::wol::normalize_mac_address)
+                    .map(|mac| {
+                        (
+                            entry.name.clone(),
+                            entry.velox_id.clone(),
+                            mac,
+                            entry.lan_ip.clone(),
+                        )
+                    });
+                if let Some((name, target_vid, mac, lan_ip)) = found {
+                    st.last_wol_sent = Some(now);
+                    let cloud_url = st
+                        .settings
+                        .effective_cloud_signaling_url()
+                        .map(str::to_owned);
+                    let own_vid = st.live.velox_id.trim().to_ascii_uppercase();
+                    let mut bridges: Vec<(u8, String, String, String)> = Vec::new();
+                    if cloud_url.is_some() && !own_vid.is_empty() {
+                        for item in &st.combo_items {
+                            if let ComboEntry::RemoteFriend {
+                                entry: cand,
+                                online,
+                            } = item
+                            {
+                                let cand_vid = cand.velox_id.trim().to_ascii_uppercase();
+                                if !cand_vid.is_empty()
+                                    && !cand_vid.starts_with("INV-")
+                                    && !cand_vid.eq_ignore_ascii_case(&target_vid)
+                                    && !cand_vid.eq_ignore_ascii_case(&own_vid)
+                                    && !cand.friend_secret.trim().is_empty()
+                                {
+                                    let is_win = cand.os.eq_ignore_ascii_case("windows");
+                                    let prio = match (*online, is_win) {
+                                        (true, true) => 3u8,
+                                        (true, false) => 2u8,
+                                        (false, true) => 1u8,
+                                        (false, false) => 0u8,
+                                    };
+                                    bridges.push((
+                                        prio,
+                                        cand.name.clone(),
+                                        cand_vid,
+                                        cand.friend_secret.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        bridges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let has_online = bridges.first().is_some_and(|b| b.0 >= 2);
+                        if has_online {
+                            bridges.retain(|b| b.0 >= 2);
+                            bridges.truncate(3);
+                        } else {
+                            bridges.truncate(2);
+                        }
+                    }
+                    let bridge_targets: Vec<(String, String, String)> = bridges
+                        .into_iter()
+                        .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
+                        .collect();
+                    Some((name, mac, lan_ip, cloud_url, own_vid, bridge_targets))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((name, mac, lan_ip, cloud_url_opt, own_vid, bridge_targets)) = target {
+            let has_bridge = cloud_url_opt.is_some() && !bridge_targets.is_empty();
+            set_home_feedback(
+                ctx,
+                if has_bridge {
+                    pick(
+                        format!("Segnale di accensione inviato a {name} (LAN + bridge remoto)..."),
+                        format!("Wake signal sent to {name} (LAN + remote bridge)..."),
+                    )
+                } else {
+                    pick(
+                        format!("Segnale di accensione inviato a {name}..."),
+                        format!("Wake signal sent to {name}..."),
+                    )
+                },
+                false,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+
+            let fb_arc = Arc::clone(&ctx.client_feedback);
+            let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+            let hwnd_raw = hwnd.0 as isize;
+            let shutdown = Arc::clone(&ctx.config.shutdown);
+            let config_dir = ctx.config.config_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("velox-wol".to_owned())
+                .spawn(move || {
+                    let local_res = velox_core::wol::send_wake_on_lan(&mac, lan_ip.as_deref());
+
+                    let mut relayed_bridge: Option<String> = None;
+                    let cloud_auth = cloud_url_opt
+                        .as_deref()
+                        .filter(|_| !bridge_targets.is_empty() && !own_vid.is_empty())
+                        .and_then(|url| {
+                            load_or_create_cloud_owner_token(&config_dir)
+                                .ok()
+                                .map(|tok| (url, tok))
+                        });
+                    if let Some((cloud_url, owner_token)) = cloud_auth {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let payload = CloudWolRelayPayload {
+                            target_mac: mac.clone(),
+                            ts_unix: now_unix,
+                        };
+                        for (bridge_name, bridge_vid, bridge_secret) in &bridge_targets {
+                            if shutdown.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let Ok(wol_id) = generate_cloud_id() else {
+                                continue;
+                            };
+                            let Ok(ct) = encrypt_wol_relay_payload(
+                                bridge_secret,
+                                &own_vid,
+                                bridge_vid,
+                                &wol_id,
+                                &payload,
+                            ) else {
+                                continue;
+                            };
+                            if cloud_send_wol_relay(
+                                cloud_url,
+                                &own_vid,
+                                &owner_token,
+                                &wol_id,
+                                bridge_vid,
+                                &ct,
+                            )
+                            .is_ok()
+                                && relayed_bridge.is_none()
+                            {
+                                relayed_bridge = Some(bridge_name.clone());
+                            }
+                        }
+                    }
+
+                    if let Some(ref bridge_name) = relayed_bridge {
+                        if let Ok(mut fb) = fb_arc.lock() {
+                            fb.message = pick(
+                                format!(
+                                    "Wake-on-LAN inviato a {name} tramite bridge {bridge_name}."
+                                ),
+                                format!(
+                                    "Wake-on-LAN sent to {name} via bridge {bridge_name}."
+                                ),
+                            );
+                            fb.is_err = false;
+                        }
+                        let _ = post_message_if_alive(
+                            &hwnd_slot,
+                            hwnd_raw,
+                            WM_VELOX_REFRESH_STATUS,
+                        );
+                    }
+
+                    if local_res.is_ok() || relayed_bridge.is_some() {
+                        for _ in 0..20 {
+                            if shutdown.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        let _ = post_message_if_alive(
+                            &hwnd_slot,
+                            hwnd_raw,
+                            WM_VELOX_WOL_REFRESH,
+                        );
+                    } else if let Err(err) = local_res {
+                        if let Ok(mut fb) = fb_arc.lock() {
+                            fb.message = pick(
+                                format!("Impossibile inviare Wake-on-LAN a {name}: {err}"),
+                                format!("Unable to send Wake-on-LAN to {name}: {err}"),
+                            );
+                            fb.is_err = true;
+                        }
+                        let _ = post_message_if_alive(
+                            &hwnd_slot,
+                            hwnd_raw,
+                            WM_VELOX_REFRESH_STATUS,
+                        );
+                    }
+                });
+        }
+    }
+
+    unsafe fn remove_friend_entry(hwnd: HWND, ctx: &DashboardContext, entry: FriendEntry) {
+        let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+        let removed = with_locked_friends_store(&ctx.config.friends_store, |store| {
+            remove_and_save_friend(store, &entry.velox_id, &friends_path)
+        });
+        let is_guest = is_local_invite_entry(&entry);
+        match removed {
+            Ok(true) => {
+                rebuild_combo_from_store(ctx);
+                sync_kvm_controller(hwnd, ctx);
+                let msg = if is_guest {
+                    pick(
+                        format!("Invito '{}' revocato.", entry.name),
+                        format!("Invite '{}' revoked.", entry.name),
+                    )
+                } else {
+                    pick(
+                        format!("'{}' rimosso dai tuoi dispositivi.", entry.name),
+                        format!("'{}' removed from your devices.", entry.name),
+                    )
+                };
+                set_active_view_feedback(ctx, msg, false);
+            }
+            Ok(false) => {
+                set_active_view_feedback(ctx, tr("Voce già rimossa.").to_owned(), false);
+            }
+            Err(err) => {
+                set_active_view_feedback(ctx, err, true);
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn show_card_context_menu(hwnd: HWND, ctx: &DashboardContext, idx: usize) {
+        // Capture stable snapshot BEFORE TrackPopupMenu's nested message loop to eliminate TOCTOU
+        // if background peer updates re-sort `st.combo_items` while the popup is open.
+        let active_name = current_active_client_name(ctx);
+        let entry_info = {
+            let st = ctx.state.borrow();
+            let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            let card = cards.into_iter().find(|c| c.index == idx);
+            let combo_snapshot = st.combo_items.get(idx).cloned();
+            let saved_friend = match combo_snapshot.as_ref() {
+                Some(ComboEntry::RemoteFriend { entry, .. }) => Some((entry.clone(), true)),
+                Some(ComboEntry::LocalInvite { entry }) => Some((entry.clone(), false)),
+                _ => None,
+            };
+            card.zip(combo_snapshot).map(|(c, snap)| {
+                let is_connected = active_name.as_deref().is_some_and(|a| {
+                    let at = a.trim();
+                    let ct = c.title.trim();
+                    !at.is_empty() && !ct.is_empty() && at.eq_ignore_ascii_case(ct)
+                });
+                (c, snap, saved_friend, is_connected)
+            })
+        };
+        let Some((card, combo_snapshot, saved_friend, is_connected)) = entry_info else {
+            return;
+        };
+
+        const CMD_CARD_PRIMARY: usize = 1;
+        const CMD_CARD_WAKE: usize = 2;
+        const CMD_CARD_RENAME: usize = 3;
+        const CMD_CARD_REMOVE: usize = 4;
+
+        let chosen_cmd = {
+            let Some(_modal_guard) =
+                ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)
+            else {
+                return;
+            };
+            ensure_ui_anim_timer(hwnd, ctx);
+            let Ok(menu) = CreatePopupMenu() else {
+                drop(_modal_guard);
+                ensure_ui_anim_timer(hwnd, ctx);
+                return;
+            };
+
+            let lbl_primary = encode_wide_null(if is_connected {
+                tr("Disconnetti")
+            } else {
+                tr("Connetti")
+            });
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_CARD_PRIMARY,
+                PCWSTR::from_raw(lbl_primary.as_ptr()),
+            );
+
+            if !is_connected && !card.online && card.can_wake {
+                let lbl_wake = encode_wide_null(tr("Accendi (WoL)"));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_CARD_WAKE,
+                    PCWSTR::from_raw(lbl_wake.as_ptr()),
+                );
+            }
+
+            if let Some((_, can_rename)) = saved_friend.as_ref() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                if *can_rename {
+                    let lbl_rename = encode_wide_null(tr("Rinomina"));
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        CMD_CARD_RENAME,
+                        PCWSTR::from_raw(lbl_rename.as_ptr()),
+                    );
+                }
+                let lbl_remove = encode_wide_null(tr("Rimuovi"));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_CARD_REMOVE,
+                    PCWSTR::from_raw(lbl_remove.as_ptr()),
+                );
+            }
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            drop(_modal_guard);
+            sync_dashboard_edit_visibility(hwnd, ctx);
+            ensure_ui_anim_timer(hwnd, ctx);
+            cmd.0 as usize
+        };
+
+        match chosen_cmd {
+            CMD_CARD_PRIMARY => {
+                if is_connected {
+                    // Re-verify live active peer before kicking so a different client cannot be kicked.
+                    let still_same_client =
+                        current_active_client_name(ctx).as_deref().is_some_and(|a| {
+                            let at = a.trim();
+                            let ct = card.title.trim();
+                            !at.is_empty() && !ct.is_empty() && at.eq_ignore_ascii_case(ct)
+                        });
+                    if still_same_client {
+                        handle_dashboard_hit(hwnd, ctx, DashboardHit::KickActiveClient);
+                    }
+                } else {
+                    connect_combo_entry(hwnd, ctx, combo_snapshot);
+                }
+            }
+            CMD_CARD_WAKE => {
+                if let ComboEntry::RemoteFriend { entry, .. } = combo_snapshot {
+                    wake_friend_entry(hwnd, ctx, &entry);
+                }
+            }
+            CMD_CARD_RENAME => {
+                if let Some((entry, true)) = saved_friend {
+                    let gdi_ref = ctx.gdi.borrow();
+                    let rename_outcome = run_child_modal(
+                        hwnd,
+                        ctx,
+                        ModalDialogParams {
+                            parent: hwnd,
+                            hinstance: ctx.hinstance,
+                            dpi: ctx.dpi.get(),
+                            gdi: &gdi_ref,
+                            kind: ModalKind::RenameSavedFriend,
+                            default_primary: &entry.name,
+                            default_secondary: "",
+                            focus_secondary: false,
+                            own_tag: None,
+                            pairing_pin: String::new(),
+                            primary_link: String::new(),
+                            on_signaling_saved: None,
+                            on_access_key_saved: None,
+                        },
+                    );
+                    drop(gdi_ref);
+                    if let Some(ModalOutcome::DeviceRenamed(clean_name)) = rename_outcome {
+                        let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                        let res = with_locked_friends_store(&ctx.config.friends_store, |store| {
+                            rename_and_save_friend(
+                                store,
+                                &entry.velox_id,
+                                &clean_name,
+                                &friends_path,
+                            )
+                        });
+                        match res {
+                            Ok(true) => {
+                                rebuild_combo_from_store(ctx);
+                                sync_kvm_controller(hwnd, ctx);
+                                set_home_feedback(
+                                    ctx,
+                                    pick(
+                                        format!("Dispositivo rinominato in \"{clean_name}\"."),
+                                        format!("Device renamed to \"{clean_name}\"."),
+                                    ),
+                                    false,
+                                );
+                            }
+                            Ok(false) => {
+                                set_home_feedback(
+                                    ctx,
+                                    tr("Dispositivo non trovato.").to_owned(),
+                                    true,
+                                );
+                            }
+                            Err(err) => set_home_feedback(ctx, err, true),
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            CMD_CARD_REMOVE => {
+                if let Some((entry, _)) = saved_friend {
+                    remove_friend_entry(hwnd, ctx, entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
     unsafe fn show_context_menu(hwnd: HWND, ctx: &DashboardContext) {
         let Some(_modal_guard) =
             ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)
@@ -11170,6 +11422,7 @@ mod platform {
                     } else {
                         ctx.state.borrow_mut().is_maximized = is_max;
                     }
+                    clamp_dashboard_scrolls(ctx);
                     if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
                         trigger_refresh_if_window_restored(hwnd, ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
@@ -11281,7 +11534,7 @@ mod platform {
                         return LRESULT(0);
                     }
                     let has_active_client = current_active_client_name(ctx).is_some();
-                    let (still_running, sync_edit) = {
+                    let still_running = {
                         let now = Instant::now();
                         let mut st = ctx.state.borrow_mut();
                         let pulse_visible = has_active_client
@@ -11289,17 +11542,12 @@ mod platform {
                             && st.pending_approval.is_none()
                             && !ctx.modal_open.get();
                         let _ = st.anim.set_pulse_active(pulse_visible, now);
-                        let prev_exp = st.anim.search_expand_t;
                         let running = st.anim.step(now);
                         if !running {
                             st.anim_timer_active = false;
                         }
-                        let exp_moved = (st.anim.search_expand_t - prev_exp).abs() > 0.001;
-                        (running, exp_moved)
+                        running
                     };
-                    if sync_edit {
-                        sync_dashboard_edit_visibility(hwnd, ctx);
-                    }
                     if !still_running {
                         let _ = KillTimer(hwnd, TIMER_UI_ANIM_ID);
                     }
@@ -11415,9 +11663,6 @@ mod platform {
                                 st.suppress_search_change = true;
                                 st.search_query.clear();
                                 st.grid_scroll_y = 0.0;
-                                if !st.search_focused {
-                                    st.anim.set_search_expanded(false, Instant::now());
-                                }
                             }
                             set_window_text(ctx.edit_search, "");
                             ctx.state.borrow_mut().suppress_search_change = false;
@@ -11571,6 +11816,7 @@ mod platform {
                         st.is_maximized = IsZoomed(hwnd).as_bool();
                         st.last_search_layout = None;
                     }
+                    clamp_dashboard_scrolls(ctx);
                     sync_dashboard_edit_visibility(hwnd, ctx);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -11681,8 +11927,7 @@ mod platform {
                         st.active_view == NavView::Home
                             && st.pending_approval.is_none()
                             && hit == Some(DashboardHit::FocusSearch)
-                            && search_box_rect(st.canvas_w, st.anim.search_expand_t)
-                                .contains(dx, dy)
+                            && search_box_rect(st.canvas_w).contains(dx, dy)
                     };
                     let had_search_focus = {
                         let mut st = ctx.state.borrow_mut();
@@ -11695,13 +11940,7 @@ mod platform {
                     if clicked_search_box {
                         focus_search_edit(hwnd, ctx);
                     } else if had_search_focus {
-                        {
-                            let mut st = ctx.state.borrow_mut();
-                            st.search_focused = false;
-                            if st.search_query.is_empty() {
-                                st.anim.set_search_expanded(false, Instant::now());
-                            }
-                        }
+                        ctx.state.borrow_mut().search_focused = false;
                         let _ = SetFocus(hwnd);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                     }
@@ -11737,48 +11976,14 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    let mut cur = POINT::default();
-                    let cursor_dx = if GetCursorPos(&mut cur).is_ok()
-                        && ScreenToClient(hwnd, &mut cur).as_bool()
-                    {
-                        (cur.x as f32) * (96.0 / (ctx.dpi.get().max(96) as f32))
-                    } else {
-                        SIDEBAR_W + 40.0
-                    };
-                    let has_update_badge = ctx
-                        .update_ui
-                        .lock()
-                        .ok()
-                        .is_some_and(|u| {
-                            format_header_update_pill(
-                                u.busy,
-                                u.available_update.as_ref().map(|a| a.version.as_str()),
-                            )
-                            .0
-                            .is_some()
-                        });
+                    let has_active_session = current_active_client_name(ctx).is_some();
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
                         if st.pending_approval.is_some() {
                             false
-                        } else if cursor_dx < SIDEBAR_W {
+                        } else if st.active_view == NavView::Home {
                             let (cards, _) =
                                 build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
-                            let max_scroll = compute_sidebar_max_scroll(
-                                cards.len(),
-                                st.canvas_h,
-                                has_update_badge,
-                            );
-                            if max_scroll > 0.0 {
-                                let next = (st.sidebar_scroll_y - (delta as f32 / 120.0) * 40.0)
-                                    .clamp(0.0, max_scroll);
-                                let ch = (next - st.sidebar_scroll_y).abs() > 0.5;
-                                st.sidebar_scroll_y = next;
-                                ch
-                            } else {
-                                false
-                            }
-                        } else if st.active_view == NavView::Home {
                             let own_tag = st
                                 .live
                                 .user_tag
@@ -11797,25 +12002,40 @@ mod platform {
                                         .iter()
                                         .any(|p| p.user_tag.eq_ignore_ascii_case(&cand))
                                 });
+                            let cloud_count = if has_universal {
+                                0
+                            } else {
+                                st.cloud_search_results.len()
+                            };
+                            let cloud_loading = st.cloud_search_loading && !has_universal;
+                            let has_search_empty_notice = !st.search_query.trim().is_empty()
+                                && cards.is_empty()
+                                && !has_universal
+                                && cloud_count == 0
+                                && !cloud_loading
+                                && !has_tag_cta;
                             let max_scroll = compute_home_max_scroll(HomeScrollMetrics {
                                 canvas_w: st.canvas_w,
                                 canvas_h: st.canvas_h,
+                                has_active_session,
                                 has_universal_cta: has_universal,
                                 pending_friend_count: st.pending_cloud_requests.len(),
-                                cloud_search_count: if has_universal {
-                                    0
-                                } else {
-                                    st.cloud_search_results.len()
-                                },
-                                cloud_search_loading: st.cloud_search_loading && !has_universal,
+                                cloud_search_count: cloud_count,
+                                cloud_search_loading: cloud_loading,
                                 has_tag_cta,
+                                card_count: cards.len(),
+                                has_search_empty_notice,
                             });
                             if max_scroll > 0.0 {
-                                let next = (st.grid_scroll_y - (delta as f32 / 120.0) * 44.0)
-                                    .clamp(0.0, max_scroll);
+                                let base = st.grid_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
                                 let ch = (next - st.grid_scroll_y).abs() > 0.5;
                                 st.grid_scroll_y = next;
                                 ch
+                            } else if st.grid_scroll_y > 0.0 {
+                                st.grid_scroll_y = 0.0;
+                                true
                             } else {
                                 false
                             }
@@ -11829,11 +12049,15 @@ mod platform {
                                 st.canvas_h,
                             );
                             if max_scroll > 0.0 {
-                                let next = (st.settings_scroll_y - (delta as f32 / 120.0) * 48.0)
-                                    .clamp(0.0, max_scroll);
+                                let base = st.settings_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 48.0).clamp(0.0, max_scroll);
                                 let ch = (next - st.settings_scroll_y).abs() > 0.5;
                                 st.settings_scroll_y = next;
                                 ch
+                            } else if st.settings_scroll_y > 0.0 {
+                                st.settings_scroll_y = 0.0;
+                                true
                             } else {
                                 false
                             }
@@ -11854,25 +12078,13 @@ mod platform {
                     let ctx = &*ptr;
                     if cmd == ID_EDIT_SEARCH {
                         if notif == EN_SETFOCUS {
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                st.search_focused = true;
-                                st.anim.set_search_expanded(true, Instant::now());
-                            }
-                            ensure_ui_anim_timer(hwnd, ctx);
+                            ctx.state.borrow_mut().search_focused = true;
                             sync_dashboard_edit_visibility(hwnd, ctx);
                             let _ = InvalidateRect(hwnd, None, false);
                             return LRESULT(0);
                         }
                         if notif == EN_KILLFOCUS {
-                            {
-                                let mut st = ctx.state.borrow_mut();
-                                st.search_focused = false;
-                                if st.search_query.is_empty() {
-                                    st.anim.set_search_expanded(false, Instant::now());
-                                }
-                            }
-                            ensure_ui_anim_timer(hwnd, ctx);
+                            ctx.state.borrow_mut().search_focused = false;
                             sync_dashboard_edit_visibility(hwnd, ctx);
                             let _ = InvalidateRect(hwnd, None, false);
                             return LRESULT(0);
@@ -11887,18 +12099,6 @@ mod platform {
                                     let mut st = ctx.state.borrow_mut();
                                     st.search_query = new_q;
                                     st.grid_scroll_y = 0.0;
-                                    st.sidebar_scroll_y = 0.0;
-                                    let (filtered_cards, _) = build_home_cards_and_guests_vm(
-                                        &st.combo_items,
-                                        &st.search_query,
-                                    );
-                                    st.selected_card_index = resolve_selected_card_index(
-                                        st.selected_card_index,
-                                        &filtered_cards,
-                                    );
-                                    let expanded =
-                                        st.search_focused || !st.search_query.is_empty();
-                                    st.anim.set_search_expanded(expanded, Instant::now());
                                     let eligible = trimmed.len() >= 3
                                         && !trimmed.starts_with('/')
                                         && parse_home_search_connect_input(&trimmed).is_none()
@@ -13323,11 +13523,6 @@ mod platform {
             assert_eq!(super::select_top_search_card_index(&cards), Some(3));
             assert_eq!(super::select_top_search_card_index(&cards[..1]), Some(0));
             assert_eq!(super::select_top_search_card_index(&[]), None);
-            assert_eq!(super::resolve_selected_card_index(None, &cards), Some(3));
-            assert_eq!(super::resolve_selected_card_index(Some(0), &cards), Some(0));
-            assert_eq!(super::resolve_selected_card_index(Some(99), &cards), Some(3));
-            assert_eq!(super::resolve_selected_card_index(None, &cards[..1]), Some(0));
-            assert_eq!(super::resolve_selected_card_index(Some(0), &[]), None);
 
             // KVM edge cycle follows: Off -> Right -> Left -> Top -> Bottom -> Off.
             assert_eq!(super::next_kvm_edge(KvmEdge::Off), KvmEdge::Right);
