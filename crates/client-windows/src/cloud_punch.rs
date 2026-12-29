@@ -42,7 +42,7 @@ const POLL_DEADLINE: Duration = Duration::from_millis(9_000);
 const PUNCH_BURST_COUNT: usize = 8;
 const PUNCH_BURST_INTERVAL: Duration = Duration::from_millis(30);
 #[cfg(windows)]
-const USER_AGENT: &str = "Velox-Client/0.22.0";
+const USER_AGENT: &str = "Velox-Client/0.23.0";
 
 const PUNCH_ENC_CONTEXT: &str = "velox-punch-v1";
 const PUNCH_ACK_ENC_CONTEXT: &str = "velox-punch-ack-v1";
@@ -2014,7 +2014,7 @@ mod tests {
         assert_eq!(PUNCH_BURST_COUNT, 8);
         assert_eq!(PUNCH_BURST_INTERVAL, Duration::from_millis(30));
         #[cfg(windows)]
-        assert_eq!(USER_AGENT, "Velox-Client/0.22.0");
+        assert_eq!(USER_AGENT, "Velox-Client/0.23.0");
 
         // Bind a primary socket and an adjacent (+1) neighbor socket to prove the multi-port burst
         // hits both primary and port-shifted neighbor targets across all 8 waves.

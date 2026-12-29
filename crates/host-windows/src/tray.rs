@@ -535,8 +535,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.22.0";
-    const WINDOW_TITLE: &str = "Velox v0.22.0";
+    const APP_VERSION_TAG: &str = "v0.23.0";
+    const WINDOW_TITLE: &str = "Velox v0.23.0";
     const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
@@ -15636,10 +15636,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 22, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 23, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.21.0")
+                    > parse_velox_window_version("Velox v0.22.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.

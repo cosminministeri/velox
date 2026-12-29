@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.22.0-22D3EE?style=for-the-badge&labelColor=0F172A)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.23.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,9 +27,12 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.22.0 (Obsidian Glass Studio UI · Dual-Stack IPv6 P2P · Cursore 0ms · Auto-Reconnect Roaming · Smart Auto-Zoom IME · Laser Co-op · Remote WoL Bridge)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.23.0 (Aether Glass Suite PC & Android · Clipboard V2 + D&D · SMTC Media · Floating Toolbar · Controller 0% GPU · KVM Multi-Monitor · ReZume · Bridge Notifiche)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
-| **UI Flagship "Obsidian Glass Studio" (PC + Android)** | **Restyling nativo completo Direct2D + Jetpack Compose**: canvas atmosferico `#060A14` con aurora glow cyan/indigo, card frosted glass con top-rim speculare `1px`, medaglioni piattaforma PC/Android, pallino Online con halo smeraldo, CTA gradiente cyan→blue **`Connetti`**, **Home 100% Zero-Attrito** e pulsante 1-click **`Installa Display Virtuale`** in `Avanzate` | Interfacce Electron piatte o sovraffollate di opzioni tecniche |
+| **Aether Glass UI (Windows Direct2D + Android Jetpack Compose)** | **Estetica flagship unificata `#151518` + doppio bloom radiale `#0A84FF`/`#5E5CE6`**: Frameless Titlebar Windows 11 fusa sul vetro, sidebar ultra-snella a 4 voci (`Dispositivi`, `Appunti`, `Condividi`, `Impostazioni`), card vetro `20dp` con top specular rim `1px`, pillole CTA `#6EB5FF`/`#101114` (AAA 8.8:1), **0% CPU a riposo** e parità totale su Android | Interfacce Electron pesanti o disallineate tra desktop e mobile |
+| **Clipboard V2 + Drag & Drop sulle Card + Media & Volume Live** | **Cronologia Appunti sincronizzata (`Appunti`)** event-driven protetta da password manager · **Drag & Drop UIPI-safe direttamente sulle Card Dispositivi** con progress bar inline e trasferimento `0% GPU` · **Controllo Media & Volume PC live** (WASAPI + WinRT SMTC Now Playing sincronizzato su Android) | Trasferimenti separati o nessun controllo media/volume sincronizzato |
+| **Floating Toolbar, Telemetria Live & Controller Android `0% GPU`** | **Floating Toolbar Aether Glass a scomparsa** sullo streaming PC & Android · **Telemetria live su card** (`● Online · X ms · LAN/TS` + pillola batteria vettoriale + WoL) · **Modalità Controller Android senza video (`0% GPU` sul PC)** con switch istantaneo senza disconnessione tra **Touchpad**, **Telecomando** e **Gamepad Xbox 360** | Streaming video acceso anche solo per telecomando/touchpad |
+| **KVM Multi-Monitor, ReZume Bidirezionale & Bridge Notifiche** | **KVM Edge-Crossing multi-monitor** (zero falsi trigger su cornici interne, warp cursore `KvmV2`) · **ReZume Handoff** bidirezionale URL/MediaTimestamp/Note (Medium Integrity sul PC, banner sicuro su Android) · **Bridge Notifiche Android → Windows** opt-in (`0%` idle, **`Rispondi`** con `RemoteInput` nativo + **`Ignora`** sincronizzato) | Solo screen sharing senza continuità multi-dispositivo |
 | **Dual-Stack IPv6 P2P & Auto-Reconnect Wi-Fi ↔ 5G** | **Connessioni P2P 0-hop dirette via IPv6 globale (`[::]:47984`)** su fibra/5G con bypass automatico di CGNAT IPv4 (riuso socket `[::]:P` RFC 6092 + Stealth Blackhole IPv4/IPv6) · **Auto-Reconnect trasparente** su cadute Wi-Fi↔5G (`Riconnessione in corso…`, backoff `1s→6s` senza chiudere la finestra; mai su chiusura manuale, `Esc`, kick o rifiuto auth) | Disconnessioni improvvise o dipendenza da relay su 5G/CGNAT |
 | **Cursore Hardware 0ms, Laser Co-op, Smart IME Zoom & Remote WoL** | **Forma cursore Windows reale 0ms** (`GetFramePointerShape` → `HCURSOR` Win32 / `ImageBitmap` Android) · **Puntatore Laser Co-op (`Alt+Click` / `Ctrl+Shift+L` / Android)** clic-through `WDA_EXCLUDEFROMCAPTURE` (anche `ViewOnly`, rate-limited) · **Smart Auto-Zoom Android su tastiera Gboard** (`WindowInsets.ime`) · **Wake-on-LAN Remoto E2E** via dispositivo bridge nella LAN domestica + **CI GitHub Actions & script 1-comando Oracle Cloud Free Relay** | Cursore laggoso, nessun laser co-op, tastiera che copre lo schermo o WoL solo in LAN |
 | **Bilingue Italiano / English + Scelta all'Installazione** | **Scelta lingua integrata al primo avvio / installazione**: dialog iniziale *"Seleziona lingua"* nell'installer Windows (`Velox-Setup.exe`, preservata sugli aggiornamenti automatici) + schermata **Scegli la lingua / Choose your language** al primo avvio Android + selettore istantaneo `Lingua` in `Impostazioni` su entrambe le piattaforme (Dashboard, Tray, Viewer, Overlay, notifiche, Tile e risorse Android) | Interfaccia fissa o cambio lingua con riavvio |
@@ -183,8 +186,8 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (DirectX 11 / DirectX 12 Zero-Copy)** | **`< 1 ms`** | `IDXGISwapChain1` (DX11) o `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING` + HLSL BT.709 (DX12), VSync ON/OFF |
 | **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~5.32 MB`** | Installer grafico unico Inno Setup 6 (scelta Username + `Velox.exe` compresso LZMA2 + Edge-KVM + `fx2` Resume + Modal Approvazione Direct2D + DX11/DX12 + Firewall LAN `LocalSubnet` Public/Private) |
-| **Dimensione APK Android Release (R8 Full Mode)** | **`~8.5 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con IT/EN, NAT Symmetric probe, multi-port punch, AV1, 120 FPS, Gamepad, Mic Opus, E2E Relay `RLY1`, E2E X25519+AES-256-GCM, deep link `velox://`, `fx2` Resume, `tdv2`, ReZume, Tile, Stylus), Debug firmato `v0.21.0` / `versionCode 30` |
-| **Qualità & Verifica automatica** | **`342/342` test OK** | `0` warning `clippy -D warnings` · test QR 1-scan, RFC 7748 X25519, E2E Cloud Punch, GPU DX12, IPC Approvazione, `GetAdaptersAddresses` & `fx2` Resume · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione APK Android (`Velox-Android.apk`)** | **`~25 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Aether Glass, Controller `0% GPU`, ReZume, Bridge Notifiche, IT/EN, AV1, 120 FPS, Gamepad, Mic Opus, E2E Relay `RLY1`, E2E X25519+AES-256-GCM, deep link `velox://`), firmato `v0.23.0` / `versionCode 32` |
+| **Qualità & Verifica automatica** | **`450/450` test Rust OK** | `0` warning `clippy -D warnings` · CI GitHub Actions 3/3 verde (Node 24, Windows MSVC, Android API 35) · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
 
 ---
 
@@ -219,7 +222,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.21.0`, `versionCode 30`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.23.0`, `versionCode 32`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -310,7 +313,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.22.0
+.\scripts\build-installer.ps1 -Version 0.23.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service
